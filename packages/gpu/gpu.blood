@@ -3,6 +3,34 @@ namespace bml.gpu
 /// `InvalidConfig` error codes emitted when `Backend.Cuda` is requested without fallback.
 pub const ERR_CUDA_UNAVAILABLE: u64 = 6001
 pub const ERR_CUDA_DRIVER: u64 = 6002
+pub const ERR_CUDA_UNSUPPORTED_ARCH: u64 = 6003
+
+/// Precision stored inside a resident `DeviceArray` (including Tensor Core formats).
+@derive(Copy, Eq, Show)
+pub enum DeviceDType {
+    F64
+    F32
+    F16
+    Bf16
+    Fp8E4m3
+    Fp8E5m2
+}
+
+pub fn DeviceDType.byte_size(dt: DeviceDType) -> u64 {
+    match dt {
+        .F64 => 8u64,
+        .F32 => 4u64,
+        .F16 | .Bf16 => 2u64,
+        .Fp8E4m3 | .Fp8E5m2 => 1u64,
+    }
+}
+
+/// Accumulator precision for `sm_80+` / `sm_89+` Tensor Core `mma.sync` kernels.
+@derive(Copy, Eq, Show)
+pub enum AccumMode {
+    F32
+    F16
+}
 
 /// Execution backend. Pure-Blood CPU is always the default (`Backend.default()`).
 @derive(Copy, Eq, Show)
@@ -26,6 +54,9 @@ pub struct GpuDeviceInfo {
     pub device_name: str
     pub total_mem_bytes: u64
     pub driver_version: i32
+    pub compute_major: i32 = 0
+    pub compute_minor: i32 = 0
+    pub sm_count: i32 = 0
 }
 
 pub fn GpuDeviceInfo.unavailable() -> GpuDeviceInfo {
@@ -34,19 +65,77 @@ pub fn GpuDeviceInfo.unavailable() -> GpuDeviceInfo {
         device_name: "",
         total_mem_bytes: 0,
         driver_version: 0,
+        compute_major: 0,
+        compute_minor: 0,
+        sm_count: 0,
     }
 }
 
+/// Package-sealed CUDA stream token (unforgeable outside `bml.gpu`).
+@derive(Copy, Eq, Show)
+pub struct StreamHandle {
+    priv raw: u64
+}
+
+pub fn StreamHandle.null() -> StreamHandle { StreamHandle { raw: 0u64 } }
+pub fn StreamHandle.is_null(h: StreamHandle) -> bool { h.raw == 0u64 }
+
+/// Package-sealed CUDA event token (unforgeable outside `bml.gpu`).
+@derive(Copy, Eq, Show)
+pub struct EventHandle {
+    priv raw: u64
+}
+
+pub fn EventHandle.null() -> EventHandle { EventHandle { raw: 0u64 } }
+pub fn EventHandle.is_null(h: EventHandle) -> bool { h.raw == 0u64 }
+
+/// Package-sealed VRAM allocation token carrying its verified byte capacity.
+@derive(Copy, Eq, Show)
+pub struct DeviceBuffer {
+    priv raw: u64
+    priv cap: u64
+}
+
+pub fn DeviceBuffer.null() -> DeviceBuffer { DeviceBuffer { raw: 0u64, cap: 0u64 } }
+pub fn DeviceBuffer.is_null(b: DeviceBuffer) -> bool { b.raw == 0u64 }
+
+/// Package-sealed pinned host staging buffer token carrying its verified byte capacity.
+@derive(Copy, Eq, Show)
+pub struct PinnedBuffer {
+    priv raw: u64
+    priv cap: u64
+}
+
+pub fn PinnedBuffer.null() -> PinnedBuffer { PinnedBuffer { raw: 0u64, cap: 0u64 } }
+pub fn PinnedBuffer.is_null(b: PinnedBuffer) -> bool { b.raw == 0u64 }
+
+/// Package-sealed compiled `CUfunction` physical slot token.
+@derive(Copy, Eq, Show)
+pub struct KernelSlot {
+    priv raw: u32
+}
+
+pub fn KernelSlot.empty() -> KernelSlot { KernelSlot { raw: 0xFFFF_FFFFu32 } }
+pub fn KernelSlot.is_empty(k: KernelSlot) -> bool { k.raw == 0xFFFF_FFFFu32 }
+
 /// Raw runtime-`dlopen` C shim bindings (zero static `-lcuda` link dependency).
+/// All operations are `priv fn` so callers outside `bml.gpu` cannot pass forged raw pointers.
 pub shareable extern service CudaSys {
-    fn probe(
+    priv fn probe(
         lib_path: std.ffi.CStr,
         mut name_out: [u8],
         mut mem_out: u64,
         mut ver_out: i32,
     ) -> i32 = "bml_cuda_probe";
 
-    fn unary_f64(
+    priv fn device_caps(
+        lib_path: std.ffi.CStr,
+        mut cc_major_out: i32,
+        mut cc_minor_out: i32,
+        mut sm_count_out: i32,
+    ) -> i32 = "bml_cuda_device_caps";
+
+    priv fn unary_f64(
         lib_path: std.ffi.CStr,
         ptx: [u8],
         kernel_name: std.ffi.CStr,
@@ -54,7 +143,7 @@ pub shareable extern service CudaSys {
         mut out: [f64],
     ) -> i32 = "bml_cuda_unary_f64";
 
-    fn unary_f32(
+    priv fn unary_f32(
         lib_path: std.ffi.CStr,
         ptx: [u8],
         kernel_name: std.ffi.CStr,
@@ -62,7 +151,7 @@ pub shareable extern service CudaSys {
         mut out: [f32],
     ) -> i32 = "bml_cuda_unary_f32";
 
-    fn binary_f64(
+    priv fn binary_f64(
         lib_path: std.ffi.CStr,
         ptx: [u8],
         kernel_name: std.ffi.CStr,
@@ -71,7 +160,7 @@ pub shareable extern service CudaSys {
         mut out: [f64],
     ) -> i32 = "bml_cuda_binary_f64";
 
-    fn binary_f32(
+    priv fn binary_f32(
         lib_path: std.ffi.CStr,
         ptx: [u8],
         kernel_name: std.ffi.CStr,
@@ -80,7 +169,7 @@ pub shareable extern service CudaSys {
         mut out: [f32],
     ) -> i32 = "bml_cuda_binary_f32";
 
-    fn matmul_f64(
+    priv fn matmul_f64(
         lib_path: std.ffi.CStr,
         ptx: [u8],
         kernel_name: std.ffi.CStr,
@@ -92,7 +181,7 @@ pub shareable extern service CudaSys {
         n: u64,
     ) -> i32 = "bml_cuda_matmul_f64";
 
-    fn matmul_f32(
+    priv fn matmul_f32(
         lib_path: std.ffi.CStr,
         ptx: [u8],
         kernel_name: std.ffi.CStr,
@@ -103,6 +192,243 @@ pub shareable extern service CudaSys {
         k: u64,
         n: u64,
     ) -> i32 = "bml_cuda_matmul_f32";
+
+    priv fn matmul_f32_exact(
+        lib_path: std.ffi.CStr,
+        ptx: [u8],
+        kernel_name: std.ffi.CStr,
+        a: [f32],
+        b: [f32],
+        mut out: [f32],
+        m: u64,
+        k: u64,
+        n: u64,
+    ) -> i32 = "bml_cuda_matmul_f32_exact";
+
+    priv fn cache_compile_kernel(
+        lib_path: std.ffi.CStr,
+        ptx: [u8],
+        kernel_name: std.ffi.CStr,
+        mod_key_lo: u64,
+        mod_key_hi: u64,
+        mut slot_out: u32,
+    ) -> i32 = "bml_cuda_cache_compile_kernel";
+
+    priv fn cache_evict_kernel(slot: u32) -> i32 = "bml_cuda_cache_evict_kernel";
+
+    priv fn stream_create(lib_path: std.ffi.CStr, mut stream_out: u64) -> i32 = "bml_cuda_stream_create";
+    priv fn stream_destroy(stream: u64) -> i32 = "bml_cuda_stream_destroy";
+    priv fn stream_sync(stream: u64) -> i32 = "bml_cuda_stream_sync";
+
+    priv fn event_create(lib_path: std.ffi.CStr, mut event_out: u64) -> i32 = "bml_cuda_event_create";
+    priv fn event_destroy(event: u64) -> i32 = "bml_cuda_event_destroy";
+    priv fn event_record(event: u64, stream: u64) -> i32 = "bml_cuda_event_record";
+    priv fn event_query(event: u64, mut done_out: i32) -> i32 = "bml_cuda_event_query";
+    priv fn event_sync(event: u64) -> i32 = "bml_cuda_event_sync";
+
+    priv fn alloc_device(lib_path: std.ffi.CStr, nbytes: u64, mut dev_ptr_out: u64) -> i32 = "bml_cuda_alloc_device";
+    priv fn free_device(dev_ptr: u64) -> i32 = "bml_cuda_free_device";
+    priv fn memset_zero_async(dev_ptr: u64, nbytes: u64, stream: u64) -> i32 = "bml_cuda_memset_zero_async";
+
+    priv fn alloc_pinned(lib_path: std.ffi.CStr, nbytes: u64, mut host_ptr_out: u64) -> i32 = "bml_cuda_alloc_pinned";
+    priv fn free_pinned(host_ptr: u64) -> i32 = "bml_cuda_free_pinned";
+
+    priv fn upload_f64_async(
+        dev_ptr: u64,
+        src: [f64],
+        stream: u64,
+        pinned_ptr: u64,
+        pinned_cap: u64,
+        pinned_offset: u64,
+    ) -> i32 = "bml_cuda_upload_f64_async";
+
+    priv fn upload_f32_async(
+        dev_ptr: u64,
+        src: [f32],
+        stream: u64,
+        pinned_ptr: u64,
+        pinned_cap: u64,
+        pinned_offset: u64,
+    ) -> i32 = "bml_cuda_upload_f32_async";
+
+    priv fn upload_u16_async(
+        dev_ptr: u64,
+        src: [u16],
+        stream: u64,
+        pinned_ptr: u64,
+        pinned_cap: u64,
+        pinned_offset: u64,
+    ) -> i32 = "bml_cuda_upload_u16_async";
+
+    priv fn upload_u8_async(
+        dev_ptr: u64,
+        src: [u8],
+        stream: u64,
+        pinned_ptr: u64,
+        pinned_cap: u64,
+        pinned_offset: u64,
+    ) -> i32 = "bml_cuda_upload_u8_async";
+
+    priv fn download_f64_sync(
+        mut dst: [f64],
+        dev_ptr: u64,
+        stream: u64,
+    ) -> i32 = "bml_cuda_download_f64_sync";
+
+    priv fn download_f32_sync(
+        mut dst: [f32],
+        dev_ptr: u64,
+        stream: u64,
+    ) -> i32 = "bml_cuda_download_f32_sync";
+
+    priv fn download_u16_sync(
+        mut dst: [u16],
+        dev_ptr: u64,
+        stream: u64,
+    ) -> i32 = "bml_cuda_download_u16_sync";
+
+    priv fn download_u8_sync(
+        mut dst: [u8],
+        dev_ptr: u64,
+        stream: u64,
+    ) -> i32 = "bml_cuda_download_u8_sync";
+
+    priv fn launch_unary(slot: u32, stream: u64, d_x: u64, d_out: u64, count: u64) -> i32 = "bml_cuda_launch_unary";
+    priv fn launch_unary_f32_param(
+        slot: u32,
+        stream: u64,
+        d_x: u64,
+        d_out: u64,
+        count: u64,
+        param_f32: f32,
+    ) -> i32 = "bml_cuda_launch_unary_f32_param";
+    priv fn launch_binary(slot: u32, stream: u64, d_a: u64, d_b: u64, d_out: u64, count: u64) -> i32 = "bml_cuda_launch_binary";
+    priv fn launch_row_bias(
+        slot: u32,
+        stream: u64,
+        d_x: u64,
+        d_bias: u64,
+        d_out: u64,
+        rows: u64,
+        cols: u64,
+    ) -> i32 = "bml_cuda_launch_row_bias";
+
+    priv fn launch_matmul(
+        slot: u32,
+        stream: u64,
+        d_a: u64,
+        d_b: u64,
+        d_out: u64,
+        m: u64,
+        k: u64,
+        n: u64,
+        tile_m: u32,
+        tile_n: u32,
+    ) -> i32 = "bml_cuda_launch_matmul";
+
+    priv fn launch_matmul_bias_relu(
+        slot: u32,
+        stream: u64,
+        d_a: u64,
+        d_b: u64,
+        d_bias: u64,
+        d_out: u64,
+        m: u64,
+        k: u64,
+        n: u64,
+        tile_m: u32,
+        tile_n: u32,
+    ) -> i32 = "bml_cuda_launch_matmul_bias_relu";
+
+    priv fn launch_tc_matmul(
+        slot: u32,
+        stream: u64,
+        d_a: u64,
+        d_b: u64,
+        d_out: u64,
+        m: u64,
+        k: u64,
+        n: u64,
+        tile_m: u32,
+        tile_n: u32,
+        block_threads: u32,
+    ) -> i32 = "bml_cuda_launch_tc_matmul";
+
+    priv fn launch_tc_matmul_bias_relu(
+        slot: u32,
+        stream: u64,
+        d_a: u64,
+        d_b: u64,
+        d_bias: u64,
+        d_out: u64,
+        m: u64,
+        k: u64,
+        n: u64,
+        tile_m: u32,
+        tile_n: u32,
+        block_threads: u32,
+    ) -> i32 = "bml_cuda_launch_tc_matmul_bias_relu";
+
+    priv fn launch_tc_fp8_matmul(
+        slot: u32,
+        stream: u64,
+        d_a: u64,
+        d_b: u64,
+        d_out: u64,
+        m: u64,
+        k: u64,
+        n: u64,
+        alpha_f32: f32,
+        tile_m: u32,
+        tile_n: u32,
+        block_threads: u32,
+    ) -> i32 = "bml_cuda_launch_tc_fp8_matmul";
+
+    priv fn launch_tc_fp8_bias_epilogue(
+        slot: u32,
+        stream: u64,
+        d_a: u64,
+        d_b: u64,
+        d_bias: u64,
+        d_out: u64,
+        m: u64,
+        k: u64,
+        n: u64,
+        alpha_f32: f32,
+        inv_out_scale_f32: f32,
+        tile_m: u32,
+        tile_n: u32,
+        block_threads: u32,
+    ) -> i32 = "bml_cuda_launch_tc_fp8_bias_epilogue";
+
+    priv fn launch_saxpy_f32(
+        slot: u32,
+        stream: u64,
+        d_x: u64,
+        d_y: u64,
+        d_out: u64,
+        n: u64,
+        alpha_f32: f32,
+    ) -> i32 = "bml_cuda_launch_saxpy_f32";
+
+    priv fn launch_row_unary(
+        slot: u32,
+        stream: u64,
+        d_x: u64,
+        d_out: u64,
+        rows: u64,
+        cols: u64,
+    ) -> i32 = "bml_cuda_launch_row_unary";
+
+    priv fn launch_row_f32_param(
+        slot: u32,
+        stream: u64,
+        d_x: u64,
+        d_out: u64,
+        rows: u64,
+        cols: u64,
+        param_f32: f32,
+    ) -> i32 = "bml_cuda_launch_row_f32_param";
 }
 
 @derive(Copy, Eq)
@@ -112,6 +438,8 @@ pub enum BinaryKind {
 }
 
 /// Safe capability wrapping optional CUDA Driver API execution.
+/// All device/pinned/stream/event/slot handles carry package-private payloads so
+/// external callers cannot forge raw pointers.
 pub service CudaDriver {
     fn probe_device() -> GpuDeviceInfo;
     fn run_relu_f64(x: [f64], mut out: [f64]) -> () fails { bml.core.Error };
@@ -120,6 +448,52 @@ pub service CudaDriver {
     fn run_binary_f32(kind: BinaryKind, a: [f32], b: [f32], mut out: [f32]) -> () fails { bml.core.Error };
     fn run_matmul_f64(a: [f64], b: [f64], mut out: [f64], m: u64, k: u64, n: u64) -> () fails { bml.core.Error };
     fn run_matmul_f32(a: [f32], b: [f32], mut out: [f32], m: u64, k: u64, n: u64) -> () fails { bml.core.Error };
+    fn run_matmul_f32_exact(a: [f32], b: [f32], mut out: [f32], m: u64, k: u64, n: u64) -> () fails { bml.core.Error };
+
+    fn cache_compile_kernel(ptx: [u8], kernel_name: std.ffi.CStr, mod_key_lo: u64, mod_key_hi: u64) -> KernelSlot fails { bml.core.Error };
+    fn cache_evict_kernel(slot: KernelSlot);
+    fn stream_create() -> StreamHandle fails { bml.core.Error };
+    fn stream_destroy(stream: StreamHandle);
+    fn stream_sync(stream: StreamHandle) -> () fails { bml.core.Error };
+    fn event_create() -> EventHandle fails { bml.core.Error };
+    fn event_destroy(event: EventHandle);
+    fn event_record(event: EventHandle, stream: StreamHandle) -> () fails { bml.core.Error };
+    fn event_query(event: EventHandle) -> bool fails { bml.core.Error };
+    fn event_sync(event: EventHandle) -> () fails { bml.core.Error };
+    fn alloc_device(nbytes: u64) -> DeviceBuffer fails { bml.core.Error };
+    fn free_device(dev_buf: DeviceBuffer);
+    fn memset_zero_async(dev_buf: DeviceBuffer, nbytes: u64, stream: StreamHandle) -> () fails { bml.core.Error };
+    fn alloc_pinned(nbytes: u64) -> PinnedBuffer fails { bml.core.Error };
+    fn free_pinned(host_buf: PinnedBuffer);
+    fn upload_f64_async(dev_buf: DeviceBuffer, src: [f64], stream: StreamHandle, pinned: PinnedBuffer, pinned_offset: u64) -> () fails { bml.core.Error };
+    fn upload_f32_async(dev_buf: DeviceBuffer, src: [f32], stream: StreamHandle, pinned: PinnedBuffer, pinned_offset: u64) -> () fails { bml.core.Error };
+    fn upload_u16_async(dev_buf: DeviceBuffer, src: [u16], stream: StreamHandle, pinned: PinnedBuffer, pinned_offset: u64) -> () fails { bml.core.Error };
+    fn upload_u8_async(dev_buf: DeviceBuffer, src: [u8], stream: StreamHandle, pinned: PinnedBuffer, pinned_offset: u64) -> () fails { bml.core.Error };
+    fn download_f64_sync(mut dst: [f64], dev_buf: DeviceBuffer, stream: StreamHandle) -> () fails { bml.core.Error };
+    fn download_f32_sync(mut dst: [f32], dev_buf: DeviceBuffer, stream: StreamHandle) -> () fails { bml.core.Error };
+    fn download_u16_sync(mut dst: [u16], dev_buf: DeviceBuffer, stream: StreamHandle) -> () fails { bml.core.Error };
+    fn download_u8_sync(mut dst: [u8], dev_buf: DeviceBuffer, stream: StreamHandle) -> () fails { bml.core.Error };
+    fn launch_unary(slot: KernelSlot, stream: StreamHandle, d_x: DeviceBuffer, d_out: DeviceBuffer, count: u64) -> () fails { bml.core.Error };
+    fn launch_unary_f32_param(slot: KernelSlot, stream: StreamHandle, d_x: DeviceBuffer, d_out: DeviceBuffer, count: u64, param_f32: f32) -> () fails { bml.core.Error };
+    fn launch_binary(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_out: DeviceBuffer, count: u64) -> () fails { bml.core.Error };
+    fn launch_row_bias(slot: KernelSlot, stream: StreamHandle, d_x: DeviceBuffer, d_bias: DeviceBuffer, d_out: DeviceBuffer, rows: u64, cols: u64) -> () fails { bml.core.Error };
+    fn launch_matmul(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_out: DeviceBuffer, m: u64, k: u64, n: u64, tile_m: u32, tile_n: u32) -> () fails { bml.core.Error };
+    fn launch_matmul_bias_relu(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_bias: DeviceBuffer, d_out: DeviceBuffer, m: u64, k: u64, n: u64, tile_m: u32, tile_n: u32) -> () fails { bml.core.Error };
+    fn launch_tc_matmul(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_out: DeviceBuffer, m: u64, k: u64, n: u64, tile_m: u32, tile_n: u32, block_threads: u32) -> () fails { bml.core.Error };
+    fn launch_tc_matmul_bias_relu(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_bias: DeviceBuffer, d_out: DeviceBuffer, m: u64, k: u64, n: u64, tile_m: u32, tile_n: u32, block_threads: u32) -> () fails { bml.core.Error };
+    fn launch_tc_fp8_matmul(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_out: DeviceBuffer, m: u64, k: u64, n: u64, alpha_f32: f32, tile_m: u32, tile_n: u32, block_threads: u32) -> () fails { bml.core.Error };
+    fn launch_tc_fp8_bias_epilogue(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_bias: DeviceBuffer, d_out: DeviceBuffer, m: u64, k: u64, n: u64, alpha_f32: f32, inv_out_scale_f32: f32, tile_m: u32, tile_n: u32, block_threads: u32) -> () fails { bml.core.Error };
+    fn launch_saxpy_f32(slot: KernelSlot, stream: StreamHandle, d_x: DeviceBuffer, d_y: DeviceBuffer, d_out: DeviceBuffer, n: u64, alpha_f32: f32) -> () fails { bml.core.Error };
+    fn launch_row_unary(slot: KernelSlot, stream: StreamHandle, d_x: DeviceBuffer, d_out: DeviceBuffer, rows: u64, cols: u64) -> () fails { bml.core.Error };
+    fn launch_row_f32_param(slot: KernelSlot, stream: StreamHandle, d_x: DeviceBuffer, d_out: DeviceBuffer, rows: u64, cols: u64, param_f32: f32) -> () fails { bml.core.Error };
+}
+
+priv fn checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a != 0u64 && b > 0xFFFF_FFFF_FFFF_FFFFu64 / a {
+        .None
+    } else {
+        .Some(a * b)
+    }
 }
 
 priv fn check_cuda_rc(rc: i32) -> () fails { bml.core.Error } {
@@ -132,11 +506,22 @@ priv fn check_cuda_rc(rc: i32) -> () fails { bml.core.Error } {
     fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
 }
 
-priv fn probe_with_lib(lib_path: std.ffi.CStr) -> GpuDeviceInfo needs { CudaSys } {
-    let name_buf: Vec<u8> = []
-    for _ in 0..256 {
-        name_buf.push(0u8)
+priv fn validate_upload_bounds(dev_buf: DeviceBuffer, nbytes: u64, pinned: PinnedBuffer, pinned_offset: u64) -> () fails { bml.core.Error } {
+    if nbytes == 0 {
+        return
     }
+    if dev_buf.raw == 0 || nbytes > dev_buf.cap {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    if pinned.raw != 0 {
+        if pinned_offset > pinned.cap || nbytes > pinned.cap - pinned_offset {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+    }
+}
+
+priv fn probe_with_lib(lib_path: std.ffi.CStr) -> GpuDeviceInfo needs { CudaSys } {
+    let name_buf = std.Vec.filled<u8>(256, 0u8)
     let total_mem: u64 = 0u64
     let driver_ver: i32 = 0i32
     let rc = CudaSys.probe(lib_path, mut name_buf, mut total_mem, mut driver_ver)
@@ -153,11 +538,18 @@ priv fn probe_with_lib(lib_path: std.ffi.CStr) -> GpuDeviceInfo needs { CudaSys 
         bytes.push_byte(name_buf[i])
     }
     let name = bytes.to_str() ?? ""
+    let cc_major: i32 = 0i32
+    let cc_minor: i32 = 0i32
+    let sm_count: i32 = 0i32
+    let _ = CudaSys.device_caps(lib_path, mut cc_major, mut cc_minor, mut sm_count)
     GpuDeviceInfo {
         available: true,
         device_name: move name,
         total_mem_bytes: total_mem,
         driver_version: driver_ver,
+        compute_major: cc_major,
+        compute_minor: cc_minor,
+        sm_count,
     }
 }
 
@@ -210,6 +602,221 @@ pub layer CudaDriver.Live: CudaDriver needs { CudaSys } {
         let rc = CudaSys.matmul_f32(c"", std.bytes.of_str(PTX_MODULE), c"matmul_f32", a, b, mut out, m, k, n)
         check_cuda_rc(rc)?
     }
+
+    fn run_matmul_f32_exact(a: [f32], b: [f32], mut out: [f32], m: u64, k: u64, n: u64) -> () fails { bml.core.Error } {
+        let rc = CudaSys.matmul_f32_exact(c"", std.bytes.of_str(PTX_MODULE), c"matmul_f32_f64acc", a, b, mut out, m, k, n)
+        check_cuda_rc(rc)?
+    }
+
+    fn cache_compile_kernel(ptx: [u8], kernel_name: std.ffi.CStr, mod_key_lo: u64, mod_key_hi: u64) -> KernelSlot fails { bml.core.Error } {
+        let slot: u32 = 0xFFFF_FFFFu32
+        check_cuda_rc(CudaSys.cache_compile_kernel(c"", ptx, kernel_name, mod_key_lo, mod_key_hi, mut slot))?
+        KernelSlot { raw: slot }
+    }
+
+    fn cache_evict_kernel(slot: KernelSlot) {
+        if !slot.is_empty() {
+            let _ = CudaSys.cache_evict_kernel(slot.raw)
+        }
+    }
+
+    fn stream_create() -> StreamHandle fails { bml.core.Error } {
+        let st: u64 = 0u64
+        check_cuda_rc(CudaSys.stream_create(c"", mut st))?
+        StreamHandle { raw: st }
+    }
+
+    fn stream_destroy(stream: StreamHandle) {
+        if !stream.is_null() {
+            let _ = CudaSys.stream_destroy(stream.raw)
+        }
+    }
+
+    fn stream_sync(stream: StreamHandle) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.stream_sync(stream.raw))?
+    }
+
+    fn event_create() -> EventHandle fails { bml.core.Error } {
+        let ev: u64 = 0u64
+        check_cuda_rc(CudaSys.event_create(c"", mut ev))?
+        EventHandle { raw: ev }
+    }
+
+    fn event_destroy(event: EventHandle) {
+        if !event.is_null() {
+            let _ = CudaSys.event_destroy(event.raw)
+        }
+    }
+
+    fn event_record(event: EventHandle, stream: StreamHandle) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.event_record(event.raw, stream.raw))?
+    }
+
+    fn event_query(event: EventHandle) -> bool fails { bml.core.Error } {
+        let done: i32 = 0i32
+        check_cuda_rc(CudaSys.event_query(event.raw, mut done))?
+        done != 0i32
+    }
+
+    fn event_sync(event: EventHandle) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.event_sync(event.raw))?
+    }
+
+    fn alloc_device(nbytes: u64) -> DeviceBuffer fails { bml.core.Error } {
+        let ptr: u64 = 0u64
+        check_cuda_rc(CudaSys.alloc_device(c"", nbytes, mut ptr))?
+        DeviceBuffer { raw: ptr, cap: nbytes }
+    }
+
+    fn free_device(dev_buf: DeviceBuffer) {
+        if !dev_buf.is_null() {
+            let _ = CudaSys.free_device(dev_buf.raw)
+        }
+    }
+
+    fn memset_zero_async(dev_buf: DeviceBuffer, nbytes: u64, stream: StreamHandle) -> () fails { bml.core.Error } {
+        if nbytes > dev_buf.cap {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        check_cuda_rc(CudaSys.memset_zero_async(dev_buf.raw, nbytes, stream.raw))?
+    }
+
+    fn alloc_pinned(nbytes: u64) -> PinnedBuffer fails { bml.core.Error } {
+        let ptr: u64 = 0u64
+        check_cuda_rc(CudaSys.alloc_pinned(c"", nbytes, mut ptr))?
+        PinnedBuffer { raw: ptr, cap: nbytes }
+    }
+
+    fn free_pinned(host_buf: PinnedBuffer) {
+        if !host_buf.is_null() {
+            let _ = CudaSys.free_pinned(host_buf.raw)
+        }
+    }
+
+    fn upload_f64_async(dev_buf: DeviceBuffer, src: [f64], stream: StreamHandle, pinned: PinnedBuffer, pinned_offset: u64) -> () fails { bml.core.Error } {
+        let nbytes = match checked_mul_u64(src.len(), 8u64) {
+            .Some(v) => v,
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+        }
+        validate_upload_bounds(dev_buf, nbytes, pinned, pinned_offset)?
+        check_cuda_rc(CudaSys.upload_f64_async(dev_buf.raw, src, stream.raw, pinned.raw, pinned.cap, pinned_offset))?
+    }
+
+    fn upload_f32_async(dev_buf: DeviceBuffer, src: [f32], stream: StreamHandle, pinned: PinnedBuffer, pinned_offset: u64) -> () fails { bml.core.Error } {
+        let nbytes = match checked_mul_u64(src.len(), 4u64) {
+            .Some(v) => v,
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+        }
+        validate_upload_bounds(dev_buf, nbytes, pinned, pinned_offset)?
+        check_cuda_rc(CudaSys.upload_f32_async(dev_buf.raw, src, stream.raw, pinned.raw, pinned.cap, pinned_offset))?
+    }
+
+    fn upload_u16_async(dev_buf: DeviceBuffer, src: [u16], stream: StreamHandle, pinned: PinnedBuffer, pinned_offset: u64) -> () fails { bml.core.Error } {
+        let nbytes = match checked_mul_u64(src.len(), 2u64) {
+            .Some(v) => v,
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+        }
+        validate_upload_bounds(dev_buf, nbytes, pinned, pinned_offset)?
+        check_cuda_rc(CudaSys.upload_u16_async(dev_buf.raw, src, stream.raw, pinned.raw, pinned.cap, pinned_offset))?
+    }
+
+    fn upload_u8_async(dev_buf: DeviceBuffer, src: [u8], stream: StreamHandle, pinned: PinnedBuffer, pinned_offset: u64) -> () fails { bml.core.Error } {
+        let nbytes = src.len()
+        validate_upload_bounds(dev_buf, nbytes, pinned, pinned_offset)?
+        check_cuda_rc(CudaSys.upload_u8_async(dev_buf.raw, src, stream.raw, pinned.raw, pinned.cap, pinned_offset))?
+    }
+
+    fn download_f64_sync(mut dst: [f64], dev_buf: DeviceBuffer, stream: StreamHandle) -> () fails { bml.core.Error } {
+        let nbytes = match checked_mul_u64(dst.len(), 8u64) {
+            .Some(v) => v,
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+        }
+        if nbytes > dev_buf.cap {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        check_cuda_rc(CudaSys.download_f64_sync(mut dst, dev_buf.raw, stream.raw))?
+    }
+
+    fn download_f32_sync(mut dst: [f32], dev_buf: DeviceBuffer, stream: StreamHandle) -> () fails { bml.core.Error } {
+        let nbytes = match checked_mul_u64(dst.len(), 4u64) {
+            .Some(v) => v,
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+        }
+        if nbytes > dev_buf.cap {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        check_cuda_rc(CudaSys.download_f32_sync(mut dst, dev_buf.raw, stream.raw))?
+    }
+
+    fn download_u16_sync(mut dst: [u16], dev_buf: DeviceBuffer, stream: StreamHandle) -> () fails { bml.core.Error } {
+        let nbytes = match checked_mul_u64(dst.len(), 2u64) {
+            .Some(v) => v,
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+        }
+        if nbytes > dev_buf.cap {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        check_cuda_rc(CudaSys.download_u16_sync(mut dst, dev_buf.raw, stream.raw))?
+    }
+
+    fn download_u8_sync(mut dst: [u8], dev_buf: DeviceBuffer, stream: StreamHandle) -> () fails { bml.core.Error } {
+        if dst.len() > dev_buf.cap {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        check_cuda_rc(CudaSys.download_u8_sync(mut dst, dev_buf.raw, stream.raw))?
+    }
+
+    fn launch_unary(slot: KernelSlot, stream: StreamHandle, d_x: DeviceBuffer, d_out: DeviceBuffer, count: u64) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_unary(slot.raw, stream.raw, d_x.raw, d_out.raw, count))?
+    }
+
+    fn launch_unary_f32_param(slot: KernelSlot, stream: StreamHandle, d_x: DeviceBuffer, d_out: DeviceBuffer, count: u64, param_f32: f32) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_unary_f32_param(slot.raw, stream.raw, d_x.raw, d_out.raw, count, param_f32))?
+    }
+
+    fn launch_binary(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_out: DeviceBuffer, count: u64) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_binary(slot.raw, stream.raw, d_a.raw, d_b.raw, d_out.raw, count))?
+    }
+
+    fn launch_row_bias(slot: KernelSlot, stream: StreamHandle, d_x: DeviceBuffer, d_bias: DeviceBuffer, d_out: DeviceBuffer, rows: u64, cols: u64) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_row_bias(slot.raw, stream.raw, d_x.raw, d_bias.raw, d_out.raw, rows, cols))?
+    }
+
+    fn launch_matmul(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_out: DeviceBuffer, m: u64, k: u64, n: u64, tile_m: u32, tile_n: u32) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_matmul(slot.raw, stream.raw, d_a.raw, d_b.raw, d_out.raw, m, k, n, tile_m, tile_n))?
+    }
+
+    fn launch_matmul_bias_relu(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_bias: DeviceBuffer, d_out: DeviceBuffer, m: u64, k: u64, n: u64, tile_m: u32, tile_n: u32) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_matmul_bias_relu(slot.raw, stream.raw, d_a.raw, d_b.raw, d_bias.raw, d_out.raw, m, k, n, tile_m, tile_n))?
+    }
+
+    fn launch_tc_matmul(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_out: DeviceBuffer, m: u64, k: u64, n: u64, tile_m: u32, tile_n: u32, block_threads: u32) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_tc_matmul(slot.raw, stream.raw, d_a.raw, d_b.raw, d_out.raw, m, k, n, tile_m, tile_n, block_threads))?
+    }
+
+    fn launch_tc_matmul_bias_relu(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_bias: DeviceBuffer, d_out: DeviceBuffer, m: u64, k: u64, n: u64, tile_m: u32, tile_n: u32, block_threads: u32) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_tc_matmul_bias_relu(slot.raw, stream.raw, d_a.raw, d_b.raw, d_bias.raw, d_out.raw, m, k, n, tile_m, tile_n, block_threads))?
+    }
+
+    fn launch_tc_fp8_matmul(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_out: DeviceBuffer, m: u64, k: u64, n: u64, alpha_f32: f32, tile_m: u32, tile_n: u32, block_threads: u32) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_tc_fp8_matmul(slot.raw, stream.raw, d_a.raw, d_b.raw, d_out.raw, m, k, n, alpha_f32, tile_m, tile_n, block_threads))?
+    }
+
+    fn launch_tc_fp8_bias_epilogue(slot: KernelSlot, stream: StreamHandle, d_a: DeviceBuffer, d_b: DeviceBuffer, d_bias: DeviceBuffer, d_out: DeviceBuffer, m: u64, k: u64, n: u64, alpha_f32: f32, inv_out_scale_f32: f32, tile_m: u32, tile_n: u32, block_threads: u32) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_tc_fp8_bias_epilogue(slot.raw, stream.raw, d_a.raw, d_b.raw, d_bias.raw, d_out.raw, m, k, n, alpha_f32, inv_out_scale_f32, tile_m, tile_n, block_threads))?
+    }
+
+    fn launch_saxpy_f32(slot: KernelSlot, stream: StreamHandle, d_x: DeviceBuffer, d_y: DeviceBuffer, d_out: DeviceBuffer, n: u64, alpha_f32: f32) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_saxpy_f32(slot.raw, stream.raw, d_x.raw, d_y.raw, d_out.raw, n, alpha_f32))?
+    }
+
+    fn launch_row_unary(slot: KernelSlot, stream: StreamHandle, d_x: DeviceBuffer, d_out: DeviceBuffer, rows: u64, cols: u64) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_row_unary(slot.raw, stream.raw, d_x.raw, d_out.raw, rows, cols))?
+    }
+
+    fn launch_row_f32_param(slot: KernelSlot, stream: StreamHandle, d_x: DeviceBuffer, d_out: DeviceBuffer, rows: u64, cols: u64, param_f32: f32) -> () fails { bml.core.Error } {
+        check_cuda_rc(CudaSys.launch_row_f32_param(slot.raw, stream.raw, d_x.raw, d_out.raw, rows, cols, param_f32))?
+    }
 }
 
 /// Layer exercising the real runtime `dlopen` failure path against a non-existent `.so` name.
@@ -247,37 +854,125 @@ pub layer CudaDriver.MissingLibrary: CudaDriver needs { CudaSys } {
         let rc = CudaSys.matmul_f32(c"libcuda_nonexistent_bml_test.so.1", std.bytes.of_str(PTX_MODULE), c"matmul_f32", a, b, mut out, m, k, n)
         check_cuda_rc(rc)?
     }
+
+    fn run_matmul_f32_exact(a: [f32], b: [f32], mut out: [f32], m: u64, k: u64, n: u64) -> () fails { bml.core.Error } {
+        let rc = CudaSys.matmul_f32_exact(c"libcuda_nonexistent_bml_test.so.1", std.bytes.of_str(PTX_MODULE), c"matmul_f32_f64acc", a, b, mut out, m, k, n)
+        check_cuda_rc(rc)?
+    }
+
+    fn cache_compile_kernel(ptx: [u8], kernel_name: std.ffi.CStr, mod_key_lo: u64, mod_key_hi: u64) -> KernelSlot fails { bml.core.Error } {
+        let slot: u32 = 0xFFFF_FFFFu32
+        check_cuda_rc(CudaSys.cache_compile_kernel(c"libcuda_nonexistent_bml_test.so.1", ptx, kernel_name, mod_key_lo, mod_key_hi, mut slot))?
+        KernelSlot { raw: slot }
+    }
+
+    fn cache_evict_kernel(_slot: KernelSlot) {}
+
+    fn stream_create() -> StreamHandle fails { bml.core.Error } {
+        let st: u64 = 0u64
+        check_cuda_rc(CudaSys.stream_create(c"libcuda_nonexistent_bml_test.so.1", mut st))?
+        StreamHandle { raw: st }
+    }
+
+    fn stream_destroy(_stream: StreamHandle) {}
+    fn stream_sync(_stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+
+    fn event_create() -> EventHandle fails { bml.core.Error } {
+        let ev: u64 = 0u64
+        check_cuda_rc(CudaSys.event_create(c"libcuda_nonexistent_bml_test.so.1", mut ev))?
+        EventHandle { raw: ev }
+    }
+
+    fn event_destroy(_event: EventHandle) {}
+    fn event_record(_event: EventHandle, _stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn event_query(_event: EventHandle) -> bool fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn event_sync(_event: EventHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+
+    fn alloc_device(nbytes: u64) -> DeviceBuffer fails { bml.core.Error } {
+        let ptr: u64 = 0u64
+        check_cuda_rc(CudaSys.alloc_device(c"libcuda_nonexistent_bml_test.so.1", nbytes, mut ptr))?
+        DeviceBuffer { raw: ptr, cap: nbytes }
+    }
+
+    fn free_device(_dev_buf: DeviceBuffer) {}
+    fn memset_zero_async(_dev_buf: DeviceBuffer, _nbytes: u64, _stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+
+    fn alloc_pinned(nbytes: u64) -> PinnedBuffer fails { bml.core.Error } {
+        let ptr: u64 = 0u64
+        check_cuda_rc(CudaSys.alloc_pinned(c"libcuda_nonexistent_bml_test.so.1", nbytes, mut ptr))?
+        PinnedBuffer { raw: ptr, cap: nbytes }
+    }
+
+    fn free_pinned(_host_buf: PinnedBuffer) {}
+    fn upload_f64_async(_dev_buf: DeviceBuffer, _src: [f64], _stream: StreamHandle, _pinned: PinnedBuffer, _pinned_offset: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn upload_f32_async(_dev_buf: DeviceBuffer, _src: [f32], _stream: StreamHandle, _pinned: PinnedBuffer, _pinned_offset: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn upload_u16_async(_dev_buf: DeviceBuffer, _src: [u16], _stream: StreamHandle, _pinned: PinnedBuffer, _pinned_offset: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn upload_u8_async(_dev_buf: DeviceBuffer, _src: [u8], _stream: StreamHandle, _pinned: PinnedBuffer, _pinned_offset: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn download_f64_sync(mut _dst: [f64], _dev_buf: DeviceBuffer, _stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn download_f32_sync(mut _dst: [f32], _dev_buf: DeviceBuffer, _stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn download_u16_sync(mut _dst: [u16], _dev_buf: DeviceBuffer, _stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn download_u8_sync(mut _dst: [u8], _dev_buf: DeviceBuffer, _stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_unary(_slot: KernelSlot, _stream: StreamHandle, _d_x: DeviceBuffer, _d_out: DeviceBuffer, _count: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_unary_f32_param(_slot: KernelSlot, _stream: StreamHandle, _d_x: DeviceBuffer, _d_out: DeviceBuffer, _count: u64, _param_f32: f32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_binary(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_out: DeviceBuffer, _count: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_row_bias(_slot: KernelSlot, _stream: StreamHandle, _d_x: DeviceBuffer, _d_bias: DeviceBuffer, _d_out: DeviceBuffer, _rows: u64, _cols: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_matmul(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_out: DeviceBuffer, _m: u64, _k: u64, _n: u64, _tile_m: u32, _tile_n: u32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_matmul_bias_relu(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_bias: DeviceBuffer, _d_out: DeviceBuffer, _m: u64, _k: u64, _n: u64, _tile_m: u32, _tile_n: u32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_tc_matmul(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_out: DeviceBuffer, _m: u64, _k: u64, _n: u64, _tile_m: u32, _tile_n: u32, _block_threads: u32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_tc_matmul_bias_relu(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_bias: DeviceBuffer, _d_out: DeviceBuffer, _m: u64, _k: u64, _n: u64, _tile_m: u32, _tile_n: u32, _block_threads: u32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_tc_fp8_matmul(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_out: DeviceBuffer, _m: u64, _k: u64, _n: u64, _alpha_f32: f32, _tile_m: u32, _tile_n: u32, _block_threads: u32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_tc_fp8_bias_epilogue(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_bias: DeviceBuffer, _d_out: DeviceBuffer, _m: u64, _k: u64, _n: u64, _alpha_f32: f32, _inv_out_scale_f32: f32, _tile_m: u32, _tile_n: u32, _block_threads: u32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_saxpy_f32(_slot: KernelSlot, _stream: StreamHandle, _d_x: DeviceBuffer, _d_y: DeviceBuffer, _d_out: DeviceBuffer, _n: u64, _alpha_f32: f32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_row_unary(_slot: KernelSlot, _stream: StreamHandle, _d_x: DeviceBuffer, _d_out: DeviceBuffer, _rows: u64, _cols: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_row_f32_param(_slot: KernelSlot, _stream: StreamHandle, _d_x: DeviceBuffer, _d_out: DeviceBuffer, _rows: u64, _cols: u64, _param_f32: f32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
 }
 
 /// Pure-Blood zero-FFI layer where CUDA is disabled / absent.
 pub layer CudaDriver.Disabled: CudaDriver {
-    fn probe_device() -> GpuDeviceInfo {
-        GpuDeviceInfo.unavailable()
-    }
-
-    fn run_relu_f64(_x: [f64], mut _out: [f64]) -> () fails { bml.core.Error } {
-        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
-    }
-
-    fn run_relu_f32(_x: [f32], mut _out: [f32]) -> () fails { bml.core.Error } {
-        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
-    }
-
-    fn run_binary_f64(_kind: BinaryKind, _a: [f64], _b: [f64], mut _out: [f64]) -> () fails { bml.core.Error } {
-        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
-    }
-
-    fn run_binary_f32(_kind: BinaryKind, _a: [f32], _b: [f32], mut _out: [f32]) -> () fails { bml.core.Error } {
-        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
-    }
-
-    fn run_matmul_f64(_a: [f64], _b: [f64], mut _out: [f64], _m: u64, _k: u64, _n: u64) -> () fails { bml.core.Error } {
-        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
-    }
-
-    fn run_matmul_f32(_a: [f32], _b: [f32], mut _out: [f32], _m: u64, _k: u64, _n: u64) -> () fails { bml.core.Error } {
-        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE }
-    }
+    fn probe_device() -> GpuDeviceInfo { GpuDeviceInfo.unavailable() }
+    fn run_relu_f64(_x: [f64], mut _out: [f64]) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn run_relu_f32(_x: [f32], mut _out: [f32]) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn run_binary_f64(_kind: BinaryKind, _a: [f64], _b: [f64], mut _out: [f64]) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn run_binary_f32(_kind: BinaryKind, _a: [f32], _b: [f32], mut _out: [f32]) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn run_matmul_f64(_a: [f64], _b: [f64], mut _out: [f64], _m: u64, _k: u64, _n: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn run_matmul_f32(_a: [f32], _b: [f32], mut _out: [f32], _m: u64, _k: u64, _n: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn run_matmul_f32_exact(_a: [f32], _b: [f32], mut _out: [f32], _m: u64, _k: u64, _n: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn cache_compile_kernel(_ptx: [u8], _kernel_name: std.ffi.CStr, _mod_key_lo: u64, _mod_key_hi: u64) -> KernelSlot fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn cache_evict_kernel(_slot: KernelSlot) {}
+    fn stream_create() -> StreamHandle fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn stream_destroy(_stream: StreamHandle) {}
+    fn stream_sync(_stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn event_create() -> EventHandle fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn event_destroy(_event: EventHandle) {}
+    fn event_record(_event: EventHandle, _stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn event_query(_event: EventHandle) -> bool fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn event_sync(_event: EventHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn alloc_device(_nbytes: u64) -> DeviceBuffer fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn free_device(_dev_buf: DeviceBuffer) {}
+    fn memset_zero_async(_dev_buf: DeviceBuffer, _nbytes: u64, _stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn alloc_pinned(_nbytes: u64) -> PinnedBuffer fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn free_pinned(_host_buf: PinnedBuffer) {}
+    fn upload_f64_async(_dev_buf: DeviceBuffer, _src: [f64], _stream: StreamHandle, _pinned: PinnedBuffer, _pinned_offset: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn upload_f32_async(_dev_buf: DeviceBuffer, _src: [f32], _stream: StreamHandle, _pinned: PinnedBuffer, _pinned_offset: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn upload_u16_async(_dev_buf: DeviceBuffer, _src: [u16], _stream: StreamHandle, _pinned: PinnedBuffer, _pinned_offset: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn upload_u8_async(_dev_buf: DeviceBuffer, _src: [u8], _stream: StreamHandle, _pinned: PinnedBuffer, _pinned_offset: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn download_f64_sync(mut _dst: [f64], _dev_buf: DeviceBuffer, _stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn download_f32_sync(mut _dst: [f32], _dev_buf: DeviceBuffer, _stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn download_u16_sync(mut _dst: [u16], _dev_buf: DeviceBuffer, _stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn download_u8_sync(mut _dst: [u8], _dev_buf: DeviceBuffer, _stream: StreamHandle) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_unary(_slot: KernelSlot, _stream: StreamHandle, _d_x: DeviceBuffer, _d_out: DeviceBuffer, _count: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_unary_f32_param(_slot: KernelSlot, _stream: StreamHandle, _d_x: DeviceBuffer, _d_out: DeviceBuffer, _count: u64, _param_f32: f32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_binary(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_out: DeviceBuffer, _count: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_row_bias(_slot: KernelSlot, _stream: StreamHandle, _d_x: DeviceBuffer, _d_bias: DeviceBuffer, _d_out: DeviceBuffer, _rows: u64, _cols: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_matmul(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_out: DeviceBuffer, _m: u64, _k: u64, _n: u64, _tile_m: u32, _tile_n: u32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_matmul_bias_relu(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_bias: DeviceBuffer, _d_out: DeviceBuffer, _m: u64, _k: u64, _n: u64, _tile_m: u32, _tile_n: u32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_tc_matmul(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_out: DeviceBuffer, _m: u64, _k: u64, _n: u64, _tile_m: u32, _tile_n: u32, _block_threads: u32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_tc_matmul_bias_relu(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_bias: DeviceBuffer, _d_out: DeviceBuffer, _m: u64, _k: u64, _n: u64, _tile_m: u32, _tile_n: u32, _block_threads: u32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_tc_fp8_matmul(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_out: DeviceBuffer, _m: u64, _k: u64, _n: u64, _alpha_f32: f32, _tile_m: u32, _tile_n: u32, _block_threads: u32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_tc_fp8_bias_epilogue(_slot: KernelSlot, _stream: StreamHandle, _d_a: DeviceBuffer, _d_b: DeviceBuffer, _d_bias: DeviceBuffer, _d_out: DeviceBuffer, _m: u64, _k: u64, _n: u64, _alpha_f32: f32, _inv_out_scale_f32: f32, _tile_m: u32, _tile_n: u32, _block_threads: u32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_saxpy_f32(_slot: KernelSlot, _stream: StreamHandle, _d_x: DeviceBuffer, _d_y: DeviceBuffer, _d_out: DeviceBuffer, _n: u64, _alpha_f32: f32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_row_unary(_slot: KernelSlot, _stream: StreamHandle, _d_x: DeviceBuffer, _d_out: DeviceBuffer, _rows: u64, _cols: u64) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
+    fn launch_row_f32_param(_slot: KernelSlot, _stream: StreamHandle, _d_x: DeviceBuffer, _d_out: DeviceBuffer, _rows: u64, _cols: u64, _param_f32: f32) -> () fails { bml.core.Error } { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNAVAILABLE } }
 }
 
 /// Convenience bundles for root `provide` blocks.
@@ -290,8 +985,15 @@ pub fn probe_cuda() -> GpuDeviceInfo needs { CudaDriver } {
 }
 
 // ---------------------------------------------------------------------------
-// Shape & finiteness validation helpers (identical to bml.array contracts)
+// Shape & finiteness validation helpers
 // ---------------------------------------------------------------------------
+
+priv fn checked_elems(rows: u64, cols: u64) -> u64 fails { bml.core.Error } {
+    match checked_mul_u64(rows, cols) {
+        .Some(v) => v,
+        .None => fail bml.core.Error.InvalidShape { rows, cols },
+    }
+}
 
 priv fn broadcast_dim(lhs: u64, rhs: u64) -> Option<u64> {
     if lhs == rhs { .Some(lhs) }
@@ -319,6 +1021,7 @@ priv fn validate_broadcast(a: bml.array.Array, b: bml.array.Array) -> (u64, u64)
             rhs_cols: b.cols(),
         },
     }
+    let _ = checked_elems(rows, cols)?
     a.require_finite()?
     b.require_finite()?
     (rows, cols)
@@ -328,6 +1031,7 @@ priv fn validate_matmul(a: bml.array.Array, b: bml.array.Array) -> () fails { bm
     if a.cols() != b.rows() {
         fail bml.core.Error.DimensionMismatch { lhs: a.cols(), rhs: b.rows() }
     }
+    let _ = checked_elems(a.rows(), b.cols())?
     a.require_finite()?
     b.require_finite()?
 }
@@ -336,7 +1040,8 @@ priv fn expand_to_f64(a: bml.array.Array, rows: u64, cols: u64) -> Vec<f64> fail
     if a.rows() == rows && a.cols() == cols {
         return a.to_f64_vec()
     }
-    let out: Vec<f64> = []
+    let total = checked_elems(rows, cols)?
+    let out = std.Vec.with_capacity<f64>(total)
     for i in 0..rows {
         let ai = if a.rows() == 1 { 0 } else { i }
         for j in 0..cols {
@@ -351,7 +1056,8 @@ priv fn expand_to_f32(a: bml.array.Array, rows: u64, cols: u64) -> Vec<f32> fail
     if a.rows() == rows && a.cols() == cols {
         return a.to_f32_vec()
     }
-    let out: Vec<f32> = []
+    let total = checked_elems(rows, cols)?
+    let out = std.Vec.with_capacity<f32>(total)
     for i in 0..rows {
         let ai = if a.rows() == 1 { 0 } else { i }
         for j in 0..cols {
@@ -380,20 +1086,20 @@ pub fn cpu_relu(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } 
     a.require_finite()?
     match a.dtype() {
         .F64 => {
-            let xs = a.to_f64_vec()
-            let ys: Vec<f64> = []
+            let .Some(xs) = a.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+            let ys = std.Vec.with_capacity<f64>(xs.len())
             for v in xs {
                 ys.push(if v > 0.0 { v } else { 0.0 })
             }
-            bml.array.Array.from_f64(a.rows(), a.cols(), ys)?
+            bml.array.Array.from_vec_f64(a.rows(), a.cols(), move ys)?
         }
         .F32 => {
-            let xs = a.to_f32_vec()
-            let ys: Vec<f32> = []
+            let .Some(xs) = a.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+            let ys = std.Vec.with_capacity<f32>(xs.len())
             for v in xs {
                 ys.push(if v > 0.0f32 { v } else { 0.0f32 })
             }
-            bml.array.Array.from_f32(a.rows(), a.cols(), ys)?
+            bml.array.Array.from_vec_f32(a.rows(), a.cols(), move ys)?
         }
     }
 }
@@ -420,22 +1126,33 @@ priv fn binary_op(
             .Mul => a.mul(b)?,
         },
         .Cuda => {
-            let len = rows * cols
+            let len = checked_elems(rows, cols)?
+            let same_shape = a.rows() == rows && a.cols() == cols && b.rows() == rows && b.cols() == cols
             let out_f32 = a.dtype() == .F32 && b.dtype() == .F32
             if out_f32 {
-                let lhs = expand_to_f32(a, rows, cols)?
-                let rhs = expand_to_f32(b, rows, cols)?
-                let out: Vec<f32> = []
-                for _ in 0..len { out.push(0.0f32) }
-                CudaDriver.run_binary_f32(kind, lhs, rhs, mut out)?
-                bml.array.Array.from_f32(rows, cols, out)?
+                let out = std.Vec.filled<f32>(len, 0.0f32)
+                if same_shape {
+                    let .Some(lhs) = a.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+                    let .Some(rhs) = b.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+                    CudaDriver.run_binary_f32(kind, lhs, rhs, mut out)?
+                } else {
+                    let lhs = expand_to_f32(a, rows, cols)?
+                    let rhs = expand_to_f32(b, rows, cols)?
+                    CudaDriver.run_binary_f32(kind, lhs, rhs, mut out)?
+                }
+                bml.array.Array.from_vec_f32(rows, cols, move out)?
             } else {
-                let lhs = expand_to_f64(a, rows, cols)?
-                let rhs = expand_to_f64(b, rows, cols)?
-                let out: Vec<f64> = []
-                for _ in 0..len { out.push(0.0) }
-                CudaDriver.run_binary_f64(kind, lhs, rhs, mut out)?
-                bml.array.Array.from_f64(rows, cols, out)?
+                let out = std.Vec.filled<f64>(len, 0.0)
+                if same_shape && a.dtype() == .F64 && b.dtype() == .F64 {
+                    let .Some(lhs) = a.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+                    let .Some(rhs) = b.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+                    CudaDriver.run_binary_f64(kind, lhs, rhs, mut out)?
+                } else {
+                    let lhs = expand_to_f64(a, rows, cols)?
+                    let rhs = expand_to_f64(b, rows, cols)?
+                    CudaDriver.run_binary_f64(kind, lhs, rhs, mut out)?
+                }
+                bml.array.Array.from_vec_f64(rows, cols, move out)?
             }
         }
     }
@@ -467,21 +1184,19 @@ pub fn relu(
         .Cuda => {
             let rows = a.rows()
             let cols = a.cols()
-            let len = rows * cols
+            let len = checked_elems(rows, cols)?
             match a.dtype() {
                 .F64 => {
-                    let xs = a.to_f64_vec()
-                    let out: Vec<f64> = []
-                    for _ in 0..len { out.push(0.0) }
+                    let .Some(xs) = a.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+                    let out = std.Vec.filled<f64>(len, 0.0)
                     CudaDriver.run_relu_f64(xs, mut out)?
-                    bml.array.Array.from_f64(rows, cols, out)?
+                    bml.array.Array.from_vec_f64(rows, cols, move out)?
                 }
                 .F32 => {
-                    let xs = a.to_f32_vec()
-                    let out: Vec<f32> = []
-                    for _ in 0..len { out.push(0.0f32) }
+                    let .Some(xs) = a.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+                    let out = std.Vec.filled<f32>(len, 0.0f32)
                     CudaDriver.run_relu_f32(xs, mut out)?
-                    bml.array.Array.from_f32(rows, cols, out)?
+                    bml.array.Array.from_vec_f32(rows, cols, move out)?
                 }
             }
         }
@@ -500,23 +1215,53 @@ pub fn matmul(
             let m = a.rows()
             let k = a.cols()
             let n = b.cols()
-            let len = m * n
+            let len = checked_elems(m, n)?
             let out_f32 = a.dtype() == .F32 && b.dtype() == .F32
             if out_f32 {
-                let lhs = a.to_f32_vec()
-                let rhs = b.to_f32_vec()
-                let out: Vec<f32> = []
-                for _ in 0..len { out.push(0.0f32) }
+                let .Some(lhs) = a.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+                let .Some(rhs) = b.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+                let out = std.Vec.filled<f32>(len, 0.0f32)
                 CudaDriver.run_matmul_f32(lhs, rhs, mut out, m, k, n)?
-                bml.array.Array.from_f32(m, n, out)?
+                bml.array.Array.from_vec_f32(m, n, move out)?
+            } else if a.dtype() == .F64 && b.dtype() == .F64 {
+                let .Some(lhs) = a.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+                let .Some(rhs) = b.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+                let out = std.Vec.filled<f64>(len, 0.0)
+                CudaDriver.run_matmul_f64(lhs, rhs, mut out, m, k, n)?
+                bml.array.Array.from_vec_f64(m, n, move out)?
             } else {
                 let lhs = a.to_f64_vec()
                 let rhs = b.to_f64_vec()
-                let out: Vec<f64> = []
-                for _ in 0..len { out.push(0.0) }
+                let out = std.Vec.filled<f64>(len, 0.0)
                 CudaDriver.run_matmul_f64(lhs, rhs, mut out, m, k, n)?
-                bml.array.Array.from_f64(m, n, out)?
+                bml.array.Array.from_vec_f64(m, n, move out)?
             }
+        }
+    }
+}
+
+/// Exact `f64`-accumulating `f32` matrix multiply (`matmul_f32_f64acc`) matching CPU parity tightly.
+pub fn matmul_f32_exact(
+    a: bml.array.Array,
+    b: bml.array.Array,
+    backend: Backend,
+) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    validate_matmul(a, b)?
+    if a.dtype() != .F32 || b.dtype() != .F32 {
+        return matmul(a, b, backend)?
+    }
+    match backend {
+        .Cpu => a.matmul(b)?,
+        .Cuda => {
+            let m = a.rows()
+            let k = a.cols()
+            let n = b.cols()
+            let len = checked_elems(m, n)?
+            let .Some(lhs) = a.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+            let .Some(rhs) = b.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+            let out = std.Vec.filled<f32>(len, 0.0f32)
+            CudaDriver.run_matmul_f32_exact(lhs, rhs, mut out, m, k, n)?
+            bml.array.Array.from_vec_f32(m, n, move out)?
         }
     }
 }
@@ -616,21 +1361,50 @@ pub fn matmul_with_fallback(
     }
 }
 
+pub fn matmul_f32_exact_with_fallback(
+    a: bml.array.Array,
+    b: bml.array.Array,
+    backend: Backend,
+) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    validate_matmul(a, b)?
+    match backend {
+        .Cpu => a.matmul(b)?,
+        .Cuda => try {
+            matmul_f32_exact(a, b, Backend.Cuda)?
+        } catch {
+            bml.core.Error.InvalidConfig { code } => {
+                if code == ERR_CUDA_UNAVAILABLE || code == ERR_CUDA_DRIVER {
+                    a.matmul(b)?
+                } else {
+                    fail bml.core.Error.InvalidConfig { code }
+                }
+            }
+            _ => ?,
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 1D Vector operations (wrapping vec_add_f64, vec_mul_f64, vec_relu_f64)
 // ---------------------------------------------------------------------------
 
 priv fn vector_to_row_array(v: bml.array.Vector) -> bml.array.Array fails { bml.core.Error } {
     match v.dtype() {
-        .F64 => bml.array.Array.from_f64(1, v.len(), v.to_f64_vec())?,
-        .F32 => bml.array.Array.from_f32(1, v.len(), v.to_f32_vec())?,
+        .F64 => {
+            let .Some(xs) = v.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+            bml.array.Array.from_f64(1, v.len(), xs)?
+        }
+        .F32 => {
+            let .Some(xs) = v.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+            bml.array.Array.from_f32(1, v.len(), xs)?
+        }
     }
 }
 
 priv fn row_array_to_vector(a: bml.array.Array) -> bml.array.Vector {
     match a.dtype() {
-        .F64 => bml.array.Vector.from_f64(a.to_f64_vec()),
-        .F32 => bml.array.Vector.from_f32(a.to_f32_vec()),
+        .F64 => bml.array.Vector.from_vec_f64(a.to_f64_vec()),
+        .F32 => bml.array.Vector.from_vec_f32(a.to_f32_vec()),
     }
 }
 

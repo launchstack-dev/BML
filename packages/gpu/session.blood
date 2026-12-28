@@ -1,0 +1,2003 @@
+/// Resident GPU session combining Anomaly's official pure-Blood `pkg/gpu`
+/// primitives (`LeaseTracker`, `FrameRing`, `CacheKey`, `LruIndex`,
+/// `next_cap_pow2`, `align_up_u64`) with linear `DeviceArray` handles and CUDA
+/// Driver API streams, pooled events, and pinned staging memory.
+namespace bml.gpu
+
+priv const SESSION_MAX_RESOURCES: u64 = 1024
+priv const SESSION_MAX_FLIGHTS: u64 = 128
+priv const SESSION_MAX_USES: u64 = 4096
+priv const SESSION_PENDING_USE_FLUSH: u64 = 256
+priv const SESSION_EVENT_POOL_CAP: u64 = 64
+priv const SESSION_KERNEL_CAP: u32 = 128u32
+priv const STAGING_SLOTS: u32 = 4u32
+priv const STAGING_INIT_BYTES: u64 = 262_144
+priv const STAGING_MAX_BYTES: u64 = 16_777_216
+priv const STAGING_ALIGN: u64 = 256
+
+/// Linear handle to a device-resident 2D dense array.
+/// Mirrors `pkg/gpu/handles.blood`'s ownership discipline: every `DeviceArray`
+/// must be consumed by `GpuSession.destroy(move arr)` so VRAM cannot leak or
+/// double-free at compile time.
+pub linear struct DeviceArray {
+    priv issuer: u64
+    priv slot: u32
+    priv resource: gpu.ResourceId
+    priv dev_buf: DeviceBuffer
+    priv rows: u64
+    priv cols: u64
+    priv dtype: bml.array.DType
+    priv dev_dtype: DeviceDType
+    priv scale: f32
+    priv nbytes: u64
+}
+
+priv fn session_checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a != 0u64 && b > 0xFFFF_FFFF_FFFF_FFFFu64 / a {
+        .None
+    } else {
+        .Some(a * b)
+    }
+}
+
+pub fn DeviceArray.rows(a: DeviceArray) -> u64 { a.rows }
+pub fn DeviceArray.cols(a: DeviceArray) -> u64 { a.cols }
+pub fn DeviceArray.shape(a: DeviceArray) -> (u64, u64) { (a.rows, a.cols) }
+pub fn DeviceArray.len(a: DeviceArray) -> u64 {
+    match session_checked_mul_u64(a.rows, a.cols) {
+        .Some(v) => v,
+        .None => 0u64,
+    }
+}
+pub fn DeviceArray.dtype(a: DeviceArray) -> bml.array.DType { a.dtype }
+pub fn DeviceArray.device_dtype(a: DeviceArray) -> DeviceDType { a.dev_dtype }
+pub fn DeviceArray.scale(a: DeviceArray) -> f32 { a.scale }
+pub fn DeviceArray.set_scale(mut a: DeviceArray, scale: f32) { a.scale = scale }
+pub fn DeviceArray.byte_size(a: DeviceArray) -> u64 { a.nbytes }
+pub fn DeviceArray.resource_id(a: DeviceArray) -> gpu.ResourceId { a.resource }
+
+@derive(Copy, Eq)
+priv struct RetiredBuffer {
+    priv resource: gpu.ResourceId
+    priv dev_buf: DeviceBuffer
+    priv nbytes: u64
+}
+
+@derive(Copy, Eq)
+priv struct InFlightFence {
+    priv fence: gpu.Fence
+    priv event: EventHandle
+}
+
+/// Stateful resident GPU execution context backed by a dedicated `CUstream`,
+/// `gpu.LeaseTracker`, `gpu.FrameRing` pinned staging ring, and `gpu.LruIndex`
+/// BLAKE3 kernel cache mapped onto per-session physical function slots.
+pub struct GpuSession {
+    priv issuer: u64
+    priv device_gen: u64
+    priv stream: StreamHandle
+    priv closed: bool
+    priv next_slot: u32
+    priv free_slots: Vec<u32>
+    priv leases: gpu.LeaseTracker
+    priv live_count: u64
+    priv pending_uses: Vec<gpu.ResourceId>
+    priv retired_buffers: Vec<RetiredBuffer>
+    priv in_flight: Vec<InFlightFence>
+    priv free_events: Vec<EventHandle>
+    priv staging_ring: gpu.FrameRing
+    priv staging_ptrs: Vec<PinnedBuffer>
+    priv kernel_lru: gpu.LruIndex
+    priv kernel_phys: Vec<KernelSlot>
+    priv mod_key: gpu.CacheKey
+    priv blood_nvptx_key: gpu.CacheKey
+    priv compute_cap: i32
+    priv sm70_small_ptx: Option<str>
+    priv sm70_small_key: gpu.CacheKey
+    priv sm89_ptx: Option<str>
+    priv sm89_key: gpu.CacheKey
+}
+
+priv fn dev_dtype_bytes(dt: DeviceDType) -> u64 {
+    dt.byte_size()
+}
+
+priv fn host_dtype_to_dev(dt: bml.array.DType) -> DeviceDType {
+    match dt {
+        .F32 => .F32,
+        .F64 => .F64,
+    }
+}
+
+priv fn dev_to_host_dtype(dt: DeviceDType) -> bml.array.DType {
+    match dt {
+        .F64 => .F64,
+        _ => .F32,
+    }
+}
+
+priv fn checked_shape_len(rows: u64, cols: u64) -> u64 fails { bml.core.Error } {
+    match session_checked_mul_u64(rows, cols) {
+        .Some(v) => v,
+        .None => fail bml.core.Error.InvalidShape { rows, cols },
+    }
+}
+
+priv fn checked_dev_byte_size(dt: DeviceDType, rows: u64, cols: u64) -> u64 fails { bml.core.Error } {
+    let elems = checked_shape_len(rows, cols)?
+    let eb = dev_dtype_bytes(dt)
+    match session_checked_mul_u64(elems, eb) {
+        .Some(nb) => nb,
+        .None => fail bml.core.Error.InvalidShape { rows, cols },
+    }
+}
+
+priv fn pick_f32_tile(m: u64, n: u64) -> (u32, u32) {
+    let gm = (m + 127u64) / 128u64
+    let gn = (n + 127u64) / 128u64
+    if gm * gn < 66u64 { (64u32, 64u32) } else { (128u32, 128u32) }
+}
+
+priv fn pick_tc_tile(m: u64, n: u64) -> (u32, u32, u32) {
+    let gm = (m + 127u64) / 128u64
+    let gn = (n + 127u64) / 128u64
+    if gm * gn < 66u64 { (64u32, 64u32, 128u32) } else { (128u32, 128u32, 256u32) }
+}
+
+priv fn recycle_event(mut s: GpuSession, ev: EventHandle) needs { CudaDriver } {
+    if ev.is_null() {
+        return
+    }
+    if s.free_events.len() < SESSION_EVENT_POOL_CAP {
+        s.free_events.push(ev)
+    } else {
+        CudaDriver.event_destroy(ev)
+    }
+}
+
+priv fn acquire_event(mut s: GpuSession) -> EventHandle needs { CudaDriver } fails { bml.core.Error } {
+    let ev = s.free_events.pop() ?? EventHandle.null()
+    if !ev.is_null() {
+        return ev
+    }
+    CudaDriver.event_create()?
+}
+
+priv fn reclaim_retired(mut s: GpuSession) needs { CudaDriver } {
+    loop {
+        match s.leases.reclaim() {
+            .None => break,
+            .Some(rid) => {
+                let found: Option<u64> = .None
+                for i in 0..s.retired_buffers.len() {
+                    if s.retired_buffers[i].resource == rid {
+                        found = .Some(i)
+                        break
+                    }
+                }
+                match found {
+                    .Some(idx) => {
+                        let rb = s.retired_buffers[idx]
+                        let last = s.retired_buffers.len() - 1
+                        if idx < last {
+                            s.retired_buffers[idx] = s.retired_buffers[last]
+                        }
+                        s.retired_buffers.truncate(last)
+                        if !rb.dev_buf.is_null() {
+                            CudaDriver.free_device(rb.dev_buf)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+
+priv fn seal_staging_ring_after_sync(mut s: GpuSession) {
+    if s.staging_ring.used() > 0 && !s.staging_ring.is_active_busy() {
+        let seal_res: Result<gpu.Fence, gpu.LeaseError> = try {
+            Result.Ok(s.leases.submit(s.device_gen, [])?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match seal_res {
+            .Ok(f) => {
+                let _ = s.staging_ring.finish_frame(f)
+                let _ = s.leases.complete(f)
+                let _ = s.staging_ring.complete(f)
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Complete all pending stream tracking after a known stream synchronization point.
+priv fn drain_synced_stream(mut s: GpuSession) needs { CudaDriver } {
+    s.pending_uses.clear()
+    for f in s.in_flight {
+        let _ = s.leases.complete(f.fence)
+        let _ = s.staging_ring.complete(f.fence)
+        recycle_event(mut s, f.event)
+    }
+    s.in_flight.clear()
+    seal_staging_ring_after_sync(mut s)
+    reclaim_retired(mut s)
+}
+
+priv fn has_pending_use(s: GpuSession, rid: gpu.ResourceId) -> bool {
+    for i in 0..s.pending_uses.len() {
+        if s.pending_uses[i] == rid {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_pending_use(mut s: GpuSession, rid: gpu.ResourceId) -> () needs { CudaDriver } fails { bml.core.Error } {
+    if !has_pending_use(s, rid) {
+        s.pending_uses.push(rid)
+    }
+    if s.pending_uses.len() >= SESSION_PENDING_USE_FLUSH {
+        let _ = s.record_fence([])?
+    }
+}
+
+priv fn alloc_slot_and_bind(mut s: GpuSession) -> (u32, gpu.ResourceId) needs { CudaDriver } fails { bml.core.Error } {
+    if s.free_slots.len() == 0 && s.next_slot.to_u64() >= SESSION_MAX_RESOURCES {
+        let _ = s.poll_fences()?
+        if s.free_slots.len() == 0 && s.next_slot.to_u64() >= SESSION_MAX_RESOURCES {
+            s.sync()?
+        }
+    }
+    let slot = if s.free_slots.len() > 0 {
+        s.free_slots.pop() ?? 0u32
+    } else {
+        if s.next_slot.to_u64() >= SESSION_MAX_RESOURCES {
+            fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+        }
+        let fresh = s.next_slot
+        s.next_slot += 1u32
+        fresh
+    }
+    match s.leases.bind(slot, s.device_gen) {
+        .Some(rid) => (slot, rid),
+        .None => {
+            // Reclaim completed retiring bindings before failing on LeaseTracker capacity.
+            let _ = s.poll_fences()?
+            match s.leases.bind(slot, s.device_gen) {
+                .Some(rid2) => (slot, rid2),
+                .None => {
+                    s.sync()?
+                    let .Some(rid3) = s.leases.bind(slot, s.device_gen) else {
+                        s.free_slots.push(slot)
+                        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+                    }
+                    (slot, rid3)
+                }
+            }
+        }
+    }
+}
+
+priv fn ensure_kernel_from_module(
+    mut s: GpuSession,
+    ptx_text: str,
+    mod_key: gpu.CacheKey,
+    kernel_name: str,
+    kernel_cstr: std.ffi.CStr,
+) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
+    let mod_id = std.Vec.with_capacity<u8>(16u64)
+    bml.core.push_u64_le(mut mod_id, mod_key.lo)
+    bml.core.push_u64_le(mut mod_id, mod_key.hi)
+    let k_key = gpu.CacheKey.hash_pair(mod_id, std.bytes.of_str(kernel_name))
+    match s.kernel_lru.touch(k_key) {
+        .Some(lru_slot) => return s.kernel_phys[lru_slot.to_u64()],
+        .None => {}
+    }
+    while s.kernel_lru.next_evict(1) is .Some(ev_lru) {
+        // Fence module unload by draining active stream work before evicting physical slot.
+        s.sync()?
+        let ev_idx = ev_lru.to_u64()
+        let phys = s.kernel_phys[ev_idx]
+        if !phys.is_empty() {
+            CudaDriver.cache_evict_kernel(phys)
+            s.kernel_phys[ev_idx] = KernelSlot.empty()
+        }
+        let _ = s.kernel_lru.remove(ev_lru)
+    }
+    let .Some(lru_slot) = s.kernel_lru.insert(k_key, 1) else {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    let ptx_bytes = std.bytes.of_str(ptx_text)
+    let phys = try {
+        CudaDriver.cache_compile_kernel(ptx_bytes, kernel_cstr, mod_key.lo, mod_key.hi)?
+    } catch {
+        e => {
+            let _ = s.kernel_lru.remove(lru_slot)
+            fail e
+        }
+    }
+    s.kernel_phys[lru_slot.to_u64()] = phys
+    phys
+}
+
+priv fn ensure_kernel(mut s: GpuSession, kernel_name: str, kernel_cstr: std.ffi.CStr) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
+    ensure_kernel_from_module(mut s, PTX_MODULE, s.mod_key, kernel_name, kernel_cstr)?
+}
+
+priv fn ensure_sm70_small_kernel(mut s: GpuSession, kernel_name: str, kernel_cstr: std.ffi.CStr) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
+    if s.sm70_small_ptx is .None {
+        let ptx = try {
+            bml.ptx.build_sm70_small_f32_module()?
+        } catch {
+            _ => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+        }
+        s.sm70_small_key = gpu.CacheKey.hash_bytes(std.bytes.of_str(ptx))
+        s.sm70_small_ptx = .Some(move ptx)
+    }
+    let .Some(ref_ptx) = s.sm70_small_ptx else { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER } }
+    ensure_kernel_from_module(mut s, ref_ptx, s.sm70_small_key, kernel_name, kernel_cstr)?
+}
+
+priv fn ensure_sm89_kernel(mut s: GpuSession, req_cc: i32, kernel_name: str, kernel_cstr: std.ffi.CStr) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
+    if s.compute_cap < req_cc {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNSUPPORTED_ARCH }
+    }
+    if s.sm89_ptx is .None {
+        let ptx = try {
+            bml.ptx.build_sm89_tensor_module()?
+        } catch {
+            _ => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+        }
+        s.sm89_key = gpu.CacheKey.hash_bytes(std.bytes.of_str(ptx))
+        s.sm89_ptx = .Some(move ptx)
+    }
+    let .Some(ref_ptx) = s.sm89_ptx else { fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER } }
+    ensure_kernel_from_module(mut s, ref_ptx, s.sm89_key, kernel_name, kernel_cstr)?
+}
+
+priv fn ensure_blood_nvptx_kernel(mut s: GpuSession, kernel_name: str, kernel_cstr: std.ffi.CStr) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
+    if s.compute_cap < 89i32 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_UNSUPPORTED_ARCH }
+    }
+    ensure_kernel_from_module(mut s, BLOOD_NVPTX_PTX, s.blood_nvptx_key, kernel_name, kernel_cstr)?
+}
+
+priv fn validate_owned(s: GpuSession, a: DeviceArray) {
+    assert !s.closed
+    assert a.issuer == s.issuer
+    assert s.leases.is_live(a.resource)
+}
+
+priv fn require_same_dtype(a: bml.array.DType, b: bml.array.DType) -> () fails { bml.core.Error } {
+    if a != b {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn flush_staging_slot(mut s: GpuSession) -> () needs { CudaDriver } fails { bml.core.Error } {
+    if s.staging_ring.used() == 0 || s.staging_ring.is_active_busy() {
+        return
+    }
+    if s.in_flight.len() + 2 >= SESSION_MAX_FLIGHTS {
+        let _ = s.poll_fences()?
+        if s.in_flight.len() + 1 >= SESSION_MAX_FLIGHTS {
+            // sync() drains the stream and seals/resets staging_ring directly without extra event rotation.
+            s.sync()?
+            return
+        }
+    }
+    let fence = s.record_fence([])?
+    if s.staging_ring.used() > 0 && !s.staging_ring.is_active_busy() {
+        let _ = s.staging_ring.finish_frame(fence)
+    }
+}
+
+priv fn alloc_staging_slice(mut s: GpuSession, nbytes: u64) -> Option<(PinnedBuffer, u64)> needs { CudaDriver } fails { bml.core.Error } {
+    if nbytes == 0 || nbytes > STAGING_MAX_BYTES {
+        return .None
+    }
+    match s.staging_ring.alloc(nbytes, STAGING_ALIGN) {
+        .Some(sl) => {
+            let buf = s.staging_ptrs[sl.slot.to_u64()]
+            if !buf.is_null() {
+                return .Some((buf, sl.offset))
+            }
+        }
+        .None => {}
+    }
+    if s.staging_ring.used() > 0 {
+        flush_staging_slot(mut s)?
+    }
+    if s.staging_ring.is_active_busy() {
+        let _ = s.poll_fences()?
+        if s.staging_ring.is_active_busy() {
+            s.sync()?
+        }
+    }
+    let active = s.staging_ring.active_slot()
+    let cur_cap = s.staging_ring.slot_cap(active)
+    if cur_cap < nbytes {
+        // Allocate pinned buffer BEFORE mutating FrameRing capacity so OOM never leaves caps > buf.cap.
+        let .Some(target_cap) = gpu.next_cap_pow2(cur_cap, nbytes, STAGING_INIT_BYTES, STAGING_MAX_BYTES) else {
+            return .None
+        }
+        let next_buf = CudaDriver.alloc_pinned(target_cap)?
+        let .Some(grown_cap) = s.staging_ring.grow_active(nbytes, STAGING_INIT_BYTES, STAGING_MAX_BYTES) else {
+            CudaDriver.free_pinned(next_buf)
+            return .None
+        }
+        assert grown_cap == target_cap
+        let old_buf = s.staging_ptrs[active.to_u64()]
+        s.staging_ptrs[active.to_u64()] = next_buf
+        if !old_buf.is_null() {
+            CudaDriver.free_pinned(old_buf)
+        }
+    }
+    match s.staging_ring.alloc(nbytes, STAGING_ALIGN) {
+        .Some(sl) => {
+            let buf = s.staging_ptrs[sl.slot.to_u64()]
+            if !buf.is_null() { .Some((buf, sl.offset)) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+priv fn require_same_dev_dtype(a: DeviceDType, b: DeviceDType) -> () fails { bml.core.Error } {
+    if a != b {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+priv fn make_device_array_dev(
+    mut s: GpuSession,
+    dev_dtype: DeviceDType,
+    rows: u64,
+    cols: u64,
+    scale: f32,
+    zero_init: bool,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    assert !s.closed
+    let nbytes = checked_dev_byte_size(dev_dtype, rows, cols)?
+    let dev_buf = if nbytes == 0 { DeviceBuffer.null() } else { CudaDriver.alloc_device(nbytes)? }
+    let (slot, rid) = try {
+        alloc_slot_and_bind(mut s)?
+    } catch {
+        e => {
+            if !dev_buf.is_null() { CudaDriver.free_device(dev_buf) }
+            fail e
+        }
+    }
+    if zero_init && nbytes > 0 {
+        let _ = try {
+            CudaDriver.memset_zero_async(dev_buf, nbytes, s.stream)?
+            record_pending_use(mut s, rid)?
+            ()
+        } catch {
+            e => {
+                let _ = s.leases.retire(rid)
+                let _ = s.leases.reclaim()
+                s.free_slots.push(slot)
+                CudaDriver.free_device(dev_buf)
+                fail e
+            }
+        }
+    }
+    s.live_count += 1
+    DeviceArray {
+        issuer: s.issuer,
+        slot,
+        resource: rid,
+        dev_buf,
+        rows,
+        cols,
+        dtype: dev_to_host_dtype(dev_dtype),
+        dev_dtype,
+        scale,
+        nbytes,
+    }
+}
+
+priv fn make_device_array(
+    mut s: GpuSession,
+    dtype: bml.array.DType,
+    rows: u64,
+    cols: u64,
+    zero_init: bool,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    make_device_array_dev(mut s, host_dtype_to_dev(dtype), rows, cols, 1.0f32, zero_init)?
+}
+
+/// Create a new resident GPU session using official `pkg/gpu` primitives.
+pub fn GpuSession.new() -> GpuSession needs { CudaDriver } fails { bml.core.Error } {
+    let stream = CudaDriver.stream_create()?
+    let staging_ptrs = std.Vec.filled<PinnedBuffer>(STAGING_SLOTS.to_u64(), PinnedBuffer.null())
+    let alloc_err: Option<bml.core.Error> = for i in 0..STAGING_SLOTS.to_u64() {
+        let res: Result<PinnedBuffer, bml.core.Error> = try {
+            Result.Ok(CudaDriver.alloc_pinned(STAGING_INIT_BYTES)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(buf) => {
+                staging_ptrs[i] = buf
+            }
+            .Err(e) => break .Some(e),
+        }
+    } else {
+        .None
+    }
+    match alloc_err {
+        .Some(err) => {
+            for buf in staging_ptrs {
+                if !buf.is_null() { CudaDriver.free_pinned(buf) }
+            }
+            CudaDriver.stream_destroy(stream)
+            fail err
+        }
+        .None => {}
+    }
+    let epoch = std.sync.next_unique_id()
+    let issuer = std.sync.next_unique_id()
+    let .Some(ring) = gpu.FrameRing.new(STAGING_SLOTS, STAGING_INIT_BYTES) else {
+        for buf in staging_ptrs {
+            if !buf.is_null() { CudaDriver.free_pinned(buf) }
+        }
+        CudaDriver.stream_destroy(stream)
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    let info = CudaDriver.probe_device()
+    let compute_cap = info.compute_major * 10i32 + info.compute_minor
+    let mod_key = gpu.CacheKey.hash_bytes(std.bytes.of_str(PTX_MODULE))
+    let blood_nvptx_key = gpu.CacheKey.hash_bytes(std.bytes.of_str(BLOOD_NVPTX_PTX))
+    GpuSession {
+        issuer,
+        device_gen: 1,
+        stream,
+        closed: false,
+        next_slot: 0u32,
+        free_slots: [],
+        leases: gpu.LeaseTracker.new(epoch, SESSION_MAX_RESOURCES, SESSION_MAX_FLIGHTS, SESSION_MAX_USES),
+        live_count: 0,
+        pending_uses: [],
+        retired_buffers: [],
+        in_flight: [],
+        free_events: [],
+        staging_ring: move ring,
+        staging_ptrs,
+        kernel_lru: gpu.LruIndex.new(SESSION_KERNEL_CAP, 0),
+        kernel_phys: std.Vec.filled<KernelSlot>(SESSION_KERNEL_CAP.to_u64(), KernelSlot.empty()),
+        mod_key,
+        blood_nvptx_key,
+        compute_cap,
+        sm70_small_ptx: .None,
+        sm70_small_key: gpu.CacheKey { lo: 0u64, hi: 0u64 },
+        sm89_ptx: .None,
+        sm89_key: gpu.CacheKey { lo: 0u64, hi: 0u64 },
+    }
+}
+
+/// Synchronize stream, reclaim deferred buffers, evict session kernels, and release resources.
+pub fn GpuSession.close(mut s: GpuSession) needs { CudaDriver } {
+    if s.closed {
+        return
+    }
+    let sync_res: Result<(), bml.core.Error> = try {
+        s.sync()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    if sync_res is .Err(_) {
+        s.pending_uses.clear()
+    }
+    for rb in s.retired_buffers {
+        if !rb.dev_buf.is_null() {
+            CudaDriver.free_device(rb.dev_buf)
+        }
+    }
+    s.retired_buffers.clear()
+    for f in s.in_flight {
+        let _ = s.leases.complete(f.fence)
+        let _ = s.staging_ring.complete(f.fence)
+        if !f.event.is_null() {
+            CudaDriver.event_destroy(f.event)
+        }
+    }
+    s.in_flight.clear()
+    for ev in s.free_events {
+        if !ev.is_null() {
+            CudaDriver.event_destroy(ev)
+        }
+    }
+    s.free_events.clear()
+    for i in 0..s.kernel_phys.len() {
+        let phys = s.kernel_phys[i]
+        if !phys.is_empty() {
+            CudaDriver.cache_evict_kernel(phys)
+            s.kernel_phys[i] = KernelSlot.empty()
+        }
+    }
+    s.kernel_lru.clear()
+    for i in 0..s.staging_ptrs.len() {
+        let buf = s.staging_ptrs[i]
+        if !buf.is_null() {
+            CudaDriver.free_pinned(buf)
+            s.staging_ptrs[i] = PinnedBuffer.null()
+        }
+    }
+    if !s.stream.is_null() {
+        CudaDriver.stream_destroy(s.stream)
+        s.stream = StreamHandle.null()
+    }
+    s.closed = true
+}
+
+pub fn GpuSession.live_buffer_count(s: GpuSession) -> u64 { s.live_count }
+pub fn GpuSession.retired_buffer_count(s: GpuSession) -> u64 { s.retired_buffers.len() }
+pub fn GpuSession.in_flight_fence_count(s: GpuSession) -> u64 { s.in_flight.len() }
+pub fn GpuSession.cached_kernel_count(s: GpuSession) -> u64 { s.kernel_lru.len().to_u64() }
+
+/// Record a real `CUevent` fence on the session stream covering `used` resources
+/// plus all pending asynchronous stream operations queued since the last fence.
+pub fn GpuSession.record_fence(mut s: GpuSession, used: [gpu.ResourceId]) -> gpu.Fence needs { CudaDriver } fails { bml.core.Error } {
+    assert !s.closed
+    if s.in_flight.len() + 2 >= SESSION_MAX_FLIGHTS {
+        let _ = s.poll_fences()?
+        if s.in_flight.len() + 1 >= SESSION_MAX_FLIGHTS {
+            s.sync()?
+        }
+    }
+    let combined = std.Vec.with_capacity<gpu.ResourceId>(s.pending_uses.len() + used.len())
+    for r in s.pending_uses {
+        combined.push(r)
+    }
+    for r in used {
+        combined.push(r)
+    }
+    let fence = try {
+        s.leases.submit(s.device_gen, combined)?
+    } catch {
+        gpu.LeaseError.Capacity => {
+            s.sync()?
+            let retry_res: Result<gpu.Fence, gpu.LeaseError> = try {
+                Result.Ok(s.leases.submit(s.device_gen, used)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            match retry_res {
+                .Ok(f) => f,
+                .Err(_) => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+            }
+        }
+        gpu.LeaseError.StaleResource => fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER },
+    }
+    let ev = try {
+        acquire_event(mut s)?
+    } catch {
+        e => {
+            let _ = s.leases.complete(fence)
+            fail e
+        }
+    }
+    let _ = try {
+        CudaDriver.event_record(ev, s.stream)?
+        ()
+    } catch {
+        e => {
+            CudaDriver.event_destroy(ev)
+            let _ = s.leases.complete(fence)
+            fail e
+        }
+    }
+    s.pending_uses.clear()
+    s.in_flight.push(InFlightFence { fence, event: ev })
+    fence
+}
+
+/// Poll all pending `CUevent` fences, advancing `LeaseTracker`, `FrameRing`, and deferred frees.
+pub fn GpuSession.poll_fences(mut s: GpuSession) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    assert !s.closed
+    let completed: u64 = 0
+    let keep: Vec<InFlightFence> = []
+    for f in s.in_flight {
+        let done = CudaDriver.event_query(f.event)?
+        if done {
+            let _ = s.leases.complete(f.fence)
+            let _ = s.staging_ring.complete(f.fence)
+            recycle_event(mut s, f.event)
+            completed += 1
+        } else {
+            keep.push(f)
+        }
+    }
+    s.in_flight = keep
+    reclaim_retired(mut s)
+    completed
+}
+
+/// Synchronize the session stream, complete every in-flight fence, and reclaim retired buffers.
+pub fn GpuSession.sync(mut s: GpuSession) -> () needs { CudaDriver } fails { bml.core.Error } {
+    if s.closed {
+        return
+    }
+    CudaDriver.stream_sync(s.stream)?
+    drain_synced_stream(mut s)
+}
+
+/// Allocate a zero-initialized resident device array.
+pub fn GpuSession.alloc_zeros(
+    mut s: GpuSession,
+    dtype: bml.array.DType,
+    rows: u64,
+    cols: u64,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    make_device_array(mut s, dtype, rows, cols, true)?
+}
+
+/// Upload a finite host `Array` into a resident `DeviceArray` using the pinned `FrameRing`
+/// (or synchronous HtoD after stream drain when larger than `STAGING_MAX_BYTES`).
+pub fn GpuSession.upload(mut s: GpuSession, a: bml.array.Array) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    a.require_finite()?
+    let rows = a.rows()
+    let cols = a.cols()
+    let dtype = a.dtype()
+    let da = make_device_array(mut s, dtype, rows, cols, false)?
+    if da.nbytes == 0 {
+        return da
+    }
+    let _ = try {
+        let stage = alloc_staging_slice(mut s, da.nbytes)?
+        let (pinned_buf, pinned_off) = match stage {
+            .Some(pair) => pair,
+            .None => (PinnedBuffer.null(), 0u64),
+        }
+        match dtype {
+            .F64 => {
+                let .Some(xs) = a.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+                CudaDriver.upload_f64_async(da.dev_buf, xs, s.stream, pinned_buf, pinned_off)?
+            }
+            .F32 => {
+                let .Some(xs) = a.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+                CudaDriver.upload_f32_async(da.dev_buf, xs, s.stream, pinned_buf, pinned_off)?
+            }
+        }
+        if !pinned_buf.is_null() {
+            record_pending_use(mut s, da.resource)?
+        } else {
+            // Synchronous fallback inside upload_bytes_async synchronized s.stream before HtoD.
+            drain_synced_stream(mut s)
+        }
+        ()
+    } catch {
+        e => {
+            s.destroy(move da)
+            fail e
+        }
+    }
+    da
+}
+
+/// Download a resident `DeviceArray` to a host `bml.array.Array` (synchronizes session stream).
+pub fn GpuSession.download(mut s: GpuSession, d: DeviceArray) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, d)
+    let len = checked_shape_len(d.rows, d.cols)?
+    let arr = match d.dtype {
+        .F64 => {
+            let out = std.Vec.filled<f64>(len, 0.0)
+            if len > 0 {
+                CudaDriver.download_f64_sync(mut out, d.dev_buf, s.stream)?
+            } else {
+                CudaDriver.stream_sync(s.stream)?
+            }
+            bml.array.Array.from_vec_f64(d.rows, d.cols, move out)?
+        }
+        .F32 => {
+            let out = std.Vec.filled<f32>(len, 0.0f32)
+            if len > 0 {
+                CudaDriver.download_f32_sync(mut out, d.dev_buf, s.stream)?
+            } else {
+                CudaDriver.stream_sync(s.stream)?
+            }
+            bml.array.Array.from_vec_f32(d.rows, d.cols, move out)?
+        }
+    }
+    // Stream is synchronized: drain pending fences, seal active FrameRing cursor, and reclaim frees.
+    drain_synced_stream(mut s)
+    arr
+}
+
+/// Consume a linear `DeviceArray`, automatically sealing any unfenced stream work referencing
+/// it under a real `CUevent` fence so VRAM release is deferred until GPU completion without
+/// stalling asynchronous execution.
+pub fn GpuSession.destroy(mut s: GpuSession, move d: DeviceArray) needs { CudaDriver } {
+    let DeviceArray { issuer, slot, resource, dev_buf, rows: _, cols: _, dtype: _, dev_dtype: _, scale: _, nbytes } = move d
+    assert issuer == s.issuer
+    if !s.closed && has_pending_use(s, resource) {
+        let fence_res: Result<gpu.Fence, bml.core.Error> = try {
+            Result.Ok(s.record_fence([])?)
+        } catch {
+            e => Result.Err(e),
+        }
+        if fence_res is .Err(_) {
+            let sync_res: Result<(), bml.core.Error> = try {
+                CudaDriver.stream_sync(s.stream)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            if sync_res is .Ok(_) {
+                drain_synced_stream(mut s)
+            } else {
+                s.pending_uses.clear()
+            }
+        }
+    }
+    let _ = s.leases.retire(resource)
+    if s.live_count > 0 {
+        s.live_count -= 1
+    }
+    s.free_slots.push(slot)
+    s.retired_buffers.push(RetiredBuffer {
+        resource,
+        dev_buf,
+        nbytes,
+    })
+    if !s.closed && s.in_flight.len() > 0 {
+        let _ : Result<u64, bml.core.Error> = try {
+            Result.Ok(s.poll_fences()?)
+        } catch {
+            e => Result.Err(e),
+        }
+    }
+    reclaim_retired(mut s)
+}
+
+// ---------------------------------------------------------------------------
+// Resident compute operations (zero H2D/D2H transfers inside the calls)
+// ---------------------------------------------------------------------------
+
+priv fn launch_matmul_kind(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+    mut out: DeviceArray,
+    m: u64,
+    k: u64,
+    n: u64,
+    kernel_name: str,
+    kernel_cstr: std.ffi.CStr,
+    tile_m: u32,
+    tile_n: u32,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let slot = ensure_kernel(mut s, kernel_name, kernel_cstr)?
+    CudaDriver.launch_matmul(slot, s.stream, a.dev_buf, b.dev_buf, out.dev_buf, m, k, n, tile_m, tile_n)?
+    record_pending_use(mut s, a.resource)?
+    record_pending_use(mut s, b.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+pub fn GpuSession.matmul_into(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+    mut out: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    validate_owned(s, out)
+    require_same_dtype(a.dtype, b.dtype)?
+    require_same_dtype(a.dtype, out.dtype)?
+    if a.cols != b.rows { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.rows } }
+    let expected_len = checked_shape_len(a.rows, b.cols)?
+    if out.rows != a.rows || out.cols != b.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: expected_len }
+    }
+    if a.rows == 0 || b.cols == 0 { return }
+    if a.cols == 0 {
+        CudaDriver.memset_zero_async(out.dev_buf, out.nbytes, s.stream)?
+        record_pending_use(mut s, out.resource)?
+        return
+    }
+    match a.dtype {
+        .F32 => {
+            let (tm, tn) = pick_f32_tile(a.rows, b.cols)
+            if tm == 64u32 {
+                let slot = ensure_sm70_small_kernel(mut s, bml.ptx.KERNEL_MATMUL_F32_64X64, c"matmul_f32_64x64")?
+                CudaDriver.launch_matmul(slot, s.stream, a.dev_buf, b.dev_buf, out.dev_buf, a.rows, a.cols, b.cols, 64u32, 64u32)?
+                record_pending_use(mut s, a.resource)?
+                record_pending_use(mut s, b.resource)?
+                record_pending_use(mut s, out.resource)?
+            } else {
+                launch_matmul_kind(mut s, a, b, mut out, a.rows, a.cols, b.cols, KERNEL_MATMUL_F32, c"matmul_f32", 128u32, 128u32)?
+            }
+        }
+        .F64 => launch_matmul_kind(mut s, a, b, mut out, a.rows, a.cols, b.cols, KERNEL_MATMUL_F64, c"matmul_f64", 32u32, 32u32)?,
+    }
+}
+
+pub fn GpuSession.matmul(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    require_same_dtype(a.dtype, b.dtype)?
+    if a.cols != b.rows { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.rows } }
+    let out = make_device_array(mut s, a.dtype, a.rows, b.cols, false)?
+    let _ = try {
+        s.matmul_into(a, b, mut out)?
+        ()
+    } catch {
+        e => {
+            s.destroy(move out)
+            fail e
+        }
+    }
+    out
+}
+
+pub fn GpuSession.matmul_f32_exact_into(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+    mut out: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    validate_owned(s, out)
+    require_same_dtype(a.dtype, b.dtype)?
+    require_same_dtype(a.dtype, out.dtype)?
+    if a.cols != b.rows { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.rows } }
+    let expected_len = checked_shape_len(a.rows, b.cols)?
+    if out.rows != a.rows || out.cols != b.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: expected_len }
+    }
+    if a.rows == 0 || b.cols == 0 { return }
+    if a.cols == 0 {
+        CudaDriver.memset_zero_async(out.dev_buf, out.nbytes, s.stream)?
+        record_pending_use(mut s, out.resource)?
+        return
+    }
+    match a.dtype {
+        .F32 => launch_matmul_kind(mut s, a, b, mut out, a.rows, a.cols, b.cols, KERNEL_MATMUL_F32_F64ACC, c"matmul_f32_f64acc", 32u32, 32u32)?,
+        .F64 => launch_matmul_kind(mut s, a, b, mut out, a.rows, a.cols, b.cols, KERNEL_MATMUL_F64, c"matmul_f64", 32u32, 32u32)?,
+    }
+}
+
+pub fn GpuSession.matmul_f32_exact(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    require_same_dtype(a.dtype, b.dtype)?
+    if a.cols != b.rows { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.rows } }
+    let out = make_device_array(mut s, a.dtype, a.rows, b.cols, false)?
+    let _ = try {
+        s.matmul_f32_exact_into(a, b, mut out)?
+        ()
+    } catch {
+        e => {
+            s.destroy(move out)
+            fail e
+        }
+    }
+    out
+}
+
+/// Resident `A (MxK) @ B^T (NxK)` writing into pre-allocated `out (MxN)`.
+pub fn GpuSession.matmul_nt_into(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+    mut out: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    validate_owned(s, out)
+    require_same_dtype(a.dtype, b.dtype)?
+    require_same_dtype(a.dtype, out.dtype)?
+    if a.cols != b.cols { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.cols } }
+    let expected_len = checked_shape_len(a.rows, b.rows)?
+    if out.rows != a.rows || out.cols != b.rows {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: expected_len }
+    }
+    if a.rows == 0 || b.rows == 0 { return }
+    if a.cols == 0 {
+        CudaDriver.memset_zero_async(out.dev_buf, out.nbytes, s.stream)?
+        record_pending_use(mut s, out.resource)?
+        return
+    }
+    match a.dtype {
+        .F32 => launch_matmul_kind(mut s, a, b, mut out, a.rows, a.cols, b.rows, KERNEL_MATMUL_NT_F32, c"matmul_nt_f32", 128u32, 128u32)?,
+        .F64 => launch_matmul_kind(mut s, a, b, mut out, a.rows, a.cols, b.rows, KERNEL_MATMUL_NT_F64, c"matmul_nt_f64", 32u32, 32u32)?,
+    }
+}
+
+pub fn GpuSession.matmul_nt(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    require_same_dtype(a.dtype, b.dtype)?
+    if a.cols != b.cols { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.cols } }
+    let out = make_device_array(mut s, a.dtype, a.rows, b.rows, false)?
+    let _ = try {
+        s.matmul_nt_into(a, b, mut out)?
+        ()
+    } catch {
+        e => {
+            s.destroy(move out)
+            fail e
+        }
+    }
+    out
+}
+
+/// Resident `A^T (KxM) @ B (KxN)` writing into pre-allocated `out (MxN)`.
+pub fn GpuSession.matmul_tn_into(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+    mut out: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    validate_owned(s, out)
+    require_same_dtype(a.dtype, b.dtype)?
+    require_same_dtype(a.dtype, out.dtype)?
+    if a.rows != b.rows { fail bml.core.Error.DimensionMismatch { lhs: a.rows, rhs: b.rows } }
+    let expected_len = checked_shape_len(a.cols, b.cols)?
+    if out.rows != a.cols || out.cols != b.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: expected_len }
+    }
+    if a.cols == 0 || b.cols == 0 { return }
+    if a.rows == 0 {
+        CudaDriver.memset_zero_async(out.dev_buf, out.nbytes, s.stream)?
+        record_pending_use(mut s, out.resource)?
+        return
+    }
+    match a.dtype {
+        .F32 => launch_matmul_kind(mut s, a, b, mut out, a.cols, a.rows, b.cols, KERNEL_MATMUL_TN_F32, c"matmul_tn_f32", 128u32, 128u32)?,
+        .F64 => launch_matmul_kind(mut s, a, b, mut out, a.cols, a.rows, b.cols, KERNEL_MATMUL_TN_F64, c"matmul_tn_f64", 32u32, 32u32)?,
+    }
+}
+
+pub fn GpuSession.matmul_tn(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    require_same_dtype(a.dtype, b.dtype)?
+    if a.rows != b.rows { fail bml.core.Error.DimensionMismatch { lhs: a.rows, rhs: b.rows } }
+    let out = make_device_array(mut s, a.dtype, a.cols, b.cols, false)?
+    let _ = try {
+        s.matmul_tn_into(a, b, mut out)?
+        ()
+    } catch {
+        e => {
+            s.destroy(move out)
+            fail e
+        }
+    }
+    out
+}
+
+/// Fused resident `ReLU(A @ B + bias)` writing into pre-allocated `out (MxN)`.
+pub fn GpuSession.matmul_bias_relu_into(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+    bias: DeviceArray,
+    mut out: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    validate_owned(s, bias)
+    validate_owned(s, out)
+    require_same_dtype(a.dtype, b.dtype)?
+    require_same_dtype(a.dtype, bias.dtype)?
+    require_same_dtype(a.dtype, out.dtype)?
+    if a.cols != b.rows { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.rows } }
+    if bias.rows != 1 || bias.cols != b.cols {
+        fail bml.core.Error.BroadcastMismatch { lhs_rows: a.rows, lhs_cols: b.cols, rhs_rows: bias.rows, rhs_cols: bias.cols }
+    }
+    let expected_len = checked_shape_len(a.rows, b.cols)?
+    if out.rows != a.rows || out.cols != b.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: expected_len }
+    }
+    if a.rows == 0 || b.cols == 0 { return }
+    if a.cols == 0 {
+        let slot = ensure_kernel(
+            mut s,
+            match a.dtype { .F32 => KERNEL_BIAS_RELU_F32, .F64 => KERNEL_BIAS_RELU_F64 },
+            match a.dtype { .F32 => c"bias_relu_f32", .F64 => c"bias_relu_f64" },
+        )?
+        CudaDriver.memset_zero_async(out.dev_buf, out.nbytes, s.stream)?
+        CudaDriver.launch_row_bias(slot, s.stream, out.dev_buf, bias.dev_buf, out.dev_buf, out.rows, out.cols)?
+        record_pending_use(mut s, bias.resource)?
+        record_pending_use(mut s, out.resource)?
+        return
+    }
+    match a.dtype {
+        .F32 => {
+            let (tm, tn) = pick_f32_tile(a.rows, b.cols)
+            if tm == 64u32 {
+                let slot = ensure_sm70_small_kernel(mut s, bml.ptx.KERNEL_MATMUL_BIAS_RELU_F32_64X64, c"matmul_bias_relu_f32_64x64")?
+                CudaDriver.launch_matmul_bias_relu(slot, s.stream, a.dev_buf, b.dev_buf, bias.dev_buf, out.dev_buf, a.rows, a.cols, b.cols, 64u32, 64u32)?
+            } else {
+                let slot = ensure_kernel(mut s, KERNEL_MATMUL_BIAS_RELU_F32, c"matmul_bias_relu_f32")?
+                CudaDriver.launch_matmul_bias_relu(slot, s.stream, a.dev_buf, b.dev_buf, bias.dev_buf, out.dev_buf, a.rows, a.cols, b.cols, 128u32, 128u32)?
+            }
+        }
+        .F64 => {
+            let slot = ensure_kernel(mut s, KERNEL_MATMUL_BIAS_RELU_F64, c"matmul_bias_relu_f64")?
+            CudaDriver.launch_matmul_bias_relu(slot, s.stream, a.dev_buf, b.dev_buf, bias.dev_buf, out.dev_buf, a.rows, a.cols, b.cols, 32u32, 32u32)?
+        }
+    }
+    record_pending_use(mut s, a.resource)?
+    record_pending_use(mut s, b.resource)?
+    record_pending_use(mut s, bias.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+pub fn GpuSession.matmul_bias_relu(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+    bias: DeviceArray,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    validate_owned(s, bias)
+    require_same_dtype(a.dtype, b.dtype)?
+    require_same_dtype(a.dtype, bias.dtype)?
+    if a.cols != b.rows { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.rows } }
+    if bias.rows != 1 || bias.cols != b.cols {
+        fail bml.core.Error.BroadcastMismatch { lhs_rows: a.rows, lhs_cols: b.cols, rhs_rows: bias.rows, rhs_cols: bias.cols }
+    }
+    let out = make_device_array(mut s, a.dtype, a.rows, b.cols, false)?
+    let _ = try {
+        s.matmul_bias_relu_into(a, b, bias, mut out)?
+        ()
+    } catch {
+        e => {
+            s.destroy(move out)
+            fail e
+        }
+    }
+    out
+}
+
+priv fn resident_binary(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+    name_f32: str,
+    cstr_f32: std.ffi.CStr,
+    name_f64: str,
+    cstr_f64: std.ffi.CStr,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    require_same_dtype(a.dtype, b.dtype)?
+    let count = checked_shape_len(a.rows, a.cols)?
+    if a.rows != b.rows || a.cols != b.cols {
+        fail bml.core.Error.ShapeMismatch { rows: b.rows, cols: b.cols, len: count }
+    }
+    let out = make_device_array(mut s, a.dtype, a.rows, a.cols, false)?
+    if count > 0 {
+        let _ = try {
+            let slot = match a.dtype {
+                .F32 => ensure_kernel(mut s, name_f32, cstr_f32)?,
+                .F64 => ensure_kernel(mut s, name_f64, cstr_f64)?,
+            }
+            CudaDriver.launch_binary(slot, s.stream, a.dev_buf, b.dev_buf, out.dev_buf, count)?
+            record_pending_use(mut s, a.resource)?
+            record_pending_use(mut s, b.resource)?
+            record_pending_use(mut s, out.resource)?
+            ()
+        } catch {
+            e => {
+                s.destroy(move out)
+                fail e
+            }
+        }
+    }
+    out
+}
+
+pub fn GpuSession.add(mut s: GpuSession, a: DeviceArray, b: DeviceArray) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    resident_binary(mut s, a, b, KERNEL_VEC_ADD_F32, c"vec_add_f32", KERNEL_VEC_ADD_F64, c"vec_add_f64")?
+}
+
+pub fn GpuSession.mul(mut s: GpuSession, a: DeviceArray, b: DeviceArray) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    resident_binary(mut s, a, b, KERNEL_VEC_MUL_F32, c"vec_mul_f32", KERNEL_VEC_MUL_F64, c"vec_mul_f64")?
+}
+
+pub fn GpuSession.relu(mut s: GpuSession, x: DeviceArray) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, x)
+    let count = checked_shape_len(x.rows, x.cols)?
+    let out = make_device_array(mut s, x.dtype, x.rows, x.cols, false)?
+    if count > 0 {
+        let _ = try {
+            let slot = match x.dtype {
+                .F32 => ensure_kernel(mut s, KERNEL_VEC_RELU_F32, c"vec_relu_f32")?,
+                .F64 => ensure_kernel(mut s, KERNEL_VEC_RELU_F64, c"vec_relu_f64")?,
+            }
+            CudaDriver.launch_unary(slot, s.stream, x.dev_buf, out.dev_buf, count)?
+            record_pending_use(mut s, x.resource)?
+            record_pending_use(mut s, out.resource)?
+            ()
+        } catch {
+            e => {
+                s.destroy(move out)
+                fail e
+            }
+        }
+    }
+    out
+}
+
+pub fn GpuSession.bias_add_into(
+    mut s: GpuSession,
+    x: DeviceArray,
+    bias: DeviceArray,
+    mut out: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, x)
+    validate_owned(s, bias)
+    validate_owned(s, out)
+    require_same_dev_dtype(x.dev_dtype, bias.dev_dtype)?
+    require_same_dev_dtype(x.dev_dtype, out.dev_dtype)?
+    if bias.rows != 1 || bias.cols != x.cols {
+        fail bml.core.Error.BroadcastMismatch { lhs_rows: x.rows, lhs_cols: x.cols, rhs_rows: bias.rows, rhs_cols: bias.cols }
+    }
+    let expected_len = checked_shape_len(x.rows, x.cols)?
+    if out.rows != x.rows || out.cols != x.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: expected_len }
+    }
+    if x.rows == 0 || x.cols == 0 { return }
+    let slot = match x.dev_dtype {
+        .F32 => ensure_kernel(mut s, KERNEL_ADD_ROW_BIAS_F32, c"add_row_bias_f32")?,
+        .F64 => ensure_kernel(mut s, KERNEL_ADD_ROW_BIAS_F64, c"add_row_bias_f64")?,
+        .F16 => ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_ADD_ROW_BIAS_F16, c"add_row_bias_f16")?,
+        .Bf16 => ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_ADD_ROW_BIAS_BF16, c"add_row_bias_bf16")?,
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+    CudaDriver.launch_row_bias(slot, s.stream, x.dev_buf, bias.dev_buf, out.dev_buf, x.rows, x.cols)?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, bias.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+pub fn GpuSession.bias_add(
+    mut s: GpuSession,
+    x: DeviceArray,
+    bias: DeviceArray,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, x)
+    validate_owned(s, bias)
+    require_same_dtype(x.dtype, bias.dtype)?
+    if bias.rows != 1 || bias.cols != x.cols {
+        fail bml.core.Error.BroadcastMismatch { lhs_rows: x.rows, lhs_cols: x.cols, rhs_rows: bias.rows, rhs_cols: bias.cols }
+    }
+    let out = make_device_array(mut s, x.dtype, x.rows, x.cols, false)?
+    let _ = try {
+        s.bias_add_into(x, bias, mut out)?
+        ()
+    } catch {
+        e => {
+            s.destroy(move out)
+            fail e
+        }
+    }
+    out
+}
+
+pub fn GpuSession.bias_relu_into(
+    mut s: GpuSession,
+    x: DeviceArray,
+    bias: DeviceArray,
+    mut out: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, x)
+    validate_owned(s, bias)
+    validate_owned(s, out)
+    require_same_dtype(x.dtype, bias.dtype)?
+    require_same_dtype(x.dtype, out.dtype)?
+    if bias.rows != 1 || bias.cols != x.cols {
+        fail bml.core.Error.BroadcastMismatch { lhs_rows: x.rows, lhs_cols: x.cols, rhs_rows: bias.rows, rhs_cols: bias.cols }
+    }
+    let expected_len = checked_shape_len(x.rows, x.cols)?
+    if out.rows != x.rows || out.cols != x.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: expected_len }
+    }
+    if x.rows == 0 || x.cols == 0 { return }
+    let slot = match x.dtype {
+        .F32 => ensure_kernel(mut s, KERNEL_BIAS_RELU_F32, c"bias_relu_f32")?,
+        .F64 => ensure_kernel(mut s, KERNEL_BIAS_RELU_F64, c"bias_relu_f64")?,
+    }
+    CudaDriver.launch_row_bias(slot, s.stream, x.dev_buf, bias.dev_buf, out.dev_buf, x.rows, x.cols)?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, bias.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+pub fn GpuSession.bias_relu(
+    mut s: GpuSession,
+    x: DeviceArray,
+    bias: DeviceArray,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, x)
+    validate_owned(s, bias)
+    require_same_dtype(x.dtype, bias.dtype)?
+    if bias.rows != 1 || bias.cols != x.cols {
+        fail bml.core.Error.BroadcastMismatch { lhs_rows: x.rows, lhs_cols: x.cols, rhs_rows: bias.rows, rhs_cols: bias.cols }
+    }
+    let out = make_device_array(mut s, x.dtype, x.rows, x.cols, false)?
+    let _ = try {
+        s.bias_relu_into(x, bias, mut out)?
+        ()
+    } catch {
+        e => {
+            s.destroy(move out)
+            fail e
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Multi-precision Tensor Core (sm_80+ f16/bf16, sm_89+ fp8 e4m3/e5m2) API
+// ---------------------------------------------------------------------------
+
+priv fn host_max_abs_f32(a: bml.array.Array) -> f32 {
+    match a.dtype() {
+        .F32 => {
+            let .Some(xs) = a.as_f32_slice() else { return 0.0f32 }
+            let mx: f32 = 0.0f32
+            for v in xs {
+                let av = v.abs()
+                if av > mx { mx = av }
+            }
+            mx
+        }
+        .F64 => {
+            let .Some(xs) = a.as_f64_slice() else { return 0.0f32 }
+            let mx: f64 = 0.0
+            for v in xs {
+                let av = v.abs()
+                if av > mx { mx = av }
+            }
+            mx.to_f32()
+        }
+    }
+}
+
+priv fn validate_tc_scale(scale: f32) -> f32 fails { bml.core.Error } {
+    if !scale.is_finite() || scale <= 0.0f32 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    scale
+}
+
+pub fn GpuSession.alloc_device_zeros(
+    mut s: GpuSession,
+    dt: DeviceDType,
+    rows: u64,
+    cols: u64,
+    scale: f32,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    let sc = validate_tc_scale(scale)?
+    make_device_array_dev(mut s, dt, rows, cols, sc, true)?
+}
+
+priv fn upload_u16_vec(
+    mut s: GpuSession,
+    dev_dtype: DeviceDType,
+    rows: u64,
+    cols: u64,
+    packed: Vec<u16>,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    let da = make_device_array_dev(mut s, dev_dtype, rows, cols, 1.0f32, false)?
+    if da.nbytes == 0 { return da }
+    let _ = try {
+        let stage = alloc_staging_slice(mut s, da.nbytes)?
+        let (pinned_buf, pinned_off) = match stage {
+            .Some(pair) => pair,
+            .None => (PinnedBuffer.null(), 0u64),
+        }
+        CudaDriver.upload_u16_async(da.dev_buf, packed, s.stream, pinned_buf, pinned_off)?
+        if !pinned_buf.is_null() {
+            record_pending_use(mut s, da.resource)?
+        } else {
+            drain_synced_stream(mut s)
+        }
+        ()
+    } catch {
+        e => {
+            s.destroy(move da)
+            fail e
+        }
+    }
+    da
+}
+
+priv fn upload_u8_vec(
+    mut s: GpuSession,
+    dev_dtype: DeviceDType,
+    rows: u64,
+    cols: u64,
+    scale: f32,
+    packed: Vec<u8>,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    let da = make_device_array_dev(mut s, dev_dtype, rows, cols, scale, false)?
+    if da.nbytes == 0 { return da }
+    let _ = try {
+        let stage = alloc_staging_slice(mut s, da.nbytes)?
+        let (pinned_buf, pinned_off) = match stage {
+            .Some(pair) => pair,
+            .None => (PinnedBuffer.null(), 0u64),
+        }
+        CudaDriver.upload_u8_async(da.dev_buf, packed, s.stream, pinned_buf, pinned_off)?
+        if !pinned_buf.is_null() {
+            record_pending_use(mut s, da.resource)?
+        } else {
+            drain_synced_stream(mut s)
+        }
+        ()
+    } catch {
+        e => {
+            s.destroy(move da)
+            fail e
+        }
+    }
+    da
+}
+
+pub fn GpuSession.upload_f16(mut s: GpuSession, a: bml.array.Array) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    a.require_finite()?
+    let len = checked_shape_len(a.rows(), a.cols())?
+    let packed = std.Vec.with_capacity<u16>(len)
+    match a.dtype() {
+        .F32 => {
+            let .Some(xs) = a.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+            for v in xs { packed.push(bml.ptx.f32_to_f16_bits(v)) }
+        }
+        .F64 => {
+            let .Some(xs) = a.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+            for v in xs { packed.push(bml.ptx.f32_to_f16_bits(v.to_f32())) }
+        }
+    }
+    upload_u16_vec(mut s, .F16, a.rows(), a.cols(), packed)?
+}
+
+pub fn GpuSession.upload_bf16(mut s: GpuSession, a: bml.array.Array) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    a.require_finite()?
+    let len = checked_shape_len(a.rows(), a.cols())?
+    let packed = std.Vec.with_capacity<u16>(len)
+    match a.dtype() {
+        .F32 => {
+            let .Some(xs) = a.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+            for v in xs { packed.push(bml.ptx.f32_to_bf16_bits(v)) }
+        }
+        .F64 => {
+            let .Some(xs) = a.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+            for v in xs { packed.push(bml.ptx.f32_to_bf16_bits(v.to_f32())) }
+        }
+    }
+    upload_u16_vec(mut s, .Bf16, a.rows(), a.cols(), packed)?
+}
+
+pub fn GpuSession.upload_fp8_e4m3_with_scale(mut s: GpuSession, a: bml.array.Array, scale: f32) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    a.require_finite()?
+    let sc = validate_tc_scale(scale)?
+    let inv_s = 1.0f32 / sc
+    let len = checked_shape_len(a.rows(), a.cols())?
+    let packed = std.Vec.with_capacity<u8>(len)
+    match a.dtype() {
+        .F32 => {
+            let .Some(xs) = a.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+            for v in xs { packed.push(bml.ptx.f32_to_e4m3_bits(v * inv_s)) }
+        }
+        .F64 => {
+            let .Some(xs) = a.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+            for v in xs { packed.push(bml.ptx.f32_to_e4m3_bits(v.to_f32() * inv_s)) }
+        }
+    }
+    upload_u8_vec(mut s, .Fp8E4m3, a.rows(), a.cols(), sc, packed)?
+}
+
+pub fn GpuSession.upload_fp8_e4m3(mut s: GpuSession, a: bml.array.Array) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    let raw_s = host_max_abs_f32(a) / 448.0f32
+    let sc = if raw_s > 1.0e-12f32 { raw_s } else { 1.0e-12f32 }
+    s.upload_fp8_e4m3_with_scale(a, sc)?
+}
+
+pub fn GpuSession.upload_fp8_e5m2_with_scale(mut s: GpuSession, a: bml.array.Array, scale: f32) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    a.require_finite()?
+    let sc = validate_tc_scale(scale)?
+    let inv_s = 1.0f32 / sc
+    let len = checked_shape_len(a.rows(), a.cols())?
+    let packed = std.Vec.with_capacity<u8>(len)
+    match a.dtype() {
+        .F32 => {
+            let .Some(xs) = a.as_f32_slice() else { fail bml.core.Error.InvalidFormat }
+            for v in xs { packed.push(bml.ptx.f32_to_e5m2_bits(v * inv_s)) }
+        }
+        .F64 => {
+            let .Some(xs) = a.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+            for v in xs { packed.push(bml.ptx.f32_to_e5m2_bits(v.to_f32() * inv_s)) }
+        }
+    }
+    upload_u8_vec(mut s, .Fp8E5m2, a.rows(), a.cols(), sc, packed)?
+}
+
+pub fn GpuSession.upload_fp8_e5m2(mut s: GpuSession, a: bml.array.Array) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    let raw_s = host_max_abs_f32(a) / 57344.0f32
+    let sc = if raw_s > 1.0e-12f32 { raw_s } else { 1.0e-12f32 }
+    s.upload_fp8_e5m2_with_scale(a, sc)?
+}
+
+pub fn GpuSession.download_u16(mut s: GpuSession, d: DeviceArray) -> Vec<u16> needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, d)
+    if d.dev_dtype != .F16 && d.dev_dtype != .Bf16 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let len = checked_shape_len(d.rows, d.cols)?
+    let out = std.Vec.filled<u16>(len, 0u16)
+    if len > 0 {
+        CudaDriver.download_u16_sync(mut out, d.dev_buf, s.stream)?
+    } else {
+        CudaDriver.stream_sync(s.stream)?
+    }
+    drain_synced_stream(mut s)
+    out
+}
+
+pub fn GpuSession.download_u8(mut s: GpuSession, d: DeviceArray) -> Vec<u8> needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, d)
+    if d.dev_dtype != .Fp8E4m3 && d.dev_dtype != .Fp8E5m2 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let len = checked_shape_len(d.rows, d.cols)?
+    let out = std.Vec.filled<u8>(len, 0u8)
+    if len > 0 {
+        CudaDriver.download_u8_sync(mut out, d.dev_buf, s.stream)?
+    } else {
+        CudaDriver.stream_sync(s.stream)?
+    }
+    drain_synced_stream(mut s)
+    out
+}
+
+pub fn GpuSession.download_to_f32(mut s: GpuSession, d: DeviceArray) -> bml.array.Array needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, d)
+    let len = checked_shape_len(d.rows, d.cols)?
+    match d.dev_dtype {
+        .F32 => s.download(d)?,
+        .F64 => {
+            let arr = s.download(d)?
+            let .Some(xs) = arr.as_f64_slice() else { fail bml.core.Error.InvalidFormat }
+            let out = std.Vec.with_capacity<f32>(len)
+            for v in xs { out.push(v.to_f32()) }
+            bml.array.Array.from_vec_f32(d.rows, d.cols, move out)?
+        }
+        .F16 => {
+            let raw = s.download_u16(d)?
+            let out = std.Vec.with_capacity<f32>(len)
+            for h in raw { out.push(bml.ptx.f16_bits_to_f32(h)) }
+            bml.array.Array.from_vec_f32(d.rows, d.cols, move out)?
+        }
+        .Bf16 => {
+            let raw = s.download_u16(d)?
+            let out = std.Vec.with_capacity<f32>(len)
+            for h in raw { out.push(bml.ptx.bf16_bits_to_f32(h)) }
+            bml.array.Array.from_vec_f32(d.rows, d.cols, move out)?
+        }
+        .Fp8E4m3 => {
+            let raw = s.download_u8(d)?
+            let sc = d.scale
+            let out = std.Vec.with_capacity<f32>(len)
+            for x in raw { out.push(bml.ptx.e4m3_bits_to_f32(x) * sc) }
+            bml.array.Array.from_vec_f32(d.rows, d.cols, move out)?
+        }
+        .Fp8E5m2 => {
+            let raw = s.download_u8(d)?
+            let sc = d.scale
+            let out = std.Vec.with_capacity<f32>(len)
+            for x in raw { out.push(bml.ptx.e5m2_bits_to_f32(x) * sc) }
+            bml.array.Array.from_vec_f32(d.rows, d.cols, move out)?
+        }
+    }
+}
+
+/// GPU precision cast / quantize / dequantize (`F32 <-> F16 / Bf16 / Fp8E4m3 / Fp8E5m2`).
+pub fn GpuSession.cast_into(
+    mut s: GpuSession,
+    src: DeviceArray,
+    mut dst: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, src)
+    validate_owned(s, dst)
+    let count = checked_shape_len(src.rows, src.cols)?
+    if dst.rows != src.rows || dst.cols != src.cols {
+        fail bml.core.Error.ShapeMismatch { rows: dst.rows, cols: dst.cols, len: count }
+    }
+    if count == 0 { return }
+    match (src.dev_dtype, dst.dev_dtype) {
+        (.F32, .F16) => {
+            let slot = ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_CAST_F32_TO_F16, c"cast_f32_to_f16")?
+            CudaDriver.launch_unary(slot, s.stream, src.dev_buf, dst.dev_buf, count)?
+        }
+        (.F16, .F32) => {
+            let slot = ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_CAST_F16_TO_F32, c"cast_f16_to_f32")?
+            CudaDriver.launch_unary(slot, s.stream, src.dev_buf, dst.dev_buf, count)?
+        }
+        (.F32, .Bf16) => {
+            let slot = ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_CAST_F32_TO_BF16, c"cast_f32_to_bf16")?
+            CudaDriver.launch_unary(slot, s.stream, src.dev_buf, dst.dev_buf, count)?
+        }
+        (.Bf16, .F32) => {
+            let slot = ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_CAST_BF16_TO_F32, c"cast_bf16_to_f32")?
+            CudaDriver.launch_unary(slot, s.stream, src.dev_buf, dst.dev_buf, count)?
+        }
+        (.F32, .Fp8E4m3) => {
+            let sc = validate_tc_scale(dst.scale)?
+            let slot = ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_QUANT_F32_TO_E4M3, c"quant_f32_to_e4m3")?
+            CudaDriver.launch_unary_f32_param(slot, s.stream, src.dev_buf, dst.dev_buf, count, 1.0f32 / sc)?
+        }
+        (.Fp8E4m3, .F32) => {
+            let slot = ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_DEQUANT_E4M3_TO_F32, c"dequant_e4m3_to_f32")?
+            CudaDriver.launch_unary_f32_param(slot, s.stream, src.dev_buf, dst.dev_buf, count, src.scale)?
+        }
+        (.F32, .Fp8E5m2) => {
+            let sc = validate_tc_scale(dst.scale)?
+            let slot = ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_QUANT_F32_TO_E5M2, c"quant_f32_to_e5m2")?
+            CudaDriver.launch_unary_f32_param(slot, s.stream, src.dev_buf, dst.dev_buf, count, 1.0f32 / sc)?
+        }
+        (.Fp8E5m2, .F32) => {
+            let slot = ensure_sm89_kernel(mut s, 89i32, bml.ptx.KERNEL_DEQUANT_E5M2_TO_F32, c"dequant_e5m2_to_f32")?
+            CudaDriver.launch_unary_f32_param(slot, s.stream, src.dev_buf, dst.dev_buf, count, src.scale)?
+        }
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+    record_pending_use(mut s, src.resource)?
+    record_pending_use(mut s, dst.resource)?
+}
+
+priv fn pick_tc_f16_kernel(
+    mut s: GpuSession,
+    dt: DeviceDType,
+    acc: AccumMode,
+    bias_relu: bool,
+    big: bool,
+) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
+    match (dt, acc, bias_relu, big) {
+        (.F16, .F32, false, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_f16_f32acc_64", c"matmul_f16_f32acc_64")?,
+        (.F16, .F32, false, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_f16_f32acc_128", c"matmul_f16_f32acc_128")?,
+        (.F16, .F32, true, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_bias_relu_f16_f32acc_64", c"matmul_bias_relu_f16_f32acc_64")?,
+        (.F16, .F32, true, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_bias_relu_f16_f32acc_128", c"matmul_bias_relu_f16_f32acc_128")?,
+        (.F16, .F16, false, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_f16_f16acc_64", c"matmul_f16_f16acc_64")?,
+        (.F16, .F16, false, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_f16_f16acc_128", c"matmul_f16_f16acc_128")?,
+        (.F16, .F16, true, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_bias_relu_f16_f16acc_64", c"matmul_bias_relu_f16_f16acc_64")?,
+        (.F16, .F16, true, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_bias_relu_f16_f16acc_128", c"matmul_bias_relu_f16_f16acc_128")?,
+        (.Bf16, .F32, false, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_bf16_f32acc_64", c"matmul_bf16_f32acc_64")?,
+        (.Bf16, .F32, false, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_bf16_f32acc_128", c"matmul_bf16_f32acc_128")?,
+        (.Bf16, .F32, true, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_bias_relu_bf16_f32acc_64", c"matmul_bias_relu_bf16_f32acc_64")?,
+        (.Bf16, .F32, true, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_bias_relu_bf16_f32acc_128", c"matmul_bias_relu_bf16_f32acc_128")?,
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+}
+
+priv fn pick_tc_fp8_kernel(
+    mut s: GpuSession,
+    acc: AccumMode,
+    b_nt: bool,
+    big: bool,
+) -> KernelSlot needs { CudaDriver } fails { bml.core.Error } {
+    match (acc, b_nt, big) {
+        (.F32, false, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_fp8_e4m3_f32acc_64", c"matmul_fp8_e4m3_f32acc_64")?,
+        (.F32, false, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_fp8_e4m3_f32acc_128", c"matmul_fp8_e4m3_f32acc_128")?,
+        (.F32, true, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_nt_fp8_e4m3_f32acc_64", c"matmul_nt_fp8_e4m3_f32acc_64")?,
+        (.F32, true, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_nt_fp8_e4m3_f32acc_128", c"matmul_nt_fp8_e4m3_f32acc_128")?,
+        (.F16, false, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_fp8_e4m3_f16acc_64", c"matmul_fp8_e4m3_f16acc_64")?,
+        (.F16, false, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_fp8_e4m3_f16acc_128", c"matmul_fp8_e4m3_f16acc_128")?,
+        (.F16, true, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_nt_fp8_e4m3_f16acc_64", c"matmul_nt_fp8_e4m3_f16acc_64")?,
+        (.F16, true, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_nt_fp8_e4m3_f16acc_128", c"matmul_nt_fp8_e4m3_f16acc_128")?,
+    }
+}
+
+/// Resident Tensor Core NN GEMM (`F16 -> F16`, `Bf16 -> Bf16`, `Fp8E4m3 -> F32`).
+pub fn GpuSession.matmul_tc_into(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+    mut out: DeviceArray,
+    acc: AccumMode,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    validate_owned(s, out)
+    require_same_dev_dtype(a.dev_dtype, b.dev_dtype)?
+    if a.cols != b.rows { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.rows } }
+    let expected_len = checked_shape_len(a.rows, b.cols)?
+    if out.rows != a.rows || out.cols != b.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: expected_len }
+    }
+    if a.rows == 0 || b.cols == 0 { return }
+    let (tm, tn, bt) = pick_tc_tile(a.rows, b.cols)
+    let big = tm == 128u32
+    match a.dev_dtype {
+        .F16 | .Bf16 => {
+            require_same_dev_dtype(a.dev_dtype, out.dev_dtype)?
+            let slot = pick_tc_f16_kernel(mut s, a.dev_dtype, acc, false, big)?
+            CudaDriver.launch_tc_matmul(slot, s.stream, a.dev_buf, b.dev_buf, out.dev_buf, a.rows, a.cols, b.cols, tm, tn, bt)?
+        }
+        .Fp8E4m3 => {
+            if out.dev_dtype != .F32 { fail bml.core.Error.InvalidFormat }
+            let slot = pick_tc_fp8_kernel(mut s, acc, false, big)?
+            let alpha = a.scale * b.scale
+            CudaDriver.launch_tc_fp8_matmul(slot, s.stream, a.dev_buf, b.dev_buf, out.dev_buf, a.rows, a.cols, b.cols, alpha, tm, tn, bt)?
+        }
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+    record_pending_use(mut s, a.resource)?
+    record_pending_use(mut s, b.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+/// Resident Tensor Core NT GEMM for FP8 E4M3 (`A (MxK) @ B^T (NxK) -> F32 (MxN)`).
+pub fn GpuSession.matmul_nt_tc_into(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b_t: DeviceArray,
+    mut out: DeviceArray,
+    acc: AccumMode,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b_t)
+    validate_owned(s, out)
+    if a.dev_dtype != .Fp8E4m3 || b_t.dev_dtype != .Fp8E4m3 || out.dev_dtype != .F32 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if a.cols != b_t.cols { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b_t.cols } }
+    let expected_len = checked_shape_len(a.rows, b_t.rows)?
+    if out.rows != a.rows || out.cols != b_t.rows {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: expected_len }
+    }
+    if a.rows == 0 || b_t.rows == 0 { return }
+    let (tm, tn, bt) = pick_tc_tile(a.rows, b_t.rows)
+    let slot = pick_tc_fp8_kernel(mut s, acc, true, tm == 128u32)?
+    let alpha = a.scale * b_t.scale
+    CudaDriver.launch_tc_fp8_matmul(slot, s.stream, a.dev_buf, b_t.dev_buf, out.dev_buf, a.rows, a.cols, b_t.rows, alpha, tm, tn, bt)?
+    record_pending_use(mut s, a.resource)?
+    record_pending_use(mut s, b_t.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+/// Fused resident Tensor Core `ReLU(A @ B + bias)` for `F16` and `Bf16`.
+pub fn GpuSession.matmul_bias_relu_tc_into(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b: DeviceArray,
+    bias: DeviceArray,
+    mut out: DeviceArray,
+    acc: AccumMode,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b)
+    validate_owned(s, bias)
+    validate_owned(s, out)
+    require_same_dev_dtype(a.dev_dtype, b.dev_dtype)?
+    require_same_dev_dtype(a.dev_dtype, bias.dev_dtype)?
+    require_same_dev_dtype(a.dev_dtype, out.dev_dtype)?
+    if a.cols != b.rows { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.rows } }
+    if bias.rows != 1 || bias.cols != b.cols {
+        fail bml.core.Error.BroadcastMismatch { lhs_rows: a.rows, lhs_cols: b.cols, rhs_rows: bias.rows, rhs_cols: bias.cols }
+    }
+    let expected_len = checked_shape_len(a.rows, b.cols)?
+    if out.rows != a.rows || out.cols != b.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: expected_len }
+    }
+    if a.rows == 0 || b.cols == 0 { return }
+    let (tm, tn, bt) = pick_tc_tile(a.rows, b.cols)
+    let slot = pick_tc_f16_kernel(mut s, a.dev_dtype, acc, true, tm == 128u32)?
+    CudaDriver.launch_tc_matmul_bias_relu(slot, s.stream, a.dev_buf, b.dev_buf, bias.dev_buf, out.dev_buf, a.rows, a.cols, b.cols, tm, tn, bt)?
+    record_pending_use(mut s, a.resource)?
+    record_pending_use(mut s, b.resource)?
+    record_pending_use(mut s, bias.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+/// Fused resident FP8 E4M3 NT linear + `f32` bias + ReLU + requantize to `Fp8E4m3`.
+pub fn GpuSession.matmul_nt_bias_relu_fp8_into(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b_t: DeviceArray,
+    bias_f32: DeviceArray,
+    mut out_e4m3: DeviceArray,
+    acc: AccumMode,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b_t)
+    validate_owned(s, bias_f32)
+    validate_owned(s, out_e4m3)
+    if a.dev_dtype != .Fp8E4m3 || b_t.dev_dtype != .Fp8E4m3 || bias_f32.dev_dtype != .F32 || out_e4m3.dev_dtype != .Fp8E4m3 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if a.cols != b_t.cols { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b_t.cols } }
+    if bias_f32.rows != 1 || bias_f32.cols != b_t.rows {
+        fail bml.core.Error.BroadcastMismatch { lhs_rows: a.rows, lhs_cols: b_t.rows, rhs_rows: bias_f32.rows, rhs_cols: bias_f32.cols }
+    }
+    let expected_len = checked_shape_len(a.rows, b_t.rows)?
+    if out_e4m3.rows != a.rows || out_e4m3.cols != b_t.rows {
+        fail bml.core.Error.ShapeMismatch { rows: out_e4m3.rows, cols: out_e4m3.cols, len: expected_len }
+    }
+    if a.rows == 0 || b_t.rows == 0 { return }
+    let out_sc = validate_tc_scale(out_e4m3.scale)?
+    let (tm, tn, bt) = pick_tc_tile(a.rows, b_t.rows)
+    let big = tm == 128u32
+    let slot = match (acc, big) {
+        (.F32, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_nt_bias_relu_fp8_e4m3_f32acc_64", c"matmul_nt_bias_relu_fp8_e4m3_f32acc_64")?,
+        (.F32, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_nt_bias_relu_fp8_e4m3_f32acc_128", c"matmul_nt_bias_relu_fp8_e4m3_f32acc_128")?,
+        (.F16, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_nt_bias_relu_fp8_e4m3_f16acc_64", c"matmul_nt_bias_relu_fp8_e4m3_f16acc_64")?,
+        (.F16, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_nt_bias_relu_fp8_e4m3_f16acc_128", c"matmul_nt_bias_relu_fp8_e4m3_f16acc_128")?,
+    }
+    let alpha = a.scale * b_t.scale
+    CudaDriver.launch_tc_fp8_bias_epilogue(slot, s.stream, a.dev_buf, b_t.dev_buf, bias_f32.dev_buf, out_e4m3.dev_buf, a.rows, a.cols, b_t.rows, alpha, 1.0f32 / out_sc, tm, tn, bt)?
+    record_pending_use(mut s, a.resource)?
+    record_pending_use(mut s, b_t.resource)?
+    record_pending_use(mut s, bias_f32.resource)?
+    record_pending_use(mut s, out_e4m3.resource)?
+}
+
+/// Fused resident FP8 E4M3 NT linear + `f32` bias outputting `F32` logits.
+pub fn GpuSession.matmul_nt_bias_fp8_into(
+    mut s: GpuSession,
+    a: DeviceArray,
+    b_t: DeviceArray,
+    bias_f32: DeviceArray,
+    mut out_f32: DeviceArray,
+    acc: AccumMode,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, a)
+    validate_owned(s, b_t)
+    validate_owned(s, bias_f32)
+    validate_owned(s, out_f32)
+    if a.dev_dtype != .Fp8E4m3 || b_t.dev_dtype != .Fp8E4m3 || bias_f32.dev_dtype != .F32 || out_f32.dev_dtype != .F32 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if a.cols != b_t.cols { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b_t.cols } }
+    if bias_f32.rows != 1 || bias_f32.cols != b_t.rows {
+        fail bml.core.Error.BroadcastMismatch { lhs_rows: a.rows, lhs_cols: b_t.rows, rhs_rows: bias_f32.rows, rhs_cols: bias_f32.cols }
+    }
+    let expected_len = checked_shape_len(a.rows, b_t.rows)?
+    if out_f32.rows != a.rows || out_f32.cols != b_t.rows {
+        fail bml.core.Error.ShapeMismatch { rows: out_f32.rows, cols: out_f32.cols, len: expected_len }
+    }
+    if a.rows == 0 || b_t.rows == 0 { return }
+    let (tm, tn, bt) = pick_tc_tile(a.rows, b_t.rows)
+    let big = tm == 128u32
+    let slot = match (acc, big) {
+        (.F32, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_nt_bias_fp8_e4m3_f32acc_64", c"matmul_nt_bias_fp8_e4m3_f32acc_64")?,
+        (.F32, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_nt_bias_fp8_e4m3_f32acc_128", c"matmul_nt_bias_fp8_e4m3_f32acc_128")?,
+        (.F16, false) => ensure_sm89_kernel(mut s, 89i32, "matmul_nt_bias_fp8_e4m3_f16acc_64", c"matmul_nt_bias_fp8_e4m3_f16acc_64")?,
+        (.F16, true) => ensure_sm89_kernel(mut s, 89i32, "matmul_nt_bias_fp8_e4m3_f16acc_128", c"matmul_nt_bias_fp8_e4m3_f16acc_128")?,
+    }
+    let alpha = a.scale * b_t.scale
+    CudaDriver.launch_tc_fp8_bias_epilogue(slot, s.stream, a.dev_buf, b_t.dev_buf, bias_f32.dev_buf, out_f32.dev_buf, a.rows, a.cols, b_t.rows, alpha, 1.0f32, tm, tn, bt)?
+    record_pending_use(mut s, a.resource)?
+    record_pending_use(mut s, b_t.resource)?
+    record_pending_use(mut s, bias_f32.resource)?
+    record_pending_use(mut s, out_f32.resource)?
+}
+
+// ---------------------------------------------------------------------------
+// Zero-fork Blood-source -> LLVM IR -> NVPTX64 kernels (sm_89)
+// ---------------------------------------------------------------------------
+
+/// `out[i] = a * x[i] + y[i]` compiled directly from `bml.ptx.blood_nv_saxpy_f32`.
+pub fn GpuSession.saxpy_f32_into(
+    mut s: GpuSession,
+    a: f32,
+    x: DeviceArray,
+    y: DeviceArray,
+    mut out: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, x)
+    validate_owned(s, y)
+    validate_owned(s, out)
+    if x.dev_dtype != .F32 || y.dev_dtype != .F32 || out.dev_dtype != .F32 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let count = checked_shape_len(x.rows, x.cols)?
+    if y.rows != x.rows || y.cols != x.cols {
+        fail bml.core.Error.ShapeMismatch { rows: y.rows, cols: y.cols, len: count }
+    }
+    if out.rows != x.rows || out.cols != x.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: count }
+    }
+    if count == 0u64 { return }
+    let slot = ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_SAXPY_F32, c"blood_nv_saxpy_f32")?
+    CudaDriver.launch_saxpy_f32(slot, s.stream, x.dev_buf, y.dev_buf, out.dev_buf, count, a)?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, y.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+/// Tanh-approximation GELU compiled directly from `bml.ptx.blood_nv_gelu_f32`.
+pub fn GpuSession.gelu_f32_into(
+    mut s: GpuSession,
+    x: DeviceArray,
+    mut out: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, x)
+    validate_owned(s, out)
+    if x.dev_dtype != .F32 || out.dev_dtype != .F32 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let count = checked_shape_len(x.rows, x.cols)?
+    if out.rows != x.rows || out.cols != x.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: count }
+    }
+    if count == 0u64 { return }
+    let slot = ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_GELU_F32, c"blood_nv_gelu_f32")?
+    CudaDriver.launch_unary(slot, s.stream, x.dev_buf, out.dev_buf, count)?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+/// Row-wise numerically stable softmax compiled directly from `bml.ptx.blood_nv_row_softmax_f32`.
+pub fn GpuSession.row_softmax_f32_into(
+    mut s: GpuSession,
+    x: DeviceArray,
+    mut out: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, x)
+    validate_owned(s, out)
+    if x.dev_dtype != .F32 || out.dev_dtype != .F32 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let count = checked_shape_len(x.rows, x.cols)?
+    if out.rows != x.rows || out.cols != x.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: count }
+    }
+    if count == 0u64 { return }
+    let slot = ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_ROW_SOFTMAX_F32, c"blood_nv_row_softmax_f32")?
+    CudaDriver.launch_row_unary(slot, s.stream, x.dev_buf, out.dev_buf, x.rows, x.cols)?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+/// Row-wise LayerNorm compiled directly from `bml.ptx.blood_nv_row_layernorm_f32`.
+pub fn GpuSession.row_layernorm_f32_into(
+    mut s: GpuSession,
+    x: DeviceArray,
+    eps: f32,
+    mut out: DeviceArray,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, x)
+    validate_owned(s, out)
+    if x.dev_dtype != .F32 || out.dev_dtype != .F32 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let count = checked_shape_len(x.rows, x.cols)?
+    if out.rows != x.rows || out.cols != x.cols {
+        fail bml.core.Error.ShapeMismatch { rows: out.rows, cols: out.cols, len: count }
+    }
+    if count == 0u64 { return }
+    let slot = ensure_blood_nvptx_kernel(mut s, KERNEL_BLOOD_NV_ROW_LAYERNORM_F32, c"blood_nv_row_layernorm_f32")?
+    CudaDriver.launch_row_f32_param(slot, s.stream, x.dev_buf, out.dev_buf, x.rows, x.cols, eps)?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, out.resource)?
+}

@@ -1,0 +1,330 @@
+/// Structural and ISA-capability verifier for `bml.ptx` modules.
+namespace bml.ptx
+
+pub const MAX_STATIC_SHARED_BYTES: u64 = 49_152u64
+
+priv fn is_fp8_type(t: PtxType) -> bool {
+    t == .E4m3 || t == .E5m2
+}
+
+priv fn is_b32_like(c: RegClass) -> bool {
+    c == .B32
+}
+
+priv fn require_version(m: PtxModule, req: PtxVersion) -> () fails { PtxError } {
+    if !m.version.at_least(req) {
+        fail PtxError.VersionTooLow {
+            have_major: m.version.major,
+            have_minor: m.version.minor,
+            need_major: req.major,
+            need_minor: req.minor,
+        }
+    }
+}
+
+priv fn require_arch(m: PtxModule, req: PtxArch) -> () fails { PtxError } {
+    if m.arch.sm_number() < req.sm_number() {
+        fail PtxError.ArchTooLow {
+            have_sm: m.arch.sm_number(),
+            need_sm: req.sm_number(),
+        }
+    }
+}
+
+priv fn verify_addr_reg(space: StateSpace, addr: VReg) -> () fails { PtxError } {
+    match space {
+        .Global => {
+            if addr.cls != .B64 {
+                fail PtxError.TypeMismatch { detail: "global memory address must be .b64" }
+            }
+        }
+        .Shared => {
+            if addr.cls != .B32 && addr.cls != .B64 {
+                fail PtxError.TypeMismatch { detail: "shared memory address must be .b32 or .b64" }
+            }
+        }
+        .Param => fail PtxError.InvalidDirective { detail: "use LdParam for .param reads" },
+    }
+}
+
+priv fn verify_pred_opt(p: Option<VReg>) -> () fails { PtxError } {
+    match p {
+        .Some(r) => {
+            if r.cls != .Pred {
+                fail PtxError.TypeMismatch { detail: "guard register must be .pred" }
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn verify_kernel(m: PtxModule, k: KernelIr) -> () fails { PtxError } {
+    if k.name == "" {
+        fail PtxError.InvalidDirective { detail: "kernel name cannot be empty" }
+    }
+    let param_set = std.Set.new<str>()
+    for p in k.params {
+        if !param_set.insert(p.name.clone()) {
+            fail PtxError.InvalidDirective { detail: "duplicate param name" }
+        }
+    }
+
+    let shared_set = std.Set.new<str>()
+    let total_shared: u64 = 0u64
+    for s in k.shared {
+        if !shared_set.insert(s.name.clone()) {
+            fail PtxError.InvalidDirective { detail: "duplicate shared symbol" }
+        }
+        if s.align == 0u32 || (s.align & (s.align - 1u32)) != 0u32 {
+            fail PtxError.InvalidDirective { detail: "shared alignment must be a power of two" }
+        }
+        let eb = s.elem_ty.byte_size()
+        if eb != 0u64 && s.count > 0xFFFF_FFFF_FFFF_FFFFu64 / eb {
+            fail PtxError.SharedMemExceeded { bytes: 0xFFFF_FFFF_FFFF_FFFFu64, limit: MAX_STATIC_SHARED_BYTES }
+        }
+        let sz = s.count * eb
+        let rem = total_shared % s.align.to_u64()
+        let pad = if rem == 0u64 { 0u64 } else { s.align.to_u64() - rem }
+        if pad > 0xFFFF_FFFF_FFFF_FFFFu64 - total_shared || sz > 0xFFFF_FFFF_FFFF_FFFFu64 - (total_shared + pad) {
+            fail PtxError.SharedMemExceeded { bytes: 0xFFFF_FFFF_FFFF_FFFFu64, limit: MAX_STATIC_SHARED_BYTES }
+        }
+        total_shared = total_shared + pad + sz
+    }
+    if total_shared > MAX_STATIC_SHARED_BYTES {
+        fail PtxError.SharedMemExceeded { bytes: total_shared, limit: MAX_STATIC_SHARED_BYTES }
+    }
+
+    let label_set = std.Set.new<str>()
+    for inst in k.insts {
+        match inst {
+            .Label { name } => {
+                if !label_set.insert(name.clone()) {
+                    fail PtxError.DuplicateLabel { name: name.clone() }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for inst in k.insts {
+        match inst {
+            .Bra { target } => {
+                if !label_set.contains(target) {
+                    fail PtxError.UndefinedLabel { name: target.clone() }
+                }
+            }
+            .BraPred { pred, target, .. } => {
+                if pred.cls != .Pred {
+                    fail PtxError.TypeMismatch { detail: "branch predicate must be .pred" }
+                }
+                if !label_set.contains(target) {
+                    fail PtxError.UndefinedLabel { name: target.clone() }
+                }
+            }
+            .LdParam { param, .. } => {
+                if !param_set.contains(param) {
+                    fail PtxError.UndefinedParam { name: param.clone() }
+                }
+            }
+            .MovSharedAddr { dst, sym } => {
+                if !is_b32_like(dst.cls) {
+                    fail PtxError.TypeMismatch { detail: "shared address destination must be .b32" }
+                }
+                if !shared_set.contains(sym) {
+                    fail PtxError.UndefinedShared { name: sym.clone() }
+                }
+            }
+            .PackB16ToB32 { dst, lo, hi } => {
+                if dst.cls != .B32 || lo.cls != .B16 || hi.cls != .B16 {
+                    fail PtxError.TypeMismatch { detail: "PackB16ToB32 expects .b32 <- {.b16, .b16}" }
+                }
+            }
+            .UnpackB32ToB16 { lo, hi, src } => {
+                if lo.cls != .B16 || hi.cls != .B16 || src.cls != .B32 {
+                    fail PtxError.TypeMismatch { detail: "UnpackB32ToB16 expects {.b16, .b16} <- .b32" }
+                }
+            }
+            .AndPred { dst, a, b } | .OrPred { dst, a, b } => {
+                if dst.cls != .Pred || a.cls != .Pred || b.cls != .Pred {
+                    fail PtxError.TypeMismatch { detail: "predicate logic expects .pred operands" }
+                }
+            }
+            .NotPred { dst, src } => {
+                if dst.cls != .Pred || src.cls != .Pred {
+                    fail PtxError.TypeMismatch { detail: "NotPred expects .pred operands" }
+                }
+            }
+            .Cvt { dst_ty, src_ty, .. } => {
+                if is_fp8_type(dst_ty) || is_fp8_type(src_ty) {
+                    require_arch(m, .Sm89)?
+                    require_version(m, PTX_V8_4)?
+                }
+                if dst_ty == .Bf16 || src_ty == .Bf16 {
+                    require_arch(m, .Sm80)?
+                    require_version(m, PTX_V7_1)?
+                }
+            }
+            .CvtPack2 { dst_ty, dst, hi_src, lo_src, .. } => {
+                if hi_src.cls != .F32 || lo_src.cls != .F32 {
+                    fail PtxError.TypeMismatch { detail: "CvtPack2 sources must be .f32" }
+                }
+                match dst_ty {
+                    .F16x2 => {
+                        if dst.cls != .B32 {
+                            fail PtxError.TypeMismatch { detail: "cvt.f16x2.f32 dst must be .b32" }
+                        }
+                    }
+                    .Bf16x2 => {
+                        require_arch(m, .Sm80)?
+                        require_version(m, PTX_V7_1)?
+                        if dst.cls != .B32 {
+                            fail PtxError.TypeMismatch { detail: "cvt.bf16x2.f32 dst must be .b32" }
+                        }
+                    }
+                    .E4m3 | .E5m2 => {
+                        require_arch(m, .Sm89)?
+                        require_version(m, PTX_V8_4)?
+                        if dst.cls != .B16 {
+                            fail PtxError.TypeMismatch { detail: "cvt.e4m3x2/e5m2x2.f32 dst must be .b16" }
+                        }
+                    }
+                    _ => fail PtxError.TypeMismatch { detail: "invalid CvtPack2 destination type" },
+                }
+            }
+            .CvtUnpackF16x2 { src_ty, dst, src } => {
+                if src_ty != .E4m3 && src_ty != .E5m2 {
+                    fail PtxError.TypeMismatch { detail: "CvtUnpackF16x2 requires E4m3 or E5m2" }
+                }
+                require_arch(m, .Sm89)?
+                require_version(m, PTX_V8_4)?
+                if dst.cls != .B32 || src.cls != .B16 {
+                    fail PtxError.TypeMismatch { detail: "CvtUnpackF16x2 expects .b32 <- .b16" }
+                }
+            }
+            .Ld { pred, space, addr, .. } => {
+                verify_pred_opt(pred)?
+                verify_addr_reg(space, addr)?
+            }
+            .LdV2 { pred, space, addr, d0, d1, .. } => {
+                verify_pred_opt(pred)?
+                verify_addr_reg(space, addr)?
+                if d0.cls != d1.cls {
+                    fail PtxError.TypeMismatch { detail: "LdV2 registers must share class" }
+                }
+            }
+            .LdV4 { pred, space, addr, d0, d1, d2, d3, .. } => {
+                verify_pred_opt(pred)?
+                verify_addr_reg(space, addr)?
+                if d0.cls != d1.cls || d0.cls != d2.cls || d0.cls != d3.cls {
+                    fail PtxError.TypeMismatch { detail: "LdV4 registers must share class" }
+                }
+            }
+            .St { pred, space, addr, .. } => {
+                verify_pred_opt(pred)?
+                verify_addr_reg(space, addr)?
+            }
+            .StV2 { pred, space, addr, s0, s1, .. } => {
+                verify_pred_opt(pred)?
+                verify_addr_reg(space, addr)?
+                if s0.cls != s1.cls {
+                    fail PtxError.TypeMismatch { detail: "StV2 registers must share class" }
+                }
+            }
+            .StV4 { pred, space, addr, s0, s1, s2, s3, .. } => {
+                verify_pred_opt(pred)?
+                verify_addr_reg(space, addr)?
+                if s0.cls != s1.cls || s0.cls != s2.cls || s0.cls != s3.cls {
+                    fail PtxError.TypeMismatch { detail: "StV4 registers must share class" }
+                }
+            }
+            .LdMatrix { dst, shared_addr, .. } => {
+                require_arch(m, .Sm75)?
+                require_version(m, PTX_V7_0)?
+                if dst.len() != 2u64 && dst.len() != 4u64 {
+                    fail PtxError.TypeMismatch { detail: "LdMatrix supports .x2 or .x4 destinations" }
+                }
+                if shared_addr.cls != .B32 {
+                    fail PtxError.TypeMismatch { detail: "LdMatrix shared address must be .b32" }
+                }
+                for r in dst {
+                    if r.cls != .B32 {
+                        fail PtxError.TypeMismatch { detail: "LdMatrix destination regs must be .b32" }
+                    }
+                }
+            }
+            .MmaSync { shape, acc_ty, a_ty, b_ty, d, a, b, c } => {
+                match shape {
+                    .M16n8k16 => {
+                        require_arch(m, .Sm80)?
+                        let is_bf16 = a_ty == .Bf16 || b_ty == .Bf16
+                        if is_bf16 {
+                            require_version(m, PTX_V7_1)?
+                            if acc_ty != .F32 {
+                                fail PtxError.TypeMismatch { detail: "bf16 m16n8k16 requires .f32 accumulator" }
+                            }
+                        } else if a_ty != .F16 || b_ty != .F16 {
+                            fail PtxError.TypeMismatch { detail: "m16n8k16 expects f16 or bf16 operands" }
+                        }
+                    }
+                    .M16n8k32 => {
+                        require_arch(m, .Sm89)?
+                        if acc_ty == .F16 {
+                            require_version(m, PTX_V8_7)?
+                        } else {
+                            require_version(m, PTX_V8_4)?
+                        }
+                        if (a_ty != .E4m3 && a_ty != .E5m2) || (b_ty != .E4m3 && b_ty != .E5m2) {
+                            fail PtxError.TypeMismatch { detail: "m16n8k32 fp8 expects e4m3 or e5m2 operands" }
+                        }
+                    }
+                }
+                if a.len() != 4u64 || b.len() != 2u64 {
+                    fail PtxError.TypeMismatch { detail: "mma requires 4 A regs and 2 B regs" }
+                }
+                for r in a {
+                    if r.cls != .B32 {
+                        fail PtxError.TypeMismatch { detail: "mma A regs must be .b32" }
+                    }
+                }
+                for r in b {
+                    if r.cls != .B32 {
+                        fail PtxError.TypeMismatch { detail: "mma B regs must be .b32" }
+                    }
+                }
+                let (exp_len, exp_cls) = match acc_ty {
+                    .F32 => (4u64, RegClass.F32),
+                    .F16 => (2u64, RegClass.B32),
+                }
+                if d.len() != exp_len || c.len() != exp_len {
+                    fail PtxError.TypeMismatch { detail: "mma D/C register count mismatch" }
+                }
+                for r in d {
+                    if r.cls != exp_cls {
+                        fail PtxError.TypeMismatch { detail: "mma D reg class mismatch" }
+                    }
+                }
+                for r in c {
+                    if r.cls != exp_cls {
+                        fail PtxError.TypeMismatch { detail: "mma C reg class mismatch" }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Verify version, architecture, labels, symbols, shared memory budget, and register classes.
+pub fn verify_module(m: PtxModule) -> () fails { PtxError } {
+    if m.address_size != 64u32 && m.address_size != 32u32 {
+        fail PtxError.InvalidDirective { detail: "address_size must be 32 or 64" }
+    }
+    require_version(m, m.arch.min_version())?
+    let names = std.Set.new<str>()
+    for k in m.kernels {
+        if !names.insert(k.name.clone()) {
+            fail PtxError.DuplicateKernel { name: k.name.clone() }
+        }
+        verify_kernel(m, k)?
+    }
+}

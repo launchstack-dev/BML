@@ -1,0 +1,221 @@
+namespace bml.ptx
+
+priv fn contains_sub(haystack: str, needle: str) -> bool {
+    let hb = std.bytes.of_str(haystack)
+    let nb = std.bytes.of_str(needle)
+    if nb.len() == 0 { return true }
+    if hb.len() < nb.len() { return false }
+    let limit = hb.len() - nb.len()
+    let i: u64 = 0
+    while i <= limit {
+        let ok = true
+        for j in 0..nb.len() {
+            if hb[i + j] != nb[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+        i += 1
+    }
+    false
+}
+
+test "software f16, bf16, e4m3, and e5m2 codecs match IEEE and OCP bit patterns" {
+    // IEEE binary16 exact values, signed zero, subnormal, inf saturation
+    assert f32_to_f16_bits(0.0f32) == 0x0000u16
+    assert f32_to_f16_bits(-0.0f32) == 0x8000u16
+    assert f32_to_f16_bits(1.0f32) == 0x3C00u16
+    assert f32_to_f16_bits(-2.0f32) == 0xC000u16
+    assert f32_to_f16_bits(65504.0f32) == 0x7BFFu16
+    assert f32_to_f16_bits(100000.0f32) == 0x7C00u16
+    assert f16_bits_to_f32(0x3C00u16) == 1.0f32
+    assert f16_bits_to_f32(0x0001u16) > 0.0f32
+    assert f32_to_f16_bits(f16_bits_to_f32(0x0001u16)) == 0x0001u16
+    assert f16_bits_to_f32(f32_to_f16_bits(std.f32.NAN)).is_nan()
+
+    // bfloat16 exact values and round-to-nearest-even
+    assert f32_to_bf16_bits(0.0f32) == 0x0000u16
+    assert f32_to_bf16_bits(1.0f32) == 0x3F80u16
+    assert f32_to_bf16_bits(-3.5f32) == 0xC060u16
+    assert bf16_bits_to_f32(0x3F80u16) == 1.0f32
+    assert bf16_bits_to_f32(f32_to_bf16_bits(std.f32.NAN)).is_nan()
+
+    // OCP E4M3FN: max finite 448.0 (0x7E), NaN = 0x7F/0xFF, no Inf (.satfinite clamps Inf -> 448.0)
+    assert f32_to_e4m3_bits(0.0f32) == 0x00u8
+    assert f32_to_e4m3_bits(-0.0f32) == 0x80u8
+    assert f32_to_e4m3_bits(1.0f32) == 0x38u8
+    assert f32_to_e4m3_bits(448.0f32) == 0x7Eu8
+    assert f32_to_e4m3_bits(1000.0f32) == 0x7Eu8
+    assert f32_to_e4m3_bits(-1000.0f32) == 0xFEu8
+    assert f32_to_e4m3_bits(std.f32.INFINITY) == 0x7Eu8
+    assert f32_to_e4m3_bits(std.f32.NAN) == 0x7Fu8
+    assert e4m3_bits_to_f32(0x7Eu8) == 448.0f32
+    assert e4m3_bits_to_f32(0xFEu8) == -448.0f32
+    assert e4m3_bits_to_f32(0x7Fu8).is_nan()
+    assert e4m3_bits_to_f32(0x01u8) > 0.0f32
+    assert f32_to_e4m3_bits(e4m3_bits_to_f32(0x01u8)) == 0x01u8
+
+    // FP8 E5M2: max finite 57344.0 (0x7B), .satfinite clamps Inf -> 0x7B
+    assert f32_to_e5m2_bits(0.0f32) == 0x00u8
+    assert f32_to_e5m2_bits(1.0f32) == 0x3Cu8
+    assert f32_to_e5m2_bits(57344.0f32) == 0x7Bu8
+    assert f32_to_e5m2_bits(100000.0f32) == 0x7Bu8
+    assert f32_to_e5m2_bits(std.f32.INFINITY) == 0x7Bu8
+    assert e5m2_bits_to_f32(0x7Bu8) == 57344.0f32
+    assert e5m2_bits_to_f32(0x7Fu8).is_nan()
+    assert e5m2_bits_to_f32(0x01u8) > 0.0f32
+    assert f32_to_e5m2_bits(e5m2_bits_to_f32(0x01u8)) == 0x01u8
+}
+
+test "verifier rejects invalid versions, arch gates, labels, params, shared mem, and mma shapes" {
+    // 1. Version too low for sm_89
+    let mb1 = ModuleBuilder.new(PTX_V7_0, .Sm89)
+    let r1 = try { let _ = compile_module(mb1.finish())?; false } catch { PtxError.VersionTooLow { .. } => true, _ => ? }
+    assert r1
+
+    // 2. FP8 mma rejected on sm_80
+    let mb2 = ModuleBuilder.new(PTX_V8_4, .Sm80)
+    let k2 = KernelBuilder.new("bad_fp8")
+    let d2 = make_vec_regs(mut k2, .F32, 4u64)
+    let a2 = make_vec_regs(mut k2, .B32, 4u64)
+    let b2 = make_vec_regs(mut k2, .B32, 2u64)
+    let c2 = make_vec_regs(mut k2, .F32, 4u64)
+    k2.push(Inst.MmaSync { shape: .M16n8k32, acc_ty: .F32, a_ty: .E4m3, b_ty: .E4m3, d: d2, a: a2, b: b2, c: c2 })
+    mb2.add_kernel(move k2.finish())
+    let r2 = try { let _ = compile_module(mb2.finish())?; false } catch { PtxError.ArchTooLow { .. } => true, _ => ? }
+    assert r2
+
+    // 3. Undefined branch label
+    let mb3 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k3 = KernelBuilder.new("bad_lbl")
+    k3.bra("missing_label")
+    mb3.add_kernel(move k3.finish())
+    let r3 = try { let _ = compile_module(mb3.finish())?; false } catch { PtxError.UndefinedLabel { .. } => true, _ => ? }
+    assert r3
+
+    // 4. Duplicate label
+    let mb4 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k4 = KernelBuilder.new("dup_lbl")
+    k4.label("L0")
+    k4.label("L0")
+    mb4.add_kernel(move k4.finish())
+    let r4 = try { let _ = compile_module(mb4.finish())?; false } catch { PtxError.DuplicateLabel { .. } => true, _ => ? }
+    assert r4
+
+    // 5. Undefined param
+    let mb5 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k5 = KernelBuilder.new("bad_param")
+    let _ = k5.ld_param(.U64, "nope")
+    mb5.add_kernel(move k5.finish())
+    let r5 = try { let _ = compile_module(mb5.finish())?; false } catch { PtxError.UndefinedParam { .. } => true, _ => ? }
+    assert r5
+
+    // 6. Undefined shared symbol
+    let mb6 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k6 = KernelBuilder.new("bad_smem")
+    let _ = k6.mov_shared("no_such_buf")
+    mb6.add_kernel(move k6.finish())
+    let r6 = try { let _ = compile_module(mb6.finish())?; false } catch { PtxError.UndefinedShared { .. } => true, _ => ? }
+    assert r6
+
+    // 7. Static shared memory exceeding 48 KiB
+    let mb7 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    let k7 = KernelBuilder.new("big_smem")
+    k7.add_shared("huge", 16u32, .F32, 16384u64)
+    mb7.add_kernel(move k7.finish())
+    let r7 = try { let _ = compile_module(mb7.finish())?; false } catch { PtxError.SharedMemExceeded { .. } => true, _ => ? }
+    assert r7
+
+    // 8. Duplicate kernel
+    let mb8 = ModuleBuilder.new(PTX_V7_0, .Sm70)
+    mb8.add_kernel(move KernelBuilder.new("same").finish())
+    mb8.add_kernel(move KernelBuilder.new("same").finish())
+    let r8 = try { let _ = compile_module(mb8.finish())?; false } catch { PtxError.DuplicateKernel { .. } => true, _ => ? }
+    assert r8
+
+    // 9. Bad MMA register class
+    let mb9 = ModuleBuilder.new(PTX_V8_4, .Sm89)
+    let k9 = KernelBuilder.new("bad_mma_ty")
+    let d9 = make_vec_regs(mut k9, .F32, 2u64)
+    let a9 = make_vec_regs(mut k9, .B32, 4u64)
+    let b9 = make_vec_regs(mut k9, .B32, 2u64)
+    let c9 = make_vec_regs(mut k9, .F32, 2u64)
+    k9.push(Inst.MmaSync { shape: .M16n8k16, acc_ty: .F16, a_ty: .F16, b_ty: .F16, d: d9, a: a9, b: b9, c: c9 })
+    mb9.add_kernel(move k9.finish())
+    let r9 = try { let _ = compile_module(mb9.finish())?; false } catch { PtxError.TypeMismatch { .. } => true, _ => ? }
+    assert r9
+
+    // 10. FP8 MMA with FP16 accumulator requires PTX ISA 8.7
+    let mb10 = ModuleBuilder.new(PTX_V8_4, .Sm89)
+    let k10 = KernelBuilder.new("bad_fp8_f16acc_ver")
+    let d10 = make_vec_regs(mut k10, .B32, 2u64)
+    let a10 = make_vec_regs(mut k10, .B32, 4u64)
+    let b10 = make_vec_regs(mut k10, .B32, 2u64)
+    let c10 = make_vec_regs(mut k10, .B32, 2u64)
+    k10.push(Inst.MmaSync { shape: .M16n8k32, acc_ty: .F16, a_ty: .E4m3, b_ty: .E4m3, d: d10, a: a10, b: b10, c: c10 })
+    mb10.add_kernel(move k10.finish())
+    let r10 = try { let _ = compile_module(mb10.finish())?; false } catch { PtxError.VersionTooLow { .. } => true, _ => ? }
+    assert r10
+}
+
+test "build_sm70_small_f32_module and build_sm89_tensor_module compile cleanly" {
+    let sm70 = build_sm70_small_f32_module()?
+    assert contains_sub(sm70, ".version 7.0")
+    assert contains_sub(sm70, ".target sm_70")
+    assert contains_sub(sm70, KERNEL_MATMUL_F32_64X64)
+    assert contains_sub(sm70, KERNEL_MATMUL_BIAS_RELU_F32_64X64)
+    assert contains_sub(sm70, "fma.rn.f32")
+
+    let sm89 = build_sm89_tensor_module()?
+    assert contains_sub(sm89, ".version 8.7")
+    assert contains_sub(sm89, ".target sm_89")
+    assert contains_sub(sm89, KERNEL_CAST_F32_TO_F16)
+    assert contains_sub(sm89, KERNEL_CAST_F32_TO_BF16)
+    assert contains_sub(sm89, KERNEL_QUANT_F32_TO_E4M3)
+    assert contains_sub(sm89, KERNEL_DEQUANT_E4M3_TO_F32)
+    assert contains_sub(sm89, KERNEL_QUANT_F32_TO_E5M2)
+    assert contains_sub(sm89, KERNEL_DEQUANT_E5M2_TO_F32)
+    assert contains_sub(sm89, KERNEL_ADD_ROW_BIAS_F16)
+    assert contains_sub(sm89, KERNEL_ADD_ROW_BIAS_BF16)
+    assert contains_sub(sm89, "ldmatrix.sync.aligned.m8n8.x4.shared.b16")
+    assert contains_sub(sm89, "ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16")
+    assert contains_sub(sm89, "ldmatrix.sync.aligned.m8n8.x2.shared.b16")
+    assert contains_sub(sm89, "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")
+    assert contains_sub(sm89, "mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16")
+    assert contains_sub(sm89, "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
+    assert contains_sub(sm89, "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32")
+    assert contains_sub(sm89, "mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16")
+    assert contains_sub(sm89, "cvt.rn.satfinite.e4m3x2.f32")
+    assert contains_sub(sm89, "cvt.rn.f16x2.e4m3x2")
+    assert contains_sub(sm89, "matmul_nt_bias_relu_fp8_e4m3_f16acc_128")
+    assert contains_sub(sm89, "matmul_nt_bias_fp8_e4m3_f32acc_64")
+}
+
+test "freestanding pure-Blood GPU kernels execute correctly on CPU" {
+    let x: Vec<f32> = [-2.0f32, 0.0f32, 1.0f32, 3.0f32]
+    let y: Vec<f32> = [0.5f32, -1.0f32, 2.0f32, 4.0f32]
+    let out_s: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    blood_nv_saxpy_f32(2.0f32, x, y, mut out_s)
+    assert out_s[0] == -3.5f32 && out_s[1] == -1.0f32 && out_s[2] == 4.0f32 && out_s[3] == 10.0f32
+
+    let out_g: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    blood_nv_gelu_f32(x, mut out_g)
+    assert out_g[0] < 0.0f32 && out_g[0] > -0.1f32
+    assert out_g[1] == 0.0f32
+    assert (out_g[2] - 0.841192f32).abs() < 1.0e-4f32
+    assert out_g[3] > 2.99f32
+
+    let out_sm: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    blood_nv_row_softmax_f32(x, mut out_sm, 1u64, 4u64)
+    let sm_sum = out_sm[0] + out_sm[1] + out_sm[2] + out_sm[3]
+    assert (sm_sum - 1.0f32).abs() < 1.0e-5f32
+    assert out_sm[3] > out_sm[2] && out_sm[2] > out_sm[1] && out_sm[1] > out_sm[0]
+
+    let out_ln: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    blood_nv_row_layernorm_f32(x, mut out_ln, 1u64, 4u64, 1.0e-5f32)
+    let ln_mean = (out_ln[0] + out_ln[1] + out_ln[2] + out_ln[3]) * 0.25f32
+    let ln_var = (out_ln[0] * out_ln[0] + out_ln[1] * out_ln[1] + out_ln[2] * out_ln[2] + out_ln[3] * out_ln[3]) * 0.25f32
+    assert ln_mean.abs() < 1.0e-5f32
+    assert (ln_var - 1.0f32).abs() < 1.0e-4f32
+}

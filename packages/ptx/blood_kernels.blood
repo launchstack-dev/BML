@@ -1,0 +1,131 @@
+/// Freestanding pure-Blood GPU kernels (`caps: []`, zero `std.Unsafe`, zero FFI).
+///
+/// These functions run directly on CPU during `blood test` using the default
+/// intrinsic stubs below, and compile with stock unforked `blood 0.0.19 --emit ir`
+/// -> `tools/compile-blood-nvptx.py` -> `opt-18 -O3` -> `llc-18 -mtriple=nvptx64-nvidia-cuda`
+/// into live `sm_89` PTX kernels executed by `bml.gpu`.
+namespace bml.ptx
+
+/// GPU thread/block index and fast math intrinsic placeholders (CPU-runnable defaults).
+/// `tools/compile-blood-nvptx.py` rewrites these definitions to LLVM NVVM intrinsics.
+pub fn nv_tid_x() -> u32 { 0u32 }
+pub fn nv_ctaid_x() -> u32 { 0u32 }
+pub fn nv_ntid_x() -> u32 { 1u32 }
+pub fn nv_nctaid_x() -> u32 { 1u32 }
+pub fn nv_exp_f32(x: f32) -> f32 { x.to_f64().exp().to_f32() }
+pub fn nv_rsqrt_f32(x: f32) -> f32 { (1.0 / x.to_f64().sqrt()).to_f32() }
+
+/// Grid-stride SAXPY: `out[i] = a * x[i] + y[i]`.
+@overflow(wrap)
+pub fn blood_nv_saxpy_f32(a: f32, x: [f32], y: [f32], mut out: [f32]) {
+    let tid = (nv_ctaid_x() * nv_ntid_x() + nv_tid_x()).to_u64()
+    let stride = (nv_nctaid_x() * nv_ntid_x()).to_u64()
+    let n = x.len()
+    if y.len() < n { n = y.len() }
+    if out.len() < n { n = out.len() }
+    let i = tid
+    while i < n && stride > 0u64 {
+        out[i] = a * x[i] + y[i]
+        i = i + stride
+    }
+}
+
+/// Grid-stride overflow-safe tanh-approximation GELU:
+/// `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`.
+@overflow(wrap)
+pub fn blood_nv_gelu_f32(x: [f32], mut out: [f32]) {
+    let tid = (nv_ctaid_x() * nv_ntid_x() + nv_tid_x()).to_u64()
+    let stride = (nv_nctaid_x() * nv_ntid_x()).to_u64()
+    let n = x.len()
+    if out.len() < n { n = out.len() }
+    let i = tid
+    while i < n && stride > 0u64 {
+        let v = x[i]
+        let t = 0.7978845608f32 * (v + 0.044715f32 * v * v * v)
+        let abs_t = if t >= 0.0f32 { t } else { 0.0f32 - t }
+        let e = nv_exp_f32(-2.0f32 * abs_t)
+        let th = if t >= 0.0f32 {
+            (1.0f32 - e) / (1.0f32 + e)
+        } else {
+            (e - 1.0f32) / (1.0f32 + e)
+        }
+        out[i] = 0.5f32 * v * (1.0f32 + th)
+        i = i + stride
+    }
+}
+
+/// One-thread-per-row numerically stable softmax over row-major `(rows, cols)`.
+@overflow(wrap)
+pub fn blood_nv_row_softmax_f32(x: [f32], mut out: [f32], rows: u64, cols: u64) {
+    if cols == 0u64 || rows > x.len() / cols || rows > out.len() / cols {
+        return
+    }
+    let tid = (nv_ctaid_x() * nv_ntid_x() + nv_tid_x()).to_u64()
+    let stride = (nv_nctaid_x() * nv_ntid_x()).to_u64()
+    let row = tid
+    while row < rows && stride > 0u64 {
+        let base = row * cols
+        if base < x.len() && cols <= x.len() - base && cols <= out.len() - base {
+            let mx = x[base]
+            let j: u64 = 1u64
+            while j < cols {
+                let v = x[base + j]
+                if v > mx { mx = v }
+                j = j + 1u64
+            }
+            let sum: f32 = 0.0f32
+            let k: u64 = 0u64
+            while k < cols {
+                let ev = nv_exp_f32(x[base + k] - mx)
+                out[base + k] = ev
+                sum = sum + ev
+                k = k + 1u64
+            }
+            let inv_sum = 1.0f32 / sum
+            let c: u64 = 0u64
+            while c < cols {
+                out[base + c] = out[base + c] * inv_sum
+                c = c + 1u64
+            }
+        }
+        row = row + stride
+    }
+}
+
+/// One-thread-per-row LayerNorm over row-major `(rows, cols)` (unit gamma, zero beta).
+@overflow(wrap)
+pub fn blood_nv_row_layernorm_f32(x: [f32], mut out: [f32], rows: u64, cols: u64, eps: f32) {
+    if cols == 0u64 || rows > x.len() / cols || rows > out.len() / cols {
+        return
+    }
+    let tid = (nv_ctaid_x() * nv_ntid_x() + nv_tid_x()).to_u64()
+    let stride = (nv_nctaid_x() * nv_ntid_x()).to_u64()
+    let inv_cols = 1.0f32 / cols.to_f32()
+    let row = tid
+    while row < rows && stride > 0u64 {
+        let base = row * cols
+        if base < x.len() && cols <= x.len() - base && cols <= out.len() - base {
+            let sum: f32 = 0.0f32
+            let j: u64 = 0u64
+            while j < cols {
+                sum = sum + x[base + j]
+                j = j + 1u64
+            }
+            let mean = sum * inv_cols
+            let vsum: f32 = 0.0f32
+            let k: u64 = 0u64
+            while k < cols {
+                let d = x[base + k] - mean
+                vsum = vsum + d * d
+                k = k + 1u64
+            }
+            let inv_std = nv_rsqrt_f32(vsum * inv_cols + eps)
+            let c: u64 = 0u64
+            while c < cols {
+                out[base + c] = (x[base + c] - mean) * inv_std
+                c = c + 1u64
+            }
+        }
+        row = row + stride
+    }
+}

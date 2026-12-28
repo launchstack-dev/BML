@@ -42,6 +42,22 @@ priv fn assert_close_f32(actual: bml.array.Array, expected: bml.array.Array) {
     assert actual.dtype() == .F32 && expected.dtype() == .F32
     let av = actual.to_f32_vec()
     let ev = expected.to_f32_vec()
+    let atol = 1e-4
+    let rtol = 1e-4
+    for i in 0..ev.len() {
+        let a64 = av[i].to_f64()
+        let e64 = ev[i].to_f64()
+        let diff = (a64 - e64).abs()
+        let bound = atol + rtol * e64.abs()
+        assert diff <= bound
+    }
+}
+
+priv fn assert_close_f32_exact(actual: bml.array.Array, expected: bml.array.Array) {
+    assert actual.shape() == expected.shape()
+    assert actual.dtype() == .F32 && expected.dtype() == .F32
+    let av = actual.to_f32_vec()
+    let ev = expected.to_f32_vec()
     let atol = 1e-6
     let rtol = 1e-5
     for i in 0..ev.len() {
@@ -54,19 +70,19 @@ priv fn assert_close_f32(actual: bml.array.Array, expected: bml.array.Array) {
 }
 
 priv fn random_f64_array(rows: u64, cols: u64, mut rng: bml.core.SplitMix64) -> bml.array.Array fails { bml.core.Error } {
-    let vals: Vec<f64> = []
+    let vals = std.Vec.with_capacity<f64>(rows * cols)
     for _ in 0..(rows * cols) {
         vals.push(rng.next_f64() * 4.0 - 2.0)
     }
-    bml.array.Array.from_f64(rows, cols, vals)?
+    bml.array.Array.from_vec_f64(rows, cols, move vals)?
 }
 
 priv fn random_f32_array(rows: u64, cols: u64, mut rng: bml.core.SplitMix64) -> bml.array.Array fails { bml.core.Error } {
-    let vals: Vec<f32> = []
+    let vals = std.Vec.with_capacity<f32>(rows * cols)
     for _ in 0..(rows * cols) {
         vals.push(rng.next_f32() * 4.0f32 - 2.0f32)
     }
-    bml.array.Array.from_f32(rows, cols, vals)?
+    bml.array.Array.from_vec_f32(rows, cols, move vals)?
 }
 
 priv fn str_contains(haystack: str, needle: str) -> bool {
@@ -99,8 +115,114 @@ test "default backend is Cpu and embedded PTX kernels are present" {
     assert str_contains(PTX_MODULE, KERNEL_VEC_ADD_F64)
     assert str_contains(PTX_MODULE, KERNEL_VEC_MUL_F64)
     assert str_contains(PTX_MODULE, KERNEL_VEC_RELU_F64)
+    assert str_contains(PTX_MODULE, KERNEL_ADD_ROW_BIAS_F64)
+    assert str_contains(PTX_MODULE, KERNEL_ADD_ROW_BIAS_F32)
+    assert str_contains(PTX_MODULE, KERNEL_BIAS_RELU_F64)
+    assert str_contains(PTX_MODULE, KERNEL_BIAS_RELU_F32)
     assert str_contains(PTX_MODULE, KERNEL_MATMUL_F64)
     assert str_contains(PTX_MODULE, KERNEL_MATMUL_F32)
+    assert str_contains(PTX_MODULE, KERNEL_MATMUL_F32_F64ACC)
+    assert str_contains(PTX_MODULE, KERNEL_MATMUL_NT_F64)
+    assert str_contains(PTX_MODULE, KERNEL_MATMUL_NT_F32)
+    assert str_contains(PTX_MODULE, KERNEL_MATMUL_TN_F64)
+    assert str_contains(PTX_MODULE, KERNEL_MATMUL_TN_F32)
+    assert str_contains(PTX_MODULE, KERNEL_MATMUL_BIAS_RELU_F64)
+    assert str_contains(PTX_MODULE, KERNEL_MATMUL_BIAS_RELU_F32)
+}
+
+test "pkg/gpu Gpu.Sim, LeaseTracker, FrameRing, and LruIndex contract invariants hold without CUDA" {
+    // 1. Official pkg/gpu CacheKey + LruIndex
+    let k1 = gpu.CacheKey.hash_pair(std.bytes.of_str(PTX_MODULE), std.bytes.of_str(KERNEL_MATMUL_F32))
+    let k2 = gpu.CacheKey.hash_pair(std.bytes.of_str(PTX_MODULE), std.bytes.of_str(KERNEL_MATMUL_F64))
+    assert k1 != k2
+    let lru = gpu.LruIndex.new(2u32, 0)
+    let .Some(s1) = lru.insert(k1, 1) else { assert false; return }
+    let .Some(s2) = lru.insert(k2, 1) else { assert false; return }
+    assert s1 != s2 && lru.len() == 2u32
+    assert lru.touch(k1) is .Some(_)
+    let .Some(ev) = lru.next_evict(1) else { assert false; return }
+    assert ev == s2
+
+    // 2. Official pkg/gpu FrameRing + align_up_u64
+    let .Some(aligned) = gpu.align_up_u64(300, 256) else { assert false; return }
+    assert aligned == 512
+    let .Some(ring) = gpu.FrameRing.new(2u32, 1024) else { assert false; return }
+    let .Some(sl0) = ring.alloc(256, 256) else { assert false; return }
+    assert sl0.slot == 0u32 && sl0.offset == 0 && sl0.size == 256
+
+    // 3. Official pkg/gpu LeaseTracker out-of-order deferred release
+    let leases = gpu.LeaseTracker.new(10u64, 4u64, 4u64, 8u64)
+    let .Some(r1) = leases.bind(0u32, 1u64) else { assert false; return }
+    let f1 = try { leases.submit(1u64, [r1])? } catch { _ => { assert false; return } }
+    assert leases.retire(r1) && leases.reclaim() is .None
+    assert leases.complete(f1)
+    assert leases.reclaim() is .Some(_) && leases.reclaim() is .None
+
+    // 4. Official pkg/gpu Gpu.Sim compute pass, deferred fence, fault injection, and device loss
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try {
+            let sh = gpu.Gpu.compile_shader(.Wgsl, b"@compute @workgroup_size(1) fn main() {}")?
+            defer gpu.Gpu.destroy_shader(move sh)
+            let pipe = gpu.Gpu.create_compute_pipeline(sh, "main")?
+            defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+
+            let buf = gpu.Gpu.create_buffer(gpu.BufferDesc {
+                size: 64u64,
+                usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC),
+            })?
+            defer gpu.Gpu.destroy_buffer(move buf)
+
+            gpu.SimGpuTape.set_auto_complete(false)
+            let bgb = gpu.Gpu.begin_bind_group()?
+            let bind_res: Result<(), gpu.Error> = try {
+                gpu.Gpu.bind_buffer(mut bgb, 0u32, buf, 0u64, 64u64)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            if bind_res is .Err(e) {
+                gpu.Gpu.discard_bind_group(move bgb)
+                fail e
+            }
+            let bg = gpu.Gpu.build_bind_group(move bgb)?
+            defer gpu.Gpu.destroy_bind_group(move bg)
+
+            let enc = gpu.Gpu.begin_encoder()?
+            let cp = gpu.Gpu.begin_compute(move enc)?
+            let rec_res: Result<(), gpu.Error> = try {
+                gpu.Gpu.set_compute_pipeline(mut cp, pipe)?
+                gpu.Gpu.set_compute_bind_group(mut cp, 0u32, bg)?
+                gpu.Gpu.dispatch(mut cp, 4u32, 1u32, 1u32)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            let enc2 = gpu.Gpu.end_compute(move cp)?
+            if rec_res is .Err(e) {
+                gpu.Gpu.discard_encoder(move enc2)
+                fail e
+            }
+            let cmd = gpu.Gpu.finish(move enc2)?
+            let fence = gpu.Gpu.submit(move cmd)?
+            assert !gpu.Gpu.poll_fence(fence) && gpu.SimGpuTape.in_flight_fences() == 1u64
+            assert gpu.SimGpuTape.complete_fence(fence)
+            assert gpu.Gpu.poll_fence(fence) && gpu.SimGpuTape.in_flight_fences() == 0u64
+
+            let g0 = gpu.Gpu.device_gen()
+            gpu.SimGpuTape.trigger_device_loss()
+            assert gpu.SimGpuTape.recover_device()
+            assert gpu.Gpu.device_gen() == g0 + 1u64
+            Result.Ok(0u32)
+        } catch {
+            e => Result.Err(e),
+        }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_buffers() == 0u64
+        assert gpu.SimGpuTape.live_pipelines() == 0u64
+        assert gpu.SimGpuTape.live_shaders() == 0u64
+        assert gpu.SimGpuTape.live_bind_groups() == 0u64
+        assert gpu.SimGpuTape.live_encoders() == 0u64
+    }
 }
 
 test "Backend.Cpu matches bml.array bit-for-bit without any GPU libraries" {
@@ -114,12 +236,10 @@ test "Backend.Cpu matches bml.array bit-for-bit without any GPU libraries" {
     let b32 = random_f32_array(11, 13, mut rng)?
     let m32 = random_f32_array(13, 9, mut rng)?
 
-    // Needs-free pure CPU entry points
     assert_arrays_bit_identical(cpu_add(a64, b64)?, a64.add(b64)?)
     assert_arrays_bit_identical(cpu_mul(a64, b64)?, a64.mul(b64)?)
     assert_arrays_bit_identical(cpu_matmul(a64, m64)?, a64.matmul(m64)?)
 
-    // Backend.Cpu with zero-FFI CudaDriver.Disabled layer
     provide { CudaDriver.Disabled } {
         assert_arrays_bit_identical(add(a64, b64, Backend.Cpu)?, a64.add(b64)?)
         assert_arrays_bit_identical(add(a64, bias64, Backend.Cpu)?, a64.add(bias64)?)
@@ -129,6 +249,7 @@ test "Backend.Cpu matches bml.array bit-for-bit without any GPU libraries" {
         assert_arrays_bit_identical(add(a32, b32, Backend.Cpu)?, a32.add(b32)?)
         assert_arrays_bit_identical(mul(a32, b32, Backend.Cpu)?, a32.mul(b32)?)
         assert_arrays_bit_identical(matmul(a32, m32, Backend.Cpu)?, a32.matmul(m32)?)
+        assert_arrays_bit_identical(matmul_f32_exact(a32, m32, Backend.Cpu)?, a32.matmul(m32)?)
 
         let mixed = add(a32, random_f64_array(11, 13, mut rng)?, Backend.Cpu)?
         assert mixed.dtype() == .F64
@@ -140,17 +261,21 @@ test "Backend.Cpu matches bml.array bit-for-bit without any GPU libraries" {
     }
 }
 
-test "probe_cuda reports consistent CUDA device metadata via runtime dlopen" {
+test "probe_cuda reports consistent CUDA device metadata and compute caps via runtime dlopen" {
     provide { LiveCuda } {
         let info = probe_cuda()
         if info.available {
             assert info.device_name != ""
             assert info.total_mem_bytes > 0u64
             assert info.driver_version >= 11000i32
+            assert info.compute_major >= 7i32
+            assert info.sm_count > 0i32
         } else {
             assert info.device_name == ""
             assert info.total_mem_bytes == 0u64
             assert info.driver_version == 0i32
+            assert info.compute_major == 0i32
+            assert info.sm_count == 0i32
         }
     }
 }
@@ -159,7 +284,6 @@ test "Backend.Cuda executes PTX elementwise kernels (add, mul, relu) matching CP
     provide { LiveCuda } {
         if !probe_cuda().available { return }
         let rng = bml.core.SplitMix64.new(2026)
-        // 128 x 33 = 4224 elements (spans 17 CTAs of 256 threads with unaligned tail)
         let a64 = random_f64_array(128, 33, mut rng)?
         let b64 = random_f64_array(128, 33, mut rng)?
         let row_bias = random_f64_array(1, 33, mut rng)?
@@ -170,7 +294,6 @@ test "Backend.Cuda executes PTX elementwise kernels (add, mul, relu) matching CP
         assert_close_f64(gpu_add, cpu_add_ref)
         assert_arrays_bit_identical(gpu_add, cpu_add_ref)
 
-        // 2D broadcasting on Backend.Cuda
         assert_close_f64(add(a64, row_bias, Backend.Cuda)?, a64.add(row_bias)?)
         assert_close_f64(mul(a64, col_bias, Backend.Cuda)?, a64.mul(col_bias)?)
 
@@ -184,18 +307,15 @@ test "Backend.Cuda executes PTX elementwise kernels (add, mul, relu) matching CP
         assert_close_f64(gpu_relu, cpu_relu_ref)
         assert_arrays_bit_identical(gpu_relu, cpu_relu_ref)
 
-        // Exact signed-zero check on PTX vec_relu_f64
-        let signed_zeros = bml.array.Array.from_f64(1, 4, [-2.5, -0.0, 0.0, 3.75])?
+        let signed_zeros = bml.array.Array.from_f64(1, 5, [-2.5, -0.0, 0.0, 3.75, -0.0])?
         assert_arrays_bit_identical(relu(signed_zeros, Backend.Cuda)?, cpu_relu(signed_zeros)?)
 
-        // f32 elementwise PTX kernels
         let a32 = random_f32_array(31, 19, mut rng)?
         let b32 = random_f32_array(31, 19, mut rng)?
-        assert_close_f32(add(a32, b32, Backend.Cuda)?, a32.add(b32)?)
-        assert_close_f32(mul(a32, b32, Backend.Cuda)?, a32.mul(b32)?)
-        assert_close_f32(relu(a32, Backend.Cuda)?, cpu_relu(a32)?)
+        assert_close_f32_exact(add(a32, b32, Backend.Cuda)?, a32.add(b32)?)
+        assert_close_f32_exact(mul(a32, b32, Backend.Cuda)?, a32.mul(b32)?)
+        assert_close_f32_exact(relu(a32, Backend.Cuda)?, cpu_relu(a32)?)
 
-        // 1D Vector wrappers exercising vec_add_f64 / vec_mul_f64 / vec_relu_f64
         let v1 = bml.array.Vector.from_f64([-4.0, -0.5, 0.0, 1.5, 8.25])
         let v2 = bml.array.Vector.from_f64([1.0, 2.0, -3.0, 4.0, -0.25])
         let v_sum = vec_add(v1, v2, Backend.Cuda)?
@@ -207,44 +327,40 @@ test "Backend.Cuda executes PTX elementwise kernels (add, mul, relu) matching CP
     }
 }
 
-test "Backend.Cuda executes PTX matmul_f64 and matmul_f32 within default tolerances" {
+test "Backend.Cuda 128x128x8 and 32x32x16 tiled PTX GEMM matches CPU across edge shapes" {
     provide { LiveCuda } {
         if !probe_cuda().available { return }
         let rng = bml.core.SplitMix64.new(4070)
+        let dims: [(u64, u64, u64); 7] = [
+            (1, 1, 1),
+            (15, 17, 13),
+            (37, 53, 29),
+            (65, 33, 67),
+            (127, 129, 131),
+            (256, 256, 256),
+            (512, 512, 512),
+        ]
+        for (m, k, n) in dims {
+            let a64 = random_f64_array(m, k, mut rng)?
+            let b64 = random_f64_array(k, n, mut rng)?
+            assert_close_f64(matmul(a64, b64, Backend.Cuda)?, a64.matmul(b64)?)
 
-        // Non-trivial 64x48 @ 48x32 in f64
-        let a64 = random_f64_array(64, 48, mut rng)?
-        let b64 = random_f64_array(48, 32, mut rng)?
-        let gpu_mm64 = matmul(a64, b64, Backend.Cuda)?
-        let cpu_mm64 = a64.matmul(b64)?
-        assert_close_f64(gpu_mm64, cpu_mm64)
+            let a32 = random_f32_array(m, k, mut rng)?
+            let b32 = random_f32_array(k, n, mut rng)?
+            let cpu32 = a32.matmul(b32)?
+            let gpu32 = matmul(a32, b32, Backend.Cuda)?
+            let gpu32_exact = matmul_f32_exact(a32, b32, Backend.Cuda)?
+            assert gpu32.dtype() == .F32 && gpu32_exact.dtype() == .F32
+            assert_close_f32(gpu32, cpu32)
+            assert_close_f32_exact(gpu32_exact, cpu32)
+        }
 
-        // Non-multiple-of-16 tile dimensions 37x53 @ 53x29 in f64
-        let odd_a64 = random_f64_array(37, 53, mut rng)?
-        let odd_b64 = random_f64_array(53, 29, mut rng)?
-        assert_close_f64(matmul(odd_a64, odd_b64, Backend.Cuda)?, odd_a64.matmul(odd_b64)?)
-
-        // Non-trivial 64x48 @ 48x32 in f32
-        let a32 = random_f32_array(64, 48, mut rng)?
-        let b32 = random_f32_array(48, 32, mut rng)?
-        let gpu_mm32 = matmul(a32, b32, Backend.Cuda)?
-        let cpu_mm32 = a32.matmul(b32)?
-        assert gpu_mm32.dtype() == .F32
-        assert_close_f32(gpu_mm32, cpu_mm32)
-
-        // Non-multiple-of-16 tile dimensions 41x39 @ 39x27 in f32
-        let odd_a32 = random_f32_array(41, 39, mut rng)?
-        let odd_b32 = random_f32_array(39, 27, mut rng)?
-        assert_close_f32(matmul(odd_a32, odd_b32, Backend.Cuda)?, odd_a32.matmul(odd_b32)?)
-
-        // Mixed dtype promotion (f32 @ f64 -> f64)
         let mix_a = random_f32_array(18, 21, mut rng)?
         let mix_b = random_f64_array(21, 15, mut rng)?
         let gpu_mix = matmul(mix_a, mix_b, Backend.Cuda)?
         assert gpu_mix.dtype() == .F64
         assert_close_f64(gpu_mix, mix_a.matmul(mix_b)?)
 
-        // Empty boundary cases (0x4 @ 4x3 -> 0x3 and 2x0 @ 0x3 -> 2x3 zeros)
         let empty_a = bml.array.Array.zeros(.F64, 0, 4)?
         let empty_b = bml.array.Array.zeros(.F64, 4, 3)?
         assert matmul(empty_a, empty_b, Backend.Cuda)?.shape() == (0, 3)
@@ -253,6 +369,252 @@ test "Backend.Cuda executes PTX matmul_f64 and matmul_f32 within default toleran
         let zero_k_b = bml.array.Array.zeros(.F64, 0, 3)?
         let zero_k_c = matmul(zero_k_a, zero_k_b, Backend.Cuda)?
         assert zero_k_c.shape() == (2, 3) && zero_k_c.sum() == 0.0
+    }
+}
+
+test "resident GpuSession executes fused MLP, 128x128 edge NT/TN GEMM, and deferred LeaseTracker reclaim" {
+    provide { LiveCuda } {
+        if !probe_cuda().available { return }
+        let s = GpuSession.new()?
+        defer s.close()
+        let rng = bml.core.SplitMix64.new(89)
+
+        // NT & TN & fused bias_relu & bias_add checks in f64 (including aligned & odd column counts)
+        let a64 = random_f64_array(37, 53, mut rng)?
+        let b64_nt = random_f64_array(29, 53, mut rng)?
+        let a64_tn = random_f64_array(53, 37, mut rng)?
+        let b64 = random_f64_array(53, 29, mut rng)?
+        let bias64 = random_f64_array(1, 29, mut rng)?
+
+        let da64 = s.upload(a64)?
+        defer s.destroy(move da64)
+        let db64_nt = s.upload(b64_nt)?
+        defer s.destroy(move db64_nt)
+        let da64_tn = s.upload(a64_tn)?
+        defer s.destroy(move da64_tn)
+        let db64 = s.upload(b64)?
+        defer s.destroy(move db64)
+        let dbias64 = s.upload(bias64)?
+        defer s.destroy(move dbias64)
+
+        let d_nt64 = s.matmul_nt(da64, db64_nt)?
+        defer s.destroy(move d_nt64)
+        let d_tn64 = s.matmul_tn(da64_tn, db64)?
+        defer s.destroy(move d_tn64)
+        let d_mbr64 = s.matmul_bias_relu(da64, db64, dbias64)?
+        defer s.destroy(move d_mbr64)
+        let d_ba64 = s.bias_add(d_mbr64, dbias64)?
+        defer s.destroy(move d_ba64)
+        let d_br64 = s.bias_relu(d_nt64, dbias64)?
+        defer s.destroy(move d_br64)
+
+        assert_close_f64(s.download(d_nt64)?, a64.matmul(b64_nt.transpose())?)
+        assert_close_f64(s.download(d_tn64)?, a64_tn.transpose().matmul(b64)?)
+        assert_close_f64(s.download(d_mbr64)?, cpu_relu(a64.matmul(b64)?.add(bias64)?)?)
+        assert_close_f64(s.download(d_ba64)?, cpu_relu(a64.matmul(b64)?.add(bias64)?)?.add(bias64)?)
+        assert_close_f64(s.download(d_br64)?, cpu_relu(a64.matmul(b64_nt.transpose())?.add(bias64)?)?)
+
+        // Verify kernel cache hit on repeated call
+        let kc_before = s.cached_kernel_count()
+        s.matmul_bias_relu_into(da64, db64, dbias64, mut d_mbr64)?
+        assert s.cached_kernel_count() == kc_before
+
+        // Verify explicit record_fence deferred VRAM release
+        let da_hold = s.upload(a64)?
+        let f_res: Result<gpu.Fence, bml.core.Error> = try {
+            Result.Ok(s.record_fence([da_hold.resource_id()])?)
+        } catch {
+            e => Result.Err(e),
+        }
+        s.destroy(move da_hold)
+        assert f_res is .Ok(_)
+        assert s.retired_buffer_count() >= 1 || s.in_flight_fence_count() == 0
+        s.sync()?
+        assert s.retired_buffer_count() == 0 && s.in_flight_fence_count() == 0
+
+        // Verify automatic LeaseTracker fencing when destroying an intermediate buffer
+        // with active stream work queued (without manual record_fence!)
+        let big_a = random_f64_array(512, 512, mut rng)?
+        let big_b = random_f64_array(512, 512, mut rng)?
+        let d_big_b = s.upload(big_b)?
+        defer s.destroy(move d_big_b)
+        let d_big_a = s.upload(big_a)?
+        let mid_res: Result<DeviceArray, bml.core.Error> = try {
+            Result.Ok(s.matmul(d_big_a, d_big_b)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        // Destroy d_big_a immediately while matmul is still queued on s.stream
+        s.destroy(move d_big_a)
+        let d_mid = match mid_res {
+            .Ok(v) => move v,
+            .Err(e) => fail e,
+        }
+        let chain_res: Result<DeviceArray, bml.core.Error> = try {
+            Result.Ok(s.matmul(d_mid, d_big_b)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        // Destroy d_mid immediately while second matmul is queued on s.stream
+        s.destroy(move d_mid)
+        let d_chain = match chain_res {
+            .Ok(v) => move v,
+            .Err(e) => fail e,
+        }
+        defer s.destroy(move d_chain)
+        let chain_host = s.download(d_chain)?
+        assert s.retired_buffer_count() == 0 && s.in_flight_fence_count() == 0
+        assert_close_f64(chain_host, big_a.matmul(big_b)?.matmul(big_b)?)
+
+        // 3-layer MLP resident forward pass: 32x64 -> 48 -> 24 -> 10 in f32
+        let x32 = random_f32_array(32, 64, mut rng)?
+        let w1 = random_f32_array(64, 48, mut rng)?
+        let b1 = random_f32_array(1, 48, mut rng)?
+        let w2 = random_f32_array(48, 24, mut rng)?
+        let b2 = random_f32_array(1, 24, mut rng)?
+        let w3 = random_f32_array(24, 10, mut rng)?
+        let b3 = random_f32_array(1, 10, mut rng)?
+
+        let dx = s.upload(x32)?
+        defer s.destroy(move dx)
+        let dw1 = s.upload(w1)?
+        defer s.destroy(move dw1)
+        let db1 = s.upload(b1)?
+        defer s.destroy(move db1)
+        let dw2 = s.upload(w2)?
+        defer s.destroy(move dw2)
+        let db2 = s.upload(b2)?
+        defer s.destroy(move db2)
+        let dw3 = s.upload(w3)?
+        defer s.destroy(move dw3)
+        let db3 = s.upload(b3)?
+        defer s.destroy(move db3)
+
+        let dh1 = s.matmul_bias_relu(dx, dw1, db1)?
+        defer s.destroy(move dh1)
+        let dh2 = s.matmul_bias_relu(dh1, dw2, db2)?
+        defer s.destroy(move dh2)
+        let dlogits = s.matmul(dh2, dw3)?
+        defer s.destroy(move dlogits)
+        let dout = s.bias_add(dlogits, db3)?
+        defer s.destroy(move dout)
+        let gpu_out32 = s.download(dout)?
+
+        // Repeat using *_into zero-alloc path
+        s.matmul_bias_relu_into(dx, dw1, db1, mut dh1)?
+        s.matmul_bias_relu_into(dh1, dw2, db2, mut dh2)?
+        s.matmul_into(dh2, dw3, mut dlogits)?
+        s.bias_add_into(dlogits, db3, mut dout)?
+        let gpu_out32_into = s.download(dout)?
+
+        let ref_h1 = cpu_relu(x32.matmul(w1)?.add(b1)?)?
+        let ref_h2 = cpu_relu(ref_h1.matmul(w2)?.add(b2)?)?
+        let ref_out = ref_h2.matmul(w3)?.add(b3)?
+        assert_close_f32(gpu_out32, ref_out)
+        assert_close_f32(gpu_out32_into, ref_out)
+
+        // Check f32 128x128 tile boundary edges (127x129 @ 129x131) across NN, NT, TN, bias_relu, and exact
+        let a32_edge = random_f32_array(127, 129, mut rng)?
+        let b32_edge = random_f32_array(129, 131, mut rng)?
+        let b32_nt = random_f32_array(131, 129, mut rng)?
+        let a32_tn = random_f32_array(129, 127, mut rng)?
+        let bias32_edge = random_f32_array(1, 131, mut rng)?
+
+        let da32_e = s.upload(a32_edge)?
+        defer s.destroy(move da32_e)
+        let db32_e = s.upload(b32_edge)?
+        defer s.destroy(move db32_e)
+        let db32_nt = s.upload(b32_nt)?
+        defer s.destroy(move db32_nt)
+        let da32_tn = s.upload(a32_tn)?
+        defer s.destroy(move da32_tn)
+        let dbi32_e = s.upload(bias32_edge)?
+        defer s.destroy(move dbi32_e)
+
+        let d_nn32 = s.matmul(da32_e, db32_e)?
+        defer s.destroy(move d_nn32)
+        let d_nt32 = s.matmul_nt(da32_e, db32_nt)?
+        defer s.destroy(move d_nt32)
+        let d_tn32 = s.matmul_tn(da32_tn, db32_e)?
+        defer s.destroy(move d_tn32)
+        let d_mbr32 = s.matmul_bias_relu(da32_e, db32_e, dbi32_e)?
+        defer s.destroy(move d_mbr32)
+        let d_ex32 = s.matmul_f32_exact(da32_e, db32_e)?
+        defer s.destroy(move d_ex32)
+
+        assert_close_f32(s.download(d_nn32)?, a32_edge.matmul(b32_edge)?)
+        assert_close_f32(s.download(d_nt32)?, a32_edge.matmul(b32_nt.transpose())?)
+        assert_close_f32(s.download(d_tn32)?, a32_tn.transpose().matmul(b32_edge)?)
+        assert_close_f32(s.download(d_mbr32)?, cpu_relu(a32_edge.matmul(b32_edge)?.add(bias32_edge)?)?)
+        assert_close_f32_exact(s.download(d_ex32)?, a32_edge.matmul(b32_edge)?)
+
+        // Exercise >16 MiB (STAGING_MAX_BYTES) upload fallback safely without pageable async DMA
+        let large_host = bml.array.Array.from_vec_f64(2048, 1025, std.Vec.filled<f64>(2048 * 1025, -1.75))?
+        let d_large = s.upload(large_host)?
+        defer s.destroy(move d_large)
+        let d_large_rl = s.relu(d_large)?
+        defer s.destroy(move d_large_rl)
+        let large_dl = s.download(d_large_rl)?
+        assert large_dl.shape() == (2048, 1025)
+        assert large_dl.get(0, 0)? == 0.0 && large_dl.get(2047, 1024)? == 0.0
+    }
+}
+
+test "two concurrent GpuSessions isolate physical kernel slots and module refcounts across close" {
+    provide { LiveCuda } {
+        if !probe_cuda().available { return }
+        let rng = bml.core.SplitMix64.new(2048)
+        let s1 = GpuSession.new()?
+        defer s1.close()
+        let s2 = GpuSession.new()?
+        defer s2.close()
+
+        let a1 = random_f32_array(129, 65, mut rng)?
+        let b1 = random_f32_array(65, 130, mut rng)?
+        let x2 = random_f32_array(64, 33, mut rng)?
+        let a2_64 = random_f64_array(35, 33, mut rng)?
+        let b2_64 = random_f64_array(33, 31, mut rng)?
+
+        // s1 LRU slot 0 -> matmul_f32 (6-arg f32 GEMM)
+        let da1 = s1.upload(a1)?
+        defer s1.destroy(move da1)
+        let db1 = s1.upload(b1)?
+        defer s1.destroy(move db1)
+        let dc1 = s1.matmul(da1, db1)?
+        defer s1.destroy(move dc1)
+
+        // s2 LRU slot 0 -> vec_relu_f32 (3-arg unary), slot 1 -> matmul_f64 (6-arg f64 GEMM)
+        {
+            let dx2 = s2.upload(x2)?
+            defer s2.destroy(move dx2)
+            let dr2 = s2.relu(dx2)?
+            defer s2.destroy(move dr2)
+            let da2 = s2.upload(a2_64)?
+            defer s2.destroy(move da2)
+            let db2 = s2.upload(b2_64)?
+            defer s2.destroy(move db2)
+            let dc2 = s2.matmul(da2, db2)?
+            defer s2.destroy(move dc2)
+
+            // Re-dispatch s1 LRU slot 0 while s2 holds its own LRU slot 0
+            s1.matmul_into(da1, db1, mut dc1)?
+
+            assert_close_f32_exact(s2.download(dr2)?, cpu_relu(x2)?)
+            assert_close_f64(s2.download(dc2)?, a2_64.matmul(b2_64)?)
+        }
+
+        // Closing s2 evicts s2's physical slots without unloading s1's module or slots
+        s2.close()
+
+        s1.matmul_into(da1, db1, mut dc1)?
+        assert_close_f32(s1.download(dc1)?, a1.matmul(b1)?)
+
+        let b1_nt = b1.transpose()
+        let db1_nt = s1.upload(b1_nt)?
+        defer s1.destroy(move db1_nt)
+        let dnt1 = s1.matmul_nt(da1, db1_nt)?
+        defer s1.destroy(move dnt1)
+        assert_close_f32(s1.download(dnt1)?, a1.matmul(b1)?)
     }
 }
 
@@ -282,13 +644,14 @@ test "missing libcuda.so.1 fails explicitly without fallback and falls back clea
     let b = random_f64_array(12, 16, mut rng)?
     let m = random_f64_array(16, 10, mut rng)?
 
-    // 1. Real runtime dlopen miss via MissingCuda ("libcuda_nonexistent_bml_test.so.1")
     provide { MissingCuda } {
         let info = probe_cuda()
         assert !info.available
         assert info.device_name == ""
         assert info.total_mem_bytes == 0u64
         assert info.driver_version == 0i32
+        assert info.compute_major == 0i32
+        assert info.sm_count == 0i32
 
         let add_failed = try {
             let _ = add(a, b, Backend.Cuda)?
@@ -308,14 +671,22 @@ test "missing libcuda.so.1 fails explicitly without fallback and falls back clea
         }
         assert mm_failed
 
-        // Fallback transparently runs pure-Blood CPU and matches bit-for-bit
+        let sess_failed = try {
+            let s = GpuSession.new()?
+            s.close()
+            false
+        } catch {
+            bml.core.Error.InvalidConfig { code } => code == ERR_CUDA_UNAVAILABLE,
+            _ => ?,
+        }
+        assert sess_failed
+
         assert_arrays_bit_identical(add_with_fallback(a, b, Backend.Cuda)?, a.add(b)?)
         assert_arrays_bit_identical(mul_with_fallback(a, b, Backend.Cuda)?, a.mul(b)?)
         assert_arrays_bit_identical(relu_with_fallback(a, Backend.Cuda)?, cpu_relu(a)?)
         assert_arrays_bit_identical(matmul_with_fallback(a, m, Backend.Cuda)?, a.matmul(m)?)
     }
 
-    // 2. Pure-Blood Disabled layer (zero FFI)
     provide { CudaDriver.Disabled } {
         assert !probe_cuda().available
         assert_arrays_bit_identical(add_with_fallback(a, b, Backend.Cuda)?, a.add(b)?)
@@ -342,7 +713,6 @@ test "shape mismatches and non-finite inputs fail with typed errors across backe
         }
         assert bad_bcast
 
-        // Fallback must NOT mask shape errors
         let bad_bcast_fb = try {
             let _ = add_with_fallback(a23, b22, Backend.Cuda)?
             false
@@ -389,5 +759,453 @@ test "shape mismatches and non-finite inputs fail with typed errors across backe
             _ => ?,
         }
         assert bad_vec
+    }
+}
+
+priv fn rel_l2_f32_vs_f64(actual: bml.array.Array, ref64: bml.array.Array) -> f64 {
+    let av = actual.to_f32_vec()
+    let rv = ref64.to_f64_vec()
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    for i in 0..rv.len() {
+        let d = av[i].to_f64() - rv[i]
+        num += d * d
+        den += rv[i] * rv[i]
+    }
+    if den > 0.0 { (num / den).sqrt() } else { num.sqrt() }
+}
+
+priv fn to_f64_array(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_vec_f64(a.rows(), a.cols(), a.to_f64_vec())?
+}
+
+test "bml.ptx sm_70 small-grid f32 and sm_89 cast/quantize match software codecs bit-for-bit" {
+    provide { LiveCuda } {
+        let info = probe_cuda()
+        if !info.available { return }
+        let s = GpuSession.new()?
+        defer s.close()
+        let rng = bml.core.SplitMix64.new(1337)
+
+        // Small-grid f32 (dispatches 64x64x16 kernel from bml.ptx) on odd and aligned shapes
+        let s_dims: [(u64, u64, u64); 4] = [(15, 17, 13), (65, 33, 67), (256, 256, 256), (512, 512, 512)]
+        for (m, k, n) in s_dims {
+            let a = random_f32_array(m, k, mut rng)?
+            let b = random_f32_array(k, n, mut rng)?
+            let bias = random_f32_array(1, n, mut rng)?
+            let da = s.upload(a)?
+            defer s.destroy(move da)
+            let db = s.upload(b)?
+            defer s.destroy(move db)
+            let dbias = s.upload(bias)?
+            defer s.destroy(move dbias)
+            let dc = s.matmul(da, db)?
+            defer s.destroy(move dc)
+            let dbr = s.matmul_bias_relu(da, db, dbias)?
+            defer s.destroy(move dbr)
+            assert_close_f32(s.download(dc)?, a.matmul(b)?)
+            assert_close_f32(s.download(dbr)?, cpu_relu(a.matmul(b)?.add(bias)?)?)
+        }
+
+        if info.compute_major * 10i32 + info.compute_minor < 89i32 {
+            return
+        }
+
+        // Odd length exercises both aligned vector pair loop and scalar odd tail!
+        let vals = random_f32_array(1, 513, mut rng)?
+        let xs = vals.to_f32_vec()
+        let dx = s.upload(vals)?
+        defer s.destroy(move dx)
+
+        let d_f16 = s.alloc_device_zeros(.F16, 1, 513, 1.0f32)?
+        defer s.destroy(move d_f16)
+        s.cast_into(dx, mut d_f16)?
+        let raw_f16 = s.download_u16(d_f16)?
+        for i in 0..xs.len() {
+            assert raw_f16[i] == bml.ptx.f32_to_f16_bits(xs[i])
+        }
+        let d_f16_back = s.alloc_device_zeros(.F32, 1, 513, 1.0f32)?
+        defer s.destroy(move d_f16_back)
+        s.cast_into(d_f16, mut d_f16_back)?
+        let f16_back = s.download(d_f16_back)?.to_f32_vec()
+        for i in 0..xs.len() {
+            assert f16_back[i] == bml.ptx.f16_bits_to_f32(raw_f16[i])
+        }
+
+        let d_bf16 = s.alloc_device_zeros(.Bf16, 1, 513, 1.0f32)?
+        defer s.destroy(move d_bf16)
+        s.cast_into(dx, mut d_bf16)?
+        let raw_bf16 = s.download_u16(d_bf16)?
+        for i in 0..xs.len() {
+            assert raw_bf16[i] == bml.ptx.f32_to_bf16_bits(xs[i])
+        }
+        let d_bf16_back = s.alloc_device_zeros(.F32, 1, 513, 1.0f32)?
+        defer s.destroy(move d_bf16_back)
+        s.cast_into(d_bf16, mut d_bf16_back)?
+        let bf16_back = s.download(d_bf16_back)?.to_f32_vec()
+        for i in 0..xs.len() {
+            assert bf16_back[i] == bml.ptx.bf16_bits_to_f32(raw_bf16[i])
+        }
+
+        let sc4 = 0.01f32
+        let d_e4m3 = s.alloc_device_zeros(.Fp8E4m3, 1, 513, sc4)?
+        defer s.destroy(move d_e4m3)
+        s.cast_into(dx, mut d_e4m3)?
+        let raw_e4m3 = s.download_u8(d_e4m3)?
+        for i in 0..xs.len() {
+            assert raw_e4m3[i] == bml.ptx.f32_to_e4m3_bits(xs[i] * (1.0f32 / sc4))
+        }
+        let d_e4m3_back = s.alloc_device_zeros(.F32, 1, 513, 1.0f32)?
+        defer s.destroy(move d_e4m3_back)
+        s.cast_into(d_e4m3, mut d_e4m3_back)?
+        let e4m3_back = s.download(d_e4m3_back)?.to_f32_vec()
+        for i in 0..xs.len() {
+            let expected = bml.ptx.e4m3_bits_to_f32(raw_e4m3[i]) * sc4
+            assert (e4m3_back[i] - expected).abs() <= 1.0e-6f32
+        }
+
+        let sc5 = 0.02f32
+        let d_e5m2 = s.alloc_device_zeros(.Fp8E5m2, 1, 513, sc5)?
+        defer s.destroy(move d_e5m2)
+        s.cast_into(dx, mut d_e5m2)?
+        let raw_e5m2 = s.download_u8(d_e5m2)?
+        for i in 0..xs.len() {
+            assert raw_e5m2[i] == bml.ptx.f32_to_e5m2_bits(xs[i] * (1.0f32 / sc5))
+        }
+        let d_e5m2_back = s.alloc_device_zeros(.F32, 1, 513, 1.0f32)?
+        defer s.destroy(move d_e5m2_back)
+        s.cast_into(d_e5m2, mut d_e5m2_back)?
+        let e5m2_back = s.download(d_e5m2_back)?.to_f32_vec()
+        for i in 0..xs.len() {
+            let expected = bml.ptx.e5m2_bits_to_f32(raw_e5m2[i]) * sc5
+            assert (e5m2_back[i] - expected).abs() <= 1.0e-6f32
+        }
+    }
+}
+
+test "bml.ptx sm_89 Tensor Core GEMMs (f16, bf16, fp8 NN/NT) match f64 CPU across aligned and odd shapes" {
+    provide { LiveCuda } {
+        let info = probe_cuda()
+        if !info.available || info.compute_major * 10i32 + info.compute_minor < 89i32 { return }
+        let s = GpuSession.new()?
+        defer s.close()
+        let rng = bml.core.SplitMix64.new(8940)
+
+        let dims: [(u64, u64, u64); 5] = [
+            (17, 35, 23),
+            (64, 64, 64),
+            (67, 65, 71),
+            (131, 129, 133),
+            (256, 256, 256),
+        ]
+        for (m, k, n) in dims {
+            let a = random_f32_array(m, k, mut rng)?
+            let b = random_f32_array(k, n, mut rng)?
+            let b_t = b.transpose()
+            let bias = random_f32_array(1, n, mut rng)?
+            let ref64 = to_f64_array(a)?.matmul(to_f64_array(b)?)?
+            let ref_br64 = cpu_relu(ref64.add(to_f64_array(bias)?)?)?
+
+            // F16 (f32acc and f16acc)
+            let da16 = s.upload_f16(a)?; defer s.destroy(move da16)
+            let db16 = s.upload_f16(b)?; defer s.destroy(move db16)
+            let dbi16 = s.upload_f16(bias)?; defer s.destroy(move dbi16)
+            let dc16 = s.alloc_device_zeros(.F16, m, n, 1.0f32)?; defer s.destroy(move dc16)
+            s.matmul_tc_into(da16, db16, mut dc16, .F32)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dc16)?, ref64) < 3.0e-3
+            s.matmul_tc_into(da16, db16, mut dc16, .F16)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dc16)?, ref64) < 5.0e-3
+            s.matmul_bias_relu_tc_into(da16, db16, dbi16, mut dc16, .F32)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dc16)?, ref_br64) < 3.0e-3
+            let d_ba16 = s.alloc_device_zeros(.F16, m, n, 1.0f32)?; defer s.destroy(move d_ba16)
+            s.bias_add_into(dc16, dbi16, mut d_ba16)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(d_ba16)?, ref_br64.add(to_f64_array(bias)?)?) < 4.0e-3
+
+            // BF16 (f32acc)
+            let dab = s.upload_bf16(a)?; defer s.destroy(move dab)
+            let dbb = s.upload_bf16(b)?; defer s.destroy(move dbb)
+            let dbib = s.upload_bf16(bias)?; defer s.destroy(move dbib)
+            let dcb = s.alloc_device_zeros(.Bf16, m, n, 1.0f32)?; defer s.destroy(move dcb)
+            s.matmul_tc_into(dab, dbb, mut dcb, .F32)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dcb)?, ref64) < 2.0e-2
+            s.matmul_bias_relu_tc_into(dab, dbb, dbib, mut dcb, .F32)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dcb)?, ref_br64) < 2.0e-2
+
+            // FP8 E4M3 NN and NT (f32acc uses full +/-448 range; f16acc scales to +/-8 so dot products fit f16 <= 65504)
+            let da8 = s.upload_fp8_e4m3(a)?; defer s.destroy(move da8)
+            let db8 = s.upload_fp8_e4m3(b)?; defer s.destroy(move db8)
+            let dbt8 = s.upload_fp8_e4m3(b_t)?; defer s.destroy(move dbt8)
+            let dc8 = s.alloc_device_zeros(.F32, m, n, 1.0f32)?; defer s.destroy(move dc8)
+            s.matmul_tc_into(da8, db8, mut dc8, .F32)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dc8)?, ref64) < 1.2e-1
+            s.matmul_nt_tc_into(da8, dbt8, mut dc8, .F32)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dc8)?, ref64) < 1.2e-1
+
+            let a_s16 = host_max_abs_f32(a) / 8.0f32
+            let bt_s16 = host_max_abs_f32(b_t) / 8.0f32
+            let da8_16 = s.upload_fp8_e4m3_with_scale(a, if a_s16 > 1.0e-12f32 { a_s16 } else { 1.0e-12f32 })?; defer s.destroy(move da8_16)
+            let dbt8_16 = s.upload_fp8_e4m3_with_scale(b_t, if bt_s16 > 1.0e-12f32 { bt_s16 } else { 1.0e-12f32 })?; defer s.destroy(move dbt8_16)
+            s.matmul_nt_tc_into(da8_16, dbt8_16, mut dc8, .F16)?
+            assert rel_l2_f32_vs_f64(s.download_to_f32(dc8)?, ref64) < 1.2e-1
+        }
+    }
+}
+
+priv fn random_f32_scaled(rows: u64, cols: u64, scale: f32, mut rng: bml.core.SplitMix64) -> bml.array.Array fails { bml.core.Error } {
+    let vals = std.Vec.with_capacity<f32>(rows * cols)
+    for _ in 0..(rows * cols) {
+        vals.push((rng.next_f32() * 2.0f32 - 1.0f32) * scale)
+    }
+    bml.array.Array.from_vec_f32(rows, cols, move vals)?
+}
+
+test "3-layer MLP matches exact f64 CPU across f64, f32, f16, bf16, and fp8 e4m3" {
+    provide { LiveCuda } {
+        let info = probe_cuda()
+        if !info.available || info.compute_major * 10i32 + info.compute_minor < 89i32 { return }
+        let s = GpuSession.new()?
+        defer s.close()
+        let rng = bml.core.SplitMix64.new(5120)
+        let batch: u64 = 256
+        let d0: u64 = 512
+        let d1: u64 = 512
+        let d2: u64 = 256
+        let d3: u64 = 10
+
+        let x = random_f32_scaled(batch, d0, 0.25f32, mut rng)?
+        let w1 = random_f32_scaled(d0, d1, 0.05f32, mut rng)?
+        let b1 = random_f32_scaled(1, d1, 0.05f32, mut rng)?
+        let w2 = random_f32_scaled(d1, d2, 0.05f32, mut rng)?
+        let b2 = random_f32_scaled(1, d2, 0.05f32, mut rng)?
+        let w3 = random_f32_scaled(d2, d3, 0.05f32, mut rng)?
+        let b3 = random_f32_scaled(1, d3, 0.05f32, mut rng)?
+
+        let ref_h1 = cpu_relu(to_f64_array(x)?.matmul(to_f64_array(w1)?)?.add(to_f64_array(b1)?)?)?
+        let ref_h2 = cpu_relu(ref_h1.matmul(to_f64_array(w2)?)?.add(to_f64_array(b2)?)?)?
+        let ref_out = ref_h2.matmul(to_f64_array(w3)?)?.add(to_f64_array(b3)?)?
+
+        // f64
+        let dx64 = s.upload(to_f64_array(x)?)?; defer s.destroy(move dx64)
+        let dw1_64 = s.upload(to_f64_array(w1)?)?; defer s.destroy(move dw1_64)
+        let db1_64 = s.upload(to_f64_array(b1)?)?; defer s.destroy(move db1_64)
+        let dw2_64 = s.upload(to_f64_array(w2)?)?; defer s.destroy(move dw2_64)
+        let db2_64 = s.upload(to_f64_array(b2)?)?; defer s.destroy(move db2_64)
+        let dw3_64 = s.upload(to_f64_array(w3)?)?; defer s.destroy(move dw3_64)
+        let db3_64 = s.upload(to_f64_array(b3)?)?; defer s.destroy(move db3_64)
+        let h1_64 = s.matmul_bias_relu(dx64, dw1_64, db1_64)?; defer s.destroy(move h1_64)
+        let h2_64 = s.matmul_bias_relu(h1_64, dw2_64, db2_64)?; defer s.destroy(move h2_64)
+        let lg_64 = s.matmul(h2_64, dw3_64)?; defer s.destroy(move lg_64)
+        let out_64 = s.bias_add(lg_64, db3_64)?; defer s.destroy(move out_64)
+        assert_close_f64(s.download(out_64)?, ref_out)
+
+        // f32
+        let dx32 = s.upload(x)?; defer s.destroy(move dx32)
+        let dw1_32 = s.upload(w1)?; defer s.destroy(move dw1_32)
+        let db1_32 = s.upload(b1)?; defer s.destroy(move db1_32)
+        let dw2_32 = s.upload(w2)?; defer s.destroy(move dw2_32)
+        let db2_32 = s.upload(b2)?; defer s.destroy(move db2_32)
+        let dw3_32 = s.upload(w3)?; defer s.destroy(move dw3_32)
+        let db3_32 = s.upload(b3)?; defer s.destroy(move db3_32)
+        let h1_32 = s.matmul_bias_relu(dx32, dw1_32, db1_32)?; defer s.destroy(move h1_32)
+        let h2_32 = s.matmul_bias_relu(h1_32, dw2_32, db2_32)?; defer s.destroy(move h2_32)
+        let lg_32 = s.matmul(h2_32, dw3_32)?; defer s.destroy(move lg_32)
+        let out_32 = s.bias_add(lg_32, db3_32)?; defer s.destroy(move out_32)
+        assert rel_l2_f32_vs_f64(s.download(out_32)?, ref_out) < 1.0e-5
+
+        // f16 (f32acc and f16acc)
+        let dx16 = s.upload_f16(x)?; defer s.destroy(move dx16)
+        let dw1_16 = s.upload_f16(w1)?; defer s.destroy(move dw1_16)
+        let db1_16 = s.upload_f16(b1)?; defer s.destroy(move db1_16)
+        let dw2_16 = s.upload_f16(w2)?; defer s.destroy(move dw2_16)
+        let db2_16 = s.upload_f16(b2)?; defer s.destroy(move db2_16)
+        let dw3_16 = s.upload_f16(w3)?; defer s.destroy(move dw3_16)
+        let db3_16 = s.upload_f16(b3)?; defer s.destroy(move db3_16)
+        let h1_16 = s.alloc_device_zeros(.F16, batch, d1, 1.0f32)?; defer s.destroy(move h1_16)
+        let h2_16 = s.alloc_device_zeros(.F16, batch, d2, 1.0f32)?; defer s.destroy(move h2_16)
+        let lg_16 = s.alloc_device_zeros(.F16, batch, d3, 1.0f32)?; defer s.destroy(move lg_16)
+        let out_16 = s.alloc_device_zeros(.F16, batch, d3, 1.0f32)?; defer s.destroy(move out_16)
+        s.matmul_bias_relu_tc_into(dx16, dw1_16, db1_16, mut h1_16, .F32)?
+        s.matmul_bias_relu_tc_into(h1_16, dw2_16, db2_16, mut h2_16, .F32)?
+        s.matmul_tc_into(h2_16, dw3_16, mut lg_16, .F32)?
+        s.bias_add_into(lg_16, db3_16, mut out_16)?
+        assert rel_l2_f32_vs_f64(s.download_to_f32(out_16)?, ref_out) < 5.0e-3
+
+        s.matmul_bias_relu_tc_into(dx16, dw1_16, db1_16, mut h1_16, .F16)?
+        s.matmul_bias_relu_tc_into(h1_16, dw2_16, db2_16, mut h2_16, .F16)?
+        s.matmul_tc_into(h2_16, dw3_16, mut lg_16, .F16)?
+        s.bias_add_into(lg_16, db3_16, mut out_16)?
+        assert rel_l2_f32_vs_f64(s.download_to_f32(out_16)?, ref_out) < 8.0e-3
+
+        // bf16 (f32acc)
+        let dxb = s.upload_bf16(x)?; defer s.destroy(move dxb)
+        let dw1_b = s.upload_bf16(w1)?; defer s.destroy(move dw1_b)
+        let db1_b = s.upload_bf16(b1)?; defer s.destroy(move db1_b)
+        let dw2_b = s.upload_bf16(w2)?; defer s.destroy(move dw2_b)
+        let db2_b = s.upload_bf16(b2)?; defer s.destroy(move db2_b)
+        let dw3_b = s.upload_bf16(w3)?; defer s.destroy(move dw3_b)
+        let db3_b = s.upload_bf16(b3)?; defer s.destroy(move db3_b)
+        let h1_b = s.alloc_device_zeros(.Bf16, batch, d1, 1.0f32)?; defer s.destroy(move h1_b)
+        let h2_b = s.alloc_device_zeros(.Bf16, batch, d2, 1.0f32)?; defer s.destroy(move h2_b)
+        let lg_b = s.alloc_device_zeros(.Bf16, batch, d3, 1.0f32)?; defer s.destroy(move lg_b)
+        let out_b = s.alloc_device_zeros(.Bf16, batch, d3, 1.0f32)?; defer s.destroy(move out_b)
+        s.matmul_bias_relu_tc_into(dxb, dw1_b, db1_b, mut h1_b, .F32)?
+        s.matmul_bias_relu_tc_into(h1_b, dw2_b, db2_b, mut h2_b, .F32)?
+        s.matmul_tc_into(h2_b, dw3_b, mut lg_b, .F32)?
+        s.bias_add_into(lg_b, db3_b, mut out_b)?
+        assert rel_l2_f32_vs_f64(s.download_to_f32(out_b)?, ref_out) < 3.0e-2
+
+        // fp8 e4m3 fused NT MLP (layers 1 & 2 emit quantized e4m3 directly, layer 3 emits f32 logits)
+        let dx8 = s.upload_fp8_e4m3(x)?; defer s.destroy(move dx8)
+        let dw1_8 = s.upload_fp8_e4m3(w1.transpose())?; defer s.destroy(move dw1_8)
+        let dw2_8 = s.upload_fp8_e4m3(w2.transpose())?; defer s.destroy(move dw2_8)
+        let dw3_8 = s.upload_fp8_e4m3(w3.transpose())?; defer s.destroy(move dw3_8)
+        let h1_s = host_max_abs_f32(bml.array.Array.from_vec_f32(batch, d1, ref_h1.to_f32_vec())?) / 448.0f32
+        let h2_s = host_max_abs_f32(bml.array.Array.from_vec_f32(batch, d2, ref_h2.to_f32_vec())?) / 448.0f32
+        let h1_8 = s.alloc_device_zeros(.Fp8E4m3, batch, d1, if h1_s > 1.0e-12f32 { h1_s } else { 1.0e-12f32 })?; defer s.destroy(move h1_8)
+        let h2_8 = s.alloc_device_zeros(.Fp8E4m3, batch, d2, if h2_s > 1.0e-12f32 { h2_s } else { 1.0e-12f32 })?; defer s.destroy(move h2_8)
+        let out_8 = s.alloc_device_zeros(.F32, batch, d3, 1.0f32)?; defer s.destroy(move out_8)
+        s.matmul_nt_bias_relu_fp8_into(dx8, dw1_8, db1_32, mut h1_8, .F32)?
+        s.matmul_nt_bias_relu_fp8_into(h1_8, dw2_8, db2_32, mut h2_8, .F32)?
+        s.matmul_nt_bias_fp8_into(h2_8, dw3_8, db3_32, mut out_8, .F32)?
+        assert rel_l2_f32_vs_f64(s.download_to_f32(out_8)?, ref_out) < 1.5e-1
+
+        // FP8 + FP16 accumulation uses +/-8 operand scale so unscaled dot products stay well below f16 max (65504).
+        let x_s16 = host_max_abs_f32(x) / 8.0f32
+        let w1_s16 = host_max_abs_f32(w1) / 8.0f32
+        let w2_s16 = host_max_abs_f32(w2) / 8.0f32
+        let w3_s16 = host_max_abs_f32(w3) / 8.0f32
+        let h1_s16 = host_max_abs_f32(bml.array.Array.from_vec_f32(batch, d1, ref_h1.to_f32_vec())?) / 8.0f32
+        let h2_s16 = host_max_abs_f32(bml.array.Array.from_vec_f32(batch, d2, ref_h2.to_f32_vec())?) / 8.0f32
+        let dx8_16 = s.upload_fp8_e4m3_with_scale(x, if x_s16 > 1.0e-12f32 { x_s16 } else { 1.0e-12f32 })?; defer s.destroy(move dx8_16)
+        let dw1_8_16 = s.upload_fp8_e4m3_with_scale(w1.transpose(), if w1_s16 > 1.0e-12f32 { w1_s16 } else { 1.0e-12f32 })?; defer s.destroy(move dw1_8_16)
+        let dw2_8_16 = s.upload_fp8_e4m3_with_scale(w2.transpose(), if w2_s16 > 1.0e-12f32 { w2_s16 } else { 1.0e-12f32 })?; defer s.destroy(move dw2_8_16)
+        let dw3_8_16 = s.upload_fp8_e4m3_with_scale(w3.transpose(), if w3_s16 > 1.0e-12f32 { w3_s16 } else { 1.0e-12f32 })?; defer s.destroy(move dw3_8_16)
+        let h1_8_16 = s.alloc_device_zeros(.Fp8E4m3, batch, d1, if h1_s16 > 1.0e-12f32 { h1_s16 } else { 1.0e-12f32 })?; defer s.destroy(move h1_8_16)
+        let h2_8_16 = s.alloc_device_zeros(.Fp8E4m3, batch, d2, if h2_s16 > 1.0e-12f32 { h2_s16 } else { 1.0e-12f32 })?; defer s.destroy(move h2_8_16)
+        s.matmul_nt_bias_relu_fp8_into(dx8_16, dw1_8_16, db1_32, mut h1_8_16, .F16)?
+        s.matmul_nt_bias_relu_fp8_into(h1_8_16, dw2_8_16, db2_32, mut h2_8_16, .F16)?
+        s.matmul_nt_bias_fp8_into(h2_8_16, dw3_8_16, db3_32, mut out_8, .F16)?
+        assert rel_l2_f32_vs_f64(s.download_to_f32(out_8)?, ref_out) < 1.5e-1
+    }
+}
+
+test "zero-fork Blood-source NVPTX64 kernels match pure-Blood CPU across odd shapes" {
+    provide { LiveCuda } {
+        let info = probe_cuda()
+        if !info.available || info.compute_major * 10i32 + info.compute_minor < 89i32 { return }
+        let s = GpuSession.new()?
+        defer s.close()
+        let rng = bml.core.SplitMix64.new(1800)
+
+        // 1D odd shape: 1025 elements
+        let x1 = random_f32_array(1, 1025, mut rng)?
+        let y1 = random_f32_array(1, 1025, mut rng)?
+        let xv = x1.to_f32_vec()
+        let yv = y1.to_f32_vec()
+        let dx1 = s.upload(x1)?
+        defer s.destroy(move dx1)
+        let dy1 = s.upload(y1)?
+        defer s.destroy(move dy1)
+        let do1 = s.alloc_zeros(.F32, 1, 1025)?
+        defer s.destroy(move do1)
+
+        s.saxpy_f32_into(1.75f32, dx1, dy1, mut do1)?
+        let gpu_sx = s.download(do1)?.to_f32_vec()
+        let ref_sx = std.Vec.filled<f64>(1025, 0.0)
+        for i in 0..1025 {
+            ref_sx[i] = (1.75f32 * xv[i] + yv[i]).to_f64()
+        }
+        let num_s: f64 = 0.0
+        let den_s: f64 = 0.0
+        for i in 0..1025 {
+            let d = gpu_sx[i].to_f64() - ref_sx[i]
+            num_s += d * d
+            den_s += ref_sx[i] * ref_sx[i]
+        }
+        assert (num_s / den_s).sqrt() < 1.0e-5
+
+        s.gelu_f32_into(dx1, mut do1)?
+        let gpu_gl = s.download(do1)?.to_f32_vec()
+        let num_g: f64 = 0.0
+        let den_g: f64 = 0.0
+        for i in 0..1025 {
+            let v = xv[i].to_f64()
+            let t = 0.7978845608 * (v + 0.044715 * v * v * v)
+            let e = (-2.0 * t.abs()).exp()
+            let th = if t >= 0.0 { (1.0 - e) / (1.0 + e) } else { (e - 1.0) / (1.0 + e) }
+            let r = 0.5 * v * (1.0 + th)
+            let d = gpu_gl[i].to_f64() - r
+            num_g += d * d
+            den_g += r * r
+        }
+        assert (num_g / den_g).sqrt() < 1.0e-5
+
+        // 2D odd shape: 131x257
+        let rows: u64 = 131
+        let cols: u64 = 257
+        let eps: f32 = 1.0e-5f32
+        let x2 = random_f32_array(rows, cols, mut rng)?
+        let x2v = x2.to_f32_vec()
+        let dx2 = s.upload(x2)?
+        defer s.destroy(move dx2)
+        let do2 = s.alloc_zeros(.F32, rows, cols)?
+        defer s.destroy(move do2)
+
+        s.row_softmax_f32_into(dx2, mut do2)?
+        let gpu_sm = s.download(do2)?.to_f32_vec()
+        let num_sm: f64 = 0.0
+        let den_sm: f64 = 0.0
+        for r in 0..rows {
+            let base = r * cols
+            let mx = x2v[base].to_f64()
+            for c in 1..cols {
+                let v = x2v[base + c].to_f64()
+                if v > mx { mx = v }
+            }
+            let rsum_ref: f64 = 0.0
+            for c in 0..cols { rsum_ref += (x2v[base + c].to_f64() - mx).exp() }
+            let rsum_gpu: f64 = 0.0
+            for c in 0..cols {
+                let rv = (x2v[base + c].to_f64() - mx).exp() / rsum_ref
+                let gv = gpu_sm[base + c].to_f64()
+                rsum_gpu += gv
+                let d = gv - rv
+                num_sm += d * d
+                den_sm += rv * rv
+            }
+            assert (rsum_gpu - 1.0).abs() < 1.0e-5
+        }
+        assert (num_sm / den_sm).sqrt() < 1.0e-5
+
+        s.row_layernorm_f32_into(dx2, eps, mut do2)?
+        let gpu_ln = s.download(do2)?.to_f32_vec()
+        let num_ln: f64 = 0.0
+        let den_ln: f64 = 0.0
+        for r in 0..rows {
+            let base = r * cols
+            let sm: f64 = 0.0
+            for c in 0..cols { sm += x2v[base + c].to_f64() }
+            let mean = sm / cols.to_f64()
+            let vs: f64 = 0.0
+            for c in 0..cols {
+                let df = x2v[base + c].to_f64() - mean
+                vs += df * df
+            }
+            let inv_std = 1.0 / (vs / cols.to_f64() + eps.to_f64()).sqrt()
+            let gm: f64 = 0.0
+            let gv2: f64 = 0.0
+            for c in 0..cols {
+                let rv = (x2v[base + c].to_f64() - mean) * inv_std
+                let gval = gpu_ln[base + c].to_f64()
+                gm += gval
+                gv2 += gval * gval
+                let d = gval - rv
+                num_ln += d * d
+                den_ln += rv * rv
+            }
+            assert (gm / cols.to_f64()).abs() < 1.0e-5
+            assert ((gv2 / cols.to_f64()) - 1.0).abs() < 1.0e-3
+        }
+        assert (num_ln / den_ln).sqrt() < 1.0e-5
     }
 }

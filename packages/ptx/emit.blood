@@ -1,0 +1,501 @@
+/// Deterministic PTX ISA text emitter (always verifies before emitting).
+namespace bml.ptx
+
+priv fn push_reg(mut out: str, r: VReg) {
+    out.push(r.cls.prefix())
+    out.push("${r.id}")
+}
+
+priv fn push_reg_vec(mut out: str, regs: Vec<VReg>) {
+    out.push("{")
+    for i in 0..regs.len() {
+        if i > 0 { out.push(", ") }
+        push_reg(mut out, regs[i])
+    }
+    out.push("}")
+}
+
+priv fn push_guard(mut out: str, pred: Option<VReg>) {
+    match pred {
+        .Some(p) => {
+            out.push("@")
+            push_reg(mut out, p)
+            out.push(" ")
+        }
+        .None => {}
+    }
+}
+
+priv fn push_addr_offset(mut out: str, addr: VReg, offset: i32) {
+    out.push("[")
+    push_reg(mut out, addr)
+    if offset > 0i32 {
+        out.push(" + ${offset}")
+    } else if offset < 0i32 {
+        out.push(" - ${0i32 - offset}")
+    }
+    out.push("]")
+}
+
+priv fn push_hex_u32(mut out: str, val: u32) {
+    let hex = "0123456789abcdef"
+    let hb = std.bytes.of_str(hex)
+    for i in 0u32..8u32 {
+        let shift = (7u32 - i) * 4u32
+        let nib = ((val >> shift) & 0xFu32).to_u64()
+        let b = hb[nib]
+        if b < 128u8 { out.push_byte(b) }
+    }
+}
+
+priv fn push_hex_u64(mut out: str, val: u64) {
+    let hex = "0123456789abcdef"
+    let hb = std.bytes.of_str(hex)
+    for i in 0u64..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nib = (val >> shift) & 0xFu64
+        let b = hb[nib]
+        if b < 128u8 { out.push_byte(b) }
+    }
+}
+
+priv fn push_reg_decl(mut out: str, cls: RegClass, count: u32) {
+    if count == 0u32 {
+        return
+    }
+    out.push("    .reg ")
+    out.push(cls.ptx_decl())
+    out.push(" ")
+    out.push(cls.prefix())
+    out.push("<${count}>;\n")
+}
+
+priv fn emit_inst(mut out: str, inst: Inst) {
+    match inst {
+        .Label { name } => {
+            out.push(name)
+            out.push(":\n")
+        }
+        .Bra { target } => {
+            out.push("    bra ")
+            out.push(target)
+            out.push(";\n")
+        }
+        .BraPred { pred, invert, target } => {
+            out.push("    @")
+            if invert { out.push("!") }
+            push_reg(mut out, pred)
+            out.push(" bra ")
+            out.push(target)
+            out.push(";\n")
+        }
+        .Ret => out.push("    ret;\n"),
+        .BarSync { id } => out.push("    bar.sync ${id};\n"),
+        .LdParam { dst, ty, param } => {
+            out.push("    ld.param")
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", [")
+            out.push(param)
+            out.push("];\n")
+        }
+        .CvtaToGlobal { dst, src } => {
+            out.push("    cvta.to.global.u64 ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, src)
+            out.push(";\n")
+        }
+        .MovSpecial { dst, sr } => {
+            out.push("    mov.u32 ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            out.push(sr.ptx_name())
+            out.push(";\n")
+        }
+        .MovSharedAddr { dst, sym } => {
+            out.push("    mov.u32 ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            out.push(sym)
+            out.push(";\n")
+        }
+        .MovReg { dst, ty, src } => {
+            out.push("    mov")
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, src)
+            out.push(";\n")
+        }
+        .MovImmU32 { dst, ty, val } => {
+            out.push("    mov")
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ${val};\n")
+        }
+        .MovImmU64 { dst, ty, val } => {
+            out.push("    mov")
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ${val};\n")
+        }
+        .MovImmF32 { dst, val } => {
+            out.push("    mov.f32 ")
+            push_reg(mut out, dst)
+            out.push(", 0f")
+            push_hex_u32(mut out, std.f32.to_bits(val))
+            out.push(";\n")
+        }
+        .MovImmF64 { dst, val } => {
+            out.push("    mov.f64 ")
+            push_reg(mut out, dst)
+            out.push(", 0d")
+            push_hex_u64(mut out, std.f64.to_bits(val))
+            out.push(";\n")
+        }
+        .PackB16ToB32 { dst, lo, hi } => {
+            out.push("    mov.b32 ")
+            push_reg(mut out, dst)
+            out.push(", {")
+            push_reg(mut out, lo)
+            out.push(", ")
+            push_reg(mut out, hi)
+            out.push("};\n")
+        }
+        .UnpackB32ToB16 { lo, hi, src } => {
+            out.push("    mov.b32 {")
+            push_reg(mut out, lo)
+            out.push(", ")
+            push_reg(mut out, hi)
+            out.push("}, ")
+            push_reg(mut out, src)
+            out.push(";\n")
+        }
+        .BinOp { kind, rm, ty, dst, a, b } => {
+            out.push("    ")
+            out.push(kind.ptx_name())
+            out.push(rm.ptx_suffix())
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, a)
+            out.push(", ")
+            push_reg(mut out, b)
+            out.push(";\n")
+        }
+        .BinOpImmU64 { kind, ty, dst, a, imm } => {
+            out.push("    ")
+            out.push(kind.ptx_name())
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, a)
+            out.push(", ${imm};\n")
+        }
+        .MadLo { ty, dst, a, b, c } => {
+            out.push("    mad.lo")
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, a)
+            out.push(", ")
+            push_reg(mut out, b)
+            out.push(", ")
+            push_reg(mut out, c)
+            out.push(";\n")
+        }
+        .Fma { ty, dst, a, b, c } => {
+            out.push("    fma.rn")
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, a)
+            out.push(", ")
+            push_reg(mut out, b)
+            out.push(", ")
+            push_reg(mut out, c)
+            out.push(";\n")
+        }
+        .Setp { cmp, ty, dst, a, b } => {
+            out.push("    setp.")
+            out.push(cmp.ptx_name())
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, a)
+            out.push(", ")
+            push_reg(mut out, b)
+            out.push(";\n")
+        }
+        .SetpImmU64 { cmp, ty, dst, a, imm } => {
+            out.push("    setp.")
+            out.push(cmp.ptx_name())
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, a)
+            out.push(", ${imm};\n")
+        }
+        .Selp { ty, dst, a, b, pred } => {
+            out.push("    selp")
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, a)
+            out.push(", ")
+            push_reg(mut out, b)
+            out.push(", ")
+            push_reg(mut out, pred)
+            out.push(";\n")
+        }
+        .AndPred { dst, a, b } => {
+            out.push("    and.pred ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, a)
+            out.push(", ")
+            push_reg(mut out, b)
+            out.push(";\n")
+        }
+        .OrPred { dst, a, b } => {
+            out.push("    or.pred ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, a)
+            out.push(", ")
+            push_reg(mut out, b)
+            out.push(";\n")
+        }
+        .NotPred { dst, src } => {
+            out.push("    not.pred ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, src)
+            out.push(";\n")
+        }
+        .Cvt { rm, satfinite, dst_ty, src_ty, dst, src } => {
+            out.push("    cvt")
+            out.push(rm.ptx_suffix())
+            if satfinite { out.push(".satfinite") }
+            out.push(dst_ty.ptx_name())
+            out.push(src_ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, src)
+            out.push(";\n")
+        }
+        .CvtPack2 { satfinite, dst_ty, dst, hi_src, lo_src } => {
+            out.push("    cvt.rn")
+            if satfinite { out.push(".satfinite") }
+            match dst_ty {
+                .F16x2 => out.push(".f16x2.f32 "),
+                .Bf16x2 => out.push(".bf16x2.f32 "),
+                .E4m3 => out.push(".e4m3x2.f32 "),
+                .E5m2 => out.push(".e5m2x2.f32 "),
+                _ => out.push(".f16x2.f32 "),
+            }
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, hi_src)
+            out.push(", ")
+            push_reg(mut out, lo_src)
+            out.push(";\n")
+        }
+        .CvtUnpackF16x2 { src_ty, dst, src } => {
+            out.push("    cvt.rn.f16x2.")
+            out.push(src_ty.ptx_name())
+            out.push("x2 ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, src)
+            out.push(";\n")
+        }
+        .Ld { pred, space, ty, dst, addr, offset } => {
+            out.push("    ")
+            push_guard(mut out, pred)
+            out.push("ld")
+            out.push(space.ptx_name())
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_addr_offset(mut out, addr, offset)
+            out.push(";\n")
+        }
+        .LdV2 { pred, space, ty, d0, d1, addr, offset } => {
+            out.push("    ")
+            push_guard(mut out, pred)
+            out.push("ld")
+            out.push(space.ptx_name())
+            out.push(".v2")
+            out.push(ty.ptx_name())
+            out.push(" {")
+            push_reg(mut out, d0)
+            out.push(", ")
+            push_reg(mut out, d1)
+            out.push("}, ")
+            push_addr_offset(mut out, addr, offset)
+            out.push(";\n")
+        }
+        .LdV4 { pred, space, ty, d0, d1, d2, d3, addr, offset } => {
+            out.push("    ")
+            push_guard(mut out, pred)
+            out.push("ld")
+            out.push(space.ptx_name())
+            out.push(".v4")
+            out.push(ty.ptx_name())
+            out.push(" {")
+            push_reg(mut out, d0)
+            out.push(", ")
+            push_reg(mut out, d1)
+            out.push(", ")
+            push_reg(mut out, d2)
+            out.push(", ")
+            push_reg(mut out, d3)
+            out.push("}, ")
+            push_addr_offset(mut out, addr, offset)
+            out.push(";\n")
+        }
+        .St { pred, space, ty, addr, offset, src } => {
+            out.push("    ")
+            push_guard(mut out, pred)
+            out.push("st")
+            out.push(space.ptx_name())
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_addr_offset(mut out, addr, offset)
+            out.push(", ")
+            push_reg(mut out, src)
+            out.push(";\n")
+        }
+        .StV2 { pred, space, ty, addr, offset, s0, s1 } => {
+            out.push("    ")
+            push_guard(mut out, pred)
+            out.push("st")
+            out.push(space.ptx_name())
+            out.push(".v2")
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_addr_offset(mut out, addr, offset)
+            out.push(", {")
+            push_reg(mut out, s0)
+            out.push(", ")
+            push_reg(mut out, s1)
+            out.push("};\n")
+        }
+        .StV4 { pred, space, ty, addr, offset, s0, s1, s2, s3 } => {
+            out.push("    ")
+            push_guard(mut out, pred)
+            out.push("st")
+            out.push(space.ptx_name())
+            out.push(".v4")
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_addr_offset(mut out, addr, offset)
+            out.push(", {")
+            push_reg(mut out, s0)
+            out.push(", ")
+            push_reg(mut out, s1)
+            out.push(", ")
+            push_reg(mut out, s2)
+            out.push(", ")
+            push_reg(mut out, s3)
+            out.push("};\n")
+        }
+        .LdMatrix { trans, dst, shared_addr } => {
+            out.push("    ldmatrix.sync.aligned.m8n8.x${dst.len()}")
+            if trans { out.push(".trans") }
+            out.push(".shared.b16 ")
+            push_reg_vec(mut out, dst)
+            out.push(", [")
+            push_reg(mut out, shared_addr)
+            out.push("];\n")
+        }
+        .MmaSync { shape, acc_ty, a_ty, b_ty, d, a, b, c } => {
+            out.push("    mma.sync.aligned.")
+            out.push(shape.ptx_name())
+            out.push(".row.col.")
+            out.push(acc_ty.ptx_name())
+            out.push(".")
+            out.push(a_ty.ptx_name())
+            out.push(".")
+            out.push(b_ty.ptx_name())
+            out.push(".")
+            out.push(acc_ty.ptx_name())
+            out.push(" ")
+            push_reg_vec(mut out, d)
+            out.push(", ")
+            push_reg_vec(mut out, a)
+            out.push(", ")
+            push_reg_vec(mut out, b)
+            out.push(", ")
+            push_reg_vec(mut out, c)
+            out.push(";\n")
+        }
+    }
+}
+
+priv fn emit_kernel(mut out: str, k: KernelIr) {
+    out.push(".visible .entry ")
+    out.push(k.name)
+    out.push("(\n")
+    for i in 0..k.params.len() {
+        let p = k.params[i]
+        out.push("    .param ")
+        out.push(p.ty.ptx_name())
+        out.push(" ")
+        out.push(p.name)
+        if i + 1 < k.params.len() { out.push(",") }
+        out.push("\n")
+    }
+    out.push(")")
+    match k.reqntid {
+        .Some((x, y, z)) => out.push(" .reqntid ${x}, ${y}, ${z}"),
+        .None => {}
+    }
+    match k.maxnreg {
+        .Some(mr) => out.push(" .maxnreg ${mr}"),
+        .None => {}
+    }
+    out.push("\n{\n")
+    for s in k.shared {
+        out.push("    .shared .align ${s.align} ")
+        out.push(s.elem_ty.ptx_name())
+        out.push(" ")
+        out.push(s.name)
+        out.push("[${s.count}];\n")
+    }
+    push_reg_decl(mut out, .Pred, k.n_pred)
+    push_reg_decl(mut out, .B16, k.n_b16)
+    push_reg_decl(mut out, .B32, k.n_b32)
+    push_reg_decl(mut out, .B64, k.n_b64)
+    push_reg_decl(mut out, .F32, k.n_f32)
+    push_reg_decl(mut out, .F64, k.n_f64)
+    for inst in k.insts {
+        emit_inst(mut out, inst)
+    }
+    out.push("}\n\n")
+}
+
+/// Verify `m` against all structural and ISA capability invariants, then emit PTX text.
+pub fn compile_module(m: PtxModule) -> str fails { PtxError } {
+    verify_module(m)?
+    let out = ".version ${m.version.ptx_text()}\n.target ${m.arch.ptx_name()}\n.address_size ${m.address_size}\n\n"
+    for k in m.kernels {
+        emit_kernel(mut out, k)
+    }
+    out
+}
