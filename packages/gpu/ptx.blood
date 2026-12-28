@@ -539,6 +539,57 @@ L_relu32_done:
     ret;
 }
 
+.visible .entry vec_relu_bwd_f32(
+    .param .u64 param_x,
+    .param .u64 param_dy,
+    .param .u64 param_out,
+    .param .u64 param_n
+)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<14>;
+    .reg .f32 %f<4>;
+
+    ld.param.u64 %rd1, [param_x];
+    ld.param.u64 %rd2, [param_dy];
+    ld.param.u64 %rd3, [param_out];
+    ld.param.u64 %rd4, [param_n];
+
+    cvta.to.global.u64 %rd5, %rd1;
+    cvta.to.global.u64 %rd6, %rd2;
+    cvta.to.global.u64 %rd7, %rd3;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    cvt.u64.u32 %rd8, %r4;
+
+    mov.u32 %r1, %nctaid.x;
+    mul.wide.u32 %rd9, %r1, %r2;
+
+    mov.f32 %f3, 0f00000000;
+
+L_relu_bwd32_loop:
+    setp.ge.u64 %p1, %rd8, %rd4;
+    @%p1 bra L_relu_bwd32_done;
+    shl.b64 %rd10, %rd8, 2;
+    add.u64 %rd11, %rd5, %rd10;
+    add.u64 %rd12, %rd6, %rd10;
+    add.u64 %rd13, %rd7, %rd10;
+    ld.global.f32 %f0, [%rd11];
+    ld.global.f32 %f1, [%rd12];
+    setp.gt.f32 %p2, %f0, %f3;
+    selp.f32 %f2, %f1, %f3, %p2;
+    st.global.f32 [%rd13], %f2;
+    add.u64 %rd8, %rd8, %rd9;
+    bra L_relu_bwd32_loop;
+
+L_relu_bwd32_done:
+    ret;
+}
+
 .visible .entry add_row_bias_f64(
     .param .u64 param_x,
     .param .u64 param_bias,
@@ -3594,6 +3645,7 @@ pub const KERNEL_VEC_RELU_F64: str = "vec_relu_f64"
 pub const KERNEL_VEC_ADD_F32: str = "vec_add_f32"
 pub const KERNEL_VEC_MUL_F32: str = "vec_mul_f32"
 pub const KERNEL_VEC_RELU_F32: str = "vec_relu_f32"
+pub const KERNEL_VEC_RELU_BWD_F32: str = "vec_relu_bwd_f32"
 pub const KERNEL_ADD_ROW_BIAS_F64: str = "add_row_bias_f64"
 pub const KERNEL_ADD_ROW_BIAS_F32: str = "add_row_bias_f32"
 pub const KERNEL_BIAS_RELU_F64: str = "bias_relu_f64"

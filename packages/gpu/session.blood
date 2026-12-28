@@ -1247,6 +1247,40 @@ pub fn GpuSession.relu(mut s: GpuSession, x: DeviceArray) -> DeviceArray needs {
     out
 }
 
+/// Resident ReLU backward for `F32`: `out[i] = x[i] > 0 ? dy[i] : 0`.
+pub fn GpuSession.relu_bwd_f32(
+    mut s: GpuSession,
+    x: DeviceArray,
+    dy: DeviceArray,
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    validate_owned(s, x)
+    validate_owned(s, dy)
+    if x.dev_dtype != .F32 || dy.dev_dtype != .F32 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let count = checked_shape_len(x.rows, x.cols)?
+    if dy.rows != x.rows || dy.cols != x.cols {
+        fail bml.core.Error.ShapeMismatch { rows: dy.rows, cols: dy.cols, len: count }
+    }
+    let out = make_device_array(mut s, .F32, x.rows, x.cols, false)?
+    if count > 0u64 {
+        let _ = try {
+            let slot = ensure_kernel(mut s, KERNEL_VEC_RELU_BWD_F32, c"vec_relu_bwd_f32")?
+            CudaDriver.launch_binary(slot, s.stream, x.dev_buf, dy.dev_buf, out.dev_buf, count)?
+            record_pending_use(mut s, x.resource)?
+            record_pending_use(mut s, dy.resource)?
+            record_pending_use(mut s, out.resource)?
+            ()
+        } catch {
+            e => {
+                s.destroy(move out)
+                fail e
+            }
+        }
+    }
+    out
+}
+
 pub fn GpuSession.bias_add_into(
     mut s: GpuSession,
     x: DeviceArray,

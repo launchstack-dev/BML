@@ -2257,7 +2257,8 @@ int32_t bml_cuda_launch_row_unary(
 #if BML_CUDA_POSIX
     if (rows == 0ULL || cols == 0ULL) return BML_CUDA_OK;
     if (d_x == 0ULL || d_out == 0ULL) return BML_CUDA_ERR_INVALID_ARGS;
-    uint64_t blocks = 1ULL + (rows - 1ULL) / 256ULL;
+    // 1 warp (32 lanes) per row, 256 threads (8 warps) per block -> ceil(rows * 32 / 256).
+    uint64_t blocks = 1ULL + (rows - 1ULL) / 8ULL;
     if (blocks > 65535ULL) blocks = 65535ULL;
     CUfunction func = NULL;
     fn_cuLaunchKernel_t fn_launch = NULL;
@@ -2294,7 +2295,8 @@ int32_t bml_cuda_launch_row_f32_param(
 #if BML_CUDA_POSIX
     if (rows == 0ULL || cols == 0ULL) return BML_CUDA_OK;
     if (d_x == 0ULL || d_out == 0ULL) return BML_CUDA_ERR_INVALID_ARGS;
-    uint64_t blocks = 1ULL + (rows - 1ULL) / 256ULL;
+    // 1 warp (32 lanes) per row, 256 threads (8 warps) per block -> ceil(rows * 32 / 256).
+    uint64_t blocks = 1ULL + (rows - 1ULL) / 8ULL;
     if (blocks > 65535ULL) blocks = 65535ULL;
     CUfunction func = NULL;
     fn_cuLaunchKernel_t fn_launch = NULL;

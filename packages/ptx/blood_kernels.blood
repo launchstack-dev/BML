@@ -12,6 +12,9 @@ pub fn nv_tid_x() -> u32 { 0u32 }
 pub fn nv_ctaid_x() -> u32 { 0u32 }
 pub fn nv_ntid_x() -> u32 { 1u32 }
 pub fn nv_nctaid_x() -> u32 { 1u32 }
+pub fn nv_warp_size() -> u32 { 1u32 }
+pub fn nv_shfl_down_f32(val: f32, delta: u32) -> f32 { let _ = delta; val }
+pub fn nv_shfl_idx_f32(val: f32, src: u32) -> f32 { let _ = src; val }
 pub fn nv_exp_f32(x: f32) -> f32 { x.to_f64().exp().to_f32() }
 pub fn nv_rsqrt_f32(x: f32) -> f32 { (1.0 / x.to_f64().sqrt()).to_f32() }
 
@@ -54,78 +57,124 @@ pub fn blood_nv_gelu_f32(x: [f32], mut out: [f32]) {
     }
 }
 
-/// One-thread-per-row numerically stable softmax over row-major `(rows, cols)`.
+/// Warp-cooperative numerically stable softmax over row-major `(rows, cols)`.
+/// Runs 1 warp (32 coalesced lanes on NVPTX64, 1 lane on CPU) per row with
+/// zero shared memory and zero register spills.
 @overflow(wrap)
 pub fn blood_nv_row_softmax_f32(x: [f32], mut out: [f32], rows: u64, cols: u64) {
     if cols == 0u64 || rows > x.len() / cols || rows > out.len() / cols {
         return
     }
+    let ws_u32 = nv_warp_size()
+    if ws_u32 == 0u32 {
+        return
+    }
+    let ws = ws_u32.to_u64()
     let tid = (nv_ctaid_x() * nv_ntid_x() + nv_tid_x()).to_u64()
-    let stride = (nv_nctaid_x() * nv_ntid_x()).to_u64()
-    let row = tid
-    while row < rows && stride > 0u64 {
+    let total_threads = (nv_nctaid_x() * nv_ntid_x()).to_u64()
+    let lane = tid % ws
+    let warp_id = tid / ws
+    let num_warps = total_threads / ws
+    let row = warp_id
+    while row < rows && num_warps > 0u64 {
         let base = row * cols
         if base < x.len() && cols <= x.len() - base && cols <= out.len() - base {
-            let mx = x[base]
-            let j: u64 = 1u64
+            let local_max = if lane < cols { x[base + lane] } else { x[base] }
+            let j = lane + ws
             while j < cols {
                 let v = x[base + j]
-                if v > mx { mx = v }
-                j = j + 1u64
+                if v > local_max { local_max = v }
+                j = j + ws
             }
-            let sum: f32 = 0.0f32
-            let k: u64 = 0u64
+            let dm = ws_u32 / 2u32
+            while dm > 0u32 {
+                let other = nv_shfl_down_f32(local_max, dm)
+                if other > local_max { local_max = other }
+                dm = dm / 2u32
+            }
+            let mx = nv_shfl_idx_f32(local_max, 0u32)
+
+            let local_sum: f32 = 0.0f32
+            let k = lane
             while k < cols {
                 let ev = nv_exp_f32(x[base + k] - mx)
                 out[base + k] = ev
-                sum = sum + ev
-                k = k + 1u64
+                local_sum = local_sum + ev
+                k = k + ws
             }
+            let ds = ws_u32 / 2u32
+            while ds > 0u32 {
+                local_sum = local_sum + nv_shfl_down_f32(local_sum, ds)
+                ds = ds / 2u32
+            }
+            let sum = nv_shfl_idx_f32(local_sum, 0u32)
             let inv_sum = 1.0f32 / sum
-            let c: u64 = 0u64
+            let c = lane
             while c < cols {
                 out[base + c] = out[base + c] * inv_sum
-                c = c + 1u64
+                c = c + ws
             }
         }
-        row = row + stride
+        row = row + num_warps
     }
 }
 
-/// One-thread-per-row LayerNorm over row-major `(rows, cols)` (unit gamma, zero beta).
+/// Warp-cooperative LayerNorm over row-major `(rows, cols)` (unit gamma, zero beta).
+/// Runs 1 warp (32 coalesced lanes on NVPTX64, 1 lane on CPU) per row with
+/// zero shared memory and zero register spills.
 @overflow(wrap)
 pub fn blood_nv_row_layernorm_f32(x: [f32], mut out: [f32], rows: u64, cols: u64, eps: f32) {
     if cols == 0u64 || rows > x.len() / cols || rows > out.len() / cols {
         return
     }
+    let ws_u32 = nv_warp_size()
+    if ws_u32 == 0u32 {
+        return
+    }
+    let ws = ws_u32.to_u64()
     let tid = (nv_ctaid_x() * nv_ntid_x() + nv_tid_x()).to_u64()
-    let stride = (nv_nctaid_x() * nv_ntid_x()).to_u64()
+    let total_threads = (nv_nctaid_x() * nv_ntid_x()).to_u64()
+    let lane = tid % ws
+    let warp_id = tid / ws
+    let num_warps = total_threads / ws
     let inv_cols = 1.0f32 / cols.to_f32()
-    let row = tid
-    while row < rows && stride > 0u64 {
+    let row = warp_id
+    while row < rows && num_warps > 0u64 {
         let base = row * cols
         if base < x.len() && cols <= x.len() - base && cols <= out.len() - base {
-            let sum: f32 = 0.0f32
-            let j: u64 = 0u64
+            let local_sum: f32 = 0.0f32
+            let j = lane
             while j < cols {
-                sum = sum + x[base + j]
-                j = j + 1u64
+                local_sum = local_sum + x[base + j]
+                j = j + ws
             }
-            let mean = sum * inv_cols
-            let vsum: f32 = 0.0f32
-            let k: u64 = 0u64
+            let d1 = ws_u32 / 2u32
+            while d1 > 0u32 {
+                local_sum = local_sum + nv_shfl_down_f32(local_sum, d1)
+                d1 = d1 / 2u32
+            }
+            let mean = nv_shfl_idx_f32(local_sum, 0u32) * inv_cols
+
+            let local_vsum: f32 = 0.0f32
+            let k = lane
             while k < cols {
-                let d = x[base + k] - mean
-                vsum = vsum + d * d
-                k = k + 1u64
+                let diff = x[base + k] - mean
+                local_vsum = local_vsum + diff * diff
+                k = k + ws
             }
-            let inv_std = nv_rsqrt_f32(vsum * inv_cols + eps)
-            let c: u64 = 0u64
+            let d2 = ws_u32 / 2u32
+            while d2 > 0u32 {
+                local_vsum = local_vsum + nv_shfl_down_f32(local_vsum, d2)
+                d2 = d2 / 2u32
+            }
+            let inv_std = nv_rsqrt_f32(nv_shfl_idx_f32(local_vsum, 0u32) * inv_cols + eps)
+
+            let c = lane
             while c < cols {
                 out[base + c] = (x[base + c] - mean) * inv_std
-                c = c + 1u64
+                c = c + ws
             }
         }
-        row = row + stride
+        row = row + num_warps
     }
 }

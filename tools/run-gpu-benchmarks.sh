@@ -31,7 +31,7 @@ Workspace {
 EOF
 
 cp "$root/package.lock" "$ws/package.lock"
-cp -r "$root/packages/core" "$root/packages/array" "$root/packages/ptx" "$root/packages/gpu" "$ws/packages/"
+cp -r "$root/packages/core" "$root/packages/array" "$root/packages/linalg" "$root/packages/sci" "$root/packages/torch" "$root/packages/ptx" "$root/packages/gpu" "$ws/packages/"
 cp "$root/packages/gpu/cuda_shim.c" "$ws/packages/gpubench/cuda_shim.c"
 
 cat > "$ws/packages/gpubench/package.blood" <<'EOF'

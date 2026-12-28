@@ -44,21 +44,45 @@ INTRINSIC_MAP = {
         "i32",
         "",
         "  %v = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()\n  ret i32 %v\n",
+        "alwaysinline nounwind readnone",
     ),
     "nv_ctaid_x": (
         "i32",
         "",
         "  %v = call i32 @llvm.nvvm.read.ptx.sreg.ctaid.x()\n  ret i32 %v\n",
+        "alwaysinline nounwind readnone",
     ),
     "nv_ntid_x": (
         "i32",
         "",
         "  %v = call i32 @llvm.nvvm.read.ptx.sreg.ntid.x()\n  ret i32 %v\n",
+        "alwaysinline nounwind readnone",
     ),
     "nv_nctaid_x": (
         "i32",
         "",
         "  %v = call i32 @llvm.nvvm.read.ptx.sreg.nctaid.x()\n  ret i32 %v\n",
+        "alwaysinline nounwind readnone",
+    ),
+    "nv_warp_size": (
+        "i32",
+        "",
+        "  ret i32 32\n",
+        "alwaysinline nounwind readnone",
+    ),
+    "nv_shfl_down_f32": (
+        "float",
+        "float %val, i32 %delta",
+        "  %v = call float @llvm.nvvm.shfl.sync.down.f32(i32 -1, float %val, i32 %delta, i32 31)\n"
+        "  ret float %v\n",
+        "alwaysinline nounwind convergent",
+    ),
+    "nv_shfl_idx_f32": (
+        "float",
+        "float %val, i32 %src",
+        "  %v = call float @llvm.nvvm.shfl.sync.idx.f32(i32 -1, float %val, i32 %src, i32 31)\n"
+        "  ret float %v\n",
+        "alwaysinline nounwind convergent",
     ),
     "nv_exp_f32": (
         "float",
@@ -66,6 +90,7 @@ INTRINSIC_MAP = {
         "  %scaled = fmul float %x, 0x3FF7154760000000\n"
         "  %v = call float @llvm.nvvm.ex2.approx.f(float %scaled)\n"
         "  ret float %v\n",
+        "alwaysinline nounwind readnone",
     ),
     "nv_rsqrt_f32": (
         "float",
@@ -73,6 +98,7 @@ INTRINSIC_MAP = {
         "  %sq = call float @llvm.nvvm.sqrt.rn.f(float %x)\n"
         "  %v = fdiv float 1.0, %sq\n"
         "  ret float %v\n",
+        "alwaysinline nounwind readnone",
     ),
 }
 
@@ -208,6 +234,8 @@ def build_nvptx_module_ir(
         "declare i32 @llvm.nvvm.read.ptx.sreg.ctaid.x() nounwind readnone",
         "declare i32 @llvm.nvvm.read.ptx.sreg.ntid.x() nounwind readnone",
         "declare i32 @llvm.nvvm.read.ptx.sreg.nctaid.x() nounwind readnone",
+        "declare float @llvm.nvvm.shfl.sync.down.f32(i32, float, i32, i32) nounwind convergent",
+        "declare float @llvm.nvvm.shfl.sync.idx.f32(i32, float, i32, i32) nounwind convergent",
         "declare float @llvm.nvvm.ex2.approx.f(float) nounwind readnone",
         "declare float @llvm.nvvm.sqrt.rn.f(float) nounwind readnone",
         "declare void @llvm.trap() noreturn nounwind",
@@ -222,8 +250,8 @@ def build_nvptx_module_ir(
                 matched_key = k
                 break
         assert matched_key is not None
-        ret_ty, params_ir, body_ir = INTRINSIC_MAP[matched_key]
-        parts.append(f"define internal {ret_ty} @{sym}({params_ir}) alwaysinline nounwind readnone {{")
+        ret_ty, params_ir, body_ir, attrs = INTRINSIC_MAP[matched_key]
+        parts.append(f"define internal {ret_ty} @{sym}({params_ir}) {attrs} {{")
         parts.append(body_ir.rstrip("\n"))
         parts.append("}")
         parts.append("")
