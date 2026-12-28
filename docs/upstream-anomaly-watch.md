@@ -9,8 +9,8 @@
 
 ## Methodology and GitHub Auth Audit
 
-- `Observed:` Strictly read-only access was used against GitHub and `anomalyco/blood` (zero issues, PRs, comments, forks, or stars created).
-- `Observed:` `gh auth status` on Windows confirmed active account `mozayed007` (`Active account: true`, protocol `https`; `mozayed-volvetech` inactive and never used). Read-only `gh release`, `gh repo`, `gh pr`, and `gh issue` queries ran under `mozayed007`.
+- `Observed:` The initial upstream inspection used strictly read-only access against GitHub and `anomalyco/blood` (zero PRs, forks, or stars created). On 2026-12-28, after BML upgraded to Blood `v0.0.25` and passed GitHub Actions CI (`6e5a2eced6686f096182ba820ed6d1fd0c49e5f3`, run `52362103162`), one vetted design issue and three comments were posted under `mozayed007` with zero PRs and zero pasted patches (`README.md:239`, `AGENTS.md:58`).
+- `Observed:` `gh auth status` on Windows confirmed active account `mozayed007` (`Active account: true`, protocol `https`; `mozayed-volvetech` inactive and never used). All `gh` queries and upstream issue/comment posts ran under `mozayed007`.
 - `Observed:` `gh` is not installed in WSL2 (`gh: command not found`), so WSL2 used public HTTPS `git clone --no-single-branch https://github.com/anomalyco/blood.git` and `git fetch --all --tags`.
 - `Observed:` `anomalyco/blood` has `19,184` stars, `796` forks, MIT License (`LICENSE`), default branch `dev` (no `main` branch; `production` tracks the release/site cut), and an explicit policy against external pull requests (`README.md:239`).
 
@@ -210,4 +210,17 @@ Before proposing anything to `anomalyco/blood`, BML must respect four primary-so
   - In `compiler/llvm/metadata.blood:195-212`, Blood's LLVM backend intentionally reserves module-scope metadata IDs `!0` (`ColdEdge.Then`: `!0 = !{!"branch_weights", i32 1, i32 10000}`) and `!1` (`ColdEdge.Else`: `!1 = !{!"branch_weights", i32 10000, i32 1}`) in every emitted `.ll` shard (`COLD_PROF_MD_COUNT = 2u64`, `COLD_PROF_THEN_ROW`, `cold_branch_prof`). Every `.ll` shard produced by `blood build --emit ir` is valid, self-consistent LLVM IR with `!0` and `!1` properly defined at module scope.
   - In `f:\projects\BML\tools\compile-blood-nvptx.py:165-200` and `:290-294`, BML's out-of-tree rewriter regex-extracts only individual `define ... { ... }` function bodies from the host `.ll` shards (discarding each shard's module-level `!0`/`!1` definitions) and then appends synthetic `!nvvm.annotations` starting at `!0 = !{ptr @blood_nv_saxpy_f32, !"kernel", i32 1}`.
   - Stripping `, !prof !\d+` in `tools/compile-blood-nvptx.py:197` is therefore an artifact of BML's out-of-tree IR splicing, **not a bug in `blood --emit ir`**.
-- **Verdict:** `not a fit`. Do **not** file a `!prof` compiler bug report. If BML wants to contribute compiler-side GPU feedback, the appropriate venue is a short field-report comment on existing open **Issue `#267`** (pure-Blood NVPTX/AMDGCN targets), sharing BML's verified 4-kernel `sm_89` results (`0B` spills, `557.1 GB/s` DRAM / `670.2 GB/s` L2) and noting related open issues `#5816` (`/usr/local/cuda/*` in `pkg_system_dir`), `#411` (`--emit ir --opt`), and `#658` (`--emit ir` for libraries).
+- **Verdict:** `not a fit`. Do **not** file a `!prof` compiler bug report. If BML wants to contribute compiler-side GPU feedback, the appropriate venue is a short field-report comment on existing open **Issue `#267`** (pure-Blood NVPTX/AMDGCN targets), sharing BML's verified 4-kernel `sm_89` results (`0B` spills, `580.9 GB/s` DRAM / `732.0 GB/s` L2 under Blood `0.0.25`) and noting related open issues `#5816` (`/usr/local/cuda/*` in `pkg_system_dir`), `#411` (`--emit ir --opt`), and `#658` (`--emit ir` for libraries).
+
+---
+
+### 4. Live Upstream Tracking Links (Posted 2026-12-28)
+
+Posted under `mozayed007` (`Active account: true`, zero PRs, zero pasted patches) anchored to CI-green BML commit `6e5a2eced6686f096182ba820ed6d1fd0c49e5f3` (`https://github.com/mozayed007/BML/actions/runs/52362103162`):
+
+| Item | Target | Live URL |
+| --- | --- | --- |
+| Pure-Blood `packages/ptx` IR, verifier, and `bf16`/`fp8` codecs | New issue (`#10888`) | https://github.com/anomalyco/blood/issues/10888 |
+| Headless Linux WSL2 `libcuda.so.1` + `ShaderFormat.Ptx` data point | Comment on `#5594` | https://github.com/anomalyco/blood/issues/5594#issuecomment-8160882934 |
+| Opt-in FMA-packed `blas.Simd` alongside bit-exact `blas.Ref` | Comment on `#5291` | https://github.com/anomalyco/blood/issues/5291#issuecomment-8160883624 |
+| Zero-fork Blood `0.0.25` to NVPTX64 (`sm_89`) field report | Comment on `#267` | https://github.com/anomalyco/blood/issues/267#issuecomment-8160884533 |
