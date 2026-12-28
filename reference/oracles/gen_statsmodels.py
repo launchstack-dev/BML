@@ -11,6 +11,9 @@ import statsmodels.api as sm
 import statsmodels
 from statsmodels.duration.hazard_regression import PHReg
 from statsmodels.duration.survfunc import SurvfuncRight
+from statsmodels.genmod.cov_struct import Exchangeable
+from statsmodels.genmod.generalized_estimating_equations import GEE
+from statsmodels.regression.mixed_linear_model import MixedLM
 from statsmodels.stats.diagnostic import acorr_ljungbox, het_breuschpagan
 from statsmodels.stats.outliers_influence import variance_inflation_factor
 from statsmodels.stats.stattools import durbin_watson, jarque_bera
@@ -899,6 +902,111 @@ def build() -> list[dict[str, Any]]:
         },
         "VAR(Y).fit(1, trend='ct') and VAR(Y).fit(1, trend='ctt'): deterministic-term params plus 4-step forecasts and 95% intervals.",
         options={"lags": 1, "steps": 4, "alpha": 0.05},
+    )
+
+    # 26. GEE (Gaussian / Identity, Exchangeable working correlation) with Liang-Zeger sandwich covariance.
+    gee_groups = np.repeat(np.arange(8, dtype=np.float64), 4)
+    gee_t = np.tile(np.array([0.0, 1.0, 2.0, 3.0], dtype=np.float64), 8)
+    gee_x1 = np.array(
+        [
+            -1.1, 0.4, 1.2, -0.5,
+            0.8, -0.9, -0.3, 0.4,
+            -0.6, 1.3, -0.2, -0.5,
+            1.0, -0.4, -1.2, 0.6,
+            -0.7, -0.3, 1.4, -0.4,
+            0.5, 1.1, -0.8, -0.8,
+            -1.3, 0.2, 0.7, 0.4,
+            0.9, -1.0, 0.3, -0.2,
+        ],
+        dtype=np.float64,
+    )
+    gee_X = np.column_stack([gee_x1, gee_t])
+    gee_Xd = sm.add_constant(gee_X, has_constant="add")
+    gee_u0 = np.array([1.15, -0.90, 0.65, -1.20, 0.80, -0.55, 0.40, -0.35], dtype=np.float64)
+    gee_eps = np.array(
+        [
+            0.14, -0.18, 0.21, -0.11,
+            -0.15, 0.23, -0.09, 0.12,
+            0.19, -0.14, 0.08, -0.22,
+            -0.10, 0.16, -0.20, 0.17,
+            0.13, -0.19, 0.15, -0.08,
+            -0.21, 0.11, 0.18, -0.13,
+            0.09, -0.16, 0.22, -0.15,
+            -0.12, 0.20, -0.11, 0.14,
+        ],
+        dtype=np.float64,
+    )
+    gee_y = 2.0 + 1.25 * gee_x1 - 0.45 * gee_t + gee_u0[gee_groups.astype(int)] + gee_eps
+    gee_X_new = np.array([[-0.5, 0.0], [0.25, 1.5], [1.0, 3.0]], dtype=np.float64)
+    gee_res = GEE(
+        gee_y,
+        gee_Xd,
+        groups=gee_groups,
+        family=sm.families.Gaussian(),
+        cov_struct=Exchangeable(),
+    ).fit(maxiter=200, ctol=1e-12)
+    gee_ci = np.asarray(gee_res.conf_int(alpha=0.05), dtype=np.float64)
+    gee_pred = np.asarray(gee_res.predict(sm.add_constant(gee_X_new, has_constant="add")), dtype=np.float64)
+    add_sm_case(
+        "gee_exchangeable_gaussian",
+        "statsmodels.genmod.generalized_estimating_equations.GEE",
+        "gee_exchangeable_gaussian",
+        {
+            "X": arr(gee_X, "f64"),
+            "y": arr(gee_y, "f64"),
+            "groups": arr(gee_groups, "f64"),
+            "X_new": arr(gee_X_new, "f64"),
+        },
+        {
+            "params": arr(np.asarray(gee_res.params, dtype=np.float64), "f64"),
+            "bse": arr(np.asarray(gee_res.bse, dtype=np.float64), "f64"),
+            "naive_bse": arr(np.sqrt(np.diag(np.asarray(gee_res.cov_naive, dtype=np.float64))), "f64"),
+            "zvalues": arr(np.asarray(gee_res.tvalues, dtype=np.float64), "f64"),
+            "pvalues": arr(np.asarray(gee_res.pvalues, dtype=np.float64), "f64"),
+            "conf_lower": arr(gee_ci[:, 0], "f64"),
+            "conf_upper": arr(gee_ci[:, 1], "f64"),
+            "cov_params": arr(np.asarray(gee_res.cov_robust, dtype=np.float64), "f64"),
+            "scale": scalar(float(gee_res.scale), "f64"),
+            "dep_param": scalar(float(gee_res.cov_struct.dep_params), "f64"),
+            "predict": arr(gee_pred, "f64"),
+        },
+        "GEE(y, add_constant(X), groups=groups, family=Gaussian(), cov_struct=Exchangeable()).fit(maxiter=200, ctol=1e-12) on 8x4 clustered dataset.",
+        options={"family": "Gaussian", "link": "Identity", "cov_struct": "Exchangeable", "add_intercept": True, "alpha": 0.05},
+        tol={"rtol": 1e-8, "atol": 1e-10},
+    )
+
+    # 27. MixedLM random-intercept REML on the 8x4 clustered dataset.
+    mlm_res = MixedLM(gee_y, gee_Xd, groups=gee_groups).fit(reml=True, method="powell")
+    p_fe = gee_Xd.shape[1]
+    mlm_ci = np.asarray(mlm_res.conf_int(alpha=0.05)[:p_fe], dtype=np.float64)
+    mlm_re = np.array([[float(mlm_res.random_effects[float(g)].iloc[0])] for g in range(8)], dtype=np.float64)
+    mlm_pred = np.asarray(sm.add_constant(gee_X_new, has_constant="add") @ np.asarray(mlm_res.fe_params, dtype=np.float64), dtype=np.float64)
+    add_sm_case(
+        "mixedlm_random_intercept_reml",
+        "statsmodels.regression.mixed_linear_model.MixedLM",
+        "mixedlm_random_intercept_reml",
+        {
+            "X": arr(gee_X, "f64"),
+            "y": arr(gee_y, "f64"),
+            "groups": arr(gee_groups, "f64"),
+            "X_new": arr(gee_X_new, "f64"),
+        },
+        {
+            "fe_params": arr(np.asarray(mlm_res.fe_params, dtype=np.float64), "f64"),
+            "bse_fe": arr(np.asarray(mlm_res.bse_fe, dtype=np.float64), "f64"),
+            "zvalues": arr(np.asarray(mlm_res.tvalues[:p_fe], dtype=np.float64), "f64"),
+            "pvalues": arr(np.asarray(mlm_res.pvalues[:p_fe], dtype=np.float64), "f64"),
+            "conf_lower": arr(mlm_ci[:, 0], "f64"),
+            "conf_upper": arr(mlm_ci[:, 1], "f64"),
+            "cov_re": arr(np.asarray(mlm_res.cov_re, dtype=np.float64), "f64"),
+            "scale": scalar(float(mlm_res.scale), "f64"),
+            "llf": scalar(float(mlm_res.llf), "f64"),
+            "random_effects": arr(mlm_re, "f64"),
+            "predict": arr(mlm_pred, "f64"),
+        },
+        "MixedLM(y, add_constant(X), groups=groups).fit(reml=True, method='powell') random-intercept REML fit, BLUP random effects, and marginal predictions.",
+        options={"add_intercept": True, "reml": True, "alpha": 0.05},
+        tol={"rtol": 1e-6, "atol": 1e-7},
     )
     return out
 

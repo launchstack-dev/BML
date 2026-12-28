@@ -502,6 +502,7 @@ pub fn case_ids() -> Vec<str> {
     ids.push("statsmodels/diagnostics_hc0_to_hc3")
     ids.push("statsmodels/diagnostics_influence")
     ids.push("statsmodels/exp_smoothing_ses_and_holt")
+    ids.push("statsmodels/gee_exchangeable_gaussian")
     ids.push("statsmodels/glm_binomial_logit")
     ids.push("statsmodels/glm_binomial_probit")
     ids.push("statsmodels/glm_gamma_log")
@@ -513,6 +514,7 @@ pub fn case_ids() -> Vec<str> {
     ids.push("statsmodels/gls_ar1_sigma")
     ids.push("statsmodels/kaplan_meier_right_censored")
     ids.push("statsmodels/logit_overlap")
+    ids.push("statsmodels/mixedlm_random_intercept_reml")
     ids.push("statsmodels/ols_intercept_false")
     ids.push("statsmodels/ols_intercept_true")
     ids.push("statsmodels/poisson_log_link")
@@ -7756,6 +7758,54 @@ priv fn safe_case_100c1852_statsmodels_exp_smoothing_ses_and_holt() -> str {
     try { case_100c1852_statsmodels_exp_smoothing_ses_and_holt()? } catch { _ => case_error("statsmodels/exp_smoothing_ses_and_holt", "Error") }
 }
 
+priv fn case_a96778a6_statsmodels_gee_exchangeable_gaussian() -> str fails { bml.core.Error } {
+    let in_0_x = bml.array.Array.from_f64(32u64, 2u64, [-1.1f64, 0.0f64, 0.4f64, 1.0f64, 1.2f64, 2.0f64, -0.5f64, 3.0f64, 0.8f64, 0.0f64, -0.9f64, 1.0f64, -0.3f64, 2.0f64, 0.4f64, 3.0f64, -0.6f64, 0.0f64, 1.3f64, 1.0f64, -0.2f64, 2.0f64, -0.5f64, 3.0f64, 1.0f64, 0.0f64, -0.4f64, 1.0f64, -1.2f64, 2.0f64, 0.6f64, 3.0f64, -0.7f64, 0.0f64, -0.3f64, 1.0f64, 1.4f64, 2.0f64, -0.4f64, 3.0f64, 0.5f64, 0.0f64, 1.1f64, 1.0f64, -0.8f64, 2.0f64, -0.8f64, 3.0f64, -1.3f64, 0.0f64, 0.2f64, 1.0f64, 0.7f64, 2.0f64, 0.4f64, 3.0f64, 0.9f64, 0.0f64, -1.0f64, 1.0f64, 0.3f64, 2.0f64, -0.2f64, 3.0f64])?
+    let in_1_y = bml.array.Vector.from_f64([1.915f64, 3.0199999999999996f64, 3.96f64, 1.0649999999999997f64, 1.9500000000000002f64, -0.24500000000000002f64, -0.265f64, 0.3699999999999999f64, 2.09f64, 3.6849999999999996f64, 1.58f64, 0.45499999999999996f64, 1.9499999999999997f64, 0.010000000000000092f64, -1.8f64, 0.37f64, 2.055f64, 1.7850000000000001f64, 3.8000000000000003f64, 0.87f64, 1.8650000000000002f64, 2.485f64, -0.2700000000000001f64, -1.0300000000000002f64, 0.865f64, 2.04f64, 2.595f64, 1.4f64, 2.655f64, 0.15000000000000002f64, 1.015f64, 0.18999999999999995f64])
+    let in_2_groups = bml.array.Vector.from_f64([0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, 2.0f64, 2.0f64, 2.0f64, 2.0f64, 3.0f64, 3.0f64, 3.0f64, 3.0f64, 4.0f64, 4.0f64, 4.0f64, 4.0f64, 5.0f64, 5.0f64, 5.0f64, 5.0f64, 6.0f64, 6.0f64, 6.0f64, 6.0f64, 7.0f64, 7.0f64, 7.0f64, 7.0f64])
+    let in_3_x_new = bml.array.Array.from_f64(3u64, 2u64, [-0.5f64, 0.0f64, 0.25f64, 1.5f64, 1.0f64, 3.0f64])?
+    let res = bml.statsmodels.Gee { family: bml.statsmodels.GlmFamily.Gaussian, link: bml.statsmodels.GlmLink.Identity, cov_struct: bml.statsmodels.GeeCovStruct.Exchangeable, add_intercept: true, max_iter: 200u64, tol: 1.0e-12f64 }.fit(in_0_x.clone(), in_1_y.clone(), in_2_groups.clone())?
+    let ci = res.conf_int(0.05f64)?
+    let pred = res.predict(in_3_x_new.clone())?
+    let out_json = "{"
+    out_json.push("\"params\":")
+    out_json.push(jvec_f64(res.params()))
+    out_json.push(",")
+    out_json.push("\"bse\":")
+    out_json.push(jvec_f64(res.bse()))
+    out_json.push(",")
+    out_json.push("\"naive_bse\":")
+    out_json.push(jvec_f64(res.naive_bse()))
+    out_json.push(",")
+    out_json.push("\"zvalues\":")
+    out_json.push(jvec_f64(res.zvalues()))
+    out_json.push(",")
+    out_json.push("\"pvalues\":")
+    out_json.push(jvec_f64(res.pvalues()))
+    out_json.push(",")
+    out_json.push("\"conf_lower\":")
+    out_json.push(jvec_f64(ci.0))
+    out_json.push(",")
+    out_json.push("\"conf_upper\":")
+    out_json.push(jvec_f64(ci.1))
+    out_json.push(",")
+    out_json.push("\"cov_params\":")
+    out_json.push(jarray(res.cov_params()))
+    out_json.push(",")
+    out_json.push("\"scale\":")
+    out_json.push(jf64(res.scale()))
+    out_json.push(",")
+    out_json.push("\"dep_param\":")
+    out_json.push(jf64(res.dep_param()))
+    out_json.push(",")
+    out_json.push("\"predict\":")
+    out_json.push(jvec_f64(pred))
+    out_json.push("}")
+    case_ok("statsmodels/gee_exchangeable_gaussian", out_json)
+}
+priv fn safe_case_a96778a6_statsmodels_gee_exchangeable_gaussian() -> str {
+    try { case_a96778a6_statsmodels_gee_exchangeable_gaussian()? } catch { _ => case_error("statsmodels/gee_exchangeable_gaussian", "Error") }
+}
+
 priv fn case_bc2bcaff_statsmodels_glm_binomial_logit() -> str fails { bml.core.Error } {
     let in_0_x = bml.array.Array.from_f64(10u64, 2u64, [-2.5f64, 0.5f64, -1.8f64, -0.4f64, -1.2f64, 1.1f64, -0.5f64, -0.8f64, 0.3f64, 0.9f64, 0.9f64, -0.6f64, 1.6f64, 0.4f64, 2.1f64, -1.0f64, 2.7f64, 0.8f64, -0.8f64, 0.2f64])?
     let in_1_y = bml.array.Vector.from_f64([0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64, 0.0f64])
@@ -8451,6 +8501,54 @@ priv fn case_7dbba4c7_statsmodels_logit_overlap() -> str fails { bml.core.Error 
 }
 priv fn safe_case_7dbba4c7_statsmodels_logit_overlap() -> str {
     try { case_7dbba4c7_statsmodels_logit_overlap()? } catch { _ => case_error("statsmodels/logit_overlap", "Error") }
+}
+
+priv fn case_449eaa18_statsmodels_mixedlm_random_intercept_reml() -> str fails { bml.core.Error } {
+    let in_0_x = bml.array.Array.from_f64(32u64, 2u64, [-1.1f64, 0.0f64, 0.4f64, 1.0f64, 1.2f64, 2.0f64, -0.5f64, 3.0f64, 0.8f64, 0.0f64, -0.9f64, 1.0f64, -0.3f64, 2.0f64, 0.4f64, 3.0f64, -0.6f64, 0.0f64, 1.3f64, 1.0f64, -0.2f64, 2.0f64, -0.5f64, 3.0f64, 1.0f64, 0.0f64, -0.4f64, 1.0f64, -1.2f64, 2.0f64, 0.6f64, 3.0f64, -0.7f64, 0.0f64, -0.3f64, 1.0f64, 1.4f64, 2.0f64, -0.4f64, 3.0f64, 0.5f64, 0.0f64, 1.1f64, 1.0f64, -0.8f64, 2.0f64, -0.8f64, 3.0f64, -1.3f64, 0.0f64, 0.2f64, 1.0f64, 0.7f64, 2.0f64, 0.4f64, 3.0f64, 0.9f64, 0.0f64, -1.0f64, 1.0f64, 0.3f64, 2.0f64, -0.2f64, 3.0f64])?
+    let in_1_y = bml.array.Vector.from_f64([1.915f64, 3.0199999999999996f64, 3.96f64, 1.0649999999999997f64, 1.9500000000000002f64, -0.24500000000000002f64, -0.265f64, 0.3699999999999999f64, 2.09f64, 3.6849999999999996f64, 1.58f64, 0.45499999999999996f64, 1.9499999999999997f64, 0.010000000000000092f64, -1.8f64, 0.37f64, 2.055f64, 1.7850000000000001f64, 3.8000000000000003f64, 0.87f64, 1.8650000000000002f64, 2.485f64, -0.2700000000000001f64, -1.0300000000000002f64, 0.865f64, 2.04f64, 2.595f64, 1.4f64, 2.655f64, 0.15000000000000002f64, 1.015f64, 0.18999999999999995f64])
+    let in_2_groups = bml.array.Vector.from_f64([0.0f64, 0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64, 1.0f64, 2.0f64, 2.0f64, 2.0f64, 2.0f64, 3.0f64, 3.0f64, 3.0f64, 3.0f64, 4.0f64, 4.0f64, 4.0f64, 4.0f64, 5.0f64, 5.0f64, 5.0f64, 5.0f64, 6.0f64, 6.0f64, 6.0f64, 6.0f64, 7.0f64, 7.0f64, 7.0f64, 7.0f64])
+    let in_3_x_new = bml.array.Array.from_f64(3u64, 2u64, [-0.5f64, 0.0f64, 0.25f64, 1.5f64, 1.0f64, 3.0f64])?
+    let res = bml.statsmodels.MixedLm { add_intercept: true, reml: true, max_iter: 200u64, tol: 1.0e-10f64 }.fit(in_0_x.clone(), in_1_y.clone(), in_2_groups.clone())?
+    let ci = res.conf_int(0.05f64)?
+    let pred = res.predict(in_3_x_new.clone())?
+    let out_json = "{"
+    out_json.push("\"fe_params\":")
+    out_json.push(jvec_f64(res.fe_params()))
+    out_json.push(",")
+    out_json.push("\"bse_fe\":")
+    out_json.push(jvec_f64(res.bse_fe()))
+    out_json.push(",")
+    out_json.push("\"zvalues\":")
+    out_json.push(jvec_f64(res.zvalues()))
+    out_json.push(",")
+    out_json.push("\"pvalues\":")
+    out_json.push(jvec_f64(res.pvalues()))
+    out_json.push(",")
+    out_json.push("\"conf_lower\":")
+    out_json.push(jvec_f64(ci.0))
+    out_json.push(",")
+    out_json.push("\"conf_upper\":")
+    out_json.push(jvec_f64(ci.1))
+    out_json.push(",")
+    out_json.push("\"cov_re\":")
+    out_json.push(jarray(res.cov_re()))
+    out_json.push(",")
+    out_json.push("\"scale\":")
+    out_json.push(jf64(res.scale()))
+    out_json.push(",")
+    out_json.push("\"llf\":")
+    out_json.push(jf64(res.llf()))
+    out_json.push(",")
+    out_json.push("\"random_effects\":")
+    out_json.push(jarray(res.random_effects()))
+    out_json.push(",")
+    out_json.push("\"predict\":")
+    out_json.push(jvec_f64(pred))
+    out_json.push("}")
+    case_ok("statsmodels/mixedlm_random_intercept_reml", out_json)
+}
+priv fn safe_case_449eaa18_statsmodels_mixedlm_random_intercept_reml() -> str {
+    try { case_449eaa18_statsmodels_mixedlm_random_intercept_reml()? } catch { _ => case_error("statsmodels/mixedlm_random_intercept_reml", "Error") }
 }
 
 priv fn case_7cbff162_statsmodels_ols_intercept_false() -> str fails { bml.core.Error } {
@@ -9767,6 +9865,7 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_84acf33a_statsmodels_diagnostics_hc0_to_hc3())
     cases.push(safe_case_b22048d0_statsmodels_diagnostics_influence())
     cases.push(safe_case_100c1852_statsmodels_exp_smoothing_ses_and_holt())
+    cases.push(safe_case_a96778a6_statsmodels_gee_exchangeable_gaussian())
     cases.push(safe_case_bc2bcaff_statsmodels_glm_binomial_logit())
     cases.push(safe_case_31b0be1c_statsmodels_glm_binomial_probit())
     cases.push(safe_case_2a37acb5_statsmodels_glm_gamma_log())
@@ -9778,6 +9877,7 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_0db4b9e5_statsmodels_gls_ar1_sigma())
     cases.push(safe_case_ee97b345_statsmodels_kaplan_meier_right_censored())
     cases.push(safe_case_7dbba4c7_statsmodels_logit_overlap())
+    cases.push(safe_case_449eaa18_statsmodels_mixedlm_random_intercept_reml())
     cases.push(safe_case_7cbff162_statsmodels_ols_intercept_false())
     cases.push(safe_case_78e4c2c8_statsmodels_ols_intercept_true())
     cases.push(safe_case_3a652f29_statsmodels_poisson_log_link())

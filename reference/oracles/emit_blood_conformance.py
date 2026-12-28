@@ -2142,6 +2142,50 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("ctt_lower", "fictt.lower()", "jarray"),
                 ("ctt_upper", "fictt.upper()", "jarray"),
             ]
+        elif op == "gee_exchangeable_gaussian":
+            alpha_v = flit(float(opts["alpha"]), "f64")
+            fam = str(opts["family"])
+            lnk = str(opts["link"])
+            cs = str(opts["cov_struct"])
+            lines.append(
+                f"let res = bml.statsmodels.Gee {{ family: bml.statsmodels.GlmFamily.{fam}, link: bml.statsmodels.GlmLink.{lnk}, cov_struct: bml.statsmodels.GeeCovStruct.{cs}, add_intercept: {ai}, max_iter: 200u64, tol: 1.0e-12f64 }}.fit({v['X']}.clone(), {v['y']}.clone(), {v['groups']}.clone())?"
+            )
+            lines.append(f"let ci = res.conf_int({alpha_v})?")
+            lines.append(f"let pred = res.predict({v['X_new']}.clone())?")
+            outputs += [
+                ("params", "res.params()", "jvec_f64"),
+                ("bse", "res.bse()", "jvec_f64"),
+                ("naive_bse", "res.naive_bse()", "jvec_f64"),
+                ("zvalues", "res.zvalues()", "jvec_f64"),
+                ("pvalues", "res.pvalues()", "jvec_f64"),
+                ("conf_lower", "ci.0", "jvec_f64"),
+                ("conf_upper", "ci.1", "jvec_f64"),
+                ("cov_params", "res.cov_params()", "jarray"),
+                ("scale", "res.scale()", "jf64"),
+                ("dep_param", "res.dep_param()", "jf64"),
+                ("predict", "pred", "jvec_f64"),
+            ]
+        elif op == "mixedlm_random_intercept_reml":
+            alpha_v = flit(float(opts["alpha"]), "f64")
+            reml_flag = "true" if opts.get("reml", True) else "false"
+            lines.append(
+                f"let res = bml.statsmodels.MixedLm {{ add_intercept: {ai}, reml: {reml_flag}, max_iter: 200u64, tol: 1.0e-10f64 }}.fit({v['X']}.clone(), {v['y']}.clone(), {v['groups']}.clone())?"
+            )
+            lines.append(f"let ci = res.conf_int({alpha_v})?")
+            lines.append(f"let pred = res.predict({v['X_new']}.clone())?")
+            outputs += [
+                ("fe_params", "res.fe_params()", "jvec_f64"),
+                ("bse_fe", "res.bse_fe()", "jvec_f64"),
+                ("zvalues", "res.zvalues()", "jvec_f64"),
+                ("pvalues", "res.pvalues()", "jvec_f64"),
+                ("conf_lower", "ci.0", "jvec_f64"),
+                ("conf_upper", "ci.1", "jvec_f64"),
+                ("cov_re", "res.cov_re()", "jarray"),
+                ("scale", "res.scale()", "jf64"),
+                ("llf", "res.llf()", "jf64"),
+                ("random_effects", "res.random_effects()", "jarray"),
+                ("predict", "pred", "jvec_f64"),
+            ]
         else:
             if op == "ols":
                 lines.append(f"let fitted = bml.statsmodels.Ols.fit(bml.statsmodels.Ols {{ add_intercept: {ai} }}, {v['X']}.clone(), {v['y']}.clone())?")

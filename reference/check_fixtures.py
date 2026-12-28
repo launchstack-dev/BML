@@ -133,6 +133,8 @@ STATSMODELS_IDS = {
     "statsmodels/var_select_order_trend_c",
     "statsmodels/var_select_order_trend_n",
     "statsmodels/var_trend_ct_and_ctt",
+    "statsmodels/gee_exchangeable_gaussian",
+    "statsmodels/mixedlm_random_intercept_reml",
 }
 ML_WAVE2_IDS = {
     "ml/knn_classifier",

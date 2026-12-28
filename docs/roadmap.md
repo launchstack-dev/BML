@@ -51,11 +51,11 @@ Goal: dense/strided N-D arrays, dense linear algebra, and scientific computing r
 Goal: typed masked tabular analytics and cross-sectional, generalized linear, robust, survival, and time-series statistical models without formula eval or pickle.
 
 - [x] `bml.frame`: typed columns (`F64`, `F32`, `I64`, `Bool`, `Str`) with validity masks, selection/filtering/null-last sort, null-propagating column & DataFrame arithmetic, `inner_join`/`left_join`, `groupby_agg`, `pivot_table`/`melt`/`get_dummies`, `rolling_*`/`expanding_*`/`ewm_mean`, string/categorical/ISO-date helpers, CSV & TSV parser/exporter, official `csv`/`arrow` (`RecordBatch` + IPC stream)/`parquet` (metadata, column stats, exact `INT32`/`INT64` sums) bridges, and `BMDF` sealed binary codec - **31 tests, 18 pandas 3.1.2 cassettes pass**.
-- [x] `bml.statsmodels`: `Ols`, `Wls`, `Gls` (whitened TSS/`R^2`/`F`), 6-family `Glm` (Gaussian, Binomial, Poisson, Gamma, InverseGaussian, NegativeBinomial with links and offset/exposure), `Logit`, `Probit`, `Poisson`, `Rlm` Huber-T, `RidgeOls`, whitened OLS/WLS/GLS influence & specification diagnostics (`hat_diagonals`, standardized/studentized residuals, `cooks_distance`, `durbin_watson`, `jarque_bera`, `breusch_pagan`, VIF, `Hc0`..`Hc3` sandwich SEs), time series (`AutoReg` with AIC/BIC order selection and Wold intervals, `Var` with `VarTrend`, Luetkepohl AIC/BIC/HQIC/FPE `select_order`, multi-step Gaussian forecast intervals, companion stability/roots, IRF/cumulative IRF, and FEVD, `SimpleExpSmoothing`, `Holt`, `seasonal_decompose`, `acf`, `pacf`, `ljung_box`, `adfuller`, `KalmanFilter`, `solve_discrete_lyapunov`, state-space `Sarimax`), `KaplanMeier` and `CoxPH` (Breslow) survival models, and `BMSM` sealed persistence - **52 tests, 32 statsmodels 0.15.0 cassettes pass**.
+- [x] `bml.statsmodels`: `Ols`, `Wls`, `Gls` (whitened TSS/`R^2`/`F`), 6-family `Glm` (Gaussian, Binomial, Poisson, Gamma, InverseGaussian, NegativeBinomial with links and offset/exposure), `Gee` (clustered Gaussian/Binomial/Poisson with `Independence`/`Exchangeable`/`Ar1` correlation and Liang-Zeger sandwich SEs), `MixedLm` (exact profiled REML/MLE random-intercept and random-slope mixed effects with BLUP random effects), `Logit`, `Probit`, `Poisson`, `Rlm` Huber-T, `RidgeOls`, whitened OLS/WLS/GLS influence & specification diagnostics (`hat_diagonals`, standardized/studentized residuals, `cooks_distance`, `durbin_watson`, `jarque_bera`, `breusch_pagan`, VIF, `Hc0`..`Hc3` sandwich SEs), time series (`AutoReg` with AIC/BIC order selection and Wold intervals, `Var` with `VarTrend`, Luetkepohl AIC/BIC/HQIC/FPE `select_order`, multi-step Gaussian forecast intervals, companion stability/roots, IRF/cumulative IRF, and FEVD, `SimpleExpSmoothing`, `Holt`, `seasonal_decompose`, `acf`, `pacf`, `ljung_box`, `adfuller`, `KalmanFilter`, `solve_discrete_lyapunov`, state-space `Sarimax`), `KaplanMeier` and `CoxPH` (Breslow) survival models, and `BMSM` sealed persistence - **62 tests, 34 statsmodels 0.15.0 cassettes pass**.
 - [x] End-to-end pure-Blood frame (`BMDF`) and statsmodels (`BMSM`) workflows verified in `bml.examples`.
-- [ ] Full row-level Parquet DataFrame decoding (not yet exposed in `parquet@v0.0.25`) and GEE/mixed-effects models remain `pending`.
+- [ ] Full row-level Parquet DataFrame decoding (not yet exposed in `parquet@v0.0.25`) remains `pending`.
 
-**Stage 3 status: v1 target families complete** (50 tabular & statistical cassettes passing).
+**Stage 3 status: v1 target families complete** (52 tabular & statistical cassettes passing).
 
 ## Stage 4: scikit-learn breadth
 
@@ -66,13 +66,12 @@ Goal: broad classical ML coverage with non-identifiability handling and pickle-f
 - [x] Linear, sparse, and robust estimators: `LinearRegression`, `Ridge`, `Lasso`, `ElasticNet`, `HuberRegressor`, `SGDClassifier`, `SGDRegressor`, `LogisticRegression`.
 - [x] Neighbors, naive Bayes, SVM, and GP: `KNeighborsClassifier`/`Regressor`, `GaussianNB`/`MultinomialNB`/`BernoulliNB`, SMO `SvmClassifier` (`Linear`/`Rbf`/`Polynomial`/`Sigmoid`) & `SvmRegressor`, RBF `GaussianProcessRegressor`.
 - [x] Trees and ensembles: calibrated per-leaf `predict_proba` CART `DecisionTreeClassifier`/`Regressor`, `BaggingClassifier`/`Regressor`, `RandomForestClassifier`/`Regressor`, Gini SAMME `AdaBoostClassifier`, `GradientBoostingRegressor`.
-- [x] Unsupervised, manifold, & calibration: `KMeans` (k-means++), `DBSCAN`, `SpectralClustering`, `TSNE`, sign-canonicalized `PCA`, EM `GaussianMixture` (full/diag), PAVA `IsotonicRegression`.
+- [x] Unsupervised, manifold, & calibration: `KMeans` (k-means++), `DBSCAN`, `SpectralClustering`, `TSNE`, `Umap` (with out-of-sample `transform`), sign-canonicalized `PCA`, EM `GaussianMixture` (full/diag), PAVA `IsotonicRegression`.
 - [x] Multiclass wrappers & text extraction: `OneVsRestLogistic`, `OneVsRestSvm`, `tokenize_text`, `CountVectorizer`, `TfidfTransformer`, `TfidfVectorizer`.
 - [x] Model selection & metrics: `train_test_split`, `KFold`, `StratifiedKFold`, `cross_val_score`, `GridSearchCV`, multiclass `confusion_matrix`, `precision`/`recall`/`f1`, `mean_absolute_error`, `log_loss`, tie-aware `roc_auc_score`.
-- [x] Sealed persistence (`BMML`, `BMS4`, `BMW3`) with bit-identical reload and corruption tests across all core fitted estimators - **135 tests, 64 cassettes pass**.
-- [ ] Additional manifold methods (`UMAP`) remain `pending`.
+- [x] Sealed persistence (`BMML`, `BMS4`, `BMW3`) with bit-identical reload and corruption tests across all core fitted estimators - **141 tests, 64 cassettes pass**.
 
-**Stage 4 status: v1 target families complete** (64 ML cassettes and 135 ML unit tests passing).
+**Stage 4 status: v1 target families complete** (64 ML cassettes and 141 ML unit tests passing).
 
 ## Stage 5: PyTorch CPU v1
 
@@ -98,4 +97,4 @@ Goal: add pure-Blood vision and audio modalities with pinned oracles plus option
 - [x] Upgraded toolchain and locked dependencies (`10` entries in `package.lock`) to Blood `v0.0.25`; re-measured policy-compliant `--release --opt 3 --lto thin` CPU, optional CUDA PTX, and six-dataset Kaggle benchmarks in [benchmarks.md](benchmarks.md) and [kaggle-benchmarks.md](kaggle-benchmarks.md); `.github/workflows/ci.yml` gates oracle replay, codegen/NVPTX hash sync, 11-package `blood lint` (`0 findings`), and link purity (`DT_NEEDED = [libc.so.6]`); upstream `anomalyco/blood` audit recorded in [upstream-anomaly-watch.md](upstream-anomaly-watch.md).
 - [ ] Optional OpenBLAS CPU FFI backend (`blas.cblas.Live` kept opt-in outside default deps), MP3/Opus codecs, and future Blood `v0.0.26` compiler upgrade remain future Stage 6+ work.
 
-**Stage 6 status: v1 milestone complete** (`bash tools/stage1-e2e.sh` / remote Colab verification via `tools/bml_colab.ipynb` passes **446/446 unit tests** = `427` pure-Blood + `19` opt-in `bml.gpu`, and **316/316 conformance cassettes** across **15 modules**).
+**Stage 6 status: v1 milestone complete** (`bash tools/stage1-e2e.sh` / remote Colab verification via `tools/bml_colab.ipynb` passes **462/462 unit tests** = `443` pure-Blood + `19` opt-in `bml.gpu`, and **318/318 conformance cassettes** across **15 modules**).
