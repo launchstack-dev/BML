@@ -1,6 +1,6 @@
 namespace bml.torch
 
-// Official `gguf` (anomalyco/blood@v0.0.19) zero-copy GGUF v2/v3 model header,
+// Official `gguf` (anomalyco/blood@v0.0.25) zero-copy GGUF v2/v3 model header,
 // metadata, and tensor loader into `Session`/`Tape` N-D tensors.
 // Supports `F32` (tag 0), `F16` (tag 1), and `F64` (tag 28) tensors with exact
 // IEEE-754 decoding and bounds/alignment validation.

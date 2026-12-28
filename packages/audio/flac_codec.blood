@@ -1,6 +1,6 @@
 namespace bml.audio
 
-// Official `flac` (anomalyco/blood@v0.0.19) RFC 9639 lossless FLAC audio bridge.
+// Official `flac` (anomalyco/blood@v0.0.25) RFC 9639 lossless FLAC audio bridge.
 // Pure Blood, caps: [], zero FFI.
 
 /// Metadata returned by `probe_flac` without decoding audio frames.

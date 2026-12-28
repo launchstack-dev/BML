@@ -1,7 +1,7 @@
 /// Freestanding pure-Blood GPU kernels (`caps: []`, zero `std.Unsafe`, zero FFI).
 ///
 /// These functions run directly on CPU during `blood test` using the default
-/// intrinsic stubs below, and compile with stock unforked `blood 0.0.19 --emit ir`
+/// intrinsic stubs below, and compile with stock unforked `blood 0.0.25 --emit ir`
 /// -> `tools/compile-blood-nvptx.py` -> `opt-18 -O3` -> `llc-18 -mtriple=nvptx64-nvidia-cuda`
 /// into live `sm_89` PTX kernels executed by `bml.gpu`.
 namespace bml.ptx

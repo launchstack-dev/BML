@@ -1,7 +1,7 @@
 namespace bml.sci
 
 /// Closed scalar function family for storable/reusable root-finding and quadrature specifications
-/// (since Blood 0.0.19 closures are second-class call-site literals and cannot be stored in structs).
+/// (since Blood 0.0.25 closures are second-class call-site literals and cannot be stored in structs).
 pub enum ScalarFn {
     /// `sum_{k=0..m} coeffs[k] * x^k` (ascending powers).
     Polynomial { coeffs: Vec<f64> }

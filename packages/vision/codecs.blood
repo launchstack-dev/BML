@@ -1,6 +1,6 @@
 namespace bml.vision
 
-// Official `image` (anomalyco/blood@v0.0.19) codecs and Lanczos resampling bridge.
+// Official `image` (anomalyco/blood@v0.0.25) codecs and Lanczos resampling bridge.
 // Pure Blood, caps: [], zero FFI.
 
 priv fn map_image_err(_e: image.Error) -> bml.core.Error {

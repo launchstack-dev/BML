@@ -276,6 +276,66 @@ pub fn SmallConvNet.new(
     }
 }
 
+/// Construct a `SmallConvNet` on `s` with PyTorch-parity Kaiming uniform
+/// initialization `U[-1/sqrt(fan_in), +1/sqrt(fan_in)]` for conv and linear
+/// weights and biases, initialized deterministically from `SplitMix64(seed)`.
+pub fn SmallConvNet.new_kaiming(
+    mut s: bml.torch.Session,
+    seed: u64,
+    in_channels: u64,
+    in_height: u64,
+    in_width: u64,
+    conv_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    pool_size: u64,
+    num_classes: u64,
+) -> SmallConvNet fails { bml.core.Error } {
+    let flat_features = checked_conv_pool_features(
+        in_channels,
+        in_height,
+        in_width,
+        conv_channels,
+        kernel_size,
+        stride,
+        padding,
+        pool_size,
+        num_classes,
+    )?
+    let rng = bml.core.SplitMix64.new(seed)
+    let conv_seed = rng.next_u64()
+    let head_seed = rng.next_u64()
+    let conv = bml.torch.Conv2d.new_kaiming(
+        mut s,
+        conv_seed,
+        in_channels,
+        conv_channels,
+        kernel_size,
+        stride,
+        padding,
+        true,
+    )?
+    let pool = bml.torch.MaxPool2d.new(pool_size, pool_size, 0)?
+    let flat = bml.torch.Flatten.new()
+    let head = bml.torch.Linear.new_kaiming(mut s, head_seed, flat_features, num_classes)?
+    SmallConvNet {
+        conv,
+        pool,
+        flat,
+        head,
+        in_channels,
+        conv_channels,
+        kernel_size,
+        stride,
+        padding,
+        pool_size,
+        in_height,
+        in_width,
+        num_classes,
+    }
+}
+
 /// Canonical parameter names for `"BMV1"` / `ParamMap` serialization.
 pub fn SmallConvNet.param_names() -> Vec<str> {
     ["conv.weight", "conv.bias", "head.weight", "head.bias"]

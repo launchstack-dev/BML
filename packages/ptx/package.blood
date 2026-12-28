@@ -2,7 +2,5 @@ Package {
     name: "bml.ptx"
     version: "0.1.0"
     caps: []
-    deps: [
-        Dep { name: "bml.core", source: .Path { path: "../core" } }
-    ]
+    deps: []
 }

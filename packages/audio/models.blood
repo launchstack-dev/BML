@@ -249,6 +249,22 @@ pub fn AudioClassifier.new(
     AudioClassifier { mlp, in_features, hidden_dim, num_classes }
 }
 
+/// Construct an `AudioClassifier` on `s` with PyTorch-parity Kaiming uniform
+/// initialization `U[-1/sqrt(fan_in), +1/sqrt(fan_in)]` from `SplitMix64(seed)`.
+pub fn AudioClassifier.new_kaiming(
+    mut s: bml.torch.Session,
+    seed: u64,
+    in_features: u64,
+    hidden_dim: u64,
+    num_classes: u64,
+) -> AudioClassifier fails { bml.core.Error } {
+    if in_features == 0 || hidden_dim == 0 || num_classes == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_MODEL_CONFIG }
+    }
+    let mlp = bml.torch.Mlp.new_kaiming(mut s, seed, in_features, hidden_dim, num_classes)?
+    AudioClassifier { mlp, in_features, hidden_dim, num_classes }
+}
+
 /// Canonical parameter names for `"BMA1"` / `ParamMap` serialization.
 pub fn AudioClassifier.param_names() -> Vec<str> {
     ["fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"]

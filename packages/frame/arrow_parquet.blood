@@ -1,6 +1,6 @@
 namespace bml.frame
 
-// Official `arrow`, `parquet`, and `csv` (anomalyco/blood@v0.0.19) bridges.
+// Official `arrow`, `parquet`, and `csv` (anomalyco/blood@v0.0.25) bridges.
 // Zero FFI, zero unsafe, caps: [].
 
 /// Summary metadata extracted from an Apache Parquet byte slice via official `parquet`.
@@ -266,8 +266,8 @@ pub fn DataFrame.from_arrow_ipc(bytes: [u8]) -> DataFrame fails { bml.core.Error
 }
 
 /// Inspect Apache Parquet footer metadata over a byte slice via official `parquet`.
-/// Note: `parquet@v0.0.19` exposes metadata, column stats, and filtered/unfiltered
-/// `INT32`/`INT64` sums (full row-level Parquet DataFrame decoding is not yet in v0.0.19).
+/// Note: `parquet@v0.0.25` exposes metadata, column stats, and filtered/unfiltered
+/// `INT32`/`INT64` sums (full row-level Parquet DataFrame decoding is not yet in v0.0.25).
 pub fn parquet_inspect(bytes: [u8]) -> ParquetSummary fails { bml.core.Error } {
     let meta = try {
         parquet.read_metadata_slice(bytes)?

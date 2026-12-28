@@ -1,6 +1,6 @@
 namespace bml.examples
 
-// End-to-end demo exercising all Anomaly official `anomalyco/blood@v0.0.19`
+// End-to-end demo exercising all Anomaly official `anomalyco/blood@v0.0.25`
 // zero-FFI `caps: []` `.Blood` core packages wired into BML:
 // `blas`, `arrow`, `csv`, `gguf`, `image`, and `flac` (plus `parquet` metadata
 // adapter in `bml.frame`).

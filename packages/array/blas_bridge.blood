@@ -1,6 +1,6 @@
 namespace bml.array
 
-// Official `blas` (anomalyco/blood@v0.0.19) service bridge and pure-Blood
+// Official `blas` (anomalyco/blood@v0.0.25) service bridge and pure-Blood
 // SIMD BLAS provider (`SimdBlas`).
 //
 // `matmul_blas`, `matvec_blas`, and `dot_blas` require `blas.Blas`, so callers
@@ -315,7 +315,6 @@ pub layer SimdBlas: blas.Blas {
         }
     }
 
-    @overflow(wrap)
     fn sgemm(
         trans_a: blas.Transpose,
         trans_b: blas.Transpose,
@@ -339,23 +338,23 @@ pub layer SimdBlas: blas.Blas {
             gemm_f32_into(a, b, mut c, m, k, n)
             return
         }
-        let (as_i, as_p) = simd_blas_strides(trans_a, lda)
-        let (bs_p, bs_j) = simd_blas_strides(trans_b, ldb)
-        for i in 0u64..m {
-            let c_row = i * ldc
-            let a_base = i * as_i
-            for j in 0u64..n {
-                let acc: f32 = 0.0f32
-                let b_base = j * bs_j
-                for p in 0u64..k {
-                    acc += a[a_base + p * as_p] * b[b_base + p * bs_p]
-                }
-                c[c_row + j] += alpha * acc
-            }
-        }
+        gemm_f32_general_into(
+            a,
+            lda,
+            trans_a == .Trans,
+            b,
+            ldb,
+            trans_b == .Trans,
+            mut c,
+            ldc,
+            m,
+            k,
+            n,
+            alpha,
+            beta != 0.0f32,
+        )
     }
 
-    @overflow(wrap)
     fn dgemm(
         trans_a: blas.Transpose,
         trans_b: blas.Transpose,
@@ -378,54 +377,31 @@ pub layer SimdBlas: blas.Blas {
 
         let a_packed = match trans_a { .NoTrans => lda == k, .Trans => lda == m }
         let b_packed = match trans_b { .NoTrans => ldb == n, .Trans => ldb == k }
-        if a_packed && b_packed && ldc == n {
-            if alpha == 1.0f64 {
-                let acc = beta != 0.0f64
-                match (trans_a, trans_b) {
-                    (.NoTrans, .NoTrans) => { gemm_f64_acc_into(a, b, mut c, m, k, n, acc); return }
-                    (.NoTrans, .Trans) => { gemm_f64_nt_into(a, b, mut c, m, k, n, acc); return }
-                    (.Trans, .NoTrans) => { gemm_f64_tn_into(a, b, mut c, m, k, n, acc); return }
-                    (.Trans, .Trans) => {}
-                }
-            } else {
-                match (trans_a, trans_b) {
-                    (.NoTrans, .NoTrans) => {
-                        let tmp = std.Vec.filled<f64>(m * n, 0.0)
-                        gemm_f64_acc_into(a, b, mut tmp.view_of_mut(), m, k, n, false)
-                        axpy_f64_offset(mut c, 0, tmp.view_of(), 0, alpha, m * n)
-                        return
-                    }
-                    (.NoTrans, .Trans) => {
-                        let tmp = std.Vec.filled<f64>(m * n, 0.0)
-                        gemm_f64_nt_into(a, b, mut tmp.view_of_mut(), m, k, n, false)
-                        axpy_f64_offset(mut c, 0, tmp.view_of(), 0, alpha, m * n)
-                        return
-                    }
-                    (.Trans, .NoTrans) => {
-                        let tmp = std.Vec.filled<f64>(m * n, 0.0)
-                        gemm_f64_tn_into(a, b, mut tmp.view_of_mut(), m, k, n, false)
-                        axpy_f64_offset(mut c, 0, tmp.view_of(), 0, alpha, m * n)
-                        return
-                    }
-                    (.Trans, .Trans) => {}
-                }
+        let acc = beta != 0.0f64
+        if a_packed && b_packed && ldc == n && alpha == 1.0f64 {
+            match (trans_a, trans_b) {
+                (.NoTrans, .NoTrans) => { gemm_f64_acc_into(a, b, mut c, m, k, n, acc); return }
+                (.NoTrans, .Trans) => { gemm_f64_nt_into(a, b, mut c, m, k, n, acc); return }
+                (.Trans, .NoTrans) => { gemm_f64_tn_into(a, b, mut c, m, k, n, acc); return }
+                (.Trans, .Trans) => {}
             }
         }
 
-        let (as_i, as_p) = simd_blas_strides(trans_a, lda)
-        let (bs_p, bs_j) = simd_blas_strides(trans_b, ldb)
-        for i in 0u64..m {
-            let c_row = i * ldc
-            let a_base = i * as_i
-            for j in 0u64..n {
-                let acc: f64 = 0.0f64
-                let b_base = j * bs_j
-                for p in 0u64..k {
-                    acc += a[a_base + p * as_p] * b[b_base + p * bs_p]
-                }
-                c[c_row + j] += alpha * acc
-            }
-        }
+        gemm_f64_general_into(
+            a,
+            lda,
+            trans_a == .Trans,
+            b,
+            ldb,
+            trans_b == .Trans,
+            mut c,
+            ldc,
+            m,
+            k,
+            n,
+            alpha,
+            acc,
+        )
     }
 }
 
@@ -666,5 +642,119 @@ test "SimdBlas matches blas.Ref across Level 1, 2, and 3 operations" {
     }
     for i in 0..m {
         assert (y_ref[i] - y_simd[i]).abs() <= 1e-12
+    }
+}
+
+test "SimdBlas handles Trans/Trans, non-unit alpha, and general leading dimensions in f64 and f32" {
+    // Exercise both the zero-alloc small path (m*k*n <= 4096) and the cache-blocked 6x8 path (> 4096).
+    let rng = bml.core.SplitMix64.new(20260025)
+
+    // Case 1: Large blocked path (m=23, k=25, n=27 -> 15525 > 4096) with general lda, ldb, ldc
+    // and minimal BLAS buffer lengths ((rows - 1) * ld + cols) across all 4 transpose pairs.
+    let m: u64 = 23
+    let k: u64 = 25
+    let n: u64 = 27
+    let lda_nn: u64 = k + 5
+    let lda_t: u64 = m + 4
+    let ldb_nn: u64 = n + 3
+    let ldb_t: u64 = k + 6
+    let ldc: u64 = n + 7
+
+    let a_nn = std.Vec.with_capacity<f64>((m - 1) * lda_nn + k)
+    let a_t = std.Vec.with_capacity<f64>((k - 1) * lda_t + m)
+    let b_nn = std.Vec.with_capacity<f64>((k - 1) * ldb_nn + n)
+    let b_t = std.Vec.with_capacity<f64>((n - 1) * ldb_t + k)
+    for _ in 0..((m - 1) * lda_nn + k) { a_nn.push(rng.next_f64() - 0.5) }
+    for _ in 0..((k - 1) * lda_t + m) { a_t.push(rng.next_f64() - 0.5) }
+    for _ in 0..((k - 1) * ldb_nn + n) { b_nn.push(rng.next_f64() - 0.5) }
+    for _ in 0..((n - 1) * ldb_t + k) { b_t.push(rng.next_f64() - 0.5) }
+
+    let c_len = (m - 1) * ldc + n
+    let c_init = std.Vec.with_capacity<f64>(c_len)
+    for _ in 0..c_len { c_init.push(rng.next_f64() - 0.5) }
+
+    // Subcase 1a: (.Trans, .Trans), alpha = -1.75, beta = 0.25, general lda/ldb/ldc
+    let c_tt_ref = c_init.clone()
+    let c_tt_simd = c_init.clone()
+    provide { blas.Ref } {
+        blas.Blas.dgemm(.Trans, .Trans, m, n, k, -1.75, a_t.view_of(), lda_t, b_t.view_of(), ldb_t, 0.25, mut c_tt_ref.view_of_mut(), ldc)?
+    }
+    provide { SimdBlas } {
+        blas.Blas.dgemm(.Trans, .Trans, m, n, k, -1.75, a_t.view_of(), lda_t, b_t.view_of(), ldb_t, 0.25, mut c_tt_simd.view_of_mut(), ldc)?
+    }
+    for i in 0..c_len {
+        assert (c_tt_ref[i] - c_tt_simd[i]).abs() <= 1e-12
+    }
+
+    // Subcase 1b: (.NoTrans, .NoTrans), (.NoTrans, .Trans), (.Trans, .NoTrans) with alpha = 2.5, beta = 0.0 (NaN clearing)
+    let c_nn_ref = std.Vec.filled<f64>(c_len, std.f64.NAN)
+    let c_nn_simd = std.Vec.filled<f64>(c_len, std.f64.NAN)
+    let c_nt_ref = c_init.clone()
+    let c_nt_simd = c_init.clone()
+    let c_tn_ref = c_init.clone()
+    let c_tn_simd = c_init.clone()
+    provide { blas.Ref } {
+        blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 2.5, a_nn.view_of(), lda_nn, b_nn.view_of(), ldb_nn, 0.0, mut c_nn_ref.view_of_mut(), ldc)?
+        blas.Blas.dgemm(.NoTrans, .Trans, m, n, k, -0.4, a_nn.view_of(), lda_nn, b_t.view_of(), ldb_t, 1.5, mut c_nt_ref.view_of_mut(), ldc)?
+        blas.Blas.dgemm(.Trans, .NoTrans, m, n, k, 0.85, a_t.view_of(), lda_t, b_nn.view_of(), ldb_nn, -0.5, mut c_tn_ref.view_of_mut(), ldc)?
+    }
+    provide { SimdBlas } {
+        blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 2.5, a_nn.view_of(), lda_nn, b_nn.view_of(), ldb_nn, 0.0, mut c_nn_simd.view_of_mut(), ldc)?
+        blas.Blas.dgemm(.NoTrans, .Trans, m, n, k, -0.4, a_nn.view_of(), lda_nn, b_t.view_of(), ldb_t, 1.5, mut c_nt_simd.view_of_mut(), ldc)?
+        blas.Blas.dgemm(.Trans, .NoTrans, m, n, k, 0.85, a_t.view_of(), lda_t, b_nn.view_of(), ldb_nn, -0.5, mut c_tn_simd.view_of_mut(), ldc)?
+    }
+    for i in 0..m {
+        for j in 0..n {
+            let idx = i * ldc + j
+            assert (c_nn_ref[idx] - c_nn_simd[idx]).abs() <= 1e-12
+            assert (c_nt_ref[idx] - c_nt_simd[idx]).abs() <= 1e-12
+            assert (c_tn_ref[idx] - c_tn_simd[idx]).abs() <= 1e-12
+        }
+    }
+
+    // Case 2: Small unblocked path (m=7, k=9, n=5 -> 315 <= 4096) for (.Trans, .Trans) with general ld.
+    let sm: u64 = 7
+    let sk: u64 = 9
+    let sn: u64 = 5
+    let slda: u64 = sm + 3
+    let sldb: u64 = sk + 2
+    let sldc: u64 = sn + 4
+    let sa = std.Vec.with_capacity<f64>((sk - 1) * slda + sm)
+    let sb = std.Vec.with_capacity<f64>((sn - 1) * sldb + sk)
+    for _ in 0..((sk - 1) * slda + sm) { sa.push(rng.next_f64() - 0.5) }
+    for _ in 0..((sn - 1) * sldb + sk) { sb.push(rng.next_f64() - 0.5) }
+    let sc_ref = std.Vec.filled<f64>((sm - 1) * sldc + sn, 0.75)
+    let sc_simd = std.Vec.filled<f64>((sm - 1) * sldc + sn, 0.75)
+    provide { blas.Ref } {
+        blas.Blas.dgemm(.Trans, .Trans, sm, sn, sk, 1.35, sa.view_of(), slda, sb.view_of(), sldb, -0.25, mut sc_ref.view_of_mut(), sldc)?
+    }
+    provide { SimdBlas } {
+        blas.Blas.dgemm(.Trans, .Trans, sm, sn, sk, 1.35, sa.view_of(), slda, sb.view_of(), sldb, -0.25, mut sc_simd.view_of_mut(), sldc)?
+    }
+    for i in 0..sm {
+        for j in 0..sn {
+            let idx = i * sldc + j
+            assert (sc_ref[idx] - sc_simd[idx]).abs() <= 1e-12
+        }
+    }
+
+    // Case 3: Large blocked sgemm (.Trans, .Trans) with alpha != 1.0, beta != 0.0, general ld.
+    let af32 = std.Vec.with_capacity<f32>((k - 1) * lda_t + m)
+    let bf32 = std.Vec.with_capacity<f32>((n - 1) * ldb_t + k)
+    for idx in 0..a_t.len() { af32.push(a_t[idx].to_f32()) }
+    for idx in 0..b_t.len() { bf32.push(b_t[idx].to_f32()) }
+    let cf32_ref = std.Vec.filled<f32>(c_len, 0.5f32)
+    let cf32_simd = std.Vec.filled<f32>(c_len, 0.5f32)
+    provide { blas.Ref } {
+        blas.Blas.sgemm(.Trans, .Trans, m, n, k, -1.25f32, af32.view_of(), lda_t, bf32.view_of(), ldb_t, 0.5f32, mut cf32_ref.view_of_mut(), ldc)?
+    }
+    provide { SimdBlas } {
+        blas.Blas.sgemm(.Trans, .Trans, m, n, k, -1.25f32, af32.view_of(), lda_t, bf32.view_of(), ldb_t, 0.5f32, mut cf32_simd.view_of_mut(), ldc)?
+    }
+    for i in 0..m {
+        for j in 0..n {
+            let idx = i * ldc + j
+            assert (cf32_ref[idx] - cf32_simd[idx]).abs() <= 1e-4f32
+        }
     }
 }

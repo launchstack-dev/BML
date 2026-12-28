@@ -2,21 +2,21 @@
 # Install a verified Blood compiler archive for the current Linux host.
 # Usage: tools/bootstrap-blood.sh
 # Environment:
-#   BLOOD_VERSION=0.0.19
-#   BLOOD_INSTALL_DIR=$HOME/.local/blood-0.0.19
+#   BLOOD_VERSION=0.0.25
+#   BLOOD_INSTALL_DIR=$HOME/.local/blood-0.0.25
 set -euo pipefail
 
-version="${BLOOD_VERSION:-0.0.19}"
+version="${BLOOD_VERSION:-0.0.25}"
 install_dir="${BLOOD_INSTALL_DIR:-$HOME/.local/blood-$version}"
 
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)
     host="linux-x86_64"
-    expected="1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8"
+    expected="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
     ;;
   Linux-aarch64|Linux-arm64)
     host="linux-arm64"
-    expected="248d179c4d42c238a05ab8508b5de2c9ee32782290532274e8056393e46d1e90"
+    expected="68a0dd09f4386ee8a39c4120857e015fc94afa1830ca98341bb7a0fb294b2249"
     ;;
   *)
     echo "Unsupported host: $(uname -s)-$(uname -m). Linux x86-64 or arm64 is required." >&2
@@ -24,8 +24,8 @@ case "$(uname -s)-$(uname -m)" in
     ;;
 esac
 
-if [ "$version" != "0.0.19" ]; then
-  echo "This bootstrap pins checksums for 0.0.19 only; update the script before changing BLOOD_VERSION." >&2
+if [ "$version" != "0.0.25" ]; then
+  echo "This bootstrap pins checksums for 0.0.25 only; update the script before changing BLOOD_VERSION." >&2
   exit 1
 fi
 
