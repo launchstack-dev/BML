@@ -2,7 +2,7 @@
 
 - Upstream reference: SciPy (`scipy.special`, `scipy.stats`, `scipy.integrate`, `scipy.optimize`, `scipy.interpolate`, `scipy.fft`, `scipy.signal`, `scipy.spatial`, `scipy.sparse`).
 - Pinned oracle versions: SciPy `1.18.1` and NumPy `2.5.5` (`reference/.venv`).
-- Blood package state: built with **40 passing unit tests** and **48 passing SciPy/NumPy cassettes** (`sci/*`).
+- Blood package state: built with **42 passing unit tests** and **48 passing SciPy/NumPy cassettes** (`sci/*`).
 - Comparator and cassettes: [parity README](README.md).
 
 ## Comparator notes
@@ -19,9 +19,9 @@ Because Blood 0.0.19 closures are call-site literals that cannot be stored insid
 | Integration & ODEs (`integrate_trapezoid`, `cumulative_trapezoid`, `integrate_simpson`, adaptive `quad`/`quad_fn`, `solve_ivp_rk4`) | adapted | built | 4 cassettes pass (`integrate_trapezoid_nonuniform`, `integrate_simpson_uniform`, `quad_adaptive_simpson`, `solve_ivp_rk4_systems`) |
 | Optimization & root finding (`brentq`/`brentq_fn`, `minimize_scalar_golden`, `nelder_mead`, SVD `least_squares`) | adapted | built | 5 cassettes pass (`brentq_roots`, `minimize_scalar_golden_quartic`, `nelder_mead_quadratic_2d`, `least_squares_overdetermined`, `least_squares_underdetermined`) |
 | Interpolation & polynomial fit (`interp_linear`, `interp1d_linear` with boundary modes, `CubicSpline` natural/not-a-knot/clamped + derivatives, `polyfit_eval`) | adapted | built | 4 cassettes pass (`interp_linear_interior`, `interp1d_linear_boundaries`, `cubic_spline_natural_and_not_a_knot`, `polyfit_eval_deg2`) |
-| FFT & convolution (`Complex`, `fft_complex`, `ifft_complex`, `fft`, `ifft_real`, `fft_magnitudes`, `convolve`) | parity | built (radix-2 + Bluestein arbitrary-N) | 4 cassettes pass (`fft_complex_4`, `fft_pow2_8`, `fft_nonpow2_6`, `convolve_full`) |
+| FFT & convolution (`Complex`, `FftPlan`, `fft_complex`, `ifft_complex`, `fft`, `ifft_real`, `fft_magnitudes`, `convolve`) | parity | built (SoA SIMD radix-2 + modular-phase Bluestein `O(n log n)` arbitrary-N) | 4 cassettes pass (`fft_complex_4`, `fft_pow2_8`, `fft_nonpow2_6`, `convolve_full`) + prime-length unit tests |
 | Signal processing (`convolve_mode`, `correlate`, `hann`/`hamming`/`blackman`, IIR/FIR `lfilter`, `periodogram`, `welch`) | adapted | built | 4 cassettes pass (`signal_convolve_correlate_modes`, `signal_windows_hann_hamming_blackman`, `signal_lfilter_iir`, `signal_periodogram_and_welch`) |
-| Sparse CSR matrices & iterative solvers (`Csr` from COO/dense, transpose, add/sub, matvec, matmat, `solve_cg`) | adapted | built | 4 cassettes pass (`csr_from_coo_canonical`, `csr_transpose_arith`, `csr_matvec_matmat`, `csr_solve_cg`) |
+| Sparse CSR matrices & iterative solvers (`Csr` from COO/dense, transpose, add/sub, matvec, matmat, `solve_cg`) | adapted | built (zero-allocation 4-buffer SIMD `solve_cg`) | 4 cassettes pass (`csr_from_coo_canonical`, `csr_transpose_arith`, `csr_matvec_matmat`, `csr_solve_cg`) |
 | Spatial distances & neighbor search (`pdist`, `squareform`, `cdist`, `spatial_knn` across Euclidean/Manhattan/Cosine/Chebyshev) | adapted | built | 2 cassettes pass (`spatial_pdist_cdist_metrics`, `spatial_knn_euclidean_manhattan`) |
 | Multidimensional `ndimage` filtering, LP/MIP (`linprog`), stiff implicit BDF ODEs | pending | not started | none yet |
 

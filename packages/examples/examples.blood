@@ -365,6 +365,16 @@ pub fn main() -> u8 {
             std.text.push_f64_shortest(mut report, aclip.train_accuracy)
             report.push(" bma1_identical=${aclip.bma1_identical}\n")
 
+            let off = run_official_pkgs_demo(iris_csv, dig_bytes[0], aud_bytes[0])?
+            report.push("Official .Blood core packages (blas + csv/arrow + gguf + image + flac)\n")
+            report.push("  blas_sum=")
+            std.text.push_f64_shortest(mut report, off.blas_matmul_sum)
+            report.push(" arrow=${off.arrow_rows}x${off.arrow_cols} (${off.arrow_ipc_bytes}B exact=${off.arrow_exact})")
+            report.push(" gguf=v${off.gguf_version} (${off.gguf_tensors} tensor sum=")
+            std.text.push_f64_shortest(mut report, off.gguf_loaded_sum)
+            report.push(") png=${off.png_bytes}B (exact=${off.png_exact}) jpg=${off.jpeg_bytes}B lanczos=${off.lanczos_h}x${off.lanczos_w}")
+            report.push(" flac=${off.flac_bytes}B/${off.wav_bytes}B (exact=${off.flac_exact})\n")
+
             report.push("Saved sealed model: artifacts/ridge_pipeline.bml\n")
             std.sys.Stdio.write_out(std.bytes.of_str(report))?
             0u8

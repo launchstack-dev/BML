@@ -10,7 +10,7 @@ Blood AI is a pure Blood machine learning stack. The design starts from Blood's 
 - No implicit sharing and no garbage collector. Ownership and copies are explicit.
 - Closures are second class and cannot be stored in fields. Pipelines, metrics, and optimizers therefore use closed enums and generics, not callback fields.
 - Failures are explicit with `fails { ... }` and `?`. Typed errors are values, not exceptions.
-- No central package registry. Dependencies use workspace paths or git tags, and resolved lockfiles stay tracked.
+- No central package registry. Dependencies use workspace paths or `source: .Blood` declarations pinned to `anomalyco/blood@v0.0.19` in the tracked `package.lock` (9 verified entries: 7 zero-FFI default packages `blas`, `arrow`, `parquet`, `csv`, `gguf`, `image`, `flac`, transitive `lz4`, and opt-in `gpu` for `bml.gpu`).
 - Workspace members are declared in `workspace.blood` as `members: ["packages/*"]`.
 
 ## Package layers
@@ -18,14 +18,16 @@ Blood AI is a pure Blood machine learning stack. The design starts from Blood's 
 | Layer | Package | Responsibility | Allowed dependencies |
 | --- | --- | --- | --- |
 | Foundation | `bml.core` | Typed errors, explicit RNG, CRC-32, little-endian helpers, sealed binary envelope | Blood `std` only |
-| Numeric | `bml.array` | Owned dense f32/f64 `Vector` and 2D `Array`, elementwise operations, 2D broadcasting, matmul/matvec, reductions | `bml.core` |
+| Numeric | `bml.array` | Owned dense f32/f64 `Vector` and 2D `Array`, strided f64 `NdArray` views/broadcasting/axis reductions, BLIS `6x8` SIMD FMA GEMM, `blas.Blas` service bridge | `bml.core`, official `blas` (`source: .Blood`) |
 | Linear algebra | `bml.linalg` | Dense solvers, factorizations, norms, matrix functions | `bml.core`, `bml.array` |
 | Scientific | `bml.sci` | Special functions, integration, optimization, interpolation, FFT, signal, statistics, sparse core | `bml.core`, `bml.array`, `bml.linalg` |
-| Tabular | `bml.frame` | Typed columns, indexing, missing data, alignment, groupby, joins, reshape, windows | `bml.core`, `bml.array` |
+| Tabular | `bml.frame` | Typed columns, indexing, missing data, alignment, groupby, joins, reshape, windows, Arrow IPC/Parquet metadata/official CSV bridges | `bml.core`, `bml.array`, official `arrow`, `parquet`, `csv` (`source: .Blood`) |
 | Statistical models | `bml.statsmodels` | OLS/GLM, discrete models, time series, diagnostics and tests | `bml.core`, `bml.array`, `bml.linalg`, `bml.sci`, `bml.frame` |
-| Classical ML | `bml.ml` | Estimators, preprocessing, pipelines, model selection, metrics | `bml.core`, `bml.array`; later `bml.linalg`, `bml.sci`, optionally `bml.frame` |
-| Deep learning | `bml.torch` | Tensors, explicit Session/Tape autograd, layers, losses, optimizers, persistence | `bml.core`, `bml.array`, `bml.linalg` |
-| Modalities | `bml.vision`, `bml.audio` | Transforms, local dataset adapters, models | `bml.core`, `bml.array`, `bml.torch`, Blood first-party image/audio packages |
+| Classical ML | `bml.ml` | Estimators, preprocessing, pipelines, model selection, metrics, `DBSCAN`, `OneVsRest*`, text vectorizers (`CountVectorizer`, `Tfidf*`) | `bml.core`, `bml.array`, `bml.linalg`, `bml.sci` |
+| Deep learning | `bml.torch` | Tensors, explicit Session/Tape autograd, layers, losses, optimizers, persistence, GGUF v2/v3 tensor loader | `bml.core`, `bml.array`, `bml.linalg`, official `gguf` (`source: .Blood`) |
+| Modalities | `bml.vision`, `bml.audio` | Transforms, local dataset adapters, models, PNG/JPEG/WebP/BMP/QOI/GIF/Lanczos and FLAC codecs | `bml.core`, `bml.array`, `bml.torch`, official `image` / `flac` (`source: .Blood`) |
+| PTX compiler | `bml.ptx` | Pure-Blood (`caps: []`, zero FFI) typed PTX IR, verifier, emitter, `f16`/`bf16`/`fp8` codecs, `sm_70`/`sm_89` Tensor Core generators, CPU-runnable NVPTX64 kernels | `bml.core` |
+| GPU (opt-in) | `bml.gpu` | Optional runtime `dlopen("libcuda.so.1")` CUDA PTX / `sm_89` Tensor Core + zero-fork Blood->NVPTX64 backend with automatic CPU fallback | `bml.core`, `bml.array`, `bml.ptx`, official `gpu` (`source: .Blood`) |
 | Verification | `bml.conformance` | Cassette replay and result comparators | Tested packages, as a dev and test layer |
 | Examples | `packages/examples` | Runnable end-to-end workflows | Public packages plus first-party I/O with explicit capabilities |
 
@@ -40,6 +42,8 @@ bml.linalg + bml.sci + bml.frame -> bml.statsmodels
 bml.core + bml.array + bml.linalg + bml.sci -> bml.ml
 bml.frame -. optional later .-> bml.ml
 bml.core + bml.array + bml.linalg -> bml.torch -> bml.vision, bml.audio
+bml.core -> bml.ptx
+bml.core + bml.array + bml.ptx + official gpu -. opt-in .-> bml.gpu
 bml.conformance -> tested packages (dev/test only)
 packages/examples -> public packages + first-party I/O (explicit caps)
 reference/ (Python, dev only) -> pinned oracle packages, never runtime
@@ -49,7 +53,9 @@ Rules:
 
 - Dependencies point downward only. There are no cycles between packages.
 - Numerical packages declare `caps: []`. They do not read files, use clocks, spawn processes, or touch the network.
-- I/O lives at the edges: examples, tests, or thin adapters use Blood first-party packages such as `csv`, `arrow`, `parquet`, `image`, `audio`, and `verify` with explicit capabilities.
+- Official zero-FFI `caps: []` `.Blood` packages from `anomalyco/blood@v0.0.19` (`blas`, `arrow`, `parquet`, `csv`, `gguf`, `image`, `flac`, transitive `lz4`, plus `gpu` in opt-in `bml.gpu`) are consumed via `source: .Blood` and pinned in `package.lock` (9 locked entries); FFI/scheduler packages (`blas.cblas`, `kmeans`) stay outside default `bml.*` dependencies.
+- `Array.matmul` and `Array.matvec` execute pure-Blood BLIS-style `6x8` `f64x4` SIMD FMA kernels (`packages/array/kernels.blood`, with zero-alloc streaming `f32 -> f64` panel packing for `f32`). `bml.array` also exposes `matmul_blas`, `matvec_blas`, `dot_blas`, and `pub layer SimdBlas: blas.Blas` so `needs { blas.Blas }` callers can run `SimdBlas`, `blas.Ref`, or external `blas.cblas.Live` without adding `-lopenblas` to BML.
+- File, stdin/stdout, and environment effects live only at the edges (`bml.examples`, `bml.conformance`, tests) with explicit capabilities.
 - `reference/` is a dev-only Python harness. It is never imported, linked, or invoked by Blood packages at runtime.
 
 ## Blood-specific designs
@@ -63,18 +69,18 @@ Rules:
 - `slice_rows`, `slice_cols`, `transpose`, and row or column extraction allocate copies. There are no strides, views, or aliasing in the first implementation.
 - Shapes are checked with overflow-safe arithmetic. Failures use typed variants such as `InvalidShape`, `ShapeMismatch`, `DimensionMismatch`, `BroadcastMismatch`, and `IndexOutOfBounds`.
 
-Consequences: predictable memory, simple ownership, and contiguous buffers that are easy to seal or pass to a future FFI backend. The cost is extra copying. Views and zero-copy slices are a later optimization; any future view must make borrowing explicit and preserve the value semantics of the owned API. Full NumPy N-D broadcasting is not part of the first array version; 2D broadcasting is the current subset.
+Consequences: predictable memory, simple ownership, and contiguous buffers that are easy to seal or pass to optional native backends. The cost is extra copying on owned `Array`/`Vector` transforms. On top of those owned types, `packages/array/ndarray.blood` now provides arbitrary-rank strided f64 `NdArray` views (`slice`, `slice_axis`, `permute`, `transpose`, N-D broadcasting, and arbitrary-axis reductions), and `Array`/`Vector` expose borrowed `as_f64_slice`/`as_f32_slice` accessors without changing owned value semantics.
 
 ### Explicit Session and Tape for autograd
 
 Autograd does not live in tensors as hidden global state. Forward operations are tape-free by default, so inference allocates no graph.
 
-For training, `bml.torch` will use an explicit `Session` that owns a `Tape`:
+For training, `bml.torch` uses an explicit `Session` that owns a `Tape`:
 
 - The session records operation nodes and saved tensors for differentiable forward operations.
 - Backward walks the tape in reverse. Gradient accumulation, zeroing, and optimizer steps are separate explicit calls.
 - Nodes identify operations through closed enums or generic operation types. They do not store closures, which cannot live in Blood struct fields.
-- The tape owns or explicitly copies saved tensors; there is no implicit sharing or garbage collector. Resetting or dropping the session releases the tape.
+- The tape owns or explicitly copies saved tensors; there is no implicit sharing or garbage collector. `Session` recycles buffers across resets, and `compact_tape`/`clear_tape` or dropping the session releases tape storage.
 
 The API is intentionally different from PyTorch. Parity means matching forward values and gradients under the comparator policy, not matching `requires_grad` attributes or Python hooks.
 
@@ -137,7 +143,7 @@ Model persistence uses a versioned, checksummed binary format built from the `bm
 
 All integer fields are little-endian. `bml.core.unseal` validates minimum length, magic, envelope version, exact payload length, and CRC-32. It returns `InvalidFormat` for structural problems and `ChecksumMismatch` for corrupted payload bytes.
 
-The payload is a versioned binary model document, not Python pickle or any executable format. Stage 1 payloads contain:
+The payload is a versioned binary model document, not Python pickle or any executable format. Across the stack, nine sealed payload schemas sit inside `BML1`: `BMML`, `BMS4`, `BMW3` (`bml.ml`), `BMDF` (`bml.frame`), `BMSM` (`bml.statsmodels`), `BMTP`, `BMT2` (`bml.torch`), `BMV1` (`bml.vision`), and `BMA1` (`bml.audio`). Each payload contains:
 
 - Payload schema version.
 - Model kind and format version.
@@ -154,9 +160,9 @@ Rules:
 
 Pre-1.0 there is no compatibility promise. Format versions are explicit, unsupported versions fail rather than being guessed, and migrations can be added later as explicit tooling.
 
-### Native backends later
+### Optional native acceleration
 
-The pure Blood path is the default and the reference for correctness. Native acceleration, such as OpenBLAS or CUDA, is off by default and planned for Stage 6. Any native backend must sit behind explicit FFI, use system or vendor drivers, keep a pure fallback, and pass the same conformance cassettes. No C or Python runtime becomes a dependency of the default build.
+The pure Blood path is the default and the reference for correctness (`DT_NEEDED = [libc.so.6]`). Optional CUDA acceleration is implemented in `packages/gpu` (`bml.gpu`) using runtime `dlopen("libcuda.so.1")` combined with pure-Blood `bml.ptx` (`PTX ISA 7.0` and `8.7` `sm_89` Tensor Cores) and zero-fork Blood-source NVPTX64 kernels, with automatic pure-Blood CPU fallback; see [gpu-architecture.md](gpu-architecture.md). External OpenBLAS (`blas.cblas.Live`) remains opt-in outside default dependencies. No C or Python runtime becomes a dependency of the default build.
 
 ## Stage 1 data flow
 
@@ -170,7 +176,7 @@ CSV file or synthetic generator
   -> Pipeline.fit on training split
        StandardScaler.fit -> transform training arrays
        LinearRegression | Ridge | LogisticRegression.fit
-       (private Cholesky/Newton solvers in bml.ml for this slice)
+       (centered Householder QR/SVD, Cholesky, and damped Newton solvers in bml.ml)
   -> FittedPipeline
        predict / transform on test split
        regression or classification metrics
@@ -193,4 +199,4 @@ Flow details:
 5. Persistence serializes the fitted pipeline into the canonical payload, wraps it with `bml.core.seal`, and lets the example write bytes to disk. Loading reverses the steps and rejects checksum or version failures.
 6. The dev-only Python harness runs pinned scikit-learn, NumPy, and SciPy to generate fixtures with exact inputs and expected outputs. A dev generator turns fixture inputs into `packages/conformance/generated_cases.blood`; the compiled pure-Blood binary computes actual outputs, and `reference/judge.py` compares them. Python never runs inside the Blood workflow.
 
-The Stage 1 slice is complete: `tools/stage1-e2e.sh` passes with 126 tests, 98/98 cassettes (77 Stage 1 + 21 numeric-core), and the standalone example binary. Broader estimator, dataframe, scientific, and deep learning coverage belongs to later stages.
+The initial Stage 1 slice completed with 126 tests and 98/98 cassettes (`77` Stage 1 + `21` initial numeric-core). The full workspace now passes **410/410 unit tests** (`395` pure-Blood + `15` opt-in `bml.gpu`) and **299/299 conformance cassettes** across 15 modules via `tools/stage1-e2e.sh`, alongside the standalone `bml.examples` binary.

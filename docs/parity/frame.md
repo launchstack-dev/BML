@@ -2,7 +2,7 @@
 
 - Upstream reference: pandas (`3.1.2`).
 - Pinned oracle version: pandas `3.1.2` (`reference/.venv-frame`).
-- Blood package state: built with **27 passing unit tests** and **18 passing pandas 3.1.2 cassettes** (`frame/*`).
+- Blood package state: built with **31 passing unit tests** and **18 passing pandas 3.1.2 cassettes** (`frame/*`).
 - Comparator and cassettes: [parity README](README.md).
 
 ## Comparator notes
@@ -26,7 +26,9 @@ Column names, column order, dtypes (`F64`, `F32`, `I64`, `Bool`, `Str`), and per
 | Numeric summary and pairwise correlation (`describe`, `corr`) | adapted | built | `describe_corr` passes |
 | CSV/TSV parser & exporter (`DataFrame.from_csv`, `to_csv` with custom ASCII delimiter, quoting, BOM handling) | adapted | built | `csv_infer`, `csv_roundtrip`, `tsv_and_sealed_codec` pass |
 | Sealed binary persistence (`DataFrame.to_bytes`/`from_bytes`, `BMDF` v1 inside `BML1` CRC-32 envelope) | adapted | built (pickle-free exact schema + mask + IEEE-754 bit preservation) | `tsv_and_sealed_codec` passes + corruption unit tests |
-| Parquet / Arrow external file adapters | pending | not started | none yet |
+| Official `csv` adapter (`from_csv_official`, `to_csv_official`) | adapted | built (`source: .Blood` official `csv@v0.0.19` tokenizer/writer + `bml.frame` inference) | `arrow_parquet_tests.blood` round-trip/quoted/TSV/null/error tests pass |
+| Apache Arrow `RecordBatch` & IPC stream (`to_arrow_batch`, `from_arrow_batch`, `to_arrow_ipc`, `from_arrow_ipc`) | adapted | built (`source: .Blood` official `arrow@v0.0.19`, all 5 dtypes + validity masks) | `arrow_parquet_tests.blood` round-trip/empty/corruption tests pass |
+| Apache Parquet metadata/stats/sum (`parquet_inspect`, `parquet_column_stats`, `parquet_sum_i64`) | adapted | partial (`source: .Blood` official `parquet@v0.0.19`; exposes footer metadata, column stats, exact `INT32`/`INT64` 128-bit sums, not full row-level DataFrame decoding) | `arrow_parquet_tests.blood` error validation tests pass |
 
 ## Explicit exclusions
 

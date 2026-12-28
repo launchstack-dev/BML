@@ -2,7 +2,7 @@
 
 Correctness comes before speed. A feature is benchmarked only after it is implemented, tested, and, where applicable, passing its conformance cassettes. Speed never justifies changing results outside the documented comparator tolerances.
 
-At the time of writing, no performance claims are published for Blood AI. Early timing runs are engineering baselines only.
+Verified engineering baselines measured under this policy are recorded in [benchmarks.md](benchmarks.md), [gpu-architecture.md](gpu-architecture.md), and [kaggle-benchmarks.md](kaggle-benchmarks.md).
 
 ## Required record for any performance claim
 
@@ -42,7 +42,7 @@ Any path that may use more than one thread must be tested at several thread coun
 
 ## Pure baseline and optional native backend
 
-The pure Blood path is the default, reference implementation. Native acceleration, such as OpenBLAS or CUDA through vendor drivers and FFI, is off by default and planned for later stages.
+The pure Blood path is the default, reference implementation. Native acceleration is isolated in opt-in packages such as `bml.gpu` (runtime `dlopen` CUDA PTX) or external `blas.cblas.Live`, never required by default pure-Blood builds.
 
 - Report pure Blood and native results separately. Never present a native speedup as a default-build result.
 - State the optional backend name, version, driver, device, build flags, and precision. A GPU result includes the device model, driver version, and whether transfers and synchronization are in the timed region.

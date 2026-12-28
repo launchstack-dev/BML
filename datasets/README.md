@@ -2,7 +2,7 @@
 
 All datasets in this directory are compact, offline-ready, openly licensed classic machine learning, statistical, time series, vision, and audio datasets used by `packages/examples/` (`bml.examples`). They require no network access, no Kaggle API credentials, and no Python runtime when running Blood binaries.
 
-Total directory size is under `500 KB`.
+Total directory size is under `100 KB` (`~93 KiB`).
 
 | Path | Rows / Files | Schema | License | Source & Attribution | Used by |
 | --- | --- | --- | --- | --- | --- |

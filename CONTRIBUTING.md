@@ -4,7 +4,7 @@ Thank you for contributing to Blood AI (`bml.*`).
 
 ## Core principles
 
-1. **Pure Blood default runtime**: Core production packages (`bml.core`, `bml.array`, `bml.linalg`, `bml.sci`, `bml.frame`, `bml.statsmodels`, `bml.ml`, `bml.torch`, `bml.vision`, `bml.audio`), `bml.conformance`, and `bml.examples` must have zero Python, C extension, or vendor library dependencies (`caps: []` on libraries; only `libc.so.6` linked on binaries).
+1. **Pure Blood default runtime**: Core production packages (`bml.core`, `bml.array`, `bml.linalg`, `bml.sci`, `bml.frame`, `bml.statsmodels`, `bml.ml`, `bml.torch`, `bml.vision`, `bml.audio`, `bml.ptx`), `bml.conformance`, and `bml.examples` must have zero Python, C extension, or vendor library dependencies (`caps: []` on libraries; only `libc.so.6` linked on binaries).
 2. **Optional native acceleration**: Native backends such as `bml.gpu` stay isolated in their own opt-in package, off by default, loading vendor drivers dynamically at runtime (`dlopen`/`dlsym`) with automatic CPU fallback and zero link-time vendor dependencies.
 3. **Clean room**: Upstream Python libraries (NumPy, SciPy, pandas, statsmodels, scikit-learn, PyTorch, torchvision, torchaudio) are used strictly as installed black-box test oracles under `reference/`. Implement algorithms from mathematical definitions and standards; never copy or adapt upstream source code, comments, tests, or docstrings.
 4. **No pickle or dynamic code execution**: Persist fitted models and tensors through `bml.core.seal`/`unseal` (`BML1` CRC-32 envelope) with strict validation and corruption tests.
@@ -30,7 +30,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood --db /tmp/bml-dev-db test
 Check lint cleanliness on packages you modify:
 
 ```sh
-blood --db /tmp/bml-dev-db lint packages/examples packages/gpu
+blood --db /tmp/bml-dev-db lint packages/examples packages/ptx packages/gpu
 ```
 
 ## Oracle conformance and end-to-end proof
@@ -56,6 +56,8 @@ Follow [docs/benchmark-policy.md](docs/benchmark-policy.md) for all performance 
 
 ```sh
 bash tools/run-benchmarks.sh
+bash tools/run-gpu-benchmarks.sh
+bash tools/run-kaggle-benchmarks.sh
 ```
 
 ## Commits and pull requests

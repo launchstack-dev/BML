@@ -1,0 +1,511 @@
+namespace bml.kaggle_bench
+
+// Use Case 1: House Prices - Advanced Regression Techniques
+// Replicates Serigne's top-4% Kaggle stacked regression pipeline:
+// outlier filtering, log1p target, domain NA fills + Neighborhood-median
+// LotFrontage, interactions, ordinal quality encodings, log1p skew transform,
+// fixed-vocab one-hot encoding, 5-fold RobustScaler + Ridge/Lasso/ElasticNet/
+// Huber/GBR + weighted blend + BMW3/BMML reload checks.
+
+pub struct HousePricesResult {
+    pub rows: u64
+    pub cols: u64
+    pub feature_sum: f64
+    pub ridge_rmsle: f64
+    pub lasso_rmsle: f64
+    pub enet_rmsle: f64
+    pub huber_rmsle: f64
+    pub gbr_rmsle: f64
+    pub blend_rmsle: f64
+    pub bmml_identical: bool
+    pub bmw3_identical: bool
+    pub st_fe: BenchStats
+    pub st_linear: BenchStats
+    pub st_gbr: BenchStats
+}
+
+priv fn hp_qual_ord(s: str) -> f64 {
+    if s == "Ex" { 5.0 }
+    else if s == "Gd" { 4.0 }
+    else if s == "TA" { 3.0 }
+    else if s == "Fa" { 2.0 }
+    else if s == "Po" { 1.0 }
+    else { 0.0 }
+}
+
+priv fn hp_central_air(s: str) -> f64 {
+    if s == "Y" { 1.0 } else { 0.0 }
+}
+
+priv fn hp_paved_drive(s: str) -> f64 {
+    if s == "Y" { 2.0 } else if s == "P" { 1.0 } else { 0.0 }
+}
+
+priv fn hp_garage_finish(s: str) -> f64 {
+    if s == "Fin" { 3.0 } else if s == "RFn" { 2.0 } else if s == "Unf" { 1.0 } else { 0.0 }
+}
+
+priv fn hp_bsmt_exposure(s: str) -> f64 {
+    if s == "Gd" { 4.0 } else if s == "Av" { 3.0 } else if s == "Mn" { 2.0 } else if s == "No" { 1.0 } else { 0.0 }
+}
+
+priv fn hp_pos_log1p(v: f64) -> f64 {
+    let clamped = if v > 0.0 { v } else { 0.0 }
+    clamped.log1p()
+}
+
+priv fn hp_fe_from_csv(csv_text: str) -> (bml.array.Array, bml.array.Vector) fails { bml.core.Error } {
+    let df = bml.frame.DataFrame.from_csv(csv_text, true, ',')?
+    let gr_col = df.column("GrLivArea")?
+    let sp_col = df.column("SalePrice")?
+    let nb_col = df.column("Neighborhood")?
+    let lf_col = df.column("LotFrontage")?
+
+    let kept: Vec<u64> = []
+    for i in 0..df.nrows() {
+        let gr = (column_as_f64_opt(gr_col, i)?) ?? 0.0
+        let sp = (column_as_f64_opt(sp_col, i)?) ?? 0.0
+        if !(gr > 4000.0 && sp < 300000.0) {
+            kept.push(i)
+        }
+    }
+
+    let vocab_nb: Vec<str> = [
+        "Blmngtn", "Blueste", "BrDale", "BrkSide", "ClearCr",
+        "CollgCr", "Crawfor", "Edwards", "Gilbert", "IDOTRR",
+        "MeadowV", "Mitchel", "NAmes", "NPkVill", "NWAmes",
+        "NoRidge", "NridgHt", "OldTown", "SWISU", "Sawyer",
+        "SawyerW", "Somerst", "StoneBr", "Timber", "Veenker",
+    ]
+    let vocab_zoning: Vec<str> = ["C (all)", "FV", "RH", "RL", "RM"]
+    let vocab_bldg: Vec<str> = ["1Fam", "2fmCon", "Duplex", "Twnhs", "TwnhsE"]
+    let vocab_style: Vec<str> = ["1.5Fin", "1.5Unf", "1Story", "2.5Fin", "2.5Unf", "2Story", "SFoyer", "SLvl"]
+    let vocab_sale: Vec<str> = ["Abnorml", "AdjLand", "Alloca", "Family", "Normal", "Partial"]
+    let vocab_found: Vec<str> = ["BrkTil", "CBlock", "PConc", "Slab", "Stone", "Wood"]
+    let vocab_garage: Vec<str> = ["2Types", "Attchd", "Basment", "BuiltIn", "CarPort", "Detchd", "NA"]
+
+    // Compute per-Neighborhood LotFrontage medians (and global fallback) on filtered rows.
+    let lf_by_nb: Vec<Vec<f64>> = []
+    for _ in 0..vocab_nb.len() {
+        lf_by_nb.push([])
+    }
+    let lf_all: Vec<f64> = []
+    for r in kept {
+        if column_as_f64_opt(lf_col, r)? is .Some(v) {
+            lf_all.push(v)
+            let nb = column_as_str_or_empty(nb_col, r)?
+            if str_find_index(vocab_nb, nb) is .Some(idx) {
+                lf_by_nb[idx].push(v)
+            }
+        }
+    }
+    let lf_global_med = median_f64(lf_all)
+    let lf_nb_med: Vec<f64> = []
+    for idx in 0..vocab_nb.len() {
+        if lf_by_nb[idx].len() > 0 {
+            lf_nb_med.push(median_f64(lf_by_nb[idx]))
+        } else {
+            lf_nb_med.push(lf_global_med)
+        }
+    }
+
+    // Grab numeric columns once outside the row loop.
+    let c_mssub = df.column("MSSubClass")?
+    let c_lotarea = df.column("LotArea")?
+    let c_oq = df.column("OverallQual")?
+    let c_oc = df.column("OverallCond")?
+    let c_yb = df.column("YearBuilt")?
+    let c_yr = df.column("YearRemodAdd")?
+    let c_mas = df.column("MasVnrArea")?
+    let c_bf1 = df.column("BsmtFinSF1")?
+    let c_bf2 = df.column("BsmtFinSF2")?
+    let c_bu = df.column("BsmtUnfSF")?
+    let c_tbsmt = df.column("TotalBsmtSF")?
+    let c_1st = df.column("1stFlrSF")?
+    let c_2nd = df.column("2ndFlrSF")?
+    let c_bfb = df.column("BsmtFullBath")?
+    let c_bhb = df.column("BsmtHalfBath")?
+    let c_fb = df.column("FullBath")?
+    let c_hb = df.column("HalfBath")?
+    let c_bed = df.column("BedroomAbvGr")?
+    let c_kit = df.column("KitchenAbvGr")?
+    let c_totrms = df.column("TotRmsAbvGrd")?
+    let c_fp = df.column("Fireplaces")?
+    let c_gcars = df.column("GarageCars")?
+    let c_garea = df.column("GarageArea")?
+    let c_wdeck = df.column("WoodDeckSF")?
+    let c_opor = df.column("OpenPorchSF")?
+    let c_epor = df.column("EnclosedPorch")?
+    let c_3por = df.column("3SsnPorch")?
+    let c_spor = df.column("ScreenPorch")?
+    let c_pool = df.column("PoolArea")?
+    let c_mo = df.column("MoSold")?
+    let c_ys = df.column("YrSold")?
+
+    let c_exq = df.column("ExterQual")?
+    let c_exc = df.column("ExterCond")?
+    let c_bq = df.column("BsmtQual")?
+    let c_bc = df.column("BsmtCond")?
+    let c_hqc = df.column("HeatingQC")?
+    let c_kq = df.column("KitchenQual")?
+    let c_fpq = df.column("FireplaceQu")?
+    let c_gq = df.column("GarageQual")?
+    let c_gc = df.column("GarageCond")?
+    let c_pqc = df.column("PoolQC")?
+    let c_air = df.column("CentralAir")?
+    let c_pav = df.column("PavedDrive")?
+    let c_gfin = df.column("GarageFinish")?
+    let c_bexp = df.column("BsmtExposure")?
+
+    let c_zone = df.column("MSZoning")?
+    let c_bldg = df.column("BldgType")?
+    let c_style = df.column("HouseStyle")?
+    let c_sale = df.column("SaleCondition")?
+    let c_found = df.column("Foundation")?
+    let c_gtype = df.column("GarageType")?
+
+    let flat: Vec<f64> = []
+    let y_vals: Vec<f64> = []
+    let n_cols: u64 = 120
+
+    for r in kept {
+        let mssub = (column_as_f64_opt(c_mssub, r)?) ?? 0.0
+        let lotarea = (column_as_f64_opt(c_lotarea, r)?) ?? 0.0
+        let oq = (column_as_f64_opt(c_oq, r)?) ?? 0.0
+        let oc = (column_as_f64_opt(c_oc, r)?) ?? 0.0
+        let yb = (column_as_f64_opt(c_yb, r)?) ?? 0.0
+        let yr = (column_as_f64_opt(c_yr, r)?) ?? 0.0
+        let mas = (column_as_f64_opt(c_mas, r)?) ?? 0.0
+        let bf1 = (column_as_f64_opt(c_bf1, r)?) ?? 0.0
+        let bf2 = (column_as_f64_opt(c_bf2, r)?) ?? 0.0
+        let bu = (column_as_f64_opt(c_bu, r)?) ?? 0.0
+        let tbsmt = (column_as_f64_opt(c_tbsmt, r)?) ?? 0.0
+        let f1 = (column_as_f64_opt(c_1st, r)?) ?? 0.0
+        let f2 = (column_as_f64_opt(c_2nd, r)?) ?? 0.0
+        let gr = (column_as_f64_opt(gr_col, r)?) ?? 0.0
+        let bfb = (column_as_f64_opt(c_bfb, r)?) ?? 0.0
+        let bhb = (column_as_f64_opt(c_bhb, r)?) ?? 0.0
+        let fb = (column_as_f64_opt(c_fb, r)?) ?? 0.0
+        let hb = (column_as_f64_opt(c_hb, r)?) ?? 0.0
+        let bed = (column_as_f64_opt(c_bed, r)?) ?? 0.0
+        let kit = (column_as_f64_opt(c_kit, r)?) ?? 0.0
+        let totrms = (column_as_f64_opt(c_totrms, r)?) ?? 0.0
+        let fp = (column_as_f64_opt(c_fp, r)?) ?? 0.0
+        let gcars = (column_as_f64_opt(c_gcars, r)?) ?? 0.0
+        let garea = (column_as_f64_opt(c_garea, r)?) ?? 0.0
+        let wdeck = (column_as_f64_opt(c_wdeck, r)?) ?? 0.0
+        let opor = (column_as_f64_opt(c_opor, r)?) ?? 0.0
+        let epor = (column_as_f64_opt(c_epor, r)?) ?? 0.0
+        let por3 = (column_as_f64_opt(c_3por, r)?) ?? 0.0
+        let spor = (column_as_f64_opt(c_spor, r)?) ?? 0.0
+        let pool = (column_as_f64_opt(c_pool, r)?) ?? 0.0
+        let mo = (column_as_f64_opt(c_mo, r)?) ?? 0.0
+        let ys = (column_as_f64_opt(c_ys, r)?) ?? 0.0
+
+        let nb = column_as_str_or_empty(nb_col, r)?
+        let lf: f64 = match column_as_f64_opt(lf_col, r)? {
+            .Some(v) => v
+            .None => match str_find_index(vocab_nb, nb) {
+                .Some(idx) => lf_nb_med[idx]
+                .None => lf_global_med
+            }
+        }
+
+        let total_sf = tbsmt + f1 + f2
+        let total_bath = fb + 0.5 * hb + bfb + 0.5 * bhb
+        let house_age = ys - yb
+        let remod_age = ys - yr
+        let total_porch = opor + epor + por3 + spor + wdeck
+        let qual_x_sf = oq * total_sf
+
+        // 32 numeric (skewed entries log1p-transformed) + 1 LotFrontage (log1p)
+        flat.push(hp_pos_log1p(mssub))
+        flat.push(hp_pos_log1p(lotarea))
+        flat.push(oq)
+        flat.push(oc)
+        flat.push(yb)
+        flat.push(yr)
+        flat.push(hp_pos_log1p(mas))
+        flat.push(hp_pos_log1p(bf1))
+        flat.push(hp_pos_log1p(bf2))
+        flat.push(hp_pos_log1p(bu))
+        flat.push(hp_pos_log1p(tbsmt))
+        flat.push(hp_pos_log1p(f1))
+        flat.push(hp_pos_log1p(f2))
+        flat.push(hp_pos_log1p(gr))
+        flat.push(bfb)
+        flat.push(bhb)
+        flat.push(fb)
+        flat.push(hb)
+        flat.push(bed)
+        flat.push(kit)
+        flat.push(totrms)
+        flat.push(fp)
+        flat.push(gcars)
+        flat.push(hp_pos_log1p(garea))
+        flat.push(hp_pos_log1p(wdeck))
+        flat.push(hp_pos_log1p(opor))
+        flat.push(hp_pos_log1p(epor))
+        flat.push(hp_pos_log1p(por3))
+        flat.push(hp_pos_log1p(spor))
+        flat.push(hp_pos_log1p(pool))
+        flat.push(mo)
+        flat.push(ys)
+        flat.push(hp_pos_log1p(lf))
+
+        // 11 engineered interactions & binary flags
+        flat.push(hp_pos_log1p(total_sf))
+        flat.push(total_bath)
+        flat.push(house_age)
+        flat.push(remod_age)
+        flat.push(hp_pos_log1p(total_porch))
+        flat.push(hp_pos_log1p(qual_x_sf))
+        flat.push(if pool > 0.0 { 1.0 } else { 0.0 })
+        flat.push(if f2 > 0.0 { 1.0 } else { 0.0 })
+        flat.push(if garea > 0.0 { 1.0 } else { 0.0 })
+        flat.push(if tbsmt > 0.0 { 1.0 } else { 0.0 })
+        flat.push(if fp > 0.0 { 1.0 } else { 0.0 })
+
+        // 14 ordinal encodings
+        flat.push(hp_qual_ord(column_as_str_or_empty(c_exq, r)?))
+        flat.push(hp_qual_ord(column_as_str_or_empty(c_exc, r)?))
+        flat.push(hp_qual_ord(column_as_str_or_empty(c_bq, r)?))
+        flat.push(hp_qual_ord(column_as_str_or_empty(c_bc, r)?))
+        flat.push(hp_qual_ord(column_as_str_or_empty(c_hqc, r)?))
+        flat.push(hp_qual_ord(column_as_str_or_empty(c_kq, r)?))
+        flat.push(hp_qual_ord(column_as_str_or_empty(c_fpq, r)?))
+        flat.push(hp_qual_ord(column_as_str_or_empty(c_gq, r)?))
+        flat.push(hp_qual_ord(column_as_str_or_empty(c_gc, r)?))
+        flat.push(hp_qual_ord(column_as_str_or_empty(c_pqc, r)?))
+        flat.push(hp_central_air(column_as_str_or_empty(c_air, r)?))
+        flat.push(hp_paved_drive(column_as_str_or_empty(c_pav, r)?))
+        flat.push(hp_garage_finish(column_as_str_or_empty(c_gfin, r)?))
+        flat.push(hp_bsmt_exposure(column_as_str_or_empty(c_bexp, r)?))
+
+        // 62 one-hot nominal features
+        push_str_if_match(mut flat, nb, vocab_nb)
+        push_str_if_match(mut flat, column_as_str_or_empty(c_zone, r)?, vocab_zoning)
+        push_str_if_match(mut flat, column_as_str_or_empty(c_bldg, r)?, vocab_bldg)
+        push_str_if_match(mut flat, column_as_str_or_empty(c_style, r)?, vocab_style)
+        push_str_if_match(mut flat, column_as_str_or_empty(c_sale, r)?, vocab_sale)
+        push_str_if_match(mut flat, column_as_str_or_empty(c_found, r)?, vocab_found)
+        push_str_if_match(mut flat, column_as_str_or_empty(c_gtype, r)?, vocab_garage)
+
+        let sp = (column_as_f64_opt(sp_col, r)?) ?? 0.0
+        y_vals.push(sp.log1p())
+    }
+
+    let x = bml.array.Array.from_f64(kept.len(), n_cols, flat)?
+    (x, bml.array.Vector.from_f64(y_vals))
+}
+
+priv fn hp_run_cv5_linear(x: bml.array.Array, y: bml.array.Vector, folds: [bml.ml.Fold]) -> (f64, f64, f64, f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, bool) fails { bml.core.Error } {
+    let n = x.rows()
+    let oof_ridge: Vec<f64> = []
+    let oof_lasso: Vec<f64> = []
+    let oof_enet: Vec<f64> = []
+    let oof_huber: Vec<f64> = []
+    for _ in 0..n {
+        oof_ridge.push(0.0)
+        oof_lasso.push(0.0)
+        oof_enet.push(0.0)
+        oof_huber.push(0.0)
+    }
+    let y_vec = y.to_f64_vec()
+    let bmml_identical = false
+    for fi in 0..folds.len() {
+        let f = folds[fi]
+        let x_tr_raw = gather_rows(x, f.train_indices)?
+        let x_va_raw = gather_rows(x, f.test_indices)?
+        let y_tr = gather_vec(y, f.train_indices)?
+        let sc = bml.ml.RobustScaler {}.fit(x_tr_raw)?
+        let x_tr = sc.transform(x_tr_raw)?
+        let x_va = sc.transform(x_va_raw)?
+
+        let ridge_fit = bml.ml.Ridge { alpha: 15.0, fit_intercept: true }.fit(x_tr, y_tr)?
+        let lasso_fit = bml.ml.Lasso { alpha: 0.0005, fit_intercept: true, max_iter: 1000, tol: 1.0e-4 }.fit(x_tr, y_tr)?
+        let enet_fit = bml.ml.ElasticNet { alpha: 0.0005, l1_ratio: 0.9, fit_intercept: true, max_iter: 1000, tol: 1.0e-4 }.fit(x_tr, y_tr)?
+        let huber_fit = bml.ml.HuberRegressor { alpha: 10.0, delta: 0.15, fit_intercept: true, max_iter: 30, tol: 1.0e-4 }.fit(x_tr, y_tr)?
+
+        let pr = ridge_fit.predict(x_va)?
+        let pl = lasso_fit.predict(x_va)?
+        let pe = enet_fit.predict(x_va)?
+        let ph = huber_fit.predict(x_va)?
+
+        for k in 0..f.test_indices.len() {
+            let idx = f.test_indices[k]
+            oof_ridge[idx] = pr.get(k)?
+            oof_lasso[idx] = pl.get(k)?
+            oof_enet[idx] = pe.get(k)?
+            oof_huber[idx] = ph.get(k)?
+        }
+
+        if fi == folds.len() - 1 {
+            let saved = ridge_fit.to_bytes()
+            let reloaded = bml.ml.FittedLinear.from_bytes(saved)?
+            let pr2 = reloaded.predict(x_va)?
+            bmml_identical = arr_vec_bits_equal(pr, pr2)?
+        }
+    }
+    (
+        rmse(y_vec, oof_ridge),
+        rmse(y_vec, oof_lasso),
+        rmse(y_vec, oof_enet),
+        rmse(y_vec, oof_huber),
+        oof_ridge,
+        oof_lasso,
+        oof_enet,
+        oof_huber,
+        bmml_identical,
+    )
+}
+
+priv fn hp_run_cv5_gbr(x: bml.array.Array, y: bml.array.Vector, folds: [bml.ml.Fold]) -> (f64, Vec<f64>, bool) fails { bml.core.Error } {
+    let n = x.rows()
+    let oof_gbr: Vec<f64> = []
+    for _ in 0..n {
+        oof_gbr.push(0.0)
+    }
+    let y_vec = y.to_f64_vec()
+    let bmw3_identical = false
+    for fi in 0..folds.len() {
+        let f = folds[fi]
+        let x_tr_raw = gather_rows(x, f.train_indices)?
+        let x_va_raw = gather_rows(x, f.test_indices)?
+        let y_tr = gather_vec(y, f.train_indices)?
+        let sc = bml.ml.RobustScaler {}.fit(x_tr_raw)?
+        let x_tr = sc.transform(x_tr_raw)?
+        let x_va = sc.transform(x_va_raw)?
+
+        let gbr_fit = bml.ml.GradientBoostingRegressor {
+            n_estimators: 80,
+            learning_rate: 0.05,
+            max_depth: 3,
+            min_samples_split: 4,
+            min_samples_leaf: 5,
+        }.fit(x_tr, y_tr)?
+        let pg = gbr_fit.predict(x_va)?
+        for k in 0..f.test_indices.len() {
+            oof_gbr[f.test_indices[k]] = pg.get(k)?
+        }
+        if fi == folds.len() - 1 {
+            let saved = gbr_fit.to_bytes()
+            let reloaded = bml.ml.FittedGradientBoostingRegressor.from_bytes(saved)?
+            let pg2 = reloaded.predict(x_va)?
+            bmw3_identical = arr_vec_bits_equal(pg, pg2)?
+        }
+    }
+    (rmse(y_vec, oof_gbr), oof_gbr, bmw3_identical)
+}
+
+pub fn run_house_prices_bench(data_dir: str, warmup: u64, samples: u64) -> HousePricesResult needs { std.sys.Fs } fails { bml.core.Error, std.sys.IoError, std.Malformed } {
+    let csv_path = join_path(data_dir, "house-prices/train.csv")
+    let csv_text = std.sys.Fs.read_text(csv_path)?
+
+    for _ in 0..warmup {
+        let _ = hp_fe_from_csv(csv_text)?
+    }
+    let fe_times: Vec<u64> = []
+    let fe_opt: Option<(bml.array.Array, bml.array.Vector)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let pair = hp_fe_from_csv(csv_text)?
+        let t1 = std.perf.now_ns()
+        fe_opt = .Some(pair)
+        fe_times.push(t1 - t0)
+    }
+    let (x, y) = match fe_opt {
+        .Some(p) => p
+        .None => hp_fe_from_csv(csv_text)?
+    }
+    let fsum = array_sum(x)
+    let st_fe = compute_stats(warmup, mut fe_times, fsum)
+
+    let folds = bml.ml.KFold { n_splits: 5, shuffle: true, seed: 42 }.split(x.rows())?
+
+    for _ in 0..warmup {
+        let _ = hp_run_cv5_linear(x, y, folds)?
+    }
+    let lin_times: Vec<u64> = []
+    let lin_opt: Option<(f64, f64, f64, f64, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, bool)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = hp_run_cv5_linear(x, y, folds)?
+        let t1 = std.perf.now_ns()
+        lin_opt = .Some(res)
+        lin_times.push(t1 - t0)
+    }
+    let (r_sc, l_sc, e_sc, h_sc, oof_r, oof_l, oof_e, oof_h, bmml_ok) = match lin_opt {
+        .Some(v) => v
+        .None => hp_run_cv5_linear(x, y, folds)?
+    }
+    let st_linear = compute_stats(warmup, mut lin_times, r_sc + l_sc + e_sc + h_sc)
+
+    for _ in 0..warmup {
+        let _ = hp_run_cv5_gbr(x, y, folds)?
+    }
+    let gbr_times: Vec<u64> = []
+    let gbr_opt: Option<(f64, Vec<f64>, bool)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = hp_run_cv5_gbr(x, y, folds)?
+        let t1 = std.perf.now_ns()
+        gbr_opt = .Some(res)
+        gbr_times.push(t1 - t0)
+    }
+    let (g_sc, oof_g, bmw3_ok) = match gbr_opt {
+        .Some(v) => v
+        .None => hp_run_cv5_gbr(x, y, folds)?
+    }
+    let st_gbr = compute_stats(warmup, mut gbr_times, g_sc)
+
+    let y_vec = y.to_f64_vec()
+    let oof_blend: Vec<f64> = []
+    for i in 0..y_vec.len() {
+        oof_blend.push(0.30 * oof_l[i] + 0.25 * oof_e[i] + 0.15 * oof_r[i] + 0.10 * oof_h[i] + 0.20 * oof_g[i])
+    }
+    let blend_sc = rmse(y_vec, oof_blend)
+
+    HousePricesResult {
+        rows: x.rows(),
+        cols: x.cols(),
+        feature_sum: fsum,
+        ridge_rmsle: r_sc,
+        lasso_rmsle: l_sc,
+        enet_rmsle: e_sc,
+        huber_rmsle: h_sc,
+        gbr_rmsle: g_sc,
+        blend_rmsle: blend_sc,
+        bmml_identical: bmml_ok,
+        bmw3_identical: bmw3_ok,
+        st_fe,
+        st_linear,
+        st_gbr,
+    }
+}
+
+pub fn house_prices_invariance_sig(data_dir: str) -> f64 needs { std.sys.Fs } fails { bml.core.Error, std.sys.IoError, std.Malformed } {
+    let csv_text = std.sys.Fs.read_text(join_path(data_dir, "house-prices/train.csv"))?
+    let (x, y) = hp_fe_from_csv(csv_text)?
+    let folds = bml.ml.KFold { n_splits: 5, shuffle: true, seed: 42 }.split(x.rows())?
+    let n = x.rows()
+    let oof_ridge: Vec<f64> = []
+    for _ in 0..n {
+        oof_ridge.push(0.0)
+    }
+    for fi in 0..folds.len() {
+        let f = folds[fi]
+        let x_tr_raw = gather_rows(x, f.train_indices)?
+        let x_va_raw = gather_rows(x, f.test_indices)?
+        let y_tr = gather_vec(y, f.train_indices)?
+        let sc = bml.ml.RobustScaler {}.fit(x_tr_raw)?
+        let x_tr = sc.transform(x_tr_raw)?
+        let x_va = sc.transform(x_va_raw)?
+        let ridge_fit = bml.ml.Ridge { alpha: 15.0, fit_intercept: true }.fit(x_tr, y_tr)?
+        let pr = ridge_fit.predict(x_va)?
+        for k in 0..f.test_indices.len() {
+            oof_ridge[f.test_indices[k]] = pr.get(k)?
+        }
+    }
+    rmse(y.to_f64_vec(), oof_ridge)
+}

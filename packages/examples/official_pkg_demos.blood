@@ -1,0 +1,224 @@
+namespace bml.examples
+
+// End-to-end demo exercising all Anomaly official `anomalyco/blood@v0.0.19`
+// zero-FFI `caps: []` `.Blood` core packages wired into BML:
+// `blas`, `arrow`, `csv`, `gguf`, `image`, and `flac` (plus `parquet` metadata
+// adapter in `bml.frame`).
+
+/// Summary metrics from the official `.Blood` core package integration demo.
+pub struct OfficialPkgDemoResult {
+    pub blas_matmul_sum: f64
+    pub arrow_ipc_bytes: u64
+    pub arrow_rows: u64
+    pub arrow_cols: u64
+    pub arrow_exact: bool
+    pub gguf_version: u32
+    pub gguf_tensors: u64
+    pub gguf_loaded_sum: f64
+    pub png_bytes: u64
+    pub png_exact: bool
+    pub jpeg_bytes: u64
+    pub lanczos_h: u64
+    pub lanczos_w: u64
+    pub wav_bytes: u64
+    pub flac_bytes: u64
+    pub flac_exact: bool
+}
+
+priv fn push_demo_gguf_str(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    bml.core.push_u64_le(mut out, b.len())
+    out.push_bytes(b)
+}
+
+priv fn make_demo_gguf_v3() -> Vec<u8> {
+    let buf: Vec<u8> = []
+    buf.push('G')
+    buf.push('G')
+    buf.push('U')
+    buf.push('F')
+    bml.core.push_u32_le(mut buf, 3u32)
+    bml.core.push_u64_le(mut buf, 1u64)
+    bml.core.push_u64_le(mut buf, 1u64)
+    push_demo_gguf_str(mut buf, "general.architecture")
+    bml.core.push_u32_le(mut buf, 8u32)
+    push_demo_gguf_str(mut buf, "bml-demo")
+    // Single 2x2 F32 tensor `w` at data offset 0
+    push_demo_gguf_str(mut buf, "w")
+    bml.core.push_u32_le(mut buf, 2u32)
+    bml.core.push_u64_le(mut buf, 2u64)
+    bml.core.push_u64_le(mut buf, 2u64)
+    bml.core.push_u32_le(mut buf, 0u32)
+    bml.core.push_u64_le(mut buf, 0u64)
+    let rem = buf.len() % 32u64
+    if rem != 0 {
+        for _ in 0..(32u64 - rem) { buf.push(0u8) }
+    }
+    let vals: [f32; 4] = [1.5f32, -0.5f32, 2.0f32, 3.0f32]
+    for v in vals {
+        bml.core.push_u32_le(mut buf, std.f32.to_bits(v))
+    }
+    buf
+}
+
+priv fn dfs_exact_equal(a: bml.frame.DataFrame, b: bml.frame.DataFrame) -> bool fails { bml.core.Error } {
+    if a.nrows() != b.nrows() || a.ncols() != b.ncols() {
+        return false
+    }
+    for j in 0..a.ncols() {
+        let ca = a.column_at(j)?
+        let cb = b.column_at(j)?
+        if ca.name() != cb.name() || ca.dtype() != cb.dtype() {
+            return false
+        }
+        for i in 0..a.nrows() {
+            if ca.is_null(i)? != cb.is_null(i)? {
+                return false
+            }
+            if !ca.is_null(i)? {
+                match ca.dtype() {
+                    .F64 => if std.f64.to_bits(ca.get_f64(i)?) != std.f64.to_bits(cb.get_f64(i)?) { return false }
+                    .F32 => if std.f32.to_bits(ca.get_f32(i)?) != std.f32.to_bits(cb.get_f32(i)?) { return false }
+                    .I64 => if ca.get_i64(i)? != cb.get_i64(i)? { return false }
+                    .Bool => if ca.get_bool(i)? != cb.get_bool(i)? { return false }
+                    .Str => if ca.get_str(i)? != cb.get_str(i)? { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn png_matches_u8(orig: bml.vision.ImageTensor, decoded: bml.vision.ImageTensor) -> bool fails { bml.core.Error } {
+    if orig.height != decoded.height || orig.width != decoded.width {
+        return false
+    }
+    if decoded.channels != 3 && decoded.channels != 4 {
+        return false
+    }
+    for y in 0..orig.height {
+        for x in 0..orig.width {
+            let src_ch: u64 = if orig.channels == 1 { 1 } else { 3 }
+            for c in 0..3u64 {
+                let sc: u64 = if src_ch == 1 { 0 } else { c }
+                let ov = orig.get(sc, y, x)?
+                let dv = decoded.get(c, y, x)?
+                let oc = if ov <= 0.0 { 0.0 } else if ov >= 1.0 { 1.0 } else { ov }
+                let dc = if dv <= 0.0 { 0.0 } else if dv >= 1.0 { 1.0 } else { dv }
+                let oq = (oc * 255.0 + 0.5).floor().to_u64()
+                let dq = (dc * 255.0 + 0.5).floor().to_u64()
+                if oq != dq { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Exercise `blas.Ref` matmul, official `csv` + Arrow IPC stream, GGUF v3
+/// tensor loading into `bml.torch.Session`, PNG/JPEG/Lanczos image codecs, and
+/// lossless RFC 9639 FLAC encode/probe/decode.
+pub fn run_official_pkgs_demo(
+    csv_text: str,
+    pgm_bytes: [u8],
+    wav_bytes: [u8],
+) -> OfficialPkgDemoResult fails { bml.core.Error } {
+    // 1. BLAS via bml.array.Array.matmul (delegates F64 to blas.Ref)
+    let a = bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let b = bml.array.Array.from_f64(3, 2, [1.0, -1.0, 0.5, 2.0, -2.0, 1.5])?
+    let c = a.matmul(b)?
+    let blas_sum: f64 = 0.0
+    for i in 0..c.len() {
+        blas_sum += c.get_linear(i)?
+    }
+
+    // 2. Official csv + Apache Arrow IPC stream round-trip
+    let df = bml.frame.DataFrame.from_csv_official(csv_text, true, ',')?
+    let ipc = df.to_arrow_ipc()?
+    let df_back = bml.frame.DataFrame.from_arrow_ipc(ipc)?
+    let arrow_exact = dfs_exact_equal(df, df_back)?
+
+    // 3. Official GGUF v3 inspect + tensor list + load into bml.torch.Session
+    let gguf_buf = make_demo_gguf_v3()
+    let g_info = bml.torch.inspect_gguf(gguf_buf)?
+    let g_names = bml.torch.gguf_tensor_names(gguf_buf)?
+    let s = bml.torch.Session.new()
+    let w_id = bml.torch.load_gguf_tensor(mut s, gguf_buf, g_names[0], true)?
+    let w_vals = s.tensor_vec(w_id)?
+    let gguf_sum: f64 = 0.0
+    for v in w_vals {
+        gguf_sum += v
+    }
+
+    // 4. Official image codecs: PNG lossless round-trip, JPEG encode, Lanczos resize
+    let img = bml.vision.decode_pgm(pgm_bytes)?
+    let png = bml.vision.encode_png(img)?
+    let img_png = bml.vision.decode_image(png)?
+    let png_exact = png_matches_u8(img, img_png)?
+    let jpg = bml.vision.encode_jpeg(img, 90u8)?
+    let resized = bml.vision.resize_lanczos(img, 12, 12)?
+
+    // 5. Official FLAC lossless encode + probe + decode round-trip
+    let wf = bml.audio.decode_wav_pcm16(wav_bytes)?
+    let flac = bml.audio.encode_flac(wf)?
+    let flac_info = bml.audio.probe_flac(flac)?
+    let wf_back = bml.audio.decode_flac(flac, 4 * 1024 * 1024)?
+    let flac_exact = flac_info.sample_rate == wf.sample_rate
+        && flac_info.channels == wf.channels
+        && flac_info.total_samples == wf.num_frames()
+        && wf_back.samples.len() == wf.samples.len()
+        && flac.len() < wav_bytes.len()
+    if flac_exact {
+        for i in 0..wf.samples.len() {
+            if std.f64.to_bits(wf_back.samples[i]) != std.f64.to_bits(wf.samples[i]) {
+                flac_exact = false
+                break
+            }
+        }
+    }
+
+    OfficialPkgDemoResult {
+        blas_matmul_sum: blas_sum,
+        arrow_ipc_bytes: ipc.len(),
+        arrow_rows: df_back.nrows(),
+        arrow_cols: df_back.ncols(),
+        arrow_exact,
+        gguf_version: g_info.version,
+        gguf_tensors: g_info.tensor_count,
+        gguf_loaded_sum: gguf_sum,
+        png_bytes: png.len(),
+        png_exact,
+        jpeg_bytes: jpg.len(),
+        lanczos_h: resized.height,
+        lanczos_w: resized.width,
+        wav_bytes: wav_bytes.len(),
+        flac_bytes: flac.len(),
+        flac_exact,
+    }
+}
+
+test "official .Blood package demo runs end-to-end in memory" {
+    let csv = "x,y,label\n1.5,2,alpha\n3.25,4,beta\n-0.5,6,gamma\n"
+    let gray_u8: Vec<u8> = []
+    for i in 0..64u64 {
+        gray_u8.push((i * 4).to_u8())
+    }
+    let img = bml.vision.ImageTensor.from_u8_hwc(8, 8, 1, gray_u8)?
+    let pgm = bml.vision.encode_pgm(img)?
+
+    let samples: Vec<f64> = []
+    for t in 0..512u64 {
+        let phase = 6.28318530717958647692 * 440.0 * t.to_f64() / 16000.0
+        let raw = (0.5 * phase.sin() * 32768.0).round()
+        samples.push(if raw == 0.0 { 0.0 } else { raw / 32768.0 })
+    }
+    let wf = bml.audio.Waveform.new(16000, 1, samples)?
+    let wav = bml.audio.encode_wav_pcm16(wf)?
+
+    let r = run_official_pkgs_demo(csv, pgm, wav)?
+    assert (r.blas_matmul_sum - 13.0).abs() <= 1e-12
+    assert r.arrow_exact && r.arrow_rows == 3 && r.arrow_cols == 3 && r.arrow_ipc_bytes > 32
+    assert r.gguf_version == 3u32 && r.gguf_tensors == 1 && (r.gguf_loaded_sum - 6.0).abs() <= 1e-12
+    assert r.png_exact && r.png_bytes > 8 && r.jpeg_bytes > 4
+    assert r.lanczos_h == 12 && r.lanczos_w == 12
+    assert r.flac_exact && r.flac_bytes < r.wav_bytes
+}

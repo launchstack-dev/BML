@@ -27,11 +27,17 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/blood" --version
 
+      - name: Fetch verified official .Blood dependencies
+        run: blood pkg fetch
+
       - name: Check workspace
         run: blood --db /tmp/bml-ci-db check
 
       - name: Run pure-Blood and CPU-fallback unit tests
         run: blood --db /tmp/bml-ci-db test
+
+      - name: Lint examples, PTX compiler, and optional GPU package
+        run: blood --db /tmp/bml-ci-db lint packages/examples packages/ptx packages/gpu
 
       - name: Build and run real-dataset examples
         run: |

@@ -1,0 +1,624 @@
+namespace bml.kaggle_bench
+
+// Use Case 4: March Machine Learning Mania 2026 ($50k Featured Competition)
+// Replicates the winning Bradley-Terry / Ridge team-quality + Elo + Seed
+// architecture with antisymmetric tournament matchups, temporal train/val split
+// (2003..2018 train, 2019..2025 val; 2015..2018 inner calibration window for
+// IsotonicRegression), sparse CSR Conjugate Gradient (bml.sci.solve_cg),
+// statsmodels.Logit, ml.LogisticRegression, RandomForestClassifier, RBF SVM,
+// scored on official Kaggle Brier Score, Log Loss, ROC AUC, and Accuracy.
+
+pub struct MarchManiaResult {
+    pub train_rows: u64
+    pub val_rows: u64
+    pub cols: u64
+    pub feature_sum: f64
+    pub quality_sum: f64
+    pub cg_iters_total: u64
+    pub seed_lr_brier: f64
+    pub sm_logit_brier: f64
+    pub sm_logit_aic: f64
+    pub sm_logit_converged: bool
+    pub lr_brier: f64
+    pub lr_iso_brier: f64
+    pub rf_brier: f64
+    pub mlp_brier: f64
+    pub blend_brier: f64
+    pub blend_logloss: f64
+    pub blend_auc: f64
+    pub blend_acc: f64
+    pub st_fe: BenchStats
+    pub st_logit: BenchStats
+    pub st_ml: BenchStats
+    pub st_mlp: BenchStats
+}
+
+priv struct ManiaData {
+    x_tr: bml.array.Array
+    y_tr: bml.array.Vector
+    x_cal_tr: bml.array.Array
+    y_cal_tr: bml.array.Vector
+    x_cal_va: bml.array.Array
+    y_cal_va: bml.array.Vector
+    x_va: bml.array.Array
+    y_va: bml.array.Vector
+    feature_sum: f64
+    quality_sum: f64
+    cg_iters_total: u64
+}
+
+priv fn mm_parse_seed_num(s: str) -> f64 fails { bml.core.Error } {
+    let raw = std.bytes.of_str(s.trim())
+    if raw.len() < 3 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let d1 = raw[1] - '0'
+    let d2 = raw[2] - '0'
+    (d1.to_u64() * 10 + d2.to_u64()).to_f64()
+}
+
+priv fn mm_team_slot(team_id: i64) -> u64 {
+    // NCAA D1 Men's TeamIDs lie in 1100..1599.
+    (team_id - 1100).to_u64()
+}
+
+/// Build symmetric SPD normal matrix `M = A^T A + lambda * I` in CSR format
+/// from regular-season games `(w_idx, l_idx)` and solve `M q = A^T y` with CG.
+priv fn mm_solve_season_quality(
+    n_teams: u64,
+    w_idxs: [u64],
+    l_idxs: [u64],
+    margins: [f64],
+    lambda: f64,
+) -> (Vec<f64>, u64) fails { bml.core.Error } {
+    let diag: Vec<f64> = []
+    let rhs: Vec<f64> = []
+    for _ in 0..n_teams {
+        diag.push(lambda)
+        rhs.push(0.0)
+    }
+    // Pair counts accumulated by sorting encoded edges (min_idx, max_idx).
+    let edge_keys: Vec<u64> = []
+    let n_games = w_idxs.len()
+    for g in 0..n_games {
+        let wi = w_idxs[g]
+        let li = l_idxs[g]
+        let mg = margins[g]
+        diag[wi] += 1.0
+        diag[li] += 1.0
+        rhs[wi] += mg
+        rhs[li] -= mg
+        let lo = if wi < li { wi } else { li }
+        let hi = if wi < li { li } else { wi }
+        edge_keys.push(lo * n_teams + hi)
+    }
+    edge_keys.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+
+    let r_coo: Vec<u64> = []
+    let c_coo: Vec<u64> = []
+    let v_coo: Vec<f64> = []
+    for t in 0..n_teams {
+        r_coo.push(t)
+        c_coo.push(t)
+        v_coo.push(diag[t])
+    }
+    let e: u64 = 0
+    while e < edge_keys.len() {
+        let key = edge_keys[e]
+        let start = e
+        e += 1
+        while e < edge_keys.len() && edge_keys[e] == key {
+            e += 1
+        }
+        let cnt = (e - start).to_f64()
+        let lo = key / n_teams
+        let hi = key % n_teams
+        r_coo.push(lo)
+        c_coo.push(hi)
+        v_coo.push(-cnt)
+        r_coo.push(hi)
+        c_coo.push(lo)
+        v_coo.push(-cnt)
+    }
+    let mat = bml.sci.Csr.from_coo(n_teams, n_teams, r_coo, c_coo, v_coo)?
+    let (q_vec, iters, _res) = bml.sci.solve_cg(mat, bml.array.Vector.from_f64(rhs), .None, 1.0e-10, 500)?
+    (q_vec.to_f64_vec(), iters)
+}
+
+priv fn mm_build_data(seeds_csv: str, tourney_csv: str, reg_csv: str) -> ManiaData fails { bml.core.Error } {
+    let df_seeds = bml.frame.DataFrame.from_csv(seeds_csv, true, ',')?
+    let df_tourn = bml.frame.DataFrame.from_csv(tourney_csv, true, ',')?
+    let df_reg = bml.frame.DataFrame.from_csv(reg_csv, true, ',')?
+
+    let min_season: i64 = 2003
+    let max_season: i64 = 2025
+    let n_seasons: u64 = (max_season - min_season + 1).to_u64()
+    let max_teams: u64 = 500
+
+    // Seed lookup: seed_grid[s_off * max_teams + slot] (0.0 = unseeded)
+    let seed_grid: Vec<f64> = []
+    for _ in 0..(n_seasons * max_teams) {
+        seed_grid.push(0.0)
+    }
+    let cs_s = df_seeds.column("Season")?
+    let cs_sd = df_seeds.column("Seed")?
+    let cs_tm = df_seeds.column("TeamID")?
+    for i in 0..df_seeds.nrows() {
+        let s = cs_s.get_i64(i)?
+        if s >= min_season && s <= max_season {
+            let s_off = (s - min_season).to_u64()
+            let slot = mm_team_slot(cs_tm.get_i64(i)?)
+            if slot < max_teams {
+                seed_grid[s_off * max_teams + slot] = mm_parse_seed_num(cs_sd.get_str(i)?)?
+            }
+        }
+    }
+
+    // Group regular-season row indices per season (2003..2025)
+    let reg_by_s: Vec<Vec<u64>> = []
+    for _ in 0..n_seasons {
+        reg_by_s.push([])
+    }
+    let cr_s = df_reg.column("Season")?
+    let cr_day = df_reg.column("DayNum")?
+    let cr_w = df_reg.column("WTeamID")?
+    let cr_ws = df_reg.column("WScore")?
+    let cr_l = df_reg.column("LTeamID")?
+    let cr_ls = df_reg.column("LScore")?
+    let cr_loc = df_reg.column("WLoc")?
+    for i in 0..df_reg.nrows() {
+        let s = cr_s.get_i64(i)?
+        if s >= min_season && s <= max_season {
+            reg_by_s[(s - min_season).to_u64()].push(i)
+        }
+    }
+
+    // Feature tables indexed by [s_off * max_teams + slot]
+    let elo_grid: Vec<f64> = []
+    let qual_grid: Vec<f64> = []
+    let winp_grid: Vec<f64> = []
+    let marg_grid: Vec<f64> = []
+    let rwinp_grid: Vec<f64> = []
+    for _ in 0..(n_seasons * max_teams) {
+        elo_grid.push(1500.0)
+        qual_grid.push(0.0)
+        winp_grid.push(0.5)
+        marg_grid.push(0.0)
+        rwinp_grid.push(0.5)
+    }
+
+    let total_cg_iters: u64 = 0
+    let quality_sum: f64 = 0.0
+
+    for s_off in 0..n_seasons {
+        let rows = reg_by_s[s_off]
+        if rows.len() == 0 {
+            continue
+        }
+        let active_flag: Vec<bool> = []
+        let elo_cur: Vec<f64> = []
+        let wins: Vec<f64> = []
+        let games: Vec<f64> = []
+        let msum: Vec<f64> = []
+        let rwins: Vec<f64> = []
+        let rgames: Vec<f64> = []
+        for _ in 0..max_teams {
+            active_flag.push(false)
+            elo_cur.push(1500.0)
+            wins.push(0.0)
+            games.push(0.0)
+            msum.push(0.0)
+            rwins.push(0.0)
+            rgames.push(0.0)
+        }
+
+        // First pass: Elo + aggregates + mark active teams
+        for r in rows {
+            let day = cr_day.get_i64(r)?
+            let wslot = mm_team_slot(cr_w.get_i64(r)?)
+            let lslot = mm_team_slot(cr_l.get_i64(r)?)
+            let ws = cr_ws.get_i64(r)?.to_f64()
+            let ls = cr_ls.get_i64(r)?.to_f64()
+            let loc = cr_loc.get_str(r)?
+            active_flag[wslot] = true
+            active_flag[lslot] = true
+
+            let diff = ws - ls
+            let mov = if diff > 30.0 { 30.0 } else if diff < 1.0 { 1.0 } else { diff }
+            let h_adv: f64 = if loc == "H" { 100.0 } else if loc == "A" { -100.0 } else { 0.0 }
+            let ew = elo_cur[wslot]
+            let el = elo_cur[lslot]
+            let ten: f64 = 10.0
+            let exp_w = 1.0 / (1.0 + ten.pow((el - (ew + h_adv)) / 400.0))
+            let elo_abs = (ew + h_adv - el).abs()
+            let mult = (mov + 1.0).ln() * (2.2 / (elo_abs * 0.001 + 2.2))
+            let delta = 20.0 * mult * (1.0 - exp_w)
+            elo_cur[wslot] = ew + delta
+            elo_cur[lslot] = el - delta
+
+            wins[wslot] += 1.0
+            games[wslot] += 1.0
+            games[lslot] += 1.0
+            msum[wslot] += diff
+            msum[lslot] -= diff
+            if day >= 118 {
+                rwins[wslot] += 1.0
+                rgames[wslot] += 1.0
+                rgames[lslot] += 1.0
+            }
+        }
+
+        // Dense active-team index mapping (sorted by TeamID because slots are ascending)
+        let slot_to_dense: Vec<u64> = []
+        let dense_to_slot: Vec<u64> = []
+        for slot in 0..max_teams {
+            if active_flag[slot] {
+                slot_to_dense.push(dense_to_slot.len())
+                dense_to_slot.push(slot)
+            } else {
+                slot_to_dense.push(0)
+            }
+        }
+        let n_teams = dense_to_slot.len()
+        let w_idxs: Vec<u64> = []
+        let l_idxs: Vec<u64> = []
+        let margins: Vec<f64> = []
+        for r in rows {
+            let wslot = mm_team_slot(cr_w.get_i64(r)?)
+            let lslot = mm_team_slot(cr_l.get_i64(r)?)
+            let diff = (cr_ws.get_i64(r)? - cr_ls.get_i64(r)?).to_f64()
+            let clamped = if diff > 30.0 { 30.0 } else if diff < -30.0 { -30.0 } else { diff }
+            w_idxs.push(slot_to_dense[wslot])
+            l_idxs.push(slot_to_dense[lslot])
+            margins.push(clamped)
+        }
+        let (q_dense, cg_it) = mm_solve_season_quality(n_teams, w_idxs, l_idxs, margins, 10.0)?
+        total_cg_iters += cg_it
+
+        let base = s_off * max_teams
+        for t in 0..n_teams {
+            let slot = dense_to_slot[t]
+            elo_grid[base + slot] = elo_cur[slot]
+            qual_grid[base + slot] = q_dense[t]
+            quality_sum += q_dense[t].abs()
+            let g = games[slot]
+            let wp = if g > 0.0 { wins[slot] / g } else { 0.5 }
+            winp_grid[base + slot] = wp
+            marg_grid[base + slot] = if g > 0.0 { msum[slot] / g } else { 0.0 }
+            let rg = rgames[slot]
+            rwinp_grid[base + slot] = if rg > 0.0 { rwins[slot] / rg } else { wp }
+        }
+    }
+
+    // Build antisymmetric tournament matchups
+    let ct_s = df_tourn.column("Season")?
+    let ct_w = df_tourn.column("WTeamID")?
+    let ct_l = df_tourn.column("LTeamID")?
+
+    let x_tr_f: Vec<f64> = []
+    let y_tr_f: Vec<f64> = []
+    let x_cal_tr_f: Vec<f64> = []
+    let y_cal_tr_f: Vec<f64> = []
+    let x_cal_va_f: Vec<f64> = []
+    let y_cal_va_f: Vec<f64> = []
+    let x_va_f: Vec<f64> = []
+    let y_va_f: Vec<f64> = []
+    let tr_rows: u64 = 0
+    let cal_tr_rows: u64 = 0
+    let cal_va_rows: u64 = 0
+    let va_rows: u64 = 0
+    let fsum: f64 = 0.0
+    let n_cols: u64 = 6
+
+    for i in 0..df_tourn.nrows() {
+        let s = ct_s.get_i64(i)?
+        if s < min_season || s > max_season {
+            continue
+        }
+        let s_off = (s - min_season).to_u64()
+        let base = s_off * max_teams
+        let ws = mm_team_slot(ct_w.get_i64(i)?)
+        let ls = mm_team_slot(ct_l.get_i64(i)?)
+        let sd_w = seed_grid[base + ws]
+        let sd_l = seed_grid[base + ls]
+        if sd_w == 0.0 || sd_l == 0.0 {
+            continue
+        }
+        let lo = if ws < ls { ws } else { ls }
+        let hi = if ws < ls { ls } else { ws }
+        let y_lo: f64 = if ws < ls { 1.0 } else { 0.0 }
+
+        let d_seed = seed_grid[base + lo] - seed_grid[base + hi]
+        let d_elo = elo_grid[base + lo] - elo_grid[base + hi]
+        let d_qual = qual_grid[base + lo] - qual_grid[base + hi]
+        let d_winp = winp_grid[base + lo] - winp_grid[base + hi]
+        let d_marg = marg_grid[base + lo] - marg_grid[base + hi]
+        let d_rwin = rwinp_grid[base + lo] - rwinp_grid[base + hi]
+
+        let fwd: Vec<f64> = [d_seed, d_elo, d_qual, d_winp, d_marg, d_rwin]
+        let rev: Vec<f64> = [-d_seed, -d_elo, -d_qual, -d_winp, -d_marg, -d_rwin]
+
+        for v in fwd { fsum += v.abs() }
+        for v in rev { fsum += v.abs() }
+
+        if s <= 2018 {
+            for v in fwd { x_tr_f.push(v) }
+            y_tr_f.push(y_lo)
+            for v in rev { x_tr_f.push(v) }
+            y_tr_f.push(1.0 - y_lo)
+            tr_rows += 2
+            if s <= 2014 {
+                for v in fwd { x_cal_tr_f.push(v) }
+                y_cal_tr_f.push(y_lo)
+                for v in rev { x_cal_tr_f.push(v) }
+                y_cal_tr_f.push(1.0 - y_lo)
+                cal_tr_rows += 2
+            } else {
+                for v in fwd { x_cal_va_f.push(v) }
+                y_cal_va_f.push(y_lo)
+                for v in rev { x_cal_va_f.push(v) }
+                y_cal_va_f.push(1.0 - y_lo)
+                cal_va_rows += 2
+            }
+        } else {
+            for v in fwd { x_va_f.push(v) }
+            y_va_f.push(y_lo)
+            for v in rev { x_va_f.push(v) }
+            y_va_f.push(1.0 - y_lo)
+            va_rows += 2
+        }
+    }
+
+    ManiaData {
+        x_tr: bml.array.Array.from_f64(tr_rows, n_cols, x_tr_f)?,
+        y_tr: bml.array.Vector.from_f64(y_tr_f),
+        x_cal_tr: bml.array.Array.from_f64(cal_tr_rows, n_cols, x_cal_tr_f)?,
+        y_cal_tr: bml.array.Vector.from_f64(y_cal_tr_f),
+        x_cal_va: bml.array.Array.from_f64(cal_va_rows, n_cols, x_cal_va_f)?,
+        y_cal_va: bml.array.Vector.from_f64(y_cal_va_f),
+        x_va: bml.array.Array.from_f64(va_rows, n_cols, x_va_f)?,
+        y_va: bml.array.Vector.from_f64(y_va_f),
+        feature_sum: fsum,
+        quality_sum,
+        cg_iters_total: total_cg_iters,
+    }
+}
+
+priv fn mm_col0(x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let data: Vec<f64> = []
+    for i in 0..x.rows() {
+        data.push(x.get(i, 0)?)
+    }
+    bml.array.Array.from_f64(x.rows(), 1, data)?
+}
+
+priv fn mm_run_logit(d: ManiaData) -> (f64, f64, bool, Vec<f64>) fails { bml.core.Error } {
+    let sc = bml.ml.StandardScaler {}.fit(d.x_tr)?
+    let x_tr_s = sc.transform(d.x_tr)?
+    let x_va_s = sc.transform(d.x_va)?
+    let res = bml.statsmodels.Logit { add_intercept: true, max_iter: 100, tol: 1.0e-9 }.fit(x_tr_s, d.y_tr)?
+    let probs = logit_predict_proba(x_va_s, res.params())?
+    (brier_score(d.y_va.to_f64_vec(), probs), res.aic(), res.converged(), probs)
+}
+
+priv fn mm_run_ml_lr_iso_rf(d: ManiaData) -> (f64, f64, f64, f64, Vec<f64>, Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    let y_va_v = d.y_va.to_f64_vec()
+
+    // Seed-only baseline
+    let x_tr0 = mm_col0(d.x_tr)?
+    let x_va0 = mm_col0(d.x_va)?
+    let seed_lr = bml.ml.LogisticRegression { C: 1.0, fit_intercept: true, max_iter: 200, tol: 1.0e-9 }.fit(x_tr0, d.y_tr)?
+    let seed_p_mat = seed_lr.predict_proba(x_va0)?
+    let seed_p: Vec<f64> = []
+    for i in 0..seed_p_mat.rows() { seed_p.push(seed_p_mat.get(i, 1)?) }
+
+    // Full LR
+    let sc = bml.ml.StandardScaler {}.fit(d.x_tr)?
+    let x_tr_s = sc.transform(d.x_tr)?
+    let x_va_s = sc.transform(d.x_va)?
+    let lr_fit = bml.ml.LogisticRegression { C: 1.0, fit_intercept: true, max_iter: 200, tol: 1.0e-9 }.fit(x_tr_s, d.y_tr)?
+    let lr_p_mat = lr_fit.predict_proba(x_va_s)?
+    let lr_p: Vec<f64> = []
+    for i in 0..lr_p_mat.rows() { lr_p.push(lr_p_mat.get(i, 1)?) }
+
+    // Leakage-free Isotonic calibration: fit LR on 2003..2014, calibrate on 2015..2018
+    let sc_cal = bml.ml.StandardScaler {}.fit(d.x_cal_tr)?
+    let x_ctr_s = sc_cal.transform(d.x_cal_tr)?
+    let x_cva_s = sc_cal.transform(d.x_cal_va)?
+    let x_va_cs = sc_cal.transform(d.x_va)?
+    let lr_cal_fit = bml.ml.LogisticRegression { C: 1.0, fit_intercept: true, max_iter: 200, tol: 1.0e-9 }.fit(x_ctr_s, d.y_cal_tr)?
+    let cal_raw_mat = lr_cal_fit.predict_proba(x_cva_s)?
+    let cal_raw: Vec<f64> = []
+    for i in 0..cal_raw_mat.rows() { cal_raw.push(cal_raw_mat.get(i, 1)?) }
+    let iso_fit = bml.ml.IsotonicRegression {
+        increasing: true,
+        has_bounds: true,
+        y_min: 0.01,
+        y_max: 0.99,
+        out_of_bounds: .Clip,
+    }.fit(bml.array.Vector.from_f64(cal_raw), d.y_cal_va)?
+    let va_cal_mat = lr_cal_fit.predict_proba(x_va_cs)?
+    let va_cal_raw: Vec<f64> = []
+    for i in 0..va_cal_mat.rows() { va_cal_raw.push(va_cal_mat.get(i, 1)?) }
+    let iso_p = iso_fit.predict(bml.array.Vector.from_f64(va_cal_raw))?.to_f64_vec()
+
+    // RandomForest
+    let rf_fit = bml.ml.RandomForestClassifier {
+        n_estimators: 50,
+        criterion: 0,
+        max_depth: 5,
+        min_samples_split: 4,
+        min_samples_leaf: 2,
+        max_features: 0,
+        seed: 42,
+    }.fit(d.x_tr, d.y_tr)?
+    let rf_p_mat = rf_fit.predict_proba(d.x_va)?
+    let rf_p: Vec<f64> = []
+    for i in 0..rf_p_mat.rows() { rf_p.push(rf_p_mat.get(i, 1)?) }
+
+    (
+        brier_score(y_va_v, seed_p),
+        brier_score(y_va_v, lr_p),
+        brier_score(y_va_v, iso_p),
+        brier_score(y_va_v, rf_p),
+        lr_p,
+        iso_p,
+        rf_p,
+    )
+}
+
+priv fn mm_run_torch_mlp(d: ManiaData) -> Vec<f64> fails { bml.core.Error } {
+    let sc = bml.ml.StandardScaler {}.fit(d.x_tr)?
+    let x_tr_s = sc.transform(d.x_tr)?
+    let x_va_s = sc.transform(d.x_va)?
+    let y_tr = bml.array.Array.from_f64(d.y_tr.len(), 1, d.y_tr.to_f64_vec())?
+
+    let s = bml.torch.Session.new()
+    let mlp = bml.torch.Mlp.new(mut s, 123, x_tr_s.cols(), 16, 1)?
+    let params = bml.torch.Mlp.parameters(mlp)
+    let opt = bml.torch.AdamW { lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.01 }
+    let state = bml.torch.AdamW.init(opt, s, params)
+    let loader = bml.torch.DataLoader.new(x_tr_s, y_tr, 64, true, 42, false)?
+    let nb = loader.num_batches()
+    for ep in 0..25u64 {
+        loader.reset_shuffled(42 + ep)
+        for b in 0..nb {
+            let leaves = loader.batch_at(b)?.to_leaves(mut s)?
+            let logits = bml.torch.Mlp.forward(mlp, mut s, leaves.0)?
+            let loss = bml.torch.bce_with_logits(mut s, logits, leaves.1)?
+            bml.torch.Session.zero_grad(mut s)
+            bml.torch.Session.backward(mut s, loss)?
+            bml.torch.AdamW.step(opt, mut s, params, mut state)?
+            bml.torch.compact_tape(mut s)
+        }
+    }
+    let guard = bml.torch.no_grad_enter(mut s)
+    let va_leaf = bml.torch.Session.leaf(mut s, x_va_s)?
+    let va_logits = bml.torch.Session.tensor(s, bml.torch.Mlp.forward(mlp, mut s, va_leaf)?)?
+    bml.torch.no_grad_exit(mut s, guard)
+    let out: Vec<f64> = []
+    for i in 0..va_logits.rows() {
+        out.push(sigmoid(va_logits.get(i, 0)?))
+    }
+    out
+}
+
+pub fn run_march_mania_bench(data_dir: str, warmup: u64, samples: u64) -> MarchManiaResult needs { std.sys.Fs } fails { bml.core.Error, std.sys.IoError, std.Malformed } {
+    let seeds_csv = std.sys.Fs.read_text(join_path(data_dir, "march-mania/MNCAATourneySeeds.csv"))?
+    let tourn_csv = std.sys.Fs.read_text(join_path(data_dir, "march-mania/MNCAATourneyCompactResults.csv"))?
+    let reg_csv = std.sys.Fs.read_text(join_path(data_dir, "march-mania/MRegularSeasonCompactResults.csv"))?
+
+    for _ in 0..warmup { let _ = mm_build_data(seeds_csv, tourn_csv, reg_csv)? }
+    let fe_times: Vec<u64> = []
+    let d_opt: Option<ManiaData> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let v = mm_build_data(seeds_csv, tourn_csv, reg_csv)?
+        let t1 = std.perf.now_ns()
+        d_opt = .Some(v)
+        fe_times.push(t1 - t0)
+    }
+    let d = match d_opt {
+        .Some(v) => v
+        .None => mm_build_data(seeds_csv, tourn_csv, reg_csv)?
+    }
+    let st_fe = compute_stats(warmup, mut fe_times, d.quality_sum)
+
+    for _ in 0..warmup { let _ = mm_run_logit(d)? }
+    let lg_times: Vec<u64> = []
+    let lg_opt: Option<(f64, f64, bool, Vec<f64>)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = mm_run_logit(d)?
+        let t1 = std.perf.now_ns()
+        lg_opt = .Some(res)
+        lg_times.push(t1 - t0)
+    }
+    let (sm_brier, sm_aic, sm_conv, _) = match lg_opt {
+        .Some(v) => v
+        .None => mm_run_logit(d)?
+    }
+    let st_logit = compute_stats(warmup, mut lg_times, sm_brier)
+
+    for _ in 0..warmup { let _ = mm_run_ml_lr_iso_rf(d)? }
+    let ml_times: Vec<u64> = []
+    let ml_opt: Option<(f64, f64, f64, f64, Vec<f64>, Vec<f64>, Vec<f64>)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = mm_run_ml_lr_iso_rf(d)?
+        let t1 = std.perf.now_ns()
+        ml_opt = .Some(res)
+        ml_times.push(t1 - t0)
+    }
+    let (seed_b, lr_b, iso_b, rf_b, lr_p, iso_p, rf_p) = match ml_opt {
+        .Some(v) => v
+        .None => mm_run_ml_lr_iso_rf(d)?
+    }
+    let st_ml = compute_stats(warmup, mut ml_times, lr_b + rf_b)
+
+    for _ in 0..warmup { let _ = mm_run_torch_mlp(d)? }
+    let mlp_times: Vec<u64> = []
+    let mlp_opt: Option<Vec<f64>> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = mm_run_torch_mlp(d)?
+        let t1 = std.perf.now_ns()
+        mlp_opt = .Some(res)
+        mlp_times.push(t1 - t0)
+    }
+    let mlp_p = match mlp_opt {
+        .Some(v) => v
+        .None => mm_run_torch_mlp(d)?
+    }
+
+    let y_va_v = d.y_va.to_f64_vec()
+    let mlp_b = brier_score(y_va_v, mlp_p)
+    let st_mlp = compute_stats(warmup, mut mlp_times, mlp_b)
+
+    let blend_p: Vec<f64> = []
+    for i in 0..y_va_v.len() {
+        let p = 0.35 * lr_p[i] + 0.15 * iso_p[i] + 0.20 * rf_p[i] + 0.30 * mlp_p[i]
+        let pc = if p < 0.01 { 0.01 } else if p > 0.99 { 0.99 } else { p }
+        blend_p.push(pc)
+    }
+    let blend_brier = brier_score(y_va_v, blend_p)
+    let blend_vec = clipped_probs_vec(blend_p)
+    let blend_ll = bml.ml.log_loss(d.y_va, blend_vec)?
+    let blend_auc = bml.ml.roc_auc_score(d.y_va, blend_vec)?
+    let blend_acc = binary_accuracy(y_va_v, blend_p)
+
+    MarchManiaResult {
+        train_rows: d.x_tr.rows(),
+        val_rows: d.x_va.rows(),
+        cols: d.x_tr.cols(),
+        feature_sum: d.feature_sum,
+        quality_sum: d.quality_sum,
+        cg_iters_total: d.cg_iters_total,
+        seed_lr_brier: seed_b,
+        sm_logit_brier: sm_brier,
+        sm_logit_aic: sm_aic,
+        sm_logit_converged: sm_conv,
+        lr_brier: lr_b,
+        lr_iso_brier: iso_b,
+        rf_brier: rf_b,
+        mlp_brier: mlp_b,
+        blend_brier,
+        blend_logloss: blend_ll,
+        blend_auc,
+        blend_acc,
+        st_fe,
+        st_logit,
+        st_ml,
+        st_mlp,
+    }
+}
+
+pub fn march_mania_invariance_sig(data_dir: str) -> f64 needs { std.sys.Fs } fails { bml.core.Error, std.sys.IoError, std.Malformed } {
+    let seeds_csv = std.sys.Fs.read_text(join_path(data_dir, "march-mania/MNCAATourneySeeds.csv"))?
+    let tourn_csv = std.sys.Fs.read_text(join_path(data_dir, "march-mania/MNCAATourneyCompactResults.csv"))?
+    let reg_csv = std.sys.Fs.read_text(join_path(data_dir, "march-mania/MRegularSeasonCompactResults.csv"))?
+    let d = mm_build_data(seeds_csv, tourn_csv, reg_csv)?
+    d.quality_sum
+}

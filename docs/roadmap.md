@@ -38,9 +38,9 @@ Goal: end-to-end pure-Blood tabular ML workflows from input to fitted model, met
 
 Goal: dense/strided N-D arrays, dense linear algebra, and scientific computing routines with oracle parity.
 
-- [x] `bml.array` arbitrary-rank strided f64 `NdArray` (`slice`, `slice_axis`, `permute`, `transpose`, `reshape`, `to_contiguous`, N-D broadcasting, arbitrary-axis reductions, NaN/+Inf/-Inf masks) - **12 tests, 58 cassettes pass**.
-- [x] `bml.linalg` dense f64 `solve`, `solve_matrix`, `inv`, `det`, `lu`, `cholesky`, `qr`, `eigh`, general `eig` (Hessenberg + Francis double-shift QR), `svd`, `lstsq`, `pinv`, `matrix_rank`, `expm`, and matrix norms - **39 tests, 14 cassettes pass**.
-- [x] `bml.sci` special & incomplete functions, 8 probability distributions (`Normal`, `StudentT`, `ChiSquare`, `Exponential`, `GammaDist`, `BetaDist`, `PoissonDist`, `BinomialDist`), hypothesis tests (`ttest_1samp`, `ttest_ind`, `chi2_contingency`, `ks_1samp`, `mannwhitneyu`), quadrature (`trapezoid`, `simpson`, adaptive `quad`) and `solve_ivp_rk4`, optimization (`brentq`, `minimize_scalar_golden`, `nelder_mead`, SVD `least_squares`), `interp1d_linear` and `CubicSpline`, radix-2/Bluestein `fft`, signal processing (`lfilter`, `periodogram`, `welch`, windows), spatial distances/KNN, and `Csr` sparse matrices + `solve_cg` - **40 tests, 48 cassettes pass**.
+- [x] `bml.array` arbitrary-rank strided f64 `NdArray` (`slice`, `slice_axis`, `permute`, `transpose`, `reshape`, `to_contiguous`, N-D broadcasting, arbitrary-axis reductions, NaN/+Inf/-Inf masks), cache-packed BLIS `6x8` `f64x4` SIMD FMA GEMM (with streaming zero-alloc `f32 -> f64` panel packing), plus official `blas` (`blas.Blas` service bridge and pure-Blood `SimdBlas` layer) - **17 tests, 58 cassettes pass**.
+- [x] `bml.linalg` dense f64 row-equilibrated `solve`, `solve_matrix`, `inv`, `slogdet`, `det`, `lu`, `cholesky`, `qr` (`qr_r_and_qty`), `eigh`, general `eig` (Hessenberg + Francis double-shift QR), `svd`, `lstsq`, `pinv`, `matrix_rank`, `expm`, and matrix norms - **39 tests, 14 cassettes pass**.
+- [x] `bml.sci` special & incomplete functions, 8 probability distributions (`Normal`, `StudentT`, `ChiSquare`, `Exponential`, `GammaDist`, `BetaDist`, `PoissonDist`, `BinomialDist`), hypothesis tests (`ttest_1samp`, `ttest_ind`, `chi2_contingency`, `ks_1samp`, `mannwhitneyu`), quadrature (`trapezoid`, `simpson`, adaptive `quad`) and `solve_ivp_rk4`, optimization (`brentq`, `minimize_scalar_golden`, `nelder_mead`, SVD `least_squares`), `interp1d_linear` and `CubicSpline`, radix-2 SoA `FftPlan` and modular-phase Bluestein `O(n log n)` `fft`, signal processing (`lfilter`, `periodogram`, `welch`, windows), spatial distances/KNN, and `Csr` sparse matrices + zero-allocation SIMD `solve_cg` - **42 tests, 48 cassettes pass**.
 - [x] Reproducible `--release --opt 3` CPU benchmarks and thread-count invariance recorded in [benchmarks.md](benchmarks.md) following [benchmark-policy.md](benchmark-policy.md).
 - [ ] Long-tail extensions (`ndimage`, `linprog`, stiff BDF ODEs, generalized `eig(A, B)`, integer/boolean `NdArray` fancy indexing) remain `pending` in scorecards.
 
@@ -50,10 +50,10 @@ Goal: dense/strided N-D arrays, dense linear algebra, and scientific computing r
 
 Goal: typed masked tabular analytics and cross-sectional, generalized linear, robust, survival, and time-series statistical models without formula eval or pickle.
 
-- [x] `bml.frame`: typed columns (`F64`, `F32`, `I64`, `Bool`, `Str`) with validity masks, selection/filtering/null-last sort, null-propagating column & DataFrame arithmetic, `inner_join`/`left_join`, `groupby_agg`, `pivot_table`/`melt`/`get_dummies`, `rolling_*`/`expanding_*`/`ewm_mean`, string/categorical/ISO-date helpers, CSV & TSV parser/exporter, and `BMDF` sealed binary codec - **27 tests, 18 pandas 3.1.2 cassettes pass**.
-- [x] `bml.statsmodels`: `Ols`, `Wls`, `Gls`, 6-family `Glm` (Gaussian, Binomial, Poisson, Gamma, InverseGaussian, NegativeBinomial with links and offset/exposure), `Logit`, `Probit`, `Poisson`, `Rlm` Huber-T, `RidgeOls`, OLS influence & specification diagnostics (`hat_diagonals`, standardized/studentized residuals, `cooks_distance`, `durbin_watson`, `jarque_bera`, `breusch_pagan`, VIF, `Hc0`..`Hc3` sandwich SEs), time series (`AutoReg` with AIC/BIC order selection and Wold intervals, `SimpleExpSmoothing`, `Holt`, `seasonal_decompose`, `acf`, `pacf`, `ljung_box`, `adfuller`), `KaplanMeier` survival curves, and `BMSM` sealed persistence - **39 tests, 25 statsmodels 0.15.0 cassettes pass**.
+- [x] `bml.frame`: typed columns (`F64`, `F32`, `I64`, `Bool`, `Str`) with validity masks, selection/filtering/null-last sort, null-propagating column & DataFrame arithmetic, `inner_join`/`left_join`, `groupby_agg`, `pivot_table`/`melt`/`get_dummies`, `rolling_*`/`expanding_*`/`ewm_mean`, string/categorical/ISO-date helpers, CSV & TSV parser/exporter, official `csv`/`arrow` (`RecordBatch` + IPC stream)/`parquet` (metadata, column stats, exact `INT32`/`INT64` sums) bridges, and `BMDF` sealed binary codec - **31 tests, 18 pandas 3.1.2 cassettes pass**.
+- [x] `bml.statsmodels`: `Ols`, `Wls`, `Gls` (whitened TSS/`R^2`/`F`), 6-family `Glm` (Gaussian, Binomial, Poisson, Gamma, InverseGaussian, NegativeBinomial with links and offset/exposure), `Logit`, `Probit`, `Poisson`, `Rlm` Huber-T, `RidgeOls`, whitened OLS/WLS/GLS influence & specification diagnostics (`hat_diagonals`, standardized/studentized residuals, `cooks_distance`, `durbin_watson`, `jarque_bera`, `breusch_pagan`, VIF, `Hc0`..`Hc3` sandwich SEs), time series (`AutoReg` with AIC/BIC order selection and Wold intervals, `SimpleExpSmoothing`, `Holt`, `seasonal_decompose`, `acf`, `pacf`, `ljung_box`, `adfuller`), `KaplanMeier` survival curves, and `BMSM` sealed persistence - **41 tests, 25 statsmodels 0.15.0 cassettes pass**.
 - [x] End-to-end pure-Blood frame (`BMDF`) and statsmodels (`BMSM`) workflows verified in `bml.examples`.
-- [ ] External Parquet/Arrow file adapters and state-space SARIMAX/VAR/mixed-effects/Cox PH models remain `pending`.
+- [ ] Full row-level Parquet DataFrame decoding (not yet exposed in `parquet@v0.0.19`) and state-space SARIMAX/VAR/mixed-effects/Cox PH models remain `pending`.
 
 **Stage 3 status: v1 target families complete** (43 tabular & statistical cassettes passing).
 
@@ -66,12 +66,13 @@ Goal: broad classical ML coverage with non-identifiability handling and pickle-f
 - [x] Linear, sparse, and robust estimators: `LinearRegression`, `Ridge`, `Lasso`, `ElasticNet`, `HuberRegressor`, `SGDClassifier`, `SGDRegressor`, `LogisticRegression`.
 - [x] Neighbors, naive Bayes, SVM, and GP: `KNeighborsClassifier`/`Regressor`, `GaussianNB`/`MultinomialNB`/`BernoulliNB`, SMO `SvmClassifier` (`Linear`/`Rbf`/`Polynomial`/`Sigmoid`) & `SvmRegressor`, RBF `GaussianProcessRegressor`.
 - [x] Trees and ensembles: CART `DecisionTreeClassifier`/`Regressor`, `BaggingClassifier`/`Regressor`, `RandomForestClassifier`/`Regressor`, SAMME `AdaBoostClassifier`, `GradientBoostingRegressor`.
-- [x] Unsupervised & calibration: `KMeans` (k-means++), sign-canonicalized `PCA`, EM `GaussianMixture` (full/diag), PAVA `IsotonicRegression`.
+- [x] Unsupervised & calibration: `KMeans` (k-means++), `DBSCAN`, sign-canonicalized `PCA`, EM `GaussianMixture` (full/diag), PAVA `IsotonicRegression`.
+- [x] Multiclass wrappers & text extraction: `OneVsRestLogistic`, `OneVsRestSvm`, `tokenize_text`, `CountVectorizer`, `TfidfTransformer`, `TfidfVectorizer`.
 - [x] Model selection & metrics: `train_test_split`, `KFold`, `StratifiedKFold`, `cross_val_score`, `GridSearchCV`, multiclass `confusion_matrix`, `precision`/`recall`/`f1`, `mean_absolute_error`, `log_loss`, tie-aware `roc_auc_score`.
-- [x] Sealed persistence (`BMML`, `BMS4`, `BMW3`) with bit-identical reload and corruption tests across all core fitted estimators - **116 tests, 52 cassettes pass**.
-- [ ] Manifold methods (`TSNE`), DBSCAN/spectral clustering, and text tokenizers/TF-IDF remain `pending`.
+- [x] Sealed persistence (`BMML`, `BMS4`, `BMW3`) with bit-identical reload and corruption tests across all core fitted estimators - **127 tests, 60 cassettes pass**.
+- [ ] Manifold methods (`TSNE`, `UMAP`) and spectral clustering remain `pending`.
 
-**Stage 4 status: v1 target families complete** (52 ML cassettes and 116 ML unit tests passing).
+**Stage 4 status: v1 target families complete** (60 ML cassettes and 127 ML unit tests passing).
 
 ## Stage 5: PyTorch CPU v1
 
@@ -81,19 +82,21 @@ Goal: pure-Blood CPU deep learning with explicit `Session`/`Tape` autograd, spat
 - [x] Differentiable elementwise, broadcast, reduction, transpose, reshape, slice, and element indexing kernels.
 - [x] Layers: `Linear`, `Mlp`, `Sequential`, `Conv2d`, `MaxPool2d`, `AvgPool2d`, `AdaptiveAvgPool2d`, `Flatten`, `LayerNorm`, `BatchNorm`, `Dropout`, `Embedding`, `Rnn`/`Gru`/`Lstm`, `scaled_dot_product_attention` (`None`/`Causal`/`Additive` masks), `MultiHeadAttention`, and `TransformerEncoderLayer`.
 - [x] Losses, optimizers, schedulers, and data loading: `mse`, `bce_with_logits`, `cross_entropy_logits`, `Sgd`, `Adam`, `Rmsprop`, `Adagrad`, `StepLr`, `MultiStepLr`, `CosineAnnealingLr`, `ExponentialLr`, `BatchSampler`, and `DataLoader`.
-- [x] Sealed parameter codecs (`BMTP` positional and `BMT2` named N-D `ParamMap`) verified with training and reload tests in `bml.torch` and `bml.examples` - **44 tests, 58 PyTorch 2.16.0+cpu cassettes pass**.
+- [x] `Conv1d` (3D `(N, C_in, L)` cross-correlation with full input/weight/bias backward) and decoupled-decay `AdamW` (raw-gradient moments, direct `lr*wd*p` decay) added with finite-difference and closed-form first-step tests.
+- [x] Sealed parameter codecs (`BMTP` positional and `BMT2` named N-D `ParamMap`) plus official `gguf` v2/v3 tensor loader (`F32`/`F16`/`F64`) verified with training and reload tests in `bml.torch` and `bml.examples` - **50 torch tests and 61 PyTorch 2.16.0+cpu cassettes pass**.
 
-**Stage 5 status: v1 target families complete** (58 PyTorch CPU cassettes and 44 unit tests passing).
+**Stage 5 status: v1 target families complete** (61 PyTorch CPU cassettes and 50 unit tests passing).
 
 ## Stage 6: Depth, performance, GPU, vision, and audio
 
 Goal: add pure-Blood vision and audio modalities with pinned oracles plus optional vendor-driver GPU acceleration without weakening the pure-Blood default build.
 
-- [x] Default pure-Blood packages (`core`, `array`, `linalg`, `sci`, `frame`, `statsmodels`, `ml`, `torch`, `vision`, `audio`, `conformance`, `examples`) build and pass all tests with zero C/CUDA link dependencies.
-- [x] Optional `bml.gpu` (`packages/gpu`) dynamically loads `libcuda.so.1` via `dlopen`/`dlsym` (`cuda_shim.c`), executes PTX ISA 7.0 kernels (`vec_add`, `vec_mul`, `vec_relu`, 16x16 tiled `matmul_f64` and f64-accumulating `matmul_f32`) on the local NVIDIA GeForce RTX 4070 Ti SUPER within `f64.default`/`f32.default` tolerances, and falls back cleanly to pure-Blood CPU when unavailable - **8 tests, 0 lint findings**.
-- [x] `bml.vision` pinned against `torchvision==0.29.2+cpu` (`ImageTensor`, pure-Blood PPM/PGM codecs, spatial/color transforms, `box_iou`/`nms`, `ImageDataset`, `SmallConvNet` `BMV1`) - **8 tests, 8 cassettes pass**.
-- [x] `bml.audio` pinned against `torchaudio==2.11.1+cpu` (`Waveform`, pure-Blood PCM16 WAV codec, `stft`/`istft`, `spectrogram`, HTK/Slaney `mel_filterbank`, `mel_spectrogram`, `amplitude_to_db`, `mfcc`, sinc `resample`, SpecAugment, `AudioDataset`, `AudioClassifier` `BMA1`) - **7 tests, 7 cassettes pass**.
-- [x] Policy-compliant `--release --opt 3` CPU and optional CUDA PTX benchmarks recorded in [benchmarks.md](benchmarks.md) via `tools/run-benchmarks.sh`.
-- [ ] Optional OpenBLAS CPU FFI backend, resident GPU tensor autograd sessions (amortizing H2D/D2H transfers across multi-op graphs), compressed PNG/JPEG/FLAC codecs, and CI regression gates remain future Stage 6+ work.
+- [x] Default pure-Blood packages (`core`, `array`, `linalg`, `sci`, `frame`, `statsmodels`, `ml`, `torch`, `vision`, `audio`, `ptx`, `conformance`, `examples`) build and pass all tests with zero C/CUDA link dependencies (`DT_NEEDED = [libc.so.6]`).
+- [x] Pure-Blood `bml.ptx` (`packages/ptx`, `caps: []`, zero FFI) provides typed PTX IR, verifier, emitter, `f16`/`bf16`/`fp8` codecs, `sm_70` `64x64x16` & `sm_89` PTX ISA 8.7 Tensor Core generators, plus zero-fork Blood-source to NVPTX64 compilation (`tools/compile-blood-nvptx.py` & `packages/ptx/blood_kernels.blood`) - **4 tests, 0 lint findings**.
+- [x] Optional `bml.gpu` (`packages/gpu`) dynamically loads `libcuda.so.1` via `dlopen`/`dlsym` (`cuda_shim.c`), pairs official `pkg/gpu` (`LeaseTracker`, `FrameRing`, `LruIndex`, `Gpu.Sim`) with sealed handle tokens, `bml.ptx` (`sm_70` + `sm_89` Tensor Cores), and zero-fork Blood->NVPTX64 kernels on the local NVIDIA GeForce RTX 4070 Ti SUPER (`sm_89`): `2048x2048` `f32` `23.68 TFLOP/s`, `f32_exact` `517.9 GFLOP/s`, `f64` `602.1 GFLOP/s`, `4096x4096` `fp8_e4m3_nt_f16acc` `189.30 TFLOP/s` (100% matrix verified), large FP8 MLP `137.97 TFLOP/s` (disjoint `1.05x` static calibration), Blood->NVPTX64 `557.1 GB/s` DRAM `16M` SAXPY / `670.2 GB/s` L2 `4M` SAXPY / `617.9x` GELU, with automatic CPU fallback - **15 tests, 0 lint findings** (see [gpu-architecture.md](gpu-architecture.md)).
+- [x] `bml.vision` pinned against `torchvision==0.29.2+cpu` (`ImageTensor`, pure-Blood PPM/PGM + official `image` PNG/JPEG/GIF/WebP/BMP/QOI codecs and Lanczos resampling, spatial/color transforms, `box_iou`/`nms`, `ImageDataset`, `SmallConvNet` `BMV1`) - **11 tests, 8 cassettes pass**.
+- [x] `bml.audio` pinned against `torchaudio==2.11.1+cpu` (`Waveform`, pure-Blood PCM16 WAV + official RFC 9639 `flac` codecs, `stft`/`istft`, `spectrogram`, HTK/Slaney `mel_filterbank`, `mel_spectrogram`, `amplitude_to_db`, `mfcc`, sinc `resample`, SpecAugment, `AudioDataset`, `AudioClassifier` `BMA1`) - **10 tests, 7 cassettes pass**.
+- [x] Policy-compliant `--release --opt 3 --lto thin` CPU, optional CUDA PTX, and six-dataset Kaggle benchmarks recorded in [benchmarks.md](benchmarks.md) and [kaggle-benchmarks.md](kaggle-benchmarks.md).
+- [ ] Optional OpenBLAS CPU FFI backend (`blas.cblas.Live` kept opt-in outside default deps), GPU autograd tape integration (`Session` backed by `bml.gpu`), MP3/Opus codecs, and CI regression gates remain future Stage 6+ work.
 
-**Stage 6 status: v1 milestone complete** (`bash tools/stage1-e2e.sh` passes **362/362 unit tests** and **288/288 conformance cassettes** across **15 modules**).
+**Stage 6 status: v1 milestone complete** (`bash tools/stage1-e2e.sh` passes **410/410 unit tests** = `395` pure-Blood + `15` opt-in `bml.gpu`, and **299/299 conformance cassettes** across **15 modules**).

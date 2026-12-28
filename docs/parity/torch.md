@@ -2,7 +2,7 @@
 
 - Upstream reference: PyTorch CPU semantics (`torch`, `torch.nn`, `torch.nn.functional`, `torch.optim`).
 - Pinned oracle version: PyTorch `2.16.0+cpu` (`reference/.venv-torch`).
-- Blood package state: built with **44 passing unit tests** and **58 passing PyTorch 2.16.0+cpu cassettes** (`torch/*`).
+- Blood package state: built with **50 passing unit tests** and **61 passing PyTorch 2.16.0+cpu cassettes** (`torch/*`).
 - Comparator and cassettes: [parity README](README.md).
 
 ## Comparator notes
@@ -11,12 +11,12 @@ Tensors compare logical `TensorShape` (`1D`..`4D`), backing values, and paramete
 
 ## API families
 
-| API family | Status | Implementation | Oracle evidence (58 cassettes) |
+| API family | Status | Implementation | Oracle evidence (61 cassettes) |
 | --- | --- | --- | --- |
-| Explicit `Session`/`Tape`, logical `TensorShape` (1D..4D), indexing/slicing/reshape (`transpose`, `reshape`, `slice_rows`, `slice_cols`, `get_elem`, `set_elem`) | adapted | built | 8 cassettes pass (`transpose_forward`, `reshape_forward`, `slice_rows_forward`, `slice_cols_forward`, `get_elem_forward`, `set_elem_forward`, `backward_chain`, `backward_matmul_relu`) |
-| Differentiable elementwise & matrix kernels (`add`, `sub`, `mul`, `div`, `matmul`, `neg`, `abs`, `exp`, `log`, `sqrt`, `power`, `clamp`, `relu`, `sigmoid`, `tanh`, `softmax_rows`) | adapted | built (with 2D/N-D broadcast gradient reduction) | 15 cassettes pass (`add_broadcast`, `mul_same`, `div_forward`, `matmul_2x3_3x2`, `neg_forward`, `abs_forward`, `exp_forward`, `log_forward`, `sqrt_forward`, `power_two`, `clamp_forward`, `relu`, `sigmoid`, `tanh`, `softmax_rows`) |
+| Explicit `Session`/`Tape`, logical `TensorShape` (1D..4D), indexing/slicing/reshape (`transpose`, `reshape`, `slice_rows`, `slice_cols`, `get_elem`, `set_elem`) | adapted | built (with `Session` buffer recycling and zero-copy contiguous `reshape`) | 8 cassettes pass (`transpose_forward`, `reshape_forward`, `slice_rows_forward`, `slice_cols_forward`, `get_elem_forward`, `set_elem_forward`, `backward_chain`, `backward_matmul_relu`) |
+| Differentiable elementwise & matrix kernels (`add`, `sub`, `mul`, `div`, `matmul`, `neg`, `abs`, `exp`, `log`, `sqrt`, `power`, `clamp`, `relu`, `sigmoid`, `tanh`, `softmax_rows`) | adapted | built (with 2D/N-D broadcast gradient reduction and underflow-safe `div` backward) | 15 cassettes pass (`add_broadcast`, `mul_same`, `div_forward`, `matmul_2x3_3x2`, `neg_forward`, `abs_forward`, `exp_forward`, `log_forward`, `sqrt_forward`, `power_two`, `clamp_forward`, `relu`, `sigmoid`, `tanh`, `softmax_rows`) |
 | Differentiable reductions (`sum_all`, `mean_all`, `sum_axis0`, `mean_axis0`, `sum_axis1`, `mean_axis1`) | parity | built | 4 cassettes pass (`sum_all`, `mean_all`, `sum_axis0`, `mean_axis1`) |
-| Dense layers & containers (`Linear`, `Mlp`, `Sequential`, `Flatten`) | adapted | built | 2 cassettes pass (`linear_forward`, `mlp_forward_backward`) + `Sequential` unit tests |
+| Dense layers & containers (`Linear`, `Mlp`, `Sequential`, `Flatten`) | adapted | built (fused `Op.Linear` `x @ W + b` forward/backward) | 2 cassettes pass (`linear_forward`, `mlp_forward_backward`) + `Sequential` unit tests |
 | 2D convolution & spatial pooling (`conv2d`, `Conv2d`, `max_pool2d`/`MaxPool2d`, `avg_pool2d`/`AvgPool2d`, `adaptive_avg_pool2d`/`AdaptiveAvgPool2d`, `flatten`) | parity | built (4D NCHW forward + full input/weight/bias backward) | 4 cassettes pass (`conv2d_stride_pad_backward`, `max_pool2d_backward`, `avg_pool2d_backward`, `adaptive_avg_pool2d_flatten_backward`) |
 | Normalization & regularization (`layer_norm`, `layer_norm_affine`, `batch_norm_train`, `batch_norm_infer`, `BatchNorm`, `dropout`/`dropout_with_mask`/`dropout_eval`) | adapted | built (full affine & batch statistics backward) | 5 cassettes pass (`layer_norm`, `layer_norm_affine`, `batch_norm_train`, `batch_norm_infer`, `dropout_mask`) |
 | Embeddings & recurrent layers (`embedding`, `Embedding`, `RnnCell`/`Rnn`, `GruCell`/`Gru`, `LstmCell`/`Lstm`) | parity | built (full BPTT through time & repeated token gradient accumulation) | 4 cassettes pass (`embedding_repeated_backward`, `rnn_seq_backward`, `gru_seq_backward`, `lstm_seq_backward`) |
@@ -25,7 +25,10 @@ Tensors compare logical `TensorShape` (`1D`..`4D`), backing values, and paramete
 | Optimizers, LR schedulers, and gradient clipping (`Sgd`, `Adam`, `Rmsprop`, `Adagrad`, `StepLr`, `MultiStepLr`, `CosineAnnealingLr`, `ExponentialLr`, `clip_grad_norm`) | parity | built | 7 cassettes pass (`sgd_two_steps`, `adam_two_steps`, `rmsprop_two_steps`, `adagrad_two_steps`, `scheduler_step_lr`, `scheduler_cosine_lr`, `clip_grad_norm_l2`) |
 | Batching & tape lifecycle (`BatchSampler`, `DataLoader`, `enter_no_grad`, `detach`, `compact_tape`, `clear_tape`) | adapted | built (`SplitMix64` deterministic shuffling) | `wave3_tests.blood` unit tests |
 | Sealed parameter persistence (`Session.encode_params`/`decode_params`/`load_params` `BMTP`, structured named `ParamMap` `BMT2` for `Conv2d`/`Embedding`/`Rnn`/`Gru`/`Lstm`/`MultiHeadAttention`/`TransformerEncoderLayer`) | adapted | built (pickle-free CRC-32 `BML1` envelope) | `codec_tests.blood` + `wave3_tests.blood` + `bml.examples` bit-identical reload checks |
-| GPU autograd tape integration (`Session` backed by `bml.gpu` device buffers), `Conv1d`/`Conv3d`, transposed conv, `AdamW` decoupled decay | pending | not started (`bml.gpu` currently provides standalone array/PTX kernels) | none yet |
+| GGUF v2/v3 tensor loader (`inspect_gguf`, `gguf_tensor_names`, `load_gguf_tensor`) | adapted | built (`source: .Blood` official `gguf@v0.0.19`; `F32`, `F16`, `F64` with inner-first -> row-major dim reversal) | `gguf_loader_tests.blood` synthetic GGUF v3 load/autograd/error tests pass |
+| 1D convolution (`conv1d`, `Conv1d`) | parity | built (3D `(N, C_in, L)` forward + full input/weight/bias backward) | 2 cassettes pass (`conv1d_forward`, `conv1d_backward`) plus `conv1d_adamw_tests.blood` finite-difference tests |
+| Decoupled-decay Adam (`AdamW`) | parity | built (raw-gradient moments, direct `lr*wd*p` decay; reuses `AdamState`) | 1 cassette passes (`adamw_two_steps`) plus closed-form first-step tests vs Adam L2 |
+| GPU autograd tape integration (`Session` backed by `bml.gpu` device buffers), `Conv3d`, transposed conv | pending | not started (`bml.gpu` currently provides standalone array, `sm_89` Tensor Core, and Blood->NVPTX64 kernels via `GpuSession`) | none yet |
 
 ## Explicit exclusions
 

@@ -1,0 +1,474 @@
+namespace bml.kaggle_bench
+
+// Use Case 2: Titanic - Machine Learning from Disaster
+// Replicates a Grandmaster top-3% tabular feature engineering pipeline:
+// Title extraction from quoted Name, (Sex, Pclass) Age median imputation,
+// TicketGroupSize, FarePerPerson, Deck grouping, Embarked mode fill,
+// Stratified 5-fold CV with LogisticRegression, RBF SVM, RandomForest,
+// AdaBoost, bml.torch MLP (AdamW), soft-probability blend, BMW3 reload.
+
+pub struct TitanicResult {
+    pub rows: u64
+    pub cols: u64
+    pub feature_sum: f64
+    pub lr_acc: f64
+    pub lr_auc: f64
+    pub lr_logloss: f64
+    pub lr_f1: f64
+    pub svm_acc: f64
+    pub svm_auc: f64
+    pub rf_acc: f64
+    pub rf_auc: f64
+    pub ada_acc: f64
+    pub ada_auc: f64
+    pub mlp_acc: f64
+    pub mlp_auc: f64
+    pub blend_acc: f64
+    pub blend_auc: f64
+    pub blend_logloss: f64
+    pub blend_f1: f64
+    pub bmw3_identical: bool
+    pub st_fe: BenchStats
+    pub st_lr_rf_ada: BenchStats
+    pub st_svm: BenchStats
+    pub st_mlp: BenchStats
+}
+
+priv fn ti_extract_title_code(name: str) -> u64 {
+    let bytes = std.bytes.of_str(name)
+    let n = bytes.len()
+    let comma: u64 = n
+    let dot: u64 = n
+    for i in 0..n {
+        if comma == n && bytes[i] == ',' {
+            comma = i
+        } else if comma < n && bytes[i] == '.' {
+            dot = i
+            break
+        }
+    }
+    if comma == n || dot == n || dot <= comma + 1 {
+        return 4
+    }
+    let slice_res: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes[(comma + 1)..dot])?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    let t = match slice_res {
+        .Some(s) => s.trim()
+        .None => ""
+    }
+    if t == "Mr" { 0 }
+    else if t == "Mrs" || t == "Mme" { 1 }
+    else if t == "Miss" || t == "Mlle" || t == "Ms" { 2 }
+    else if t == "Master" { 3 }
+    else { 4 }
+}
+
+priv fn ti_deck_group(cabin: str) -> u64 {
+    let trimmed = cabin.trim()
+    if trimmed.is_empty() {
+        return 3
+    }
+    let b = std.bytes.of_str(trimmed)[0]
+    if b == 'A' || b == 'B' || b == 'C' { 0 }
+    else if b == 'D' || b == 'E' { 1 }
+    else if b == 'F' || b == 'G' || b == 'T' { 2 }
+    else { 3 }
+}
+
+priv fn ti_fe_from_csv(csv_text: str) -> (bml.array.Array, bml.array.Vector) fails { bml.core.Error } {
+    let df = bml.frame.DataFrame.from_csv(csv_text, true, ',')?
+    let n = df.nrows()
+
+    let c_surv = df.column("Survived")?
+    let c_pclass = df.column("Pclass")?
+    let c_name = df.column("Name")?
+    let c_sex = df.column("Sex")?
+    let c_age = df.column("Age")?
+    let c_sib = df.column("SibSp")?
+    let c_parch = df.column("Parch")?
+    let c_ticket = df.column("Ticket")?
+    let c_fare = df.column("Fare")?
+    let c_cabin = df.column("Cabin")?
+    let c_emb = df.column("Embarked")?
+
+    // Ticket group counts
+    let tickets: Vec<str> = []
+    for i in 0..n {
+        tickets.push(column_as_str_or_empty(c_ticket, i)?)
+    }
+    let t_counts: Vec<f64> = []
+    for i in 0..n {
+        let cnt: u64 = 0
+        for j in 0..n {
+            if tickets[j] == tickets[i] {
+                cnt += 1
+            }
+        }
+        t_counts.push(cnt.to_f64())
+    }
+
+    // (Sex, Pclass) median Age imputation (6 cells: sex_bin * 3 + (pclass - 1))
+    let age_cells: Vec<Vec<f64>> = [[], [], [], [], [], []]
+    let age_all: Vec<f64> = []
+    for i in 0..n {
+        if column_as_f64_opt(c_age, i)? is .Some(a) {
+            age_all.push(a)
+            let sx: u64 = if column_as_str_or_empty(c_sex, i)? == "female" { 1u64 } else { 0u64 }
+            let pc: u64 = ((column_as_f64_opt(c_pclass, i)?) ?? 3.0).to_u64()
+            let pci: u64 = if pc >= 1u64 && pc <= 3u64 { pc - 1u64 } else { 2u64 }
+            age_cells[sx * 3u64 + pci].push(a)
+        }
+    }
+    let age_global = median_f64(age_all)
+    let age_meds: Vec<f64> = []
+    for k in 0..6 {
+        if age_cells[k].len() > 0 {
+            age_meds.push(median_f64(age_cells[k]))
+        } else {
+            age_meds.push(age_global)
+        }
+    }
+
+    let flat: Vec<f64> = []
+    let y_vals: Vec<f64> = []
+    let n_cols: u64 = 29
+
+    for i in 0..n {
+        let is_fem = column_as_str_or_empty(c_sex, i)? == "female"
+        let sx_f = if is_fem { 1.0 } else { 0.0 }
+        let sx_i: u64 = if is_fem { 1 } else { 0 }
+        let pc_f = (column_as_f64_opt(c_pclass, i)?) ?? 3.0
+        let pc_i = pc_f.to_u64()
+        let pci = if pc_i >= 1 && pc_i <= 3 { pc_i - 1 } else { 2 }
+        let pc1 = if pc_i == 1 { 1.0 } else { 0.0 }
+        let pc2 = if pc_i == 2 { 1.0 } else { 0.0 }
+        let pc3 = if pc_i == 3 { 1.0 } else { 0.0 }
+
+        let age = match column_as_f64_opt(c_age, i)? {
+            .Some(a) => a
+            .None => age_meds[sx_i * 3 + pci]
+        }
+        let is_child = if age < 12.0 { 1.0 } else { 0.0 }
+        let sib = (column_as_f64_opt(c_sib, i)?) ?? 0.0
+        let parch = (column_as_f64_opt(c_parch, i)?) ?? 0.0
+        let fam = sib + parch + 1.0
+        let is_alone = if fam == 1.0 { 1.0 } else { 0.0 }
+        let tgrp = t_counts[i]
+        let fare = (column_as_f64_opt(c_fare, i)?) ?? 0.0
+        let fare_pp = fare / tgrp
+        let log_fare = (if fare > 0.0 { fare } else { 0.0 }).log1p()
+
+        let cabin = column_as_str_or_empty(c_cabin, i)?
+        let has_cabin = if cabin.is_empty() { 0.0 } else { 1.0 }
+        let dgrp = ti_deck_group(cabin)
+
+        let emb = column_as_str_or_empty(c_emb, i)?
+        if emb.is_empty() {
+            emb = "S"
+        }
+        let title = ti_extract_title_code(column_as_str_or_empty(c_name, i)?)
+
+        flat.push(sx_f)
+        flat.push(pc_f)
+        flat.push(pc1)
+        flat.push(pc2)
+        flat.push(pc3)
+        flat.push(sx_f * pc1)
+        flat.push(sx_f * pc2)
+        flat.push(age)
+        flat.push(is_child)
+        flat.push(sib)
+        flat.push(parch)
+        flat.push(fam)
+        flat.push(is_alone)
+        flat.push(tgrp)
+        flat.push(fare_pp)
+        flat.push(log_fare)
+        flat.push(has_cabin)
+        flat.push(if dgrp == 0 { 1.0 } else { 0.0 })
+        flat.push(if dgrp == 1 { 1.0 } else { 0.0 })
+        flat.push(if dgrp == 2 { 1.0 } else { 0.0 })
+        flat.push(if dgrp == 3 { 1.0 } else { 0.0 })
+        flat.push(if emb == "S" { 1.0 } else { 0.0 })
+        flat.push(if emb == "C" { 1.0 } else { 0.0 })
+        flat.push(if emb == "Q" { 1.0 } else { 0.0 })
+        flat.push(if title == 0 { 1.0 } else { 0.0 })
+        flat.push(if title == 1 { 1.0 } else { 0.0 })
+        flat.push(if title == 2 { 1.0 } else { 0.0 })
+        flat.push(if title == 3 { 1.0 } else { 0.0 })
+        flat.push(if title == 4 { 1.0 } else { 0.0 })
+
+        y_vals.push((column_as_f64_opt(c_surv, i)?) ?? 0.0)
+    }
+
+    let x = bml.array.Array.from_f64(n, n_cols, flat)?
+    (x, bml.array.Vector.from_f64(y_vals))
+}
+
+priv fn ti_run_cv5_lr_rf_ada(x: bml.array.Array, y: bml.array.Vector, folds: [bml.ml.Fold]) -> (Vec<f64>, Vec<f64>, Vec<f64>, bool) fails { bml.core.Error } {
+    let n = x.rows()
+    let oof_lr: Vec<f64> = []
+    let oof_rf: Vec<f64> = []
+    let oof_ada: Vec<f64> = []
+    for _ in 0..n {
+        oof_lr.push(0.0)
+        oof_rf.push(0.0)
+        oof_ada.push(0.0)
+    }
+    let bmw3_ok = false
+    for fi in 0..folds.len() {
+        let f = folds[fi]
+        let x_tr_raw = gather_rows(x, f.train_indices)?
+        let x_va_raw = gather_rows(x, f.test_indices)?
+        let y_tr = gather_vec(y, f.train_indices)?
+
+        let sc = bml.ml.StandardScaler {}.fit(x_tr_raw)?
+        let x_tr_s = sc.transform(x_tr_raw)?
+        let x_va_s = sc.transform(x_va_raw)?
+
+        let lr_fit = bml.ml.LogisticRegression { C: 1.0, fit_intercept: true, max_iter: 200, tol: 1.0e-9 }.fit(x_tr_s, y_tr)?
+        let lr_p = lr_fit.predict_proba(x_va_s)?
+
+        let rf_fit = bml.ml.RandomForestClassifier {
+            n_estimators: 50,
+            criterion: 0,
+            max_depth: 6,
+            min_samples_split: 4,
+            min_samples_leaf: 2,
+            max_features: 0,
+            seed: 42,
+        }.fit(x_tr_raw, y_tr)?
+        let rf_p = rf_fit.predict_proba(x_va_raw)?
+
+        let ada_fit = bml.ml.AdaBoostClassifier { n_estimators: 50, learning_rate: 0.5 }.fit(x_tr_raw, y_tr)?
+        let ada_p = ada_fit.predict_proba(x_va_raw)?
+
+        for k in 0..f.test_indices.len() {
+            let idx = f.test_indices[k]
+            oof_lr[idx] = lr_p.get(k, 1)?
+            oof_rf[idx] = rf_p.get(k, 1)?
+            oof_ada[idx] = ada_p.get(k, 1)?
+        }
+
+        if fi == folds.len() - 1 {
+            let saved = rf_fit.to_bytes()
+            let rel = bml.ml.FittedRandomForestClassifier.from_bytes(saved)?
+            let p2 = rel.predict(x_va_raw)?
+            let p1 = rf_fit.predict(x_va_raw)?
+            bmw3_ok = arr_vec_bits_equal(p1, p2)?
+        }
+    }
+    (oof_lr, oof_rf, oof_ada, bmw3_ok)
+}
+
+priv fn ti_run_cv5_svm(x: bml.array.Array, y: bml.array.Vector, folds: [bml.ml.Fold]) -> Vec<f64> fails { bml.core.Error } {
+    let n = x.rows()
+    let oof_svm: Vec<f64> = []
+    for _ in 0..n {
+        oof_svm.push(0.0)
+    }
+    for fi in 0..folds.len() {
+        let f = folds[fi]
+        let x_tr_raw = gather_rows(x, f.train_indices)?
+        let x_va_raw = gather_rows(x, f.test_indices)?
+        let y_tr = gather_vec(y, f.train_indices)?
+        let sc = bml.ml.StandardScaler {}.fit(x_tr_raw)?
+        let x_tr_s = sc.transform(x_tr_raw)?
+        let x_va_s = sc.transform(x_va_raw)?
+        let svm_fit = bml.ml.SvmClassifier { C: 2.0, kernel: .Rbf { gamma: 0.05 }, max_iter: 500, tol: 1.0e-3 }.fit(x_tr_s, y_tr)?
+        let svm_df = svm_fit.decision_function(x_va_s)?
+        for k in 0..f.test_indices.len() {
+            oof_svm[f.test_indices[k]] = sigmoid(svm_df.get(k)?)
+        }
+    }
+    oof_svm
+}
+
+priv fn ti_run_cv5_mlp(x: bml.array.Array, y: bml.array.Vector, folds: [bml.ml.Fold]) -> Vec<f64> fails { bml.core.Error } {
+    let n = x.rows()
+    let d = x.cols()
+    let oof_mlp: Vec<f64> = []
+    for _ in 0..n {
+        oof_mlp.push(0.0)
+    }
+    for fi in 0..folds.len() {
+        let f = folds[fi]
+        let x_tr_raw = gather_rows(x, f.train_indices)?
+        let x_va_raw = gather_rows(x, f.test_indices)?
+        let y_tr_vec = gather_vec(y, f.train_indices)?
+        let sc = bml.ml.StandardScaler {}.fit(x_tr_raw)?
+        let x_tr = sc.transform(x_tr_raw)?
+        let x_va = sc.transform(x_va_raw)?
+        let y_tr = bml.array.Array.from_f64(y_tr_vec.len(), 1, y_tr_vec.to_f64_vec())?
+
+        let s = bml.torch.Session.new()
+        let mlp = bml.torch.Mlp.new(mut s, 100 + fi, d, 24, 1)?
+        let params = bml.torch.Mlp.parameters(mlp)
+        let opt = bml.torch.AdamW { lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.01 }
+        let state = bml.torch.AdamW.init(opt, s, params)
+        let loader = bml.torch.DataLoader.new(x_tr, y_tr, 64, true, 42 + fi, false)?
+        let nb = loader.num_batches()
+        for ep in 0..30u64 {
+            loader.reset_shuffled(42 + fi * 100 + ep)
+            for b in 0..nb {
+                let leaves = loader.batch_at(b)?.to_leaves(mut s)?
+                let logits = bml.torch.Mlp.forward(mlp, mut s, leaves.0)?
+                let loss = bml.torch.bce_with_logits(mut s, logits, leaves.1)?
+                bml.torch.Session.zero_grad(mut s)
+                bml.torch.Session.backward(mut s, loss)?
+                bml.torch.AdamW.step(opt, mut s, params, mut state)?
+                bml.torch.compact_tape(mut s)
+            }
+        }
+        let guard = bml.torch.no_grad_enter(mut s)
+        let va_leaf = bml.torch.Session.leaf(mut s, x_va)?
+        let va_logits_id = bml.torch.Mlp.forward(mlp, mut s, va_leaf)?
+        let va_logits = bml.torch.Session.tensor(s, va_logits_id)?
+        bml.torch.no_grad_exit(mut s, guard)
+        for k in 0..f.test_indices.len() {
+            oof_mlp[f.test_indices[k]] = sigmoid(va_logits.get(k, 0)?)
+        }
+    }
+    oof_mlp
+}
+
+pub fn run_titanic_bench(data_dir: str, warmup: u64, samples: u64) -> TitanicResult needs { std.sys.Fs } fails { bml.core.Error, std.sys.IoError, std.Malformed } {
+    let csv_text = std.sys.Fs.read_text(join_path(data_dir, "titanic/train.csv"))?
+    for _ in 0..warmup {
+        let _ = ti_fe_from_csv(csv_text)?
+    }
+    let fe_times: Vec<u64> = []
+    let fe_opt: Option<(bml.array.Array, bml.array.Vector)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let pair = ti_fe_from_csv(csv_text)?
+        let t1 = std.perf.now_ns()
+        fe_opt = .Some(pair)
+        fe_times.push(t1 - t0)
+    }
+    let (x, y) = match fe_opt {
+        .Some(v) => v
+        .None => ti_fe_from_csv(csv_text)?
+    }
+    let fsum = array_sum(x)
+    let st_fe = compute_stats(warmup, mut fe_times, fsum)
+
+    let folds = bml.ml.StratifiedKFold { n_splits: 5, shuffle: true, seed: 42 }.split(y)?
+
+    for _ in 0..warmup {
+        let _ = ti_run_cv5_lr_rf_ada(x, y, folds)?
+    }
+    let cl_times: Vec<u64> = []
+    let cl_opt: Option<(Vec<f64>, Vec<f64>, Vec<f64>, bool)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = ti_run_cv5_lr_rf_ada(x, y, folds)?
+        let t1 = std.perf.now_ns()
+        cl_opt = .Some(res)
+        cl_times.push(t1 - t0)
+    }
+    let (oof_lr, oof_rf, oof_ada, bmw3_ok) = match cl_opt {
+        .Some(v) => v
+        .None => ti_run_cv5_lr_rf_ada(x, y, folds)?
+    }
+
+    let y_vec = y.to_f64_vec()
+    let lr_auc = bml.ml.roc_auc_score(y, clipped_probs_vec(oof_lr))?
+    let rf_auc = bml.ml.roc_auc_score(y, clipped_probs_vec(oof_rf))?
+    let ada_auc = bml.ml.roc_auc_score(y, clipped_probs_vec(oof_ada))?
+    let st_lr_rf_ada = compute_stats(warmup, mut cl_times, lr_auc + rf_auc)
+
+    for _ in 0..warmup {
+        let _ = ti_run_cv5_svm(x, y, folds)?
+    }
+    let svm_times: Vec<u64> = []
+    let svm_opt: Option<Vec<f64>> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = ti_run_cv5_svm(x, y, folds)?
+        let t1 = std.perf.now_ns()
+        svm_opt = .Some(res)
+        svm_times.push(t1 - t0)
+    }
+    let oof_svm = match svm_opt {
+        .Some(v) => v
+        .None => ti_run_cv5_svm(x, y, folds)?
+    }
+    let svm_auc = bml.ml.roc_auc_score(y, clipped_probs_vec(oof_svm))?
+    let st_svm = compute_stats(warmup, mut svm_times, svm_auc)
+
+    for _ in 0..warmup {
+        let _ = ti_run_cv5_mlp(x, y, folds)?
+    }
+    let mlp_times: Vec<u64> = []
+    let mlp_opt: Option<Vec<f64>> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = ti_run_cv5_mlp(x, y, folds)?
+        let t1 = std.perf.now_ns()
+        mlp_opt = .Some(res)
+        mlp_times.push(t1 - t0)
+    }
+    let oof_mlp = match mlp_opt {
+        .Some(v) => v
+        .None => ti_run_cv5_mlp(x, y, folds)?
+    }
+    let mlp_auc = bml.ml.roc_auc_score(y, clipped_probs_vec(oof_mlp))?
+    let st_mlp = compute_stats(warmup, mut mlp_times, mlp_auc)
+
+    let oof_blend: Vec<f64> = []
+    for i in 0..y_vec.len() {
+        oof_blend.push(0.25 * oof_lr[i] + 0.20 * oof_svm[i] + 0.25 * oof_rf[i] + 0.10 * oof_ada[i] + 0.20 * oof_mlp[i])
+    }
+    let blend_p = clipped_probs_vec(oof_blend)
+    let blend_pred = binary_preds_vec(oof_blend)
+    let lr_pred = binary_preds_vec(oof_lr)
+    let blend_auc = bml.ml.roc_auc_score(y, blend_p)?
+
+    TitanicResult {
+        rows: x.rows(),
+        cols: x.cols(),
+        feature_sum: fsum,
+        lr_acc: binary_accuracy(y_vec, oof_lr),
+        lr_auc,
+        lr_logloss: bml.ml.log_loss(y, clipped_probs_vec(oof_lr))?,
+        lr_f1: bml.ml.f1_score(y, lr_pred, .Binary)?,
+        svm_acc: binary_accuracy(y_vec, oof_svm),
+        svm_auc,
+        rf_acc: binary_accuracy(y_vec, oof_rf),
+        rf_auc,
+        ada_acc: binary_accuracy(y_vec, oof_ada),
+        ada_auc,
+        mlp_acc: binary_accuracy(y_vec, oof_mlp),
+        mlp_auc,
+        blend_acc: binary_accuracy(y_vec, oof_blend),
+        blend_auc,
+        blend_logloss: bml.ml.log_loss(y, blend_p)?,
+        blend_f1: bml.ml.f1_score(y, blend_pred, .Binary)?,
+        bmw3_identical: bmw3_ok,
+        st_fe,
+        st_lr_rf_ada,
+        st_svm,
+        st_mlp,
+    }
+}
+
+pub fn titanic_invariance_sig(data_dir: str) -> f64 needs { std.sys.Fs } fails { bml.core.Error, std.sys.IoError, std.Malformed } {
+    let csv_text = std.sys.Fs.read_text(join_path(data_dir, "titanic/train.csv"))?
+    let (x, y) = ti_fe_from_csv(csv_text)?
+    let folds = bml.ml.StratifiedKFold { n_splits: 5, shuffle: true, seed: 42 }.split(y)?
+    let f = folds[0]
+    let rf_fit = bml.ml.RandomForestClassifier {
+        n_estimators: 50,
+        criterion: 0,
+        max_depth: 6,
+        min_samples_split: 4,
+        min_samples_leaf: 2,
+        max_features: 0,
+        seed: 42,
+    }.fit(gather_rows(x, f.train_indices)?, gather_vec(y, f.train_indices)?)?
+    rf_fit.predict(gather_rows(x, f.test_indices)?)?.sum()
+}

@@ -1225,7 +1225,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let out_id = bml.torch.Linear.forward(layer, mut s, x_id)?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
-        elif op in ("sgd_two_steps", "adam_two_steps", "rmsprop_two_steps", "adagrad_two_steps"):
+        elif op in ("sgd_two_steps", "adam_two_steps", "rmsprop_two_steps", "adagrad_two_steps", "adamw_two_steps"):
             lines.append(f"let w_id = bml.torch.Session.param(mut s, {v['W0']}.clone())?")
             lines.append(f"let b_id = bml.torch.Session.param(mut s, {v['b0']}.clone())?")
             lines.append("let params: Vec<u64> = []")
@@ -1245,6 +1245,14 @@ def emit_case(fx: dict[str, Any]) -> str:
                 wd = flit(float(opts["weight_decay"]), "f64")
                 lines.append(f"let opt = bml.torch.Adam {{ lr: {lr}, beta1: {b1}, beta2: {b2}, eps: {eps}, weight_decay: {wd} }}")
                 lines.append("let state = bml.torch.Adam.init(opt, s, params.clone())")
+            elif op == "adamw_two_steps":
+                lr = flit(float(opts["lr"]), "f64")
+                b1 = flit(float(opts["beta1"]), "f64")
+                b2 = flit(float(opts["beta2"]), "f64")
+                eps = flit(float(opts["eps"]), "f64")
+                wd = flit(float(opts["weight_decay"]), "f64")
+                lines.append(f"let opt = bml.torch.AdamW {{ lr: {lr}, beta1: {b1}, beta2: {b2}, eps: {eps}, weight_decay: {wd} }}")
+                lines.append("let state = bml.torch.AdamW.init(opt, s, params.clone())")
             elif op == "rmsprop_two_steps":
                 lr = flit(float(opts["lr"]), "f64")
                 alpha = flit(float(opts["alpha"]), "f64")
@@ -1267,6 +1275,8 @@ def emit_case(fx: dict[str, Any]) -> str:
                 lines.append("    bml.torch.Sgd.step(opt, mut s, params.clone(), mut state)?")
             elif op == "adam_two_steps":
                 lines.append("    bml.torch.Adam.step(opt, mut s, params.clone(), mut state)?")
+            elif op == "adamw_two_steps":
+                lines.append("    bml.torch.AdamW.step(opt, mut s, params.clone(), mut state)?")
             elif op == "rmsprop_two_steps":
                 lines.append("    bml.torch.Rmsprop.step(opt, mut s, params.clone(), mut state)?")
             else:
@@ -1409,6 +1419,29 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let loss = bml.torch.Session.tensor(s, loss_id)?.get(0u64, 0u64)?")
             outputs += [
                 ("out", "jtensor_nd(s, out_id)", "jraw"),
+                ("loss", "loss", "jf64"),
+                ("grad_X", "jgrad_nd(s, x_id)", "jraw"),
+                ("grad_W", "jgrad_nd(s, w_id)", "jraw"),
+                ("grad_bias", "jgrad_nd(s, b_id)", "jraw"),
+            ]
+        elif op == "conv1d":
+            stride = int(opts["stride"]); pad = int(opts["padding"])
+            lines.append(f"let x_id = {torch_nd_push(inputs['X'], False)}")
+            lines.append(f"let w_id = {torch_nd_push(inputs['W'], True)}")
+            lines.append(f"let b_id = {torch_nd_push(inputs['bias'], True)}")
+            lines.append(f"let out_id = bml.torch.conv1d(mut s, x_id, w_id, .Some(b_id), {stride}u64, {pad}u64)?")
+            outputs.append(("out", "jtensor_nd(s, out_id)", "jraw"))
+        elif op == "conv1d_backward":
+            stride = int(opts["stride"]); pad = int(opts["padding"])
+            lines.append(f"let x_id = {torch_nd_push(inputs['X'], True)}")
+            lines.append(f"let w_id = {torch_nd_push(inputs['W'], True)}")
+            lines.append(f"let b_id = {torch_nd_push(inputs['bias'], True)}")
+            lines.append(f"let t_id = {torch_nd_push(inputs['target'], False)}")
+            lines.append(f"let out_id = bml.torch.conv1d(mut s, x_id, w_id, .Some(b_id), {stride}u64, {pad}u64)?")
+            lines.append("let loss_id = bml.torch.mse(mut s, out_id, t_id)?")
+            lines.append("bml.torch.Session.backward(mut s, loss_id)?")
+            lines.append("let loss = bml.torch.Session.tensor(s, loss_id)?.get(0u64, 0u64)?")
+            outputs += [
                 ("loss", "loss", "jf64"),
                 ("grad_X", "jgrad_nd(s, x_id)", "jraw"),
                 ("grad_W", "jgrad_nd(s, w_id)", "jraw"),
@@ -2063,6 +2096,84 @@ def emit_case(fx: dict[str, Any]) -> str:
                 lines.append(f"let fold{i}_test = folds[{i}u64].test_indices.clone()")
                 outputs.append((f"fold{i}_train", f"fold{i}_train", "jvec_u64"))
                 outputs.append((f"fold{i}_test", f"fold{i}_test", "jvec_u64"))
+        elif op == "dbscan":
+            eps = flit(float(opts["eps"]), "f64")
+            ms = int(opts["min_samples"])
+            lines.append(f"let model = bml.ml.DBSCAN {{ eps: {eps}, min_samples: {ms}u64 }}")
+            lines.append(f"let fitted = model.fit({v['X']}.clone())?")
+            lines.append("let labels = fitted.labels()")
+            lines.append("let core_sample_indices = fitted.core_sample_indices()")
+            lines.append("let n_clusters = fitted.n_clusters()")
+            lines.append("let noise_count = fitted.noise_count()")
+            outputs += [
+                ("labels", "labels", "jvec_i64"),
+                ("core_sample_indices", "core_sample_indices", "jvec_u64"),
+                ("n_clusters", "n_clusters", "ju64"),
+                ("noise_count", "noise_count", "ju64"),
+            ]
+        elif op == "ovr_logistic":
+            cval = flit(float(opts.get("C", 1.0)), "f64")
+            tol_v = flit(float(opts.get("tol", 1e-9)), "f64")
+            mi = int(opts.get("max_iter", 100))
+            lines.append(f"let model = bml.ml.OneVsRestLogistic {{ C: {cval}, fit_intercept: true, max_iter: {mi}u64, tol: {tol_v} }}")
+            lines.append(f"let fitted = model.fit({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append("let classes = fitted.classes()")
+            lines.append(f"let dec = fitted.decision_function({v['X']}.clone())?")
+            lines.append(f"let proba = fitted.predict_proba({v['X']}.clone())?")
+            lines.append(f"let predict = fitted.predict({v['X']}.clone())?")
+            lines.append(f"let score = fitted.score({v['X']}.clone(), {v['y']}.clone())?")
+            outputs += [
+                ("classes", "classes", "jvec_i64"),
+                ("decision_function", "dec", "jarray"),
+                ("predict_proba", "proba", "jarray"),
+                ("predict", "predict", "jvec_i64"),
+                ("score", "score", "jf64"),
+            ]
+        elif op == "ovr_svm":
+            cval = flit(float(opts.get("C", 1.0)), "f64")
+            gamma = flit(float(opts.get("gamma", 0.5)), "f64")
+            lines.append(f"let model = bml.ml.OneVsRestSvm {{ C: {cval}, kernel: bml.ml.Kernel.Rbf {{ gamma: {gamma} }}, max_iter: 1000u64, tol: 0.001f64 }}")
+            lines.append(f"let fitted = model.fit({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append("let classes = fitted.classes()")
+            lines.append(f"let dec = fitted.decision_function({v['X']}.clone())?")
+            lines.append(f"let predict = fitted.predict({v['X']}.clone())?")
+            lines.append(f"let score = fitted.score({v['X']}.clone(), {v['y']}.clone())?")
+            outputs += [
+                ("classes", "classes", "jvec_i64"),
+                ("decision_function", "dec", "jarray"),
+                ("predict", "predict", "jvec_i64"),
+                ("score", "score", "jf64"),
+            ]
+        elif op in ("count_vectorizer", "tfidf_vectorizer"):
+            corpus_docs = str(inputs["corpus"]).split("\n")
+            lines.append("let docs: Vec<str> = []")
+            for doc_text in corpus_docs:
+                lines.append(f"docs.push({json.dumps(doc_text)})")
+            if op == "count_vectorizer":
+                nmin = int(opts.get("ngram_min", 1)); nmax = int(opts.get("ngram_max", 1))
+                mindf = flit(float(opts.get("min_df", 1.0)), "f64")
+                lines.append(f"let model = bml.ml.CountVectorizer {{ lowercase: true, ngram_min: {nmin}u64, ngram_max: {nmax}u64, min_df: {mindf}, max_df: 1.0f64, max_features: 0u64, binary: false, vocabulary: .None }}")
+                lines.append("let fitted = model.fit(docs.clone())?")
+                lines.append(f"let counts = fitted.transform(docs.clone())?")
+                lines.append("let features = std.text.join(fitted.get_feature_names(), \"|\")")
+                outputs += [("features", "features", "jstr"), ("counts", "counts", "jarray")]
+            else:
+                lines.append("let model = bml.ml.TfidfVectorizer {}")
+                lines.append("let fitted = model.fit(docs.clone())?")
+                lines.append("let tfidf = fitted.transform(docs.clone())?")
+                lines.append("let features = std.text.join(fitted.get_feature_names(), \"|\")")
+                lines.append("let idf = fitted.idf()")
+                outputs += [
+                    ("features", "features", "jstr"),
+                    ("idf", "idf", "jvec_f64"),
+                    ("tfidf", "tfidf", "jarray"),
+                ]
+        elif op == "tfidf_transformer":
+            lines.append("let model = bml.ml.TfidfTransformer {}")
+            lines.append(f"let fitted = model.fit({v['counts']}.clone())?")
+            lines.append("let idf = fitted.idf()")
+            lines.append(f"let transformed = fitted.transform({v['counts']}.clone())?")
+            outputs += [("idf", "idf", "jvec_f64"), ("transformed", "transformed", "jarray")]
         elif op == "prf_scores":
             lines.append(f"let b_prf = bml.ml.precision_recall_f1_score({v['yb_true']}.clone(), {v['yb_pred']}.clone(), bml.ml.Average.Binary)?")
             lines.append(f"let ma_prf = bml.ml.precision_recall_f1_score({v['ym_true']}.clone(), {v['ym_pred']}.clone(), bml.ml.Average.Macro)?")

@@ -10,7 +10,7 @@ Mature Python libraries are useful black-box oracles for numerical behavior, but
 
 Python is used only in the development harness under `reference/`. It is never imported, linked, or invoked by Blood packages, examples, or default tests at runtime.
 
-- Pin oracle versions in the reference environment and lock their transitive dependencies. Current pins are NumPy 2.5.5, SciPy 1.18.1, pandas 3.1.2, statsmodels 0.15.0, scikit-learn 1.10.0, and PyTorch 2.16.0. torchvision and torchaudio versions are pinned before Stage 6.
+- Pin oracle versions in the reference environment and lock their transitive dependencies. Current pins are NumPy `2.5.5`, SciPy `1.18.1`, pandas `3.1.2`, statsmodels `0.15.0`, scikit-learn `1.10.0`, PyTorch `2.16.0+cpu`, torchvision `0.29.2+cpu`, torchaudio `2.11.1+cpu`, and Pillow `13.0.0` (tracked in `reference/versions-stage1.json` and `reference/versions-external.json`).
 - Use installed upstream packages as black-box oracles to generate checksummed cassettes.
 - Implement Blood algorithms from mathematical definitions and designs. Do not copy upstream source, comments, tests, or docstrings.
 - Keep comparator policy, non-identifiability rules, and exclusions in `docs/parity/`.

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reproducible release benchmark harness for Blood AI (BML).
-# Builds an ephemeral benchmark package in /tmp/bml-bench-ws (--release --opt 3)
+# Builds an ephemeral benchmark package in /tmp/bml-bench-ws (--release --opt 3 --lto thin)
 # without modifying production packages, verifies thread-count invariance across
 # BLOOD_THREADS in {1, 2, 4, 16}, measures pure-Blood CPU and optional bml.gpu
 # CUDA PTX workloads, and writes raw evidence to artifacts/benchmarks-raw.json.
@@ -27,7 +27,8 @@ Workspace {
 }
 EOF
 
-cp -r "$root/packages/core" "$root/packages/array" "$root/packages/linalg" "$root/packages/sci" "$root/packages/ml" "$root/packages/torch" "$root/packages/audio" "$root/packages/gpu" "$ws/packages/"
+cp "$root/package.lock" "$ws/package.lock"
+cp -r "$root/packages/core" "$root/packages/array" "$root/packages/linalg" "$root/packages/sci" "$root/packages/ml" "$root/packages/torch" "$root/packages/audio" "$root/packages/ptx" "$root/packages/gpu" "$ws/packages/"
 cp "$root/packages/gpu/cuda_shim.c" "$ws/packages/bench/cuda_shim.c"
 
 cat > "$ws/packages/bench/package.blood" <<'EOF'
@@ -491,15 +492,15 @@ pub fn main() -> u8 {
             let (st_mm128_32, _c2) = bench_cpu_matmul(m128_a32, m128_b32, 5, 30)?
             let (st_mm256_64, ref256_64) = bench_cpu_matmul(m256_a64, m256_b64, 3, 20)?
             let (st_mm256_32, ref256_32) = bench_cpu_matmul(m256_a32, m256_b32, 3, 20)?
-            let (st_mm512_64, ref512_64) = bench_cpu_matmul(m512_a64, m512_b64, 2, 10)?
-            let (st_mm512_32, ref512_32) = bench_cpu_matmul(m512_a32, m512_b32, 2, 10)?
+            let (st_mm512_64, ref512_64) = bench_cpu_matmul(m512_a64, m512_b64, 3, 20)?
+            let (st_mm512_32, ref512_32) = bench_cpu_matmul(m512_a32, m512_b32, 3, 20)?
 
             let st_solve64 = bench_linalg_solve(m64_la, rhs64, 5, 30)?
             let st_qr64 = bench_linalg_qr(m64_la, 5, 30)?
-            let st_svd64 = bench_linalg_svd(m64_la, 3, 15)?
+            let st_svd64 = bench_linalg_svd(m64_la, 3, 25)?
 
             let st_ridge = bench_ml_ridge(x_ridge, y_ridge, 5, 30)?
-            let st_rf = bench_ml_rf(x_rf, y_rf, 2, 15)?
+            let st_rf = bench_ml_rf(x_rf, y_rf, 3, 25)?
 
             let st_mlp = bench_torch_mlp(x_mlp, y_mlp, 5, 30)?
             let st_conv = bench_torch_conv2d(img_conv, tgt_conv, 3, 20)?
@@ -536,8 +537,8 @@ pub fn main() -> u8 {
             if gpu_info.available {
                 let st_gpu256_64 = bench_gpu_matmul(m256_a64, m256_b64, ref256_64, 3, 20)?
                 let st_gpu256_32 = bench_gpu_matmul(m256_a32, m256_b32, ref256_32, 3, 20)?
-                let st_gpu512_64 = bench_gpu_matmul(m512_a64, m512_b64, ref512_64, 2, 15)?
-                let st_gpu512_32 = bench_gpu_matmul(m512_a32, m512_b32, ref512_32, 2, 15)?
+                let st_gpu512_64 = bench_gpu_matmul(m512_a64, m512_b64, ref512_64, 3, 25)?
+                let st_gpu512_32 = bench_gpu_matmul(m512_a32, m512_b32, ref512_32, 3, 25)?
                 push_json_row(mut json, false, "bml.gpu.matmul", "bml.gpu (CUDA PTX)", "256x256@256x256", "f64", 201, st_gpu256_64)
                 push_json_row(mut json, false, "bml.gpu.matmul", "bml.gpu (CUDA PTX)", "256x256@256x256", "f32", 203, st_gpu256_32)
                 push_json_row(mut json, false, "bml.gpu.matmul", "bml.gpu (CUDA PTX)", "512x512@512x512", "f64", 501, st_gpu512_64)
@@ -576,10 +577,11 @@ pub fn main() -> u8 {
 }
 EOF
 
-echo "[1/3] Build release benchmark binary (--release --opt 3)"
+echo "[1/3] Fetch dependencies and build release benchmark binary (--release --opt 3 --lto thin)"
 (
   cd "$ws"
-  BLOOD_NO_VERDICT_CACHE=1 "$blood" --db "$db" build bml.bench.main --release --opt 3 -o "$ws/bml-bench"
+  "$blood" pkg fetch
+  BLOOD_NO_VERDICT_CACHE=1 "$blood" --db "$db" build bml.bench.main --release --opt 3 --lto thin -o "$ws/bml-bench"
 )
 
 echo "[2/3] Check thread-count invariance across BLOOD_THREADS in {1, 2, 4, 16}"
@@ -598,3 +600,30 @@ fi
 
 echo "[3/3] Run single-thread baseline + optional CUDA PTX benchmarks -> artifacts/benchmarks-raw.json"
 BLOOD_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 "$ws/bml-bench" "$root/artifacts/benchmarks-raw.json"
+python3 - "$root/artifacts/benchmarks-raw.json" "$("$blood" --version)" <<'PY'
+import datetime, json, os, pathlib, platform, subprocess, sys
+p = pathlib.Path(sys.argv[1])
+doc = json.loads(p.read_text(encoding="utf-8"))
+def sh(cmd):
+    try: return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception: return "unknown"
+cpu = "unknown"
+try:
+    for ln in pathlib.Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
+        if ln.startswith("model name"):
+            cpu = ln.split(":", 1)[1].strip(); break
+except OSError:
+    pass
+doc["environment"] = {
+    "git_commit": sh(["git", "rev-parse", "HEAD"]),
+    "git_dirty": bool(sh(["git", "status", "--short"])),
+    "blood_version": sys.argv[2],
+    "cpu": cpu,
+    "logical_cpus": os.cpu_count(),
+    "platform": platform.platform(),
+    "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    "thread_env": {"BLOOD_THREADS": "1", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
+    "nvidia_smi": sh(["nvidia-smi", "--query-gpu=name,driver_version,clocks.sm,clocks.mem,temperature.gpu,power.draw,memory.total", "--format=csv,noheader"]),
+}
+p.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+PY

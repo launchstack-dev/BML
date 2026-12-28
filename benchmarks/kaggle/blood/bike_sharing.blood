@@ -1,0 +1,375 @@
+namespace bml.kaggle_bench
+
+// Use Case 3: Bike Sharing Demand
+// Replicates the #1 Kaggle Bike Sharing target-decomposition solution:
+// temporal split (day <= 15 train, day >= 16 val), paired targets
+// log1p(casual) and log1p(registered), cyclic + rush-hour features,
+// statsmodels OLS baseline, RandomForestRegressor, GradientBoostingRegressor,
+// joint 2-output bml.torch MLP (AdamW + CosineAnnealingLr), and weighted blend
+// scored on official Kaggle RMSLE.
+
+pub struct BikeSharingResult {
+    pub train_rows: u64
+    pub val_rows: u64
+    pub cols: u64
+    pub feature_sum: f64
+    pub ols_rmsle: f64
+    pub rf_rmsle: f64
+    pub gbr_rmsle: f64
+    pub mlp_rmsle: f64
+    pub blend_rmsle: f64
+    pub st_fe: BenchStats
+    pub st_ols: BenchStats
+    pub st_rf: BenchStats
+    pub st_gbr: BenchStats
+    pub st_mlp: BenchStats
+}
+
+priv struct BikeData {
+    x_tr: bml.array.Array
+    x_va: bml.array.Array
+    y_cas_tr: bml.array.Vector
+    y_reg_tr: bml.array.Vector
+    count_va: Vec<f64>
+    feature_sum: f64
+}
+
+priv fn bk_reconstruct_count(p_cas: [f64], p_reg: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..p_cas.len() {
+        let c_hat = p_cas[i].exp() - 1.0
+        let r_hat = p_reg[i].exp() - 1.0
+        let cc = if c_hat > 0.0 { c_hat } else { 0.0 }
+        let rr = if r_hat > 0.0 { r_hat } else { 0.0 }
+        out.push(cc + rr)
+    }
+    out
+}
+
+priv fn bk_fe_from_csv(csv_text: str) -> BikeData fails { bml.core.Error } {
+    let df = bml.frame.DataFrame.from_csv(csv_text, true, ',')?
+    let n = df.nrows()
+
+    let c_dt = df.column("datetime")?
+    let c_season = df.column("season")?
+    let c_hol = df.column("holiday")?
+    let c_work = df.column("workingday")?
+    let c_wea = df.column("weather")?
+    let c_temp = df.column("temp")?
+    let c_atemp = df.column("atemp")?
+    let c_hum = df.column("humidity")?
+    let c_wind = df.column("windspeed")?
+    let c_cas = df.column("casual")?
+    let c_reg = df.column("registered")?
+    let c_cnt = df.column("count")?
+
+    // Extract YYYY-MM-DD prefix for bml.frame.parse_iso_date_column and hour integer.
+    let date_strs: Vec<str> = []
+    let hours: Vec<i64> = []
+    for i in 0..n {
+        let dt_s = column_as_str_or_empty(c_dt, i)?
+        let raw = std.bytes.of_str(dt_s)
+        if raw.len() < 13 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let d_part = bytes_to_str(raw[0..10])?
+        let h_part = bytes_to_str(raw[11..13])?
+        date_strs.push(d_part)
+        hours.push(parse_i64_ascii(h_part)?)
+    }
+    let date_col = bml.frame.Column.from_str("date", date_strs)
+    let date_parts = bml.frame.parse_iso_date_column(date_col)?
+    let c_yr = date_parts.column("date_year")?
+    let c_mo = date_parts.column("date_month")?
+    let c_dy = date_parts.column("date_day")?
+
+    let two_pi: f64 = 6.283185307179586
+    let n_cols: u64 = 23
+    let x_tr_flat: Vec<f64> = []
+    let x_va_flat: Vec<f64> = []
+    let y_cas_tr: Vec<f64> = []
+    let y_reg_tr: Vec<f64> = []
+    let count_va: Vec<f64> = []
+    let fsum: f64 = 0.0
+    let tr_rows: u64 = 0
+    let va_rows: u64 = 0
+
+    for i in 0..n {
+        let yr = c_yr.get_i64(i)?
+        let mo = c_mo.get_i64(i)?
+        let dy = c_dy.get_i64(i)?
+        let hr = hours[i]
+        let dow = civil_dayofweek(yr, mo, dy)
+
+        let temp = (column_as_f64_opt(c_temp, i)?) ?? 0.0
+        let atemp = (column_as_f64_opt(c_atemp, i)?) ?? 0.0
+        let hum = (column_as_f64_opt(c_hum, i)?) ?? 0.0
+        let wind = (column_as_f64_opt(c_wind, i)?) ?? 0.0
+        let work = (column_as_f64_opt(c_work, i)?) ?? 0.0
+        let hol = (column_as_f64_opt(c_hol, i)?) ?? 0.0
+        let season = ((column_as_f64_opt(c_season, i)?) ?? 1.0).to_i64()
+        let weather = ((column_as_f64_opt(c_wea, i)?) ?? 1.0).to_i64()
+
+        let is_morning = if work > 0.5 && hr >= 7 && hr <= 9 { 1.0 } else { 0.0 }
+        let is_evening = if work > 0.5 && hr >= 17 && hr <= 19 { 1.0 } else { 0.0 }
+        let h_ang = two_pi * hr.to_f64() / 24.0
+        let m_ang = two_pi * mo.to_f64() / 12.0
+
+        let row: Vec<f64> = [
+            (yr - 2011).to_f64(),
+            mo.to_f64(),
+            dy.to_f64(),
+            hr.to_f64(),
+            dow.to_f64(),
+            h_ang.sin(),
+            h_ang.cos(),
+            m_ang.sin(),
+            m_ang.cos(),
+            temp,
+            atemp,
+            hum,
+            wind,
+            work,
+            hol,
+            temp * hum,
+            is_morning,
+            is_evening,
+            if season == 1 { 1.0 } else { 0.0 },
+            if season == 2 { 1.0 } else { 0.0 },
+            if season == 3 { 1.0 } else { 0.0 },
+            if weather == 1 { 1.0 } else { 0.0 },
+            if weather == 2 { 1.0 } else { 0.0 },
+        ]
+        for v in row {
+            fsum += v
+        }
+        // Strict chronological forward split: 2011-01..2012-09 train, 2012-10..2012-12 val (>11-day gap).
+        if yr == 2011 || (yr == 2012 && mo <= 9) {
+            for v in row {
+                x_tr_flat.push(v)
+            }
+            let cas = (column_as_f64_opt(c_cas, i)?) ?? 0.0
+            let reg = (column_as_f64_opt(c_reg, i)?) ?? 0.0
+            y_cas_tr.push(cas.log1p())
+            y_reg_tr.push(reg.log1p())
+            tr_rows += 1
+        } else {
+            for v in row {
+                x_va_flat.push(v)
+            }
+            count_va.push((column_as_f64_opt(c_cnt, i)?) ?? 0.0)
+            va_rows += 1
+        }
+    }
+
+    BikeData {
+        x_tr: bml.array.Array.from_f64(tr_rows, n_cols, x_tr_flat)?,
+        x_va: bml.array.Array.from_f64(va_rows, n_cols, x_va_flat)?,
+        y_cas_tr: bml.array.Vector.from_f64(y_cas_tr),
+        y_reg_tr: bml.array.Vector.from_f64(y_reg_tr),
+        count_va,
+        feature_sum: fsum,
+    }
+}
+
+priv fn bk_run_ols(d: BikeData) -> (f64, Vec<f64>) fails { bml.core.Error } {
+    let sc = bml.ml.StandardScaler {}.fit(d.x_tr)?
+    let x_tr_s = sc.transform(d.x_tr)?
+    let x_va_s = sc.transform(d.x_va)?
+    let fit_c = bml.statsmodels.Ols { add_intercept: true }.fit(x_tr_s, d.y_cas_tr)?
+    let fit_r = bml.statsmodels.Ols { add_intercept: true }.fit(x_tr_s, d.y_reg_tr)?
+    let p_c = linear_predict_with_intercept(x_va_s, fit_c.params())?
+    let p_r = linear_predict_with_intercept(x_va_s, fit_r.params())?
+    let preds = bk_reconstruct_count(p_c, p_r)
+    (rmsle(d.count_va, preds), preds)
+}
+
+priv fn bk_run_rf(d: BikeData) -> (f64, Vec<f64>) fails { bml.core.Error } {
+    let rf_cfg = bml.ml.RandomForestRegressor {
+        n_estimators: 15,
+        max_depth: 7,
+        min_samples_split: 10,
+        min_samples_leaf: 5,
+        max_features: 0,
+        seed: 42,
+    }
+    let fit_c = rf_cfg.fit(d.x_tr, d.y_cas_tr)?
+    let fit_r = rf_cfg.fit(d.x_tr, d.y_reg_tr)?
+    let p_c = fit_c.predict(d.x_va)?.to_f64_vec()
+    let p_r = fit_r.predict(d.x_va)?.to_f64_vec()
+    let preds = bk_reconstruct_count(p_c, p_r)
+    (rmsle(d.count_va, preds), preds)
+}
+
+priv fn bk_run_gbr(d: BikeData) -> (f64, Vec<f64>) fails { bml.core.Error } {
+    let gbr_cfg = bml.ml.GradientBoostingRegressor {
+        n_estimators: 40,
+        learning_rate: 0.1,
+        max_depth: 3,
+        min_samples_split: 10,
+        min_samples_leaf: 5,
+    }
+    let fit_c = gbr_cfg.fit(d.x_tr, d.y_cas_tr)?
+    let fit_r = gbr_cfg.fit(d.x_tr, d.y_reg_tr)?
+    let p_c = fit_c.predict(d.x_va)?.to_f64_vec()
+    let p_r = fit_r.predict(d.x_va)?.to_f64_vec()
+    let preds = bk_reconstruct_count(p_c, p_r)
+    (rmsle(d.count_va, preds), preds)
+}
+
+priv fn bk_run_mlp(d: BikeData) -> (f64, Vec<f64>) fails { bml.core.Error } {
+    let sc = bml.ml.StandardScaler {}.fit(d.x_tr)?
+    let x_tr_s = sc.transform(d.x_tr)?
+    let x_va_s = sc.transform(d.x_va)?
+    let yc = d.y_cas_tr.to_f64_vec()
+    let yr = d.y_reg_tr.to_f64_vec()
+    let y2_flat: Vec<f64> = []
+    for i in 0..yc.len() {
+        y2_flat.push(yc[i])
+        y2_flat.push(yr[i])
+    }
+    let y_tr = bml.array.Array.from_f64(yc.len(), 2, y2_flat)?
+
+    let s = bml.torch.Session.new()
+    let mlp = bml.torch.Mlp.new(mut s, 77, x_tr_s.cols(), 32, 2)?
+    let params = bml.torch.Mlp.parameters(mlp)
+    let opt = bml.torch.AdamW { lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 1.0e-4 }
+    let state = bml.torch.AdamW.init(opt, s, params)
+    let sched = bml.torch.CosineAnnealingLr.new(0.01, 20, 1.0e-4)
+    let loader = bml.torch.DataLoader.new(x_tr_s, y_tr, 128, true, 42, false)?
+    let nb = loader.num_batches()
+    for ep in 0..20u64 {
+        let cur_lr = sched.lr_at(ep)?
+        let step_opt = bml.torch.AdamW.with_lr(opt, cur_lr)
+        loader.reset_shuffled(42 + ep)
+        for b in 0..nb {
+            let leaves = loader.batch_at(b)?.to_leaves(mut s)?
+            let out = bml.torch.Mlp.forward(mlp, mut s, leaves.0)?
+            let loss = bml.torch.mse(mut s, out, leaves.1)?
+            bml.torch.Session.zero_grad(mut s)
+            bml.torch.Session.backward(mut s, loss)?
+            bml.torch.AdamW.step(step_opt, mut s, params, mut state)?
+            bml.torch.compact_tape(mut s)
+        }
+    }
+    let guard = bml.torch.no_grad_enter(mut s)
+    let va_leaf = bml.torch.Session.leaf(mut s, x_va_s)?
+    let va_out = bml.torch.Session.tensor(s, bml.torch.Mlp.forward(mlp, mut s, va_leaf)?)?
+    bml.torch.no_grad_exit(mut s, guard)
+    let p_c: Vec<f64> = []
+    let p_r: Vec<f64> = []
+    for i in 0..va_out.rows() {
+        p_c.push(va_out.get(i, 0)?)
+        p_r.push(va_out.get(i, 1)?)
+    }
+    let preds = bk_reconstruct_count(p_c, p_r)
+    (rmsle(d.count_va, preds), preds)
+}
+
+pub fn run_bike_sharing_bench(data_dir: str, warmup: u64, samples: u64) -> BikeSharingResult needs { std.sys.Fs } fails { bml.core.Error, std.sys.IoError, std.Malformed } {
+    let csv_text = std.sys.Fs.read_text(join_path(data_dir, "bike-sharing/train.csv"))?
+    for _ in 0..warmup {
+        let _ = bk_fe_from_csv(csv_text)?
+    }
+    let fe_times: Vec<u64> = []
+    let d_opt: Option<BikeData> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let v = bk_fe_from_csv(csv_text)?
+        let t1 = std.perf.now_ns()
+        d_opt = .Some(v)
+        fe_times.push(t1 - t0)
+    }
+    let d = match d_opt {
+        .Some(v) => v
+        .None => bk_fe_from_csv(csv_text)?
+    }
+    let st_fe = compute_stats(warmup, mut fe_times, d.feature_sum)
+
+    for _ in 0..warmup { let _ = bk_run_ols(d)? }
+    let ols_times: Vec<u64> = []
+    let ols_opt: Option<(f64, Vec<f64>)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = bk_run_ols(d)?
+        let t1 = std.perf.now_ns()
+        ols_opt = .Some(res)
+        ols_times.push(t1 - t0)
+    }
+    let (ols_sc, _) = match ols_opt {
+        .Some(v) => v
+        .None => bk_run_ols(d)?
+    }
+    let st_ols = compute_stats(warmup, mut ols_times, ols_sc)
+
+    for _ in 0..warmup { let _ = bk_run_rf(d)? }
+    let rf_times: Vec<u64> = []
+    let rf_opt: Option<(f64, Vec<f64>)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = bk_run_rf(d)?
+        let t1 = std.perf.now_ns()
+        rf_opt = .Some(res)
+        rf_times.push(t1 - t0)
+    }
+    let (rf_sc, rf_preds) = match rf_opt {
+        .Some(v) => v
+        .None => bk_run_rf(d)?
+    }
+    let st_rf = compute_stats(warmup, mut rf_times, rf_sc)
+
+    for _ in 0..warmup { let _ = bk_run_gbr(d)? }
+    let gbr_times: Vec<u64> = []
+    let gbr_opt: Option<(f64, Vec<f64>)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = bk_run_gbr(d)?
+        let t1 = std.perf.now_ns()
+        gbr_opt = .Some(res)
+        gbr_times.push(t1 - t0)
+    }
+    let (gbr_sc, gbr_preds) = match gbr_opt {
+        .Some(v) => v
+        .None => bk_run_gbr(d)?
+    }
+    let st_gbr = compute_stats(warmup, mut gbr_times, gbr_sc)
+
+    for _ in 0..warmup { let _ = bk_run_mlp(d)? }
+    let mlp_times: Vec<u64> = []
+    let mlp_opt: Option<(f64, Vec<f64>)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = bk_run_mlp(d)?
+        let t1 = std.perf.now_ns()
+        mlp_opt = .Some(res)
+        mlp_times.push(t1 - t0)
+    }
+    let (mlp_sc, mlp_preds) = match mlp_opt {
+        .Some(v) => v
+        .None => bk_run_mlp(d)?
+    }
+    let st_mlp = compute_stats(warmup, mut mlp_times, mlp_sc)
+
+    let blend: Vec<f64> = []
+    for i in 0..d.count_va.len() {
+        blend.push(0.40 * rf_preds[i] + 0.40 * gbr_preds[i] + 0.20 * mlp_preds[i])
+    }
+    let blend_sc = rmsle(d.count_va, blend)
+
+    BikeSharingResult {
+        train_rows: d.x_tr.rows(),
+        val_rows: d.x_va.rows(),
+        cols: d.x_tr.cols(),
+        feature_sum: d.feature_sum,
+        ols_rmsle: ols_sc,
+        rf_rmsle: rf_sc,
+        gbr_rmsle: gbr_sc,
+        mlp_rmsle: mlp_sc,
+        blend_rmsle: blend_sc,
+        st_fe,
+        st_ols,
+        st_rf,
+        st_gbr,
+        st_mlp,
+    }
+}

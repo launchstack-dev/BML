@@ -1,0 +1,388 @@
+namespace bml.kaggle_bench
+
+@derive(Copy)
+pub struct BenchStats {
+    pub warmup: u64
+    pub samples: u64
+    pub median_ms: f64
+    pub p95_ms: f64
+    pub min_ms: f64
+    pub max_ms: f64
+    pub checksum_bits: u64
+}
+
+pub fn compute_stats(warmup: u64, mut times_ns: Vec<u64>, checksum_val: f64) -> BenchStats {
+    times_ns.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let n = times_ns.len()
+    let med_ns: f64 = if n % 2 == 1 {
+        times_ns[n / 2].to_f64()
+    } else {
+        0.5 * (times_ns[n / 2 - 1].to_f64() + times_ns[n / 2].to_f64())
+    }
+    let idx95 = ((n * 95 + 99) / 100) - 1
+    let p95_ns = times_ns[idx95].to_f64()
+    let min_ns = times_ns[0].to_f64()
+    let max_ns = times_ns[n - 1].to_f64()
+    BenchStats {
+        warmup,
+        samples: n,
+        median_ms: med_ns / 1.0e6,
+        p95_ms: p95_ns / 1.0e6,
+        min_ms: min_ns / 1.0e6,
+        max_ms: max_ns / 1.0e6,
+        checksum_bits: std.f64.to_bits(checksum_val),
+    }
+}
+
+pub fn push_timing_json(mut out: str, first: bool, case_name: str, stage: str, st: BenchStats) -> bool {
+    if !first {
+        out.push(",\n")
+    }
+    out.push("    {\"case\":\"")
+    out.push(case_name)
+    out.push("\",\"stage\":\"")
+    out.push(stage)
+    out.push("\",\"warmup\":${st.warmup},\"samples\":${st.samples},\"median_ms\":")
+    std.text.push_f64_shortest(mut out, st.median_ms)
+    out.push(",\"p95_ms\":")
+    std.text.push_f64_shortest(mut out, st.p95_ms)
+    out.push(",\"min_ms\":")
+    std.text.push_f64_shortest(mut out, st.min_ms)
+    out.push(",\"max_ms\":")
+    std.text.push_f64_shortest(mut out, st.max_ms)
+    out.push(",\"checksum_bits\":${st.checksum_bits}}")
+    false
+}
+
+pub fn push_metric_json(mut out: str, first: bool, case_name: str, key: str, value: f64) -> bool {
+    if !first {
+        out.push(",\n")
+    }
+    out.push("    {\"case\":\"")
+    out.push(case_name)
+    out.push("\",\"metric\":\"")
+    out.push(key)
+    out.push("\",\"value\":")
+    std.text.push_f64_shortest(mut out, value)
+    out.push("}")
+    false
+}
+
+pub fn push_meta_str_json(mut out: str, first: bool, case_name: str, key: str, value: str) -> bool {
+    if !first {
+        out.push(",\n")
+    }
+    out.push("    {\"case\":\"")
+    out.push(case_name)
+    out.push("\",\"key\":\"")
+    out.push(key)
+    out.push("\",\"value\":\"")
+    out.push(value)
+    out.push("\"}")
+    false
+}
+
+pub fn gather_rows(x: bml.array.Array, idxs: [u64]) -> bml.array.Array fails { bml.core.Error } {
+    let cols = x.cols()
+    let data: Vec<f64> = []
+    for r in idxs {
+        for c in 0..cols {
+            data.push(x.get(r, c)?)
+        }
+    }
+    bml.array.Array.from_f64(idxs.len(), cols, data)?
+}
+
+pub fn gather_vec(y: bml.array.Vector, idxs: [u64]) -> bml.array.Vector fails { bml.core.Error } {
+    let data: Vec<f64> = []
+    for r in idxs {
+        data.push(y.get(r)?)
+    }
+    bml.array.Vector.from_f64(data)
+}
+
+pub fn sigmoid(z: f64) -> f64 {
+    if z >= 0.0 {
+        1.0 / (1.0 + (-z).exp())
+    } else {
+        let e = z.exp()
+        e / (1.0 + e)
+    }
+}
+
+pub fn clip_prob(p: f64) -> f64 {
+    if p < 1.0e-6 {
+        1.0e-6
+    } else if p > 1.0 - 1.0e-6 {
+        1.0 - 1.0e-6
+    } else {
+        p
+    }
+}
+
+pub fn rmse(y_true: [f64], y_pred: [f64]) -> f64 {
+    let acc: f64 = 0.0
+    let n = y_true.len()
+    for i in 0..n {
+        let d = y_true[i] - y_pred[i]
+        acc += d * d
+    }
+    (acc / n.to_f64()).sqrt()
+}
+
+pub fn rmsle(y_true: [f64], y_pred: [f64]) -> f64 {
+    let acc: f64 = 0.0
+    let n = y_true.len()
+    for i in 0..n {
+        let yt = if y_true[i] > 0.0 { y_true[i] } else { 0.0 }
+        let yp = if y_pred[i] > 0.0 { y_pred[i] } else { 0.0 }
+        let d = yp.log1p() - yt.log1p()
+        acc += d * d
+    }
+    (acc / n.to_f64()).sqrt()
+}
+
+pub fn brier_score(y_true: [f64], y_prob: [f64]) -> f64 {
+    let acc: f64 = 0.0
+    let n = y_true.len()
+    for i in 0..n {
+        let d = y_true[i] - y_prob[i]
+        acc += d * d
+    }
+    acc / n.to_f64()
+}
+
+/// Predict from `bml.statsmodels` `OlsResults.params()` or `GlmResults.params()`
+/// where index 0 is the intercept (when `add_intercept: true`).
+pub fn linear_predict_with_intercept(x: bml.array.Array, params: bml.array.Vector) -> Vec<f64> fails { bml.core.Error } {
+    let n = x.rows()
+    let p = x.cols()
+    let out: Vec<f64> = []
+    let b0 = params.get(0)?
+    for i in 0..n {
+        let acc = b0
+        for j in 0..p {
+            acc += x.get(i, j)? * params.get(j + 1)?
+        }
+        out.push(acc)
+    }
+    out
+}
+
+pub fn logit_predict_proba(x: bml.array.Array, params: bml.array.Vector) -> Vec<f64> fails { bml.core.Error } {
+    let lin = linear_predict_with_intercept(x, params)?
+    let out: Vec<f64> = []
+    for z in lin {
+        out.push(sigmoid(z))
+    }
+    out
+}
+
+/// Read cell as optional f64, treating both validity-mask nulls and literal
+/// `"NA"` / `""` strings as missing (`.None`).
+pub fn column_as_f64_opt(col: bml.frame.Column, row: u64) -> Option<f64> fails { bml.core.Error } {
+    if col.is_null(row)? {
+        return .None
+    }
+    let dt = col.dtype()
+    if dt == .Str {
+        let s = col.get_str(row)?.trim()
+        if s.is_empty() || s == "NA" || s == "N/A" || s == "null" || s == "None" {
+            return .None
+        }
+        let parsed: Option<f64> = try {
+            .Some(std.num.parse_f64(s)?)
+        } catch {
+            std.Malformed { .. } => .None
+        }
+        parsed
+    } else {
+        .Some(col.get_number(row)?)
+    }
+}
+
+pub fn column_as_str_or_empty(col: bml.frame.Column, row: u64) -> str fails { bml.core.Error } {
+    if col.is_null(row)? {
+        return ""
+    }
+    if col.dtype() == .Str {
+        col.get_str(row)?.trim().clone()
+    } else if col.dtype() == .I64 {
+        let out = ""
+        std.text.push_i64(mut out, col.get_i64(row)?)
+        out
+    } else {
+        let out = ""
+        std.text.push_f64_shortest(mut out, col.get_number(row)?)
+        out
+    }
+}
+
+pub fn median_f64(vals: [f64]) -> f64 {
+    let n = vals.len()
+    if n == 0 {
+        return 0.0
+    }
+    let copy: Vec<f64> = []
+    for v in vals {
+        copy.push(v)
+    }
+    copy.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    if n % 2 == 1 {
+        copy[n / 2]
+    } else {
+        0.5 * (copy[n / 2 - 1] + copy[n / 2])
+    }
+}
+
+pub fn vec_bits_equal(a: [f64], b: [f64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if std.f64.to_bits(a[i]) != std.f64.to_bits(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn arr_vec_bits_equal(a: bml.array.Vector, b: bml.array.Vector) -> bool fails { bml.core.Error } {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if std.f64.to_bits(a.get(i)?) != std.f64.to_bits(b.get(i)?) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn array_sum(a: bml.array.Array) -> f64 {
+    let xs = a.to_f64_vec()
+    let acc: f64 = 0.0
+    for v in xs {
+        acc += v
+    }
+    acc
+}
+
+pub fn join_path(dir: str, rel: str) -> str {
+    let out = dir.clone()
+    if !out.is_empty() && !out.ends_with("/") {
+        out.push("/")
+    }
+    out.push(rel)
+    out
+}
+
+pub fn bytes_to_str(raw: [u8]) -> str fails { bml.core.Error } {
+    let out = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+    }
+    out
+}
+
+/// Binary decision accuracy given probability vector and {0,1} labels.
+pub fn binary_accuracy(y_true: [f64], y_prob: [f64]) -> f64 {
+    let ok: u64 = 0
+    for i in 0..y_true.len() {
+        let pred = if y_prob[i] >= 0.5 { 1.0 } else { 0.0 }
+        if pred == y_true[i] {
+            ok += 1
+        }
+    }
+    ok.to_f64() / y_true.len().to_f64()
+}
+
+pub fn binary_preds_vec(y_prob: [f64]) -> bml.array.Vector {
+    let out: Vec<f64> = []
+    for p in y_prob {
+        out.push(if p >= 0.5 { 1.0 } else { 0.0 })
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn clipped_probs_vec(y_prob: [f64]) -> bml.array.Vector {
+    let out: Vec<f64> = []
+    for p in y_prob {
+        out.push(clip_prob(p))
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+pub fn push_str_if_match(mut row: Vec<f64>, val: str, vocab: [str]) {
+    for tok in vocab {
+        row.push(if val == tok { 1.0 } else { 0.0 })
+    }
+}
+
+pub fn str_find_index(xs: [str], target: str) -> Option<u64> {
+    for i in 0..xs.len() {
+        if xs[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Deterministic Fisher-Yates shuffle matching `bml.torch.BatchSampler.shuffled`.
+pub fn shuffle_u64(n: u64, seed: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..n {
+        out.push(i)
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let i = n
+    while i > 1 {
+        i -= 1
+        let j = rng.next_u64() % (i + 1)
+        let tmp = out[i]
+        out[i] = out[j]
+        out[j] = tmp
+    }
+    out
+}
+
+/// Parse positive ASCII integer from a string slice (fails InvalidFormat on non-digits).
+pub fn parse_u64_ascii(s: str) -> u64 fails { bml.core.Error } {
+    let out = try {
+        std.num.parse_u64(s.trim())?
+    } catch {
+        std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+        std.Overflow {} => fail bml.core.Error.InvalidFormat
+    }
+    out
+}
+
+/// Parse signed ASCII integer from a string slice.
+pub fn parse_i64_ascii(s: str) -> i64 fails { bml.core.Error } {
+    let out = try {
+        std.num.parse_i64(s.trim())?
+    } catch {
+        std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+        std.Overflow {} => fail bml.core.Error.InvalidFormat
+    }
+    out
+}
+
+/// Howard Hinnant's civil date to day-of-week: 0=Monday .. 6=Sunday.
+pub fn civil_dayofweek(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let z = era * 146097 + doe - 719468
+    // 1970-01-01 (z=0) was Thursday (3 in 0=Mon..6=Sun).
+    let rem = (z + 3) % 7
+    if rem < 0 { rem + 7 } else { rem }
+}

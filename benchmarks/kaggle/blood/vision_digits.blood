@@ -1,0 +1,202 @@
+namespace bml.kaggle_bench
+
+// Use Case 5: Kaggle Digit Recognizer (28x28 CNN)
+// Loads deterministic balanced subset_1200.csv (1000 train / 200 val 28x28),
+// normalizes with ImageTensor + bml.vision.normalize (mean=0.1307, std=0.3081),
+// trains bml.vision.SmallConvNet (Conv2d(1->8,k=3,s=2,p=1) -> ReLU ->
+// MaxPool2d(2) -> Flatten(392) -> Linear(392->10)) with Adam for 8 epochs,
+// verifies bit-identical BMV1 encode/load reload on the 200 validation digits.
+
+pub struct VisionDigitsResult {
+    pub train_rows: u64
+    pub val_rows: u64
+    pub initial_loss: f64
+    pub final_loss: f64
+    pub val_accuracy: f64
+    pub bmv1_identical: bool
+    pub bmv1_bytes: u64
+    pub st_parse: BenchStats
+    pub st_train: BenchStats
+    pub st_infer: BenchStats
+}
+
+priv struct DigitsData {
+    tr_imgs: Vec<bml.vision.ImageTensor>
+    tr_labels: Vec<u64>
+    va_imgs: Vec<bml.vision.ImageTensor>
+    va_labels: Vec<u64>
+    pixel_sum: f64
+}
+
+priv fn dg_parse_and_normalize(csv_text: str) -> DigitsData fails { bml.core.Error } {
+    let df = bml.frame.DataFrame.from_csv(csv_text, true, ',')?
+    let n = df.nrows()
+    if n < 1200 {
+        fail bml.core.Error.InvalidConfig { code: 501 }
+    }
+    let lbl_col = df.column_at(0)?
+    let pix_cols: Vec<bml.frame.Column> = []
+    for p in 0..784u64 {
+        pix_cols.push(df.column_at(p + 1)?)
+    }
+    let mean_v: Vec<f64> = [0.1307]
+    let std_v: Vec<f64> = [0.3081]
+    let tr_imgs: Vec<bml.vision.ImageTensor> = []
+    let tr_labels: Vec<u64> = []
+    let va_imgs: Vec<bml.vision.ImageTensor> = []
+    let va_labels: Vec<u64> = []
+    let psum: f64 = 0.0
+    for i in 0..n {
+        let lbl = lbl_col.get_i64(i)?.to_u64()
+        let data = std.Vec.with_capacity<f64>(784)
+        for p in 0..784u64 {
+            data.push(pix_cols[p].get_number(i)? / 255.0)
+        }
+        let img = bml.vision.ImageTensor.new(1, 28, 28, data)?
+        let norm_img = bml.vision.normalize(img, mean_v, std_v)?
+        if i == 0 || i == 1000 {
+            for v in norm_img.data {
+                psum += v
+            }
+        }
+        if i < 1000 {
+            tr_imgs.push(norm_img)
+            tr_labels.push(lbl)
+        } else {
+            va_imgs.push(norm_img)
+            va_labels.push(lbl)
+        }
+    }
+    DigitsData { tr_imgs, tr_labels, va_imgs, va_labels, pixel_sum: psum }
+}
+
+priv fn dg_train_cnn(d: DigitsData) -> (bml.torch.Session, bml.vision.SmallConvNet, f64, f64) fails { bml.core.Error } {
+    let ds_tr = bml.vision.ImageDataset.from_samples(d.tr_imgs, d.tr_labels, 10)?
+    let n_tr = ds_tr.len()
+    let bsz: u64 = 32
+    let s = bml.torch.Session.new()
+    let net = bml.vision.SmallConvNet.new(mut s, 42, 1, 28, 28, 8, 3, 2, 1, 2, 10)?
+    let opt = bml.torch.Adam { lr: 0.005, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 1.0e-4 }
+    let state = bml.torch.Adam.init(opt, s, net.parameters())
+
+    let initial_loss: f64 = 0.0
+    let final_loss: f64 = 0.0
+    let first = true
+    for ep in 0..8u64 {
+        let perm = shuffle_u64(n_tr, 42 + ep)
+        let start: u64 = 0
+        while start < n_tr {
+            let stop_raw = start + bsz
+            let stop = if stop_raw < n_tr { stop_raw } else { n_tr }
+            let idxs: Vec<u64> = []
+            for k in start..stop {
+                idxs.push(perm[k])
+            }
+            let batch = ds_tr.batch_from_indices(idxs)?
+            let lv = net.train_step(mut s, batch, opt, mut state)?
+            if first {
+                initial_loss = lv
+                first = false
+            }
+            final_loss = lv
+            start = stop
+        }
+    }
+    (s, net, initial_loss, final_loss)
+}
+
+priv fn dg_infer_packed(mut s: bml.torch.Session, net: bml.vision.SmallConvNet, x_va_id: u64, va_labels: [u64]) -> (f64, Vec<u64>) fails { bml.core.Error } {
+    let preds = net.predict_classes(mut s, x_va_id)?
+    let ok: u64 = 0
+    for i in 0..preds.len() {
+        if preds[i] == va_labels[i] {
+            ok += 1
+        }
+    }
+    (ok.to_f64() / va_labels.len().to_f64(), preds)
+}
+
+priv fn dg_infer(mut s: bml.torch.Session, net: bml.vision.SmallConvNet, va_imgs: Vec<bml.vision.ImageTensor>, va_labels: [u64]) -> (f64, Vec<u64>) fails { bml.core.Error } {
+    let x_va_id = bml.vision.images_to_nchw_leaf(va_imgs, mut s)?
+    dg_infer_packed(mut s, net, x_va_id, va_labels)?
+}
+
+pub fn run_vision_digits_bench(data_dir: str, warmup: u64, samples: u64) -> VisionDigitsResult needs { std.sys.Fs } fails { bml.core.Error, std.sys.IoError, std.Malformed } {
+    let csv_text = std.sys.Fs.read_text(join_path(data_dir, "digit-recognizer/subset_1200.csv"))?
+    for _ in 0..warmup { let _ = dg_parse_and_normalize(csv_text)? }
+    let p_times: Vec<u64> = []
+    let d_opt: Option<DigitsData> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let v = dg_parse_and_normalize(csv_text)?
+        let t1 = std.perf.now_ns()
+        d_opt = .Some(v)
+        p_times.push(t1 - t0)
+    }
+    let d = match d_opt {
+        .Some(v) => v
+        .None => dg_parse_and_normalize(csv_text)?
+    }
+    let st_parse = compute_stats(warmup, mut p_times, d.pixel_sum)
+
+    for _ in 0..warmup { let _ = dg_train_cnn(d)? }
+    let tr_times: Vec<u64> = []
+    let tr_opt: Option<(bml.torch.Session, bml.vision.SmallConvNet, f64, f64)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = dg_train_cnn(d)?
+        let t1 = std.perf.now_ns()
+        tr_opt = .Some(res)
+        tr_times.push(t1 - t0)
+    }
+    let (s, net, init_l, final_l) = match tr_opt {
+        .Some(v) => v
+        .None => dg_train_cnn(d)?
+    }
+    let st_train = compute_stats(warmup, mut tr_times, final_l)
+
+    let x_va_id = bml.vision.images_to_nchw_leaf(d.va_imgs, mut s)?
+    for _ in 0..warmup { let _ = dg_infer_packed(mut s, net, x_va_id, d.va_labels)? }
+    let inf_times: Vec<u64> = []
+    let inf_opt: Option<(f64, Vec<u64>)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = dg_infer_packed(mut s, net, x_va_id, d.va_labels)?
+        let t1 = std.perf.now_ns()
+        inf_opt = .Some(res)
+        inf_times.push(t1 - t0)
+    }
+    let (val_acc, preds) = match inf_opt {
+        .Some(v) => v
+        .None => dg_infer_packed(mut s, net, x_va_id, d.va_labels)?
+    }
+    let st_infer = compute_stats(warmup, mut inf_times, val_acc)
+
+    // Sealed BMV1 save/reload bit-identical check
+    let saved = net.encode(s)?
+    let s2 = bml.torch.Session.new()
+    let net2 = bml.vision.SmallConvNet.new(mut s2, 99, 1, 28, 28, 8, 3, 2, 1, 2, 10)?
+    net2.load(mut s2, saved)?
+    let (_, preds2) = dg_infer(mut s2, net2, d.va_imgs, d.va_labels)?
+    let bmv1_ok = preds.len() == preds2.len()
+    if bmv1_ok {
+        for i in 0..preds.len() {
+            if preds[i] != preds2[i] {
+                bmv1_ok = false
+            }
+        }
+    }
+
+    VisionDigitsResult {
+        train_rows: d.tr_imgs.len(),
+        val_rows: d.va_imgs.len(),
+        initial_loss: init_l,
+        final_loss: final_l,
+        val_accuracy: val_acc,
+        bmv1_identical: bmv1_ok,
+        bmv1_bytes: saved.len(),
+        st_parse,
+        st_train,
+        st_infer,
+    }
+}

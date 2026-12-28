@@ -373,6 +373,7 @@ pub fn case_ids() -> Vec<str> {
     ids.push("torch/abs_forward")
     ids.push("torch/adagrad_two_steps")
     ids.push("torch/adam_two_steps")
+    ids.push("torch/adamw_two_steps")
     ids.push("torch/adaptive_avg_pool2d_flatten_backward")
     ids.push("torch/add_broadcast")
     ids.push("torch/avg_pool2d_backward")
@@ -384,6 +385,8 @@ pub fn case_ids() -> Vec<str> {
     ids.push("torch/bce_with_logits")
     ids.push("torch/clamp_forward")
     ids.push("torch/clip_grad_norm_l2")
+    ids.push("torch/conv1d_backward")
+    ids.push("torch/conv1d_forward")
     ids.push("torch/conv2d_stride_pad_backward")
     ids.push("torch/cross_entropy_logits")
     ids.push("torch/div_forward")
@@ -448,7 +451,11 @@ pub fn case_ids() -> Vec<str> {
     ids.push("frame/tsv_and_sealed_codec")
     ids.push("ml/bernoulli_nb")
     ids.push("ml/confusion_matrix_multiclass")
+    ids.push("ml/count_vectorizer_basic")
+    ids.push("ml/count_vectorizer_bigrams_min_df")
     ids.push("ml/cross_val_and_grid_search_cv")
+    ids.push("ml/dbscan_chain_border")
+    ids.push("ml/dbscan_two_clusters_noise")
     ids.push("ml/decision_tree_classifier")
     ids.push("ml/decision_tree_regressor")
     ids.push("ml/elastic_net_alpha0p1_l1r0p5")
@@ -463,6 +470,8 @@ pub fn case_ids() -> Vec<str> {
     ids.push("ml/min_max_scaler")
     ids.push("ml/multinomial_nb")
     ids.push("ml/one_hot_encoder_unknown_and_drop")
+    ids.push("ml/ovr_logistic")
+    ids.push("ml/ovr_svm_rbf")
     ids.push("ml/pca_two_components")
     ids.push("ml/polynomial_features_deg2_and_inter")
     ids.push("ml/prf_binary_and_multiclass")
@@ -474,6 +483,8 @@ pub fn case_ids() -> Vec<str> {
     ids.push("ml/simple_imputer_strategies")
     ids.push("ml/svm_classifier_linear")
     ids.push("ml/svm_classifier_rbf")
+    ids.push("ml/tfidf_transformer_counts")
+    ids.push("ml/tfidf_vectorizer_basic")
     ids.push("ml/variance_threshold")
     ids.push("statsmodels/autoreg_ar2_forecast")
     ids.push("statsmodels/diagnostics_dw_jb_bp_vif")
@@ -3852,6 +3863,54 @@ priv fn safe_case_068776e2_torch_adam_two_steps() -> str {
     try { case_068776e2_torch_adam_two_steps()? } catch { _ => case_error("torch/adam_two_steps", "Error") }
 }
 
+priv fn case_cff9d5d5_torch_adamw_two_steps() -> str fails { bml.core.Error } {
+    let in_0_x = bml.array.Array.from_f64(4u64, 2u64, [1.0f64, 2.0f64, 3.0f64, -1.0f64, 0.5f64, 0.25f64, -2.0f64, 1.5f64])?
+    let in_1_y = bml.array.Array.from_f64(4u64, 2u64, [3.0f64, 1.5f64, 1.0f64, 0.5f64, 2.0f64, 1.0f64, -0.5f64, -0.25f64])?
+    let in_2_w0 = bml.array.Array.from_f64(2u64, 2u64, [0.2f64, -0.1f64, 0.3f64, 0.4f64])?
+    let in_3_b0 = bml.array.Array.from_f64(1u64, 2u64, [0.05f64, -0.02f64])?
+    let s = bml.torch.Session.new()
+    let w_id = bml.torch.Session.param(mut s, in_2_w0.clone())?
+    let b_id = bml.torch.Session.param(mut s, in_3_b0.clone())?
+    let params: Vec<u64> = []
+    params.push(w_id)
+    params.push(b_id)
+    let opt = bml.torch.AdamW { lr: 0.01f64, beta1: 0.9f64, beta2: 0.999f64, eps: 1e-08f64, weight_decay: 0.05f64 }
+    let state = bml.torch.AdamW.init(opt, s, params.clone())
+    for _ in 0..2u64 {
+        let x_id = bml.torch.Session.leaf(mut s, in_0_x.clone())?
+        let y_id = bml.torch.Session.leaf(mut s, in_1_y.clone())?
+        let prod_id = bml.torch.matmul(mut s, x_id, w_id)?
+        let pred_id = bml.torch.add(mut s, prod_id, b_id)?
+        let loss_id = bml.torch.mse(mut s, pred_id, y_id)?
+        bml.torch.Session.backward(mut s, loss_id)?
+        bml.torch.AdamW.step(opt, mut s, params.clone(), mut state)?
+        bml.torch.Session.zero_grad(mut s)
+    }
+    let W_final = bml.torch.Session.tensor(s, w_id)?
+    let b_final = bml.torch.Session.tensor(s, b_id)?
+    let x_final = bml.torch.Session.leaf(mut s, in_0_x.clone())?
+    let y_final = bml.torch.Session.leaf(mut s, in_1_y.clone())?
+    let prod_final = bml.torch.matmul(mut s, x_final, w_id)?
+    let pred_final = bml.torch.add(mut s, prod_final, b_id)?
+    let loss_final_id = bml.torch.mse(mut s, pred_final, y_final)?
+    let lv = bml.torch.Session.tensor(s, loss_final_id)?
+    let loss = lv.get(0u64, 0u64)?
+    let out_json = "{"
+    out_json.push("\"W\":")
+    out_json.push(jarray(W_final))
+    out_json.push(",")
+    out_json.push("\"b\":")
+    out_json.push(jarray(b_final))
+    out_json.push(",")
+    out_json.push("\"loss\":")
+    out_json.push(jf64(loss))
+    out_json.push("}")
+    case_ok("torch/adamw_two_steps", out_json)
+}
+priv fn safe_case_cff9d5d5_torch_adamw_two_steps() -> str {
+    try { case_cff9d5d5_torch_adamw_two_steps()? } catch { _ => case_error("torch/adamw_two_steps", "Error") }
+}
+
 priv fn case_cc581fca_torch_adaptive_avg_pool2d_flatten_backward() -> str fails { bml.core.Error } {
     let in_1_target = bml.array.Array.from_f64(2u64, 8u64, [-0.0346f64, 0.3926f64, 0.7311f64, -0.8694f64, 0.1242f64, 0.1444f64, 0.9733f64, 0.5171f64, 1.386f64, 0.2219f64, 0.3773f64, -0.4779f64, 0.4366f64, -0.2642f64, 1.5512f64, 0.0954f64])?
     let s = bml.torch.Session.new()
@@ -4129,6 +4188,53 @@ priv fn case_aa8e1087_torch_clip_grad_norm_l2() -> str fails { bml.core.Error } 
 }
 priv fn safe_case_aa8e1087_torch_clip_grad_norm_l2() -> str {
     try { case_aa8e1087_torch_clip_grad_norm_l2()? } catch { _ => case_error("torch/clip_grad_norm_l2", "Error") }
+}
+
+priv fn case_53ef510d_torch_conv1d_backward() -> str fails { bml.core.Error } {
+    let in_2_bias = bml.array.Array.from_f64(1u64, 2u64, [0.15f64, -0.05f64])?
+    let s = bml.torch.Session.new()
+    let x_id = bml.torch.Session.param_3d(mut s, 2u64, 2u64, 5u64, [0.5f64, -1.0f64, 2.0f64, 0.25f64, 1.5f64, 1.0f64, 0.5f64, -0.5f64, 2.0f64, -1.0f64, -0.25f64, 1.5f64, 0.75f64, -2.0f64, 0.5f64, 2.0f64, -1.0f64, 0.0f64, 1.0f64, 0.5f64])?
+    let w_id = bml.torch.Session.param_3d(mut s, 2u64, 2u64, 3u64, [0.3f64, -0.6f64, 0.9f64, 1.2f64, 0.4f64, -0.2f64, -0.8f64, 0.5f64, 0.1f64, 0.2f64, -1.1f64, 0.7f64])?
+    let b_id = bml.torch.Session.param(mut s, bml.array.Array.from_f64(1u64, 2u64, [0.15f64, -0.05f64])?)?
+    let t_id = bml.torch.Session.leaf_3d(mut s, 2u64, 2u64, 3u64, [0.2f64, -0.4f64, 1.0f64, -0.3f64, 0.6f64, 0.0f64, 0.7f64, 0.1f64, -0.2f64, -0.1f64, 0.9f64, 0.4f64])?
+    let out_id = bml.torch.conv1d(mut s, x_id, w_id, .Some(b_id), 2u64, 1u64)?
+    let loss_id = bml.torch.mse(mut s, out_id, t_id)?
+    bml.torch.Session.backward(mut s, loss_id)?
+    let loss = bml.torch.Session.tensor(s, loss_id)?.get(0u64, 0u64)?
+    let out_json = "{"
+    out_json.push("\"loss\":")
+    out_json.push(jf64(loss))
+    out_json.push(",")
+    out_json.push("\"grad_X\":")
+    out_json.push(jraw(jgrad_nd(s, x_id)))
+    out_json.push(",")
+    out_json.push("\"grad_W\":")
+    out_json.push(jraw(jgrad_nd(s, w_id)))
+    out_json.push(",")
+    out_json.push("\"grad_bias\":")
+    out_json.push(jraw(jgrad_nd(s, b_id)))
+    out_json.push("}")
+    case_ok("torch/conv1d_backward", out_json)
+}
+priv fn safe_case_53ef510d_torch_conv1d_backward() -> str {
+    try { case_53ef510d_torch_conv1d_backward()? } catch { _ => case_error("torch/conv1d_backward", "Error") }
+}
+
+priv fn case_38e1177f_torch_conv1d_forward() -> str fails { bml.core.Error } {
+    let in_2_bias = bml.array.Array.from_f64(1u64, 2u64, [0.15f64, -0.05f64])?
+    let s = bml.torch.Session.new()
+    let x_id = bml.torch.Session.leaf_3d(mut s, 2u64, 2u64, 5u64, [0.5f64, -1.0f64, 2.0f64, 0.25f64, 1.5f64, 1.0f64, 0.5f64, -0.5f64, 2.0f64, -1.0f64, -0.25f64, 1.5f64, 0.75f64, -2.0f64, 0.5f64, 2.0f64, -1.0f64, 0.0f64, 1.0f64, 0.5f64])?
+    let w_id = bml.torch.Session.param_3d(mut s, 2u64, 2u64, 3u64, [0.3f64, -0.6f64, 0.9f64, 1.2f64, 0.4f64, -0.2f64, -0.8f64, 0.5f64, 0.1f64, 0.2f64, -1.1f64, 0.7f64])?
+    let b_id = bml.torch.Session.param(mut s, bml.array.Array.from_f64(1u64, 2u64, [0.15f64, -0.05f64])?)?
+    let out_id = bml.torch.conv1d(mut s, x_id, w_id, .Some(b_id), 2u64, 1u64)?
+    let out_json = "{"
+    out_json.push("\"out\":")
+    out_json.push(jraw(jtensor_nd(s, out_id)))
+    out_json.push("}")
+    case_ok("torch/conv1d_forward", out_json)
+}
+priv fn safe_case_38e1177f_torch_conv1d_forward() -> str {
+    try { case_38e1177f_torch_conv1d_forward()? } catch { _ => case_error("torch/conv1d_forward", "Error") }
 }
 
 priv fn case_13726013_torch_conv2d_stride_pad_backward() -> str fails { bml.core.Error } {
@@ -6005,6 +6111,52 @@ priv fn safe_case_b70c8881_ml_confusion_matrix_multiclass() -> str {
     try { case_b70c8881_ml_confusion_matrix_multiclass()? } catch { _ => case_error("ml/confusion_matrix_multiclass", "Error") }
 }
 
+priv fn case_825e105d_ml_count_vectorizer_basic() -> str fails { bml.core.Error } {
+    let docs: Vec<str> = []
+    docs.push("The cat sat on the mat")
+    docs.push("the dog sat on the log")
+    docs.push("cat dog bird bird")
+    docs.push("the cat and the dog")
+    let model = bml.ml.CountVectorizer { lowercase: true, ngram_min: 1u64, ngram_max: 1u64, min_df: 1.0f64, max_df: 1.0f64, max_features: 0u64, binary: false, vocabulary: .None }
+    let fitted = model.fit(docs.clone())?
+    let counts = fitted.transform(docs.clone())?
+    let features = std.text.join(fitted.get_feature_names(), "|")
+    let out_json = "{"
+    out_json.push("\"features\":")
+    out_json.push(jstr(features))
+    out_json.push(",")
+    out_json.push("\"counts\":")
+    out_json.push(jarray(counts))
+    out_json.push("}")
+    case_ok("ml/count_vectorizer_basic", out_json)
+}
+priv fn safe_case_825e105d_ml_count_vectorizer_basic() -> str {
+    try { case_825e105d_ml_count_vectorizer_basic()? } catch { _ => case_error("ml/count_vectorizer_basic", "Error") }
+}
+
+priv fn case_2717b6db_ml_count_vectorizer_bigrams_min_df() -> str fails { bml.core.Error } {
+    let docs: Vec<str> = []
+    docs.push("The cat sat on the mat")
+    docs.push("the dog sat on the log")
+    docs.push("cat dog bird bird")
+    docs.push("the cat and the dog")
+    let model = bml.ml.CountVectorizer { lowercase: true, ngram_min: 1u64, ngram_max: 2u64, min_df: 2.0f64, max_df: 1.0f64, max_features: 0u64, binary: false, vocabulary: .None }
+    let fitted = model.fit(docs.clone())?
+    let counts = fitted.transform(docs.clone())?
+    let features = std.text.join(fitted.get_feature_names(), "|")
+    let out_json = "{"
+    out_json.push("\"features\":")
+    out_json.push(jstr(features))
+    out_json.push(",")
+    out_json.push("\"counts\":")
+    out_json.push(jarray(counts))
+    out_json.push("}")
+    case_ok("ml/count_vectorizer_bigrams_min_df", out_json)
+}
+priv fn safe_case_2717b6db_ml_count_vectorizer_bigrams_min_df() -> str {
+    try { case_2717b6db_ml_count_vectorizer_bigrams_min_df()? } catch { _ => case_error("ml/count_vectorizer_bigrams_min_df", "Error") }
+}
+
 priv fn case_9a961485_ml_cross_val_and_grid_search_cv() -> str fails { bml.core.Error } {
     let in_0_x = bml.array.Array.from_f64(15u64, 3u64, [-0.7403f64, -2.3529f64, 0.7588f64, -0.3923f64, 0.5737f64, -0.3171f64, 0.6168f64, 1.9885f64, -0.1635f64, 0.0487f64, 1.4173f64, -0.7707f64, 0.4884f64, 1.8394f64, -0.4414f64, 0.0807f64, 0.0212f64, 0.0618f64, -0.8419f64, 0.7603f64, 2.7464f64, 0.1895f64, 0.8107f64, -0.4503f64, -0.8843f64, -0.689f64, 1.0977f64, -1.719f64, 0.032f64, 0.3352f64, -0.1384f64, -0.4592f64, -0.2764f64, 0.1158f64, -0.6866f64, -0.8433f64, -0.4026f64, 0.456f64, 2.2009f64, -0.2658f64, 1.629f64, 0.5171f64, 0.3501f64, 1.2064f64, -0.6593f64])?
     let in_1_y = bml.array.Vector.from_f64([3.103966f64, -1.816714f64, -0.989957f64, -1.80013f64, -1.668353f64, 0.320234f64, 0.14841f64, -0.478335f64, 0.187768f64, -3.046727f64, 0.404093f64, 0.968788f64, 0.55984f64, -2.591258f64, -1.067588f64])
@@ -6048,6 +6200,60 @@ priv fn case_9a961485_ml_cross_val_and_grid_search_cv() -> str fails { bml.core.
 }
 priv fn safe_case_9a961485_ml_cross_val_and_grid_search_cv() -> str {
     try { case_9a961485_ml_cross_val_and_grid_search_cv()? } catch { _ => case_error("ml/cross_val_and_grid_search_cv", "Error") }
+}
+
+priv fn case_8b5e4c46_ml_dbscan_chain_border() -> str fails { bml.core.Error } {
+    let in_0_x = bml.array.Array.from_f64(5u64, 1u64, [0.0f64, 0.45f64, 0.9f64, 1.35f64, 1.8f64])?
+    let model = bml.ml.DBSCAN { eps: 0.5f64, min_samples: 3u64 }
+    let fitted = model.fit(in_0_x.clone())?
+    let labels = fitted.labels()
+    let core_sample_indices = fitted.core_sample_indices()
+    let n_clusters = fitted.n_clusters()
+    let noise_count = fitted.noise_count()
+    let out_json = "{"
+    out_json.push("\"labels\":")
+    out_json.push(jvec_i64(labels))
+    out_json.push(",")
+    out_json.push("\"core_sample_indices\":")
+    out_json.push(jvec_u64(core_sample_indices))
+    out_json.push(",")
+    out_json.push("\"n_clusters\":")
+    out_json.push(ju64(n_clusters))
+    out_json.push(",")
+    out_json.push("\"noise_count\":")
+    out_json.push(ju64(noise_count))
+    out_json.push("}")
+    case_ok("ml/dbscan_chain_border", out_json)
+}
+priv fn safe_case_8b5e4c46_ml_dbscan_chain_border() -> str {
+    try { case_8b5e4c46_ml_dbscan_chain_border()? } catch { _ => case_error("ml/dbscan_chain_border", "Error") }
+}
+
+priv fn case_65f09c13_ml_dbscan_two_clusters_noise() -> str fails { bml.core.Error } {
+    let in_0_x = bml.array.Array.from_f64(9u64, 2u64, [0.0f64, 0.0f64, 0.1f64, 0.0f64, 0.0f64, 0.1f64, 0.1f64, 0.1f64, 5.0f64, 5.0f64, 5.1f64, 5.0f64, 5.0f64, 5.1f64, 5.1f64, 5.1f64, 10.0f64, -3.0f64])?
+    let model = bml.ml.DBSCAN { eps: 0.6f64, min_samples: 3u64 }
+    let fitted = model.fit(in_0_x.clone())?
+    let labels = fitted.labels()
+    let core_sample_indices = fitted.core_sample_indices()
+    let n_clusters = fitted.n_clusters()
+    let noise_count = fitted.noise_count()
+    let out_json = "{"
+    out_json.push("\"labels\":")
+    out_json.push(jvec_i64(labels))
+    out_json.push(",")
+    out_json.push("\"core_sample_indices\":")
+    out_json.push(jvec_u64(core_sample_indices))
+    out_json.push(",")
+    out_json.push("\"n_clusters\":")
+    out_json.push(ju64(n_clusters))
+    out_json.push(",")
+    out_json.push("\"noise_count\":")
+    out_json.push(ju64(noise_count))
+    out_json.push("}")
+    case_ok("ml/dbscan_two_clusters_noise", out_json)
+}
+priv fn safe_case_65f09c13_ml_dbscan_two_clusters_noise() -> str {
+    try { case_65f09c13_ml_dbscan_two_clusters_noise()? } catch { _ => case_error("ml/dbscan_two_clusters_noise", "Error") }
 }
 
 priv fn case_4a2aa79c_ml_decision_tree_classifier() -> str fails { bml.core.Error } {
@@ -6475,6 +6681,66 @@ priv fn safe_case_fa664da5_ml_one_hot_encoder_unknown_and_drop() -> str {
     try { case_fa664da5_ml_one_hot_encoder_unknown_and_drop()? } catch { _ => case_error("ml/one_hot_encoder_unknown_and_drop", "Error") }
 }
 
+priv fn case_050b0f2d_ml_ovr_logistic() -> str fails { bml.core.Error } {
+    let in_0_x = bml.array.Array.from_f64(9u64, 2u64, [0.0f64, 0.0f64, 0.2f64, 0.1f64, 0.1f64, 0.3f64, 4.0f64, 0.0f64, 4.2f64, 0.2f64, 3.9f64, 0.1f64, 0.0f64, 4.0f64, 0.2f64, 4.1f64, 0.1f64, 3.9f64])?
+    let in_1_y = bml.array.Vector.from_f64([2.0f64, 2.0f64, 2.0f64, 5.0f64, 5.0f64, 5.0f64, 9.0f64, 9.0f64, 9.0f64])
+    let model = bml.ml.OneVsRestLogistic { C: 1.0f64, fit_intercept: true, max_iter: 100u64, tol: 1e-09f64 }
+    let fitted = model.fit(in_0_x.clone(), in_1_y.clone())?
+    let classes = fitted.classes()
+    let dec = fitted.decision_function(in_0_x.clone())?
+    let proba = fitted.predict_proba(in_0_x.clone())?
+    let predict = fitted.predict(in_0_x.clone())?
+    let score = fitted.score(in_0_x.clone(), in_1_y.clone())?
+    let out_json = "{"
+    out_json.push("\"classes\":")
+    out_json.push(jvec_i64(classes))
+    out_json.push(",")
+    out_json.push("\"decision_function\":")
+    out_json.push(jarray(dec))
+    out_json.push(",")
+    out_json.push("\"predict_proba\":")
+    out_json.push(jarray(proba))
+    out_json.push(",")
+    out_json.push("\"predict\":")
+    out_json.push(jvec_i64(predict))
+    out_json.push(",")
+    out_json.push("\"score\":")
+    out_json.push(jf64(score))
+    out_json.push("}")
+    case_ok("ml/ovr_logistic", out_json)
+}
+priv fn safe_case_050b0f2d_ml_ovr_logistic() -> str {
+    try { case_050b0f2d_ml_ovr_logistic()? } catch { _ => case_error("ml/ovr_logistic", "Error") }
+}
+
+priv fn case_8deb5dd6_ml_ovr_svm_rbf() -> str fails { bml.core.Error } {
+    let in_0_x = bml.array.Array.from_f64(9u64, 2u64, [0.0f64, 0.0f64, 0.2f64, 0.1f64, 0.1f64, 0.3f64, 4.0f64, 0.0f64, 4.2f64, 0.2f64, 3.9f64, 0.1f64, 0.0f64, 4.0f64, 0.2f64, 4.1f64, 0.1f64, 3.9f64])?
+    let in_1_y = bml.array.Vector.from_f64([2.0f64, 2.0f64, 2.0f64, 5.0f64, 5.0f64, 5.0f64, 9.0f64, 9.0f64, 9.0f64])
+    let model = bml.ml.OneVsRestSvm { C: 1.0f64, kernel: bml.ml.Kernel.Rbf { gamma: 0.5f64 }, max_iter: 1000u64, tol: 0.001f64 }
+    let fitted = model.fit(in_0_x.clone(), in_1_y.clone())?
+    let classes = fitted.classes()
+    let dec = fitted.decision_function(in_0_x.clone())?
+    let predict = fitted.predict(in_0_x.clone())?
+    let score = fitted.score(in_0_x.clone(), in_1_y.clone())?
+    let out_json = "{"
+    out_json.push("\"classes\":")
+    out_json.push(jvec_i64(classes))
+    out_json.push(",")
+    out_json.push("\"decision_function\":")
+    out_json.push(jarray(dec))
+    out_json.push(",")
+    out_json.push("\"predict\":")
+    out_json.push(jvec_i64(predict))
+    out_json.push(",")
+    out_json.push("\"score\":")
+    out_json.push(jf64(score))
+    out_json.push("}")
+    case_ok("ml/ovr_svm_rbf", out_json)
+}
+priv fn safe_case_8deb5dd6_ml_ovr_svm_rbf() -> str {
+    try { case_8deb5dd6_ml_ovr_svm_rbf()? } catch { _ => case_error("ml/ovr_svm_rbf", "Error") }
+}
+
 priv fn case_43ebdc5c_ml_pca_two_components() -> str fails { bml.core.Error } {
     let in_0_x = bml.array.Array.from_f64(5u64, 3u64, [1.0f64, 2.0f64, 1.0f64, 2.0f64, 1.0f64, 2.0f64, 3.0f64, 4.0f64, 2.5f64, 4.0f64, 3.0f64, 3.5f64, 5.0f64, 6.0f64, 4.0f64])?
     let model = bml.ml.PCA { n_components: 2u64 }
@@ -6820,6 +7086,52 @@ priv fn case_67f2ceb9_ml_svm_classifier_rbf() -> str fails { bml.core.Error } {
 }
 priv fn safe_case_67f2ceb9_ml_svm_classifier_rbf() -> str {
     try { case_67f2ceb9_ml_svm_classifier_rbf()? } catch { _ => case_error("ml/svm_classifier_rbf", "Error") }
+}
+
+priv fn case_d903d399_ml_tfidf_transformer_counts() -> str fails { bml.core.Error } {
+    let in_0_counts = bml.array.Array.from_f64(3u64, 3u64, [1.0f64, 1.0f64, 0.0f64, 1.0f64, 0.0f64, 1.0f64, 2.0f64, 1.0f64, 0.0f64])?
+    let model = bml.ml.TfidfTransformer {}
+    let fitted = model.fit(in_0_counts.clone())?
+    let idf = fitted.idf()
+    let transformed = fitted.transform(in_0_counts.clone())?
+    let out_json = "{"
+    out_json.push("\"idf\":")
+    out_json.push(jvec_f64(idf))
+    out_json.push(",")
+    out_json.push("\"transformed\":")
+    out_json.push(jarray(transformed))
+    out_json.push("}")
+    case_ok("ml/tfidf_transformer_counts", out_json)
+}
+priv fn safe_case_d903d399_ml_tfidf_transformer_counts() -> str {
+    try { case_d903d399_ml_tfidf_transformer_counts()? } catch { _ => case_error("ml/tfidf_transformer_counts", "Error") }
+}
+
+priv fn case_6c365e28_ml_tfidf_vectorizer_basic() -> str fails { bml.core.Error } {
+    let docs: Vec<str> = []
+    docs.push("The cat sat on the mat")
+    docs.push("the dog sat on the log")
+    docs.push("cat dog bird bird")
+    docs.push("the cat and the dog")
+    let model = bml.ml.TfidfVectorizer {}
+    let fitted = model.fit(docs.clone())?
+    let tfidf = fitted.transform(docs.clone())?
+    let features = std.text.join(fitted.get_feature_names(), "|")
+    let idf = fitted.idf()
+    let out_json = "{"
+    out_json.push("\"features\":")
+    out_json.push(jstr(features))
+    out_json.push(",")
+    out_json.push("\"idf\":")
+    out_json.push(jvec_f64(idf))
+    out_json.push(",")
+    out_json.push("\"tfidf\":")
+    out_json.push(jarray(tfidf))
+    out_json.push("}")
+    case_ok("ml/tfidf_vectorizer_basic", out_json)
+}
+priv fn safe_case_6c365e28_ml_tfidf_vectorizer_basic() -> str {
+    try { case_6c365e28_ml_tfidf_vectorizer_basic()? } catch { _ => case_error("ml/tfidf_vectorizer_basic", "Error") }
 }
 
 priv fn case_c405c4d2_ml_variance_threshold() -> str fails { bml.core.Error } {
@@ -8681,6 +8993,7 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_8e119183_torch_abs_forward())
     cases.push(safe_case_dc8d20e6_torch_adagrad_two_steps())
     cases.push(safe_case_068776e2_torch_adam_two_steps())
+    cases.push(safe_case_cff9d5d5_torch_adamw_two_steps())
     cases.push(safe_case_cc581fca_torch_adaptive_avg_pool2d_flatten_backward())
     cases.push(safe_case_4657db2d_torch_add_broadcast())
     cases.push(safe_case_cb701cce_torch_avg_pool2d_backward())
@@ -8692,6 +9005,8 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_a7c24266_torch_bce_with_logits())
     cases.push(safe_case_23f61a68_torch_clamp_forward())
     cases.push(safe_case_aa8e1087_torch_clip_grad_norm_l2())
+    cases.push(safe_case_53ef510d_torch_conv1d_backward())
+    cases.push(safe_case_38e1177f_torch_conv1d_forward())
     cases.push(safe_case_13726013_torch_conv2d_stride_pad_backward())
     cases.push(safe_case_69053bfb_torch_cross_entropy_logits())
     cases.push(safe_case_7bfd47e7_torch_div_forward())
@@ -8756,7 +9071,11 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_79fb60cf_frame_tsv_and_sealed_codec())
     cases.push(safe_case_2ae083f6_ml_bernoulli_nb())
     cases.push(safe_case_b70c8881_ml_confusion_matrix_multiclass())
+    cases.push(safe_case_825e105d_ml_count_vectorizer_basic())
+    cases.push(safe_case_2717b6db_ml_count_vectorizer_bigrams_min_df())
     cases.push(safe_case_9a961485_ml_cross_val_and_grid_search_cv())
+    cases.push(safe_case_8b5e4c46_ml_dbscan_chain_border())
+    cases.push(safe_case_65f09c13_ml_dbscan_two_clusters_noise())
     cases.push(safe_case_4a2aa79c_ml_decision_tree_classifier())
     cases.push(safe_case_65c19027_ml_decision_tree_regressor())
     cases.push(safe_case_d2953865_ml_elastic_net_alpha0p1_l1r0p5())
@@ -8771,6 +9090,8 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_f7079c65_ml_min_max_scaler())
     cases.push(safe_case_b9a4ecda_ml_multinomial_nb())
     cases.push(safe_case_fa664da5_ml_one_hot_encoder_unknown_and_drop())
+    cases.push(safe_case_050b0f2d_ml_ovr_logistic())
+    cases.push(safe_case_8deb5dd6_ml_ovr_svm_rbf())
     cases.push(safe_case_43ebdc5c_ml_pca_two_components())
     cases.push(safe_case_53fc7349_ml_polynomial_features_deg2_and_inter())
     cases.push(safe_case_21686849_ml_prf_binary_and_multiclass())
@@ -8782,6 +9103,8 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_ec97db1b_ml_simple_imputer_strategies())
     cases.push(safe_case_631c9686_ml_svm_classifier_linear())
     cases.push(safe_case_67f2ceb9_ml_svm_classifier_rbf())
+    cases.push(safe_case_d903d399_ml_tfidf_transformer_counts())
+    cases.push(safe_case_6c365e28_ml_tfidf_vectorizer_basic())
     cases.push(safe_case_c405c4d2_ml_variance_threshold())
     cases.push(safe_case_4519a114_statsmodels_autoreg_ar2_forecast())
     cases.push(safe_case_f6b4c173_statsmodels_diagnostics_dw_jb_bp_vif())

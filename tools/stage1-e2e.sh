@@ -38,20 +38,45 @@ if [ -x "$py_va" ]; then "$py_va" reference/oracles/gen_audio.py; else echo "  s
 echo "[2/7] Emit pure-Blood conformance cases from the fixtures"
 "$py" reference/oracles/emit_blood_conformance.py
 
-echo "[3/7] Check and test all pure-Blood packages in a fresh isolated store"
+echo "[3/7] Fetch verified official .Blood dependencies, check, and test in a fresh isolated store"
+fstype="$(stat -f -c %T "$root" 2>/dev/null || echo unknown)"
+if [[ "$root" == /mnt/* ]] || [[ "$fstype" == "v9fs" ]] || [[ "$fstype" == "9p" ]] || [[ "$fstype" == "fuseblk" ]] || [[ "$fstype" == "msdos" ]] || [[ "$fstype" == "drvfs" ]]; then
+  work_dir="${BML_E2E_STAGE_DIR:-/tmp/bml-e2e-ws}"
+  echo "  staging workspace on native ext4 ($work_dir) because $root is on $fstype"
+  mkdir -p "$work_dir"
+  rm -rf "$work_dir/packages" "$work_dir/datasets" "$work_dir/artifacts"
+  cp "$root/workspace.blood" "$root/package.lock" "$work_dir/"
+  cp -r "$root/packages" "$work_dir/packages"
+  cp -r "$root/datasets" "$work_dir/datasets"
+  mkdir -p "$work_dir/artifacts"
+else
+  work_dir="$root"
+fi
+
+cd "$work_dir"
+"$blood" pkg fetch
 rm -rf /tmp/bml-proof-db
 BLOOD_NO_VERDICT_CACHE=1 "$blood" --db /tmp/bml-proof-db check
 BLOOD_NO_VERDICT_CACHE=1 "$blood" --db /tmp/bml-proof-db test
 
 echo "[4/7] Build and run the pure-Blood conformance binary"
-BLOOD_NO_VERDICT_CACHE=1 "$blood" --db /tmp/bml-proof-db build bml.conformance.main -o artifacts/bml-conformance
+BLOOD_NO_VERDICT_CACHE=1 "$blood" --db /tmp/bml-proof-db build bml.conformance.main -o "$work_dir/artifacts/bml-conformance"
+if [ "$work_dir" != "$root" ]; then
+  cp -p "$work_dir/artifacts/bml-conformance" "$root/artifacts/bml-conformance"
+fi
+cd "$root"
 artifacts/bml-conformance stage1-actual.json
 
 echo "[5/7] Judge Blood actuals against the pinned Python oracle fixtures"
 "$py" reference/judge.py --fixtures reference/fixtures --actual stage1-actual.json --json-report artifacts/stage1-judge-report.json --quiet
 
 echo "[6/7] Build and run the standalone Blood example"
-BLOOD_NO_VERDICT_CACHE=1 "$blood" --db /tmp/bml-proof-db build bml.examples.main -o artifacts/bml-examples
+cd "$work_dir"
+BLOOD_NO_VERDICT_CACHE=1 "$blood" --db /tmp/bml-proof-db build bml.examples.main -o "$work_dir/artifacts/bml-examples"
+if [ "$work_dir" != "$root" ]; then
+  cp -p "$work_dir/artifacts/bml-examples" "$root/artifacts/bml-examples"
+fi
+cd "$root"
 artifacts/bml-examples
 
 echo "[7/7] Proof complete"

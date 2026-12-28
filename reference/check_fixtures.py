@@ -157,6 +157,14 @@ ML_WAVE2_IDS = {
     "ml/gaussian_process_rbf",
     "ml/isotonic_regression_pava",
     "ml/cross_val_and_grid_search_cv",
+    "ml/dbscan_two_clusters_noise",
+    "ml/dbscan_chain_border",
+    "ml/ovr_logistic",
+    "ml/ovr_svm_rbf",
+    "ml/count_vectorizer_basic",
+    "ml/count_vectorizer_bigrams_min_df",
+    "ml/tfidf_vectorizer_basic",
+    "ml/tfidf_transformer_counts",
 }
 FRAME_IDS = {
     "frame/csv_infer",
@@ -237,6 +245,9 @@ TORCH_IDS = {
     "torch/multi_head_attention_backward",
     "torch/transformer_encoder_layer_backward",
     "torch/clip_grad_norm_l2",
+    "torch/conv1d_forward",
+    "torch/conv1d_backward",
+    "torch/adamw_two_steps",
 }
 NUMERIC_CORE_IDS = {
     "linalg/solve_3x3",

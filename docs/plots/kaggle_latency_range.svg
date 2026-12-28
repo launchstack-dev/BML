@@ -1,0 +1,225 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 1078" width="1040" height="1078" role="img" aria-label="Kaggle Stage Latency Ranges and End-to-End Totals">
+<title>Kaggle Stage Latency Ranges and End-to-End Totals</title>
+<desc>Log-scale millisecond latency with min-to-max whiskers and medians for all 23 Kaggle stages, plus end-to-end sum-of-stage-medians per dataset.</desc>
+<rect x="0" y="0" width="1040" height="1078" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+<text x="28.0" y="34.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a" text-anchor="start">Kaggle Benchmarks: Stage Latency Ranges &amp; End-to-End Totals (ms, log scale)</text>
+<text x="28.0" y="56.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Whiskers span observed min to max across measured runs; filled markers show medians. Lower is faster. Idle WSL2 host, 1 thread, f64.</text>
+<circle cx="34" cy="76" r="5" fill="#c81e1e"/>
+<text x="46.0" y="80.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="start">Pure Blood BML (median + min-max)</text>
+<rect x="284" y="71" width="10" height="10" rx="1.5" fill="#2563eb"/>
+<text x="300.0" y="80.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="400" fill="#0f172a" text-anchor="start">Pinned Python (median + min-max)</text>
+<rect x="250" y="100" width="650" height="606" fill="#f8fafc" stroke="#e2e8f0"/>
+<line x1="250.0" y1="100" x2="250.0" y2="706" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="250.0" y="724.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">0.5</text>
+<line x1="301.8" y1="100" x2="301.8" y2="706" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="301.8" y="724.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">1</text>
+<line x1="473.8" y1="100" x2="473.8" y2="706" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="473.8" y="724.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">10</text>
+<line x1="645.9" y1="100" x2="645.9" y2="706" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="645.9" y="724.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">100</text>
+<line x1="817.9" y1="100" x2="817.9" y2="706" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="817.9" y="724.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">1 s</text>
+<line x1="900.0" y1="100" x2="900.0" y2="706" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="900.0" y="724.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">3 s</text>
+<text x="238.0" y="123.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">HP: parse &amp; FE</text>
+<line x1="391.5" y1="114.5" x2="425.0" y2="114.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="397.1" cy="114.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="520.3" y1="123.5" x2="551.4" y2="123.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="529.9" y="119.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="123.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">3.58 ms / 22.2 ms</text>
+<rect x="20" y="132.0" width="1000" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
+<text x="238.0" y="149.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">HP: 5-fold linear stack</text>
+<line x1="694.0" y1="140.5" x2="704.3" y2="140.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="695.9" cy="140.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="708.5" y1="149.5" x2="725.8" y2="149.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="711.1" y="145.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="149.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">195.3 ms / 251.3 ms</text>
+<text x="238.0" y="175.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">HP: 5-fold GBR</text>
+<line x1="808.8" y1="166.5" x2="825.3" y2="166.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="815.8" cy="166.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="852.9" y1="175.5" x2="862.0" y2="175.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="851.4" y="171.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="175.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">972.3 ms / 1643 ms</text>
+<line x1="20" y1="184.0" x2="1020" y2="184.0" stroke="#cbd5e1" stroke-width="0.9"/>
+<text x="238.0" y="201.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Titanic: parse &amp; FE</text>
+<line x1="327.8" y1="192.5" x2="371.3" y2="192.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="359.2" cy="192.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="443.3" y1="201.5" x2="487.3" y2="201.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="448.7" y="197.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="201.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">2.16 ms / 7.50 ms</text>
+<text x="238.0" y="227.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Titanic: 5-fold LR/RF/Ada</text>
+<line x1="606.6" y1="218.5" x2="637.9" y2="218.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="619.8" cy="218.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="750.9" y1="227.5" x2="778.1" y2="227.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="752.5" y="223.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="227.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">70.5 ms / 437.3 ms</text>
+<rect x="20" y="236.0" width="1000" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
+<text x="238.0" y="253.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Titanic: 5-fold RBF SVM</text>
+<line x1="541.9" y1="244.5" x2="577.9" y2="244.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="558.4" cy="244.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="587.0" y1="253.5" x2="605.0" y2="253.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="587.1" y="249.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="253.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">31.0 ms / 47.8 ms</text>
+<text x="238.0" y="279.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Titanic: 5-fold MLP</text>
+<line x1="568.5" y1="270.5" x2="591.4" y2="270.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="578.0" cy="270.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="776.2" y1="279.5" x2="796.1" y2="279.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="777.4" y="275.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="279.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">40.3 ms / 610.3 ms</text>
+<line x1="20" y1="288.0" x2="1020" y2="288.0" stroke="#cbd5e1" stroke-width="0.9"/>
+<text x="238.0" y="305.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Bike: parse &amp; FE</text>
+<line x1="400.9" y1="296.5" x2="432.5" y2="296.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="407.3" cy="296.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="428.8" y1="305.5" x2="470.2" y2="305.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="439.3" y="301.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="305.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">4.10 ms / 6.61 ms</text>
+<text x="238.0" y="331.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Bike: OLS</text>
+<line x1="408.1" y1="322.5" x2="434.4" y2="322.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="412.4" cy="322.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="490.0" y1="331.5" x2="510.2" y2="331.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="490.3" y="327.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="331.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">4.40 ms / 13.1 ms</text>
+<rect x="20" y="340.0" width="1000" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
+<text x="238.0" y="357.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Bike: RF decomposed</text>
+<line x1="632.3" y1="348.5" x2="655.7" y2="348.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="640.5" cy="348.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="635.3" y1="357.5" x2="691.2" y2="357.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="646.0" y="353.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="357.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">93.0 ms / 105.1 ms</text>
+<text x="238.0" y="383.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Bike: GBR decomposed</text>
+<line x1="692.9" y1="374.5" x2="735.1" y2="374.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="704.4" cy="374.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="789.9" y1="383.5" x2="806.6" y2="383.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="791.8" y="379.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="383.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">218.9 ms / 739.6 ms</text>
+<rect x="20" y="392.0" width="1000" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
+<text x="238.0" y="409.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Bike: MLP AdamW+Cos</text>
+<line x1="613.6" y1="400.5" x2="637.6" y2="400.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="624.5" cy="400.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="760.1" y1="409.5" x2="775.3" y2="409.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="761.1" y="405.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="409.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">75.2 ms / 490.4 ms</text>
+<line x1="20" y1="418.0" x2="1020" y2="418.0" stroke="#cbd5e1" stroke-width="0.9"/>
+<text x="238.0" y="435.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">MM: parse/Elo/CG FE</text>
+<line x1="594.4" y1="426.5" x2="617.9" y2="426.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="600.2" cy="426.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="769.1" y1="435.5" x2="792.7" y2="435.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="772.9" y="431.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="435.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">54.2 ms / 574.3 ms</text>
+<rect x="20" y="444.0" width="1000" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
+<text x="238.0" y="461.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">MM: Logit</text>
+<line x1="296.6" y1="452.5" x2="321.4" y2="452.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="301.6" cy="452.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="299.8" y1="461.5" x2="377.5" y2="461.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="310.4" y="457.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="461.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">0.998 ms / 1.18 ms</text>
+<text x="238.0" y="487.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">MM: LR + Iso + RF</text>
+<line x1="525.1" y1="478.5" x2="536.2" y2="478.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="528.4" cy="478.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="622.6" y1="487.5" x2="643.4" y2="487.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="629.1" y="483.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="487.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">20.8 ms / 83.9 ms</text>
+<rect x="20" y="496.0" width="1000" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
+<text x="238.0" y="513.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">MM: MLP AdamW</text>
+<line x1="467.3" y1="504.5" x2="499.6" y2="504.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="475.8" cy="504.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="702.3" y1="513.5" x2="720.2" y2="513.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="704.5" y="509.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="513.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">10.3 ms / 230.1 ms</text>
+<line x1="20" y1="522.0" x2="1020" y2="522.0" stroke="#cbd5e1" stroke-width="0.9"/>
+<text x="238.0" y="539.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Digits: parse &amp; norm</text>
+<line x1="524.5" y1="530.5" x2="534.8" y2="530.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="529.4" cy="530.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<rect x="537.1" y="535.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="539.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">21.0 ms / 24.5 ms</text>
+<rect x="20" y="548.0" width="1000" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
+<text x="238.0" y="565.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Digits: CNN train (8 ep)</text>
+<line x1="656.6" y1="556.5" x2="673.9" y2="556.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="663.2" cy="556.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="702.5" y1="565.5" x2="714.0" y2="565.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="703.6" y="561.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="565.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">126.1 ms / 227.4 ms</text>
+<text x="238.0" y="591.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Digits: CNN infer (200)</text>
+<line x1="265.2" y1="582.5" x2="306.0" y2="582.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="277.1" cy="582.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="322.1" y1="591.5" x2="350.8" y2="591.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="324.6" y="587.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="591.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">0.718 ms / 1.42 ms</text>
+<line x1="20" y1="600.0" x2="1020" y2="600.0" stroke="#cbd5e1" stroke-width="0.9"/>
+<text x="238.0" y="617.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">FSDD: WAV + MFCC</text>
+<line x1="675.7" y1="608.5" x2="689.7" y2="608.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="681.4" cy="608.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="761.5" y1="617.5" x2="799.4" y2="617.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="768.0" y="613.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="617.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">160.9 ms / 538.1 ms</text>
+<text x="238.0" y="643.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">FSDD: RF</text>
+<line x1="648.9" y1="634.5" x2="668.3" y2="634.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="658.2" cy="634.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="699.8" y1="643.5" x2="717.0" y2="643.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="699.3" y="639.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="643.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">117.9 ms / 214.5 ms</text>
+<rect x="20" y="652.0" width="1000" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
+<text x="238.0" y="669.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">FSDD: MLP</text>
+<line x1="601.2" y1="660.5" x2="620.1" y2="660.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="612.5" cy="660.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="770.1" y1="669.5" x2="801.6" y2="669.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="775.7" y="665.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="669.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">64.0 ms / 596.6 ms</text>
+<text x="238.0" y="695.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">FSDD: Conv1d AdamW</text>
+<line x1="738.6" y1="686.5" x2="782.2" y2="686.5" stroke="#c81e1e" stroke-width="2" stroke-linecap="round"/>
+<circle cx="749.5" cy="686.5" r="4.2" fill="#c81e1e" stroke="#ffffff" stroke-width="0.8"/>
+<line x1="788.3" y1="695.5" x2="799.6" y2="695.5" stroke="#2563eb" stroke-width="2" stroke-linecap="round"/>
+<rect x="788.3" y="691.9" width="7.2" height="7.2" rx="1" fill="#2563eb" stroke="#ffffff" stroke-width="0.8"/>
+<text x="910.0" y="695.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">400.1 ms / 706.2 ms</text>
+<text x="910.0" y="94.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="600" fill="#475569" text-anchor="start">BML / Py med</text>
+<text x="28.0" y="762.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="15" font-weight="700" fill="#0f172a" text-anchor="start">End-to-End Sum of Stage Medians per Case (ms, log scale)</text>
+<rect x="250" y="788" width="650" height="246" fill="#f8fafc" stroke="#e2e8f0"/>
+<line x1="250.0" y1="788" x2="250.0" y2="1034" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="250.0" y="1052.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">50 ms</text>
+<line x1="360.0" y1="788" x2="360.0" y2="1034" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="360.0" y="1052.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">100 ms</text>
+<line x1="534.5" y1="788" x2="534.5" y2="1034" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="534.5" y="1052.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">300 ms</text>
+<line x1="725.6" y1="788" x2="725.6" y2="1034" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="725.6" y="1052.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">1 s</text>
+<line x1="900.0" y1="788" x2="900.0" y2="1034" stroke="#e2e8f0" stroke-dasharray="3,3"/>
+<text x="900.0" y="1052.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">3 s</text>
+<text x="238.0" y="813.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">House Prices</text>
+<rect x="250" y="798.0" width="500.7" height="10" rx="2" fill="#c81e1e"/>
+<rect x="250" y="810.0" width="578.9" height="10" rx="2" fill="#2563eb"/>
+<text x="910.0" y="807.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">1171 ms vs 1917 ms</text>
+<text x="910.0" y="821.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#c81e1e" text-anchor="start">Py/BML = 1.64x</text>
+<rect x="20" y="826.0" width="1000" height="34" fill="#f1f5f9" fill-opacity="0.4"/>
+<text x="238.0" y="847.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">Titanic (excl. SVM)</text>
+<rect x="250" y="832.0" width="129.4" height="10" rx="2" fill="#c81e1e"/>
+<rect x="250" y="844.0" width="484.1" height="10" rx="2" fill="#2563eb"/>
+<text x="910.0" y="841.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">113.0 ms vs 1055 ms</text>
+<text x="910.0" y="855.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#c81e1e" text-anchor="start">Py/BML = 9.34x</text>
+<text x="238.0" y="881.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">Titanic (incl. SVM)</text>
+<rect x="250" y="866.0" width="167.9" height="10" rx="2" fill="#c81e1e"/>
+<rect x="250" y="878.0" width="491.1" height="10" rx="2" fill="#2563eb"/>
+<text x="910.0" y="875.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">144.0 ms vs 1103 ms</text>
+<text x="910.0" y="889.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#c81e1e" text-anchor="start">Py/BML = 7.66x</text>
+<rect x="20" y="894.0" width="1000" height="34" fill="#f1f5f9" fill-opacity="0.4"/>
+<text x="238.0" y="915.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">Bike Sharing</text>
+<rect x="250" y="900.0" width="328.4" height="10" rx="2" fill="#c81e1e"/>
+<rect x="250" y="912.0" width="523.8" height="10" rx="2" fill="#2563eb"/>
+<text x="910.0" y="909.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">395.6 ms vs 1355 ms</text>
+<text x="910.0" y="923.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#c81e1e" text-anchor="start">Py/BML = 3.42x</text>
+<text x="238.0" y="949.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">March Mania</text>
+<rect x="250" y="934.0" width="86.6" height="10" rx="2" fill="#c81e1e"/>
+<rect x="250" y="946.0" width="457.0" height="10" rx="2" fill="#2563eb"/>
+<text x="910.0" y="943.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">86.3 ms vs 889.4 ms</text>
+<text x="910.0" y="957.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#c81e1e" text-anchor="start">Py/BML = 10.31x</text>
+<rect x="20" y="962.0" width="1000" height="34" fill="#f1f5f9" fill-opacity="0.4"/>
+<text x="238.0" y="983.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">Digit Recog.</text>
+<rect x="250" y="968.0" width="172.2" height="10" rx="2" fill="#c81e1e"/>
+<rect x="250" y="980.0" width="257.6" height="10" rx="2" fill="#2563eb"/>
+<text x="910.0" y="977.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">147.9 ms vs 253.2 ms</text>
+<text x="910.0" y="991.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#c81e1e" text-anchor="start">Py/BML = 1.71x</text>
+<text x="238.0" y="1017.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">Spoken Digits</text>
+<rect x="250" y="1002.0" width="428.4" height="10" rx="2" fill="#c81e1e"/>
+<rect x="250" y="1014.0" width="590.0" height="10" rx="2" fill="#2563eb"/>
+<text x="910.0" y="1011.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="400" fill="#475569" text-anchor="start">742.8 ms vs 2055 ms</text>
+<text x="910.0" y="1025.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#c81e1e" text-anchor="start">Py/BML = 2.77x</text>
+</svg>

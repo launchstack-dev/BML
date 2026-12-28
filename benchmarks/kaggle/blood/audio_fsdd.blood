@@ -1,0 +1,389 @@
+namespace bml.kaggle_bench
+
+// Use Case 6: Kaggle Free Spoken Digit Dataset (FSDD)
+// Decodes 500 real 8 kHz mono PCM16 WAV clips (400 train / 100 test) using
+// pure-Blood bml.audio.decode_wav_pcm16, extracts:
+//   - 26-dim pooled MFCC summary (mean + std across time)
+//   - (13, 24) fixed-length standardized MFCC sequence
+// Evaluates RandomForestClassifier, bml.audio.AudioClassifier (MLP + BMA1),
+// and bml.torch.Conv1d + AdamW temporal CNN.
+
+pub struct AudioFsddResult {
+    pub train_clips: u64
+    pub test_clips: u64
+    pub mfcc_sum: f64
+    pub rf_acc: f64
+    pub mlp_acc: f64
+    pub bma1_identical: bool
+    pub conv1d_acc: f64
+    pub conv1d_init_loss: f64
+    pub conv1d_final_loss: f64
+    pub st_dsp: BenchStats
+    pub st_rf: BenchStats
+    pub st_mlp: BenchStats
+    pub st_conv1d: BenchStats
+}
+
+priv struct AudioData {
+    x_sum_tr: bml.array.Array
+    x_sum_te: bml.array.Array
+    seq_tr: Vec<f64>
+    seq_te: Vec<f64>
+    y_tr: Vec<u64>
+    y_te: Vec<u64>
+    mfcc_sum: f64
+}
+
+priv fn ad_extract_all(wav_bytes: [Vec<u8>], labels: [u64], splits: [str]) -> AudioData fails { bml.core.Error } {
+    let n_mfcc: u64 = 13
+    let seq_len: u64 = 24
+    let n_tr: u64 = 0
+    let n_te: u64 = 0
+    let sum_tr: Vec<f64> = []
+    let sum_te: Vec<f64> = []
+    let seq_tr_raw: Vec<f64> = []
+    let seq_te_raw: Vec<f64> = []
+    let y_tr: Vec<u64> = []
+    let y_te: Vec<u64> = []
+    let msum: f64 = 0.0
+
+    let mfcc_tx = bml.audio.MfccTransform.new(8000, n_mfcc, 256, 128, 256, 32, 0.0, 4000.0, .Some(80.0), true)?
+    for i in 0..wav_bytes.len() {
+        let wf = bml.audio.decode_wav_pcm16(wav_bytes[i])?
+        let sig = wf.channel_vector(0)?.to_f64_vec()
+        let coeffs = mfcc_tx.transform(sig.view_of())?
+        let n_frames = coeffs.cols()
+        let inv_t = 1.0 / n_frames.to_f64()
+        let cslice = coeffs.as_f64_slice() ?? []
+        let feat_row = std.Vec.with_capacity<f64>(n_mfcc * 2)
+        let seq_item = std.Vec.with_capacity<f64>(n_mfcc * seq_len)
+        for k in 0..n_mfcc {
+            let row_off = k * n_frames
+            let s1: f64 = 0.0
+            for t in 0..n_frames {
+                let v = cslice[row_off + t]
+                s1 += v
+                msum += v
+            }
+            let mu = s1 * inv_t
+            let v_acc: f64 = 0.0
+            for t in 0..n_frames {
+                let d = cslice[row_off + t] - mu
+                v_acc += d * d
+            }
+            feat_row.push(mu)
+            feat_row.push((v_acc * inv_t).sqrt())
+            for t in 0..seq_len {
+                if t < n_frames {
+                    seq_item.push(cslice[row_off + t])
+                } else {
+                    seq_item.push(0.0)
+                }
+            }
+        }
+        if splits[i] == "train" {
+            for v in feat_row { sum_tr.push(v) }
+            for v in seq_item { seq_tr_raw.push(v) }
+            y_tr.push(labels[i])
+            n_tr += 1
+        } else {
+            for v in feat_row { sum_te.push(v) }
+            for v in seq_item { seq_te_raw.push(v) }
+            y_te.push(labels[i])
+            n_te += 1
+        }
+    }
+
+    // Standardize (13, 24) sequence per MFCC channel using train stats.
+    let stride_c = n_mfcc * seq_len
+    let ch_mean: Vec<f64> = []
+    let ch_std: Vec<f64> = []
+    let denom = (n_tr * seq_len).to_f64()
+    for c in 0..n_mfcc {
+        let s1: f64 = 0.0
+        for i in 0..n_tr {
+            let base = i * stride_c + c * seq_len
+            for t in 0..seq_len {
+                s1 += seq_tr_raw[base + t]
+            }
+        }
+        let mu = s1 / denom
+        let sq: f64 = 0.0
+        for i in 0..n_tr {
+            let base = i * stride_c + c * seq_len
+            for t in 0..seq_len {
+                let d = seq_tr_raw[base + t] - mu
+                sq += d * d
+            }
+        }
+        let sd = (sq / denom).sqrt()
+        ch_mean.push(mu)
+        ch_std.push(if sd > 1.0e-8 { sd } else { 1.0 })
+    }
+    let seq_tr: Vec<f64> = []
+    for i in 0..n_tr {
+        for c in 0..n_mfcc {
+            let base = i * stride_c + c * seq_len
+            for t in 0..seq_len {
+                seq_tr.push((seq_tr_raw[base + t] - ch_mean[c]) / ch_std[c])
+            }
+        }
+    }
+    let seq_te: Vec<f64> = []
+    for i in 0..n_te {
+        for c in 0..n_mfcc {
+            let base = i * stride_c + c * seq_len
+            for t in 0..seq_len {
+                seq_te.push((seq_te_raw[base + t] - ch_mean[c]) / ch_std[c])
+            }
+        }
+    }
+
+    AudioData {
+        x_sum_tr: bml.array.Array.from_f64(n_tr, 2 * n_mfcc, sum_tr)?,
+        x_sum_te: bml.array.Array.from_f64(n_te, 2 * n_mfcc, sum_te)?,
+        seq_tr,
+        seq_te,
+        y_tr,
+        y_te,
+        mfcc_sum: msum,
+    }
+}
+
+priv fn ad_run_rf(d: AudioData) -> f64 fails { bml.core.Error } {
+    let y_tr_f: Vec<f64> = []
+    let y_te_f: Vec<f64> = []
+    for v in d.y_tr { y_tr_f.push(v.to_f64()) }
+    for v in d.y_te { y_te_f.push(v.to_f64()) }
+    let y_tr_v = bml.array.Vector.from_f64(y_tr_f)
+    let y_te_v = bml.array.Vector.from_f64(y_te_f)
+
+    let rf_fit = bml.ml.RandomForestClassifier {
+        n_estimators: 50,
+        criterion: 0,
+        max_depth: 8,
+        min_samples_split: 2,
+        min_samples_leaf: 1,
+        max_features: 0,
+        seed: 42,
+    }.fit(d.x_sum_tr, y_tr_v)?
+    bml.ml.accuracy_score(y_te_v, rf_fit.predict(d.x_sum_te)?)?
+}
+
+priv fn ad_run_mlp(d: AudioData) -> (f64, bool) fails { bml.core.Error } {
+    let sc = bml.ml.StandardScaler {}.fit(d.x_sum_tr)?
+    let x_tr_s = sc.transform(d.x_sum_tr)?
+    let x_te_s = sc.transform(d.x_sum_te)?
+    let ds_tr = bml.audio.AudioDataset.from_features(x_tr_s, d.y_tr, 10)?
+    let n_tr = ds_tr.len()
+    let s = bml.torch.Session.new()
+    let clf = bml.audio.AudioClassifier.new(mut s, 23, 26, 32, 10)?
+    let opt = bml.torch.Adam { lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+    let state = bml.torch.Adam.init(opt, s, clf.parameters())
+    let bsz: u64 = 32
+    for ep in 0..30u64 {
+        let perm = shuffle_u64(n_tr, 23 + ep)
+        let start: u64 = 0
+        while start < n_tr {
+            let stop_raw = start + bsz
+            let stop = if stop_raw < n_tr { stop_raw } else { n_tr }
+            let idxs: Vec<u64> = []
+            for k in start..stop { idxs.push(perm[k]) }
+            let batch = ds_tr.batch_from_indices(idxs)?
+            let _ = clf.train_step(mut s, batch, opt, mut state)?
+            start = stop
+        }
+    }
+    let x_te_leaf = bml.torch.Session.leaf(mut s, x_te_s)?
+    let preds = clf.predict_classes(mut s, x_te_leaf)?
+    let ok: u64 = 0
+    for i in 0..preds.len() {
+        if preds[i] == d.y_te[i] { ok += 1 }
+    }
+    let mlp_acc = ok.to_f64() / d.y_te.len().to_f64()
+
+    let saved = clf.encode(s)?
+    let s2 = bml.torch.Session.new()
+    let clf2 = bml.audio.AudioClassifier.new(mut s2, 99, 26, 32, 10)?
+    clf2.load(mut s2, saved)?
+    let x_te_leaf2 = bml.torch.Session.leaf(mut s2, x_te_s)?
+    let preds2 = clf2.predict_classes(mut s2, x_te_leaf2)?
+    let bma1_ok = preds.len() == preds2.len()
+    if bma1_ok {
+        for i in 0..preds.len() {
+            if preds[i] != preds2[i] { bma1_ok = false }
+        }
+    }
+    (mlp_acc, bma1_ok)
+}
+
+priv fn ad_run_conv1d_adamw(d: AudioData) -> (f64, f64, f64) fails { bml.core.Error } {
+    let n_tr = d.y_tr.len()
+    let n_te = d.y_te.len()
+    let stride_c: u64 = 13 * 24
+    let bsz: u64 = 32
+
+    let s = bml.torch.Session.new()
+    let conv = bml.torch.Conv1d.new(mut s, 31, 13, 16, 3, 1, 1, true)?
+    let head = bml.torch.Linear.new(mut s, 37, 16 * 24, 10)?
+    let params: Vec<u64> = []
+    for id in bml.torch.Conv1d.parameters(conv) { params.push(id) }
+    params.push(head.weight)
+    params.push(head.bias)
+    let opt = bml.torch.AdamW { lr: 0.005, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 1.0e-3 }
+    let state = bml.torch.AdamW.init(opt, s, params.clone())
+
+    let init_loss: f64 = 0.0
+    let final_loss: f64 = 0.0
+    let first = true
+    for ep in 0..20u64 {
+        let perm = shuffle_u64(n_tr, 31 + ep)
+        let start: u64 = 0
+        while start < n_tr {
+            let stop_raw = start + bsz
+            let stop = if stop_raw < n_tr { stop_raw } else { n_tr }
+            let cur_b = stop - start
+            let xb: Vec<f64> = []
+            let yb: Vec<f64> = []
+            for k in start..stop {
+                let idx = perm[k]
+                let base = idx * stride_c
+                for m in 0..stride_c {
+                    xb.push(d.seq_tr[base + m])
+                }
+                let lbl = d.y_tr[idx]
+                for cls in 0..10u64 {
+                    yb.push(if cls == lbl { 1.0 } else { 0.0 })
+                }
+            }
+            let x_id = bml.torch.Session.leaf_3d(mut s, cur_b, 13, 24, xb)?
+            let y_id = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(cur_b, 10, yb)?)?
+            let h = bml.torch.relu(mut s, bml.torch.Conv1d.forward(conv, mut s, x_id)?)?
+            let flat = bml.torch.flatten(mut s, h)?
+            let logits = bml.torch.Linear.forward(head, mut s, flat)?
+            let loss = bml.torch.cross_entropy_logits(mut s, logits, y_id)?
+            let lv = bml.torch.Session.tensor(s, loss)?.get(0, 0)?
+            if first {
+                init_loss = lv
+                first = false
+            }
+            final_loss = lv
+            bml.torch.Session.zero_grad(mut s)
+            bml.torch.Session.backward(mut s, loss)?
+            bml.torch.AdamW.step(opt, mut s, params.clone(), mut state)?
+            bml.torch.compact_tape(mut s)
+            start = stop
+        }
+    }
+
+    let guard = bml.torch.no_grad_enter(mut s)
+    let x_te_id = bml.torch.Session.leaf_3d(mut s, n_te, 13, 24, d.seq_te)?
+    let h_te = bml.torch.relu(mut s, bml.torch.Conv1d.forward(conv, mut s, x_te_id)?)?
+    let flat_te = bml.torch.flatten(mut s, h_te)?
+    let logits_te = bml.torch.Session.tensor(s, bml.torch.Linear.forward(head, mut s, flat_te)?)?
+    bml.torch.no_grad_exit(mut s, guard)
+
+    let ok: u64 = 0
+    for i in 0..n_te {
+        if logits_te.row(i)?.argmax()? == d.y_te[i] { ok += 1 }
+    }
+    (ok.to_f64() / n_te.to_f64(), init_loss, final_loss)
+}
+
+pub fn run_audio_fsdd_bench(data_dir: str, warmup: u64, samples: u64) -> AudioFsddResult needs { std.sys.Fs } fails { bml.core.Error, std.sys.IoError, std.Malformed } {
+    let manifest_text = std.sys.Fs.read_text(join_path(data_dir, "spoken-digits/manifest.csv"))?
+    let df = bml.frame.DataFrame.from_csv(manifest_text, true, ',')?
+    let c_fn = df.column("filename")?
+    let c_lbl = df.column("label")?
+    let c_sp = df.column("split")?
+    let wav_bytes: Vec<Vec<u8>> = []
+    let labels: Vec<u64> = []
+    let splits: Vec<str> = []
+    let base_dir = join_path(data_dir, "spoken-digits")
+    for i in 0..df.nrows() {
+        let p = join_path(base_dir, c_fn.get_str(i)?)
+        wav_bytes.push(std.sys.Fs.read(p)?)
+        labels.push(c_lbl.get_i64(i)?.to_u64())
+        splits.push(c_sp.get_str(i)?.clone())
+    }
+
+    for _ in 0..warmup { let _ = ad_extract_all(wav_bytes, labels, splits)? }
+    let dsp_times: Vec<u64> = []
+    let d_opt: Option<AudioData> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let v = ad_extract_all(wav_bytes, labels, splits)?
+        let t1 = std.perf.now_ns()
+        d_opt = .Some(v)
+        dsp_times.push(t1 - t0)
+    }
+    let d = match d_opt {
+        .Some(v) => v
+        .None => ad_extract_all(wav_bytes, labels, splits)?
+    }
+    let st_dsp = compute_stats(warmup, mut dsp_times, d.mfcc_sum)
+
+    for _ in 0..warmup { let _ = ad_run_rf(d)? }
+    let rf_times: Vec<u64> = []
+    let rf_opt: Option<f64> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = ad_run_rf(d)?
+        let t1 = std.perf.now_ns()
+        rf_opt = .Some(res)
+        rf_times.push(t1 - t0)
+    }
+    let rf_acc = match rf_opt {
+        .Some(v) => v
+        .None => ad_run_rf(d)?
+    }
+    let st_rf = compute_stats(warmup, mut rf_times, rf_acc)
+
+    for _ in 0..warmup { let _ = ad_run_mlp(d)? }
+    let mlp_times: Vec<u64> = []
+    let mlp_opt: Option<(f64, bool)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = ad_run_mlp(d)?
+        let t1 = std.perf.now_ns()
+        mlp_opt = .Some(res)
+        mlp_times.push(t1 - t0)
+    }
+    let (mlp_acc, bma1_ok) = match mlp_opt {
+        .Some(v) => v
+        .None => ad_run_mlp(d)?
+    }
+    let st_mlp = compute_stats(warmup, mut mlp_times, mlp_acc)
+
+    for _ in 0..warmup { let _ = ad_run_conv1d_adamw(d)? }
+    let c1_times: Vec<u64> = []
+    let c1_opt: Option<(f64, f64, f64)> = .None
+    for _ in 0..samples {
+        let t0 = std.perf.now_ns()
+        let res = ad_run_conv1d_adamw(d)?
+        let t1 = std.perf.now_ns()
+        c1_opt = .Some(res)
+        c1_times.push(t1 - t0)
+    }
+    let (c1_acc, c1_init, c1_fin) = match c1_opt {
+        .Some(v) => v
+        .None => ad_run_conv1d_adamw(d)?
+    }
+    let st_conv1d = compute_stats(warmup, mut c1_times, c1_acc)
+
+    AudioFsddResult {
+        train_clips: d.y_tr.len(),
+        test_clips: d.y_te.len(),
+        mfcc_sum: d.mfcc_sum,
+        rf_acc,
+        mlp_acc,
+        bma1_identical: bma1_ok,
+        conv1d_acc: c1_acc,
+        conv1d_init_loss: c1_init,
+        conv1d_final_loss: c1_fin,
+        st_dsp,
+        st_rf,
+        st_mlp,
+        st_conv1d,
+    }
+}
