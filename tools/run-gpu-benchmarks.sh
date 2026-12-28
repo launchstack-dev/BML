@@ -9,6 +9,13 @@
 # Writes raw JSON evidence to artifacts/gpu-benchmarks-raw.json.
 set -euo pipefail
 
+if { [ -n "${WSL_DISTRO_NAME:-}" ] || [ -n "${WSL_INTEROP:-}" ]; } \
+  && [ -z "${COLAB_RELEASE_TAG:-}" ] && [ -z "${COLAB_GPU:-}" ] \
+  && [ "${BML_ALLOW_LOCAL_CUDA:-0}" != "1" ]; then
+  echo "Refusing to use local WSL2 GPU; run GPU benchmarks on Google Colab (tools/bml_colab.ipynb) or set BML_ALLOW_LOCAL_CUDA=1." >&2
+  exit 2
+fi
+
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 

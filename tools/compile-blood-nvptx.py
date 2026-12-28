@@ -320,8 +320,14 @@ def build_nvptx_module_ir(
 
 
 def verify_ptx_with_cuda(ptx_path: pathlib.Path) -> None:
-    if not pathlib.Path("/usr/lib/wsl/lib/libcuda.so.1").exists():
-        print("CUDA library absent; skipping cuModuleLoadDataEx check")
+    if os.environ.get("BML_CUDA_DISABLE") in ("1", "true"):
+        print("BML_CUDA_DISABLE set; skipping cuModuleLoadDataEx check")
+        return
+    in_colab = bool(os.environ.get("COLAB_RELEASE_TAG") or os.environ.get("COLAB_GPU"))
+    is_wsl = bool(os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"))
+    allow_local = os.environ.get("BML_ALLOW_LOCAL_CUDA") == "1"
+    if is_wsl and not in_colab and not allow_local:
+        print("Local WSL2 GPU disabled by default; skipping cuModuleLoadDataEx check (run on Colab or set BML_ALLOW_LOCAL_CUDA=1)")
         return
     c_path = WS / "verify_nvptx.c"
     bin_path = WS / "verify_nvptx"
@@ -329,6 +335,7 @@ def verify_ptx_with_cuda(ptx_path: pathlib.Path) -> None:
         r'''
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <dlfcn.h>
 typedef int CUresult; typedef int CUdevice; typedef void *CUcontext; typedef void *CUmodule; typedef void *CUfunction;
 int main(int argc, char **argv) {
@@ -340,8 +347,14 @@ int main(int argc, char **argv) {
     if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) return 4;
     buf[sz] = 0; fclose(f);
 
-    void *lib = dlopen("/usr/lib/wsl/lib/libcuda.so.1", RTLD_LAZY);
-    if (!lib) { fprintf(stderr, "dlopen failed\n"); return 5; }
+    void *lib = dlopen("libcuda.so.1", RTLD_LAZY);
+    if (!lib) {
+        const char *allow_local = getenv("BML_ALLOW_LOCAL_CUDA");
+        if (allow_local && strcmp(allow_local, "1") == 0) {
+            lib = dlopen("/usr/lib/wsl/lib/libcuda.so.1", RTLD_LAZY);
+        }
+    }
+    if (!lib) { printf("CUDA library absent; skipping cuModuleLoadDataEx check\n"); free(buf); return 0; }
     CUresult (*cuInit)(unsigned) = dlsym(lib, "cuInit");
     CUresult (*cuDeviceGet)(CUdevice*, int) = dlsym(lib, "cuDeviceGet");
     CUresult (*cuCtxCreate)(CUcontext*, unsigned, CUdevice) = dlsym(lib, "cuCtxCreate_v2");

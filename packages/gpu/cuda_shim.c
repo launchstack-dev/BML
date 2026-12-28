@@ -336,8 +336,26 @@ static int ensure_default_probed(void) {
     g_default_driver.probed = 1;
     g_default_driver.available = 0;
 
+    const char *disable = getenv("BML_CUDA_DISABLE");
+    if (disable && (strcmp(disable, "1") == 0 || strcmp(disable, "true") == 0)) {
+        return 0;
+    }
+    const char *in_colab = getenv("COLAB_RELEASE_TAG");
+    if (!in_colab) {
+        in_colab = getenv("COLAB_GPU");
+    }
+    const char *is_wsl = getenv("WSL_DISTRO_NAME");
+    if (!is_wsl) {
+        is_wsl = getenv("WSL_INTEROP");
+    }
+    const char *allow_local = getenv("BML_ALLOW_LOCAL_CUDA");
+    int local_allowed = (allow_local && strcmp(allow_local, "1") == 0);
+    if (is_wsl && !in_colab && !local_allowed) {
+        return 0;
+    }
+
     void *h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (!h) {
+    if (!h && local_allowed) {
         h = dlopen("/usr/lib/wsl/lib/libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
     }
     if (!h) {

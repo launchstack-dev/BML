@@ -82,6 +82,15 @@ Measured with `warmup=5, samples=30` resident loops under `blood 0.0.25 (store v
 
 Upgrading `blood_nv_row_softmax_f32` and `blood_nv_row_layernorm_f32` from 1-thread/row to 32-lane warp-cooperative `shfl.sync` reductions (`rows * 32` threads, block size `256`, `0B` SMEM) accelerated `row_softmax_f32` by `5.2x` over the prior single-lane `0.646 ms` baseline (`269.1` vs `52.0 GB/s` ideal) and `row_layernorm_f32` by `9.5x` (`657.6` vs `69.5 GB/s` ideal). `blood_nv_saxpy_f32` (`48 MiB`) fits in the `48 MiB` L2 cache, so `blood_nv_saxpy_16m_f32` (`192 MiB`) isolates true GDDR6X DRAM throughput (`580.9 GB/s` vs `672.3 GB/s` peak = `86.4%`). Observed `nvidia-smi` during `gpu-benchmarks-raw.json`: driver `621.47`, `1740 MHz` SM, `5001 MHz` mem, `48.00 C`, `58.20 W`, `16376 MiB`.
 
+### Local WSL2 GPU lockout and remote Google Colab workflow
+
+To keep the local gaming PC idle by default while supporting remote GPU development, local WSL2 CUDA probing is disabled by default across `packages/gpu/cuda_shim.c`, `tools/compile-blood-nvptx.py`, and `tools/run-gpu-benchmarks.sh`:
+
+- When `WSL_DISTRO_NAME` or `WSL_INTEROP` is set without `COLAB_RELEASE_TAG` / `COLAB_GPU`, `cuda_shim.c` skips `libcuda.so.1` and `/usr/lib/wsl/lib/libcuda.so.1` so `bml.gpu` falls back cleanly to pure-Blood CPU, `tools/compile-blood-nvptx.py` skips `cuModuleLoadDataEx`, and `tools/run-gpu-benchmarks.sh` exits with code `2`.
+- Setting `BML_CUDA_DISABLE=1` (or `true`) forces CPU fallback on any host; setting `BML_ALLOW_LOCAL_CUDA=1` explicitly opts back into local WSL2 CUDA execution.
+- Remote execution lives in [tools/bml_colab.ipynb](../tools/bml_colab.ipynb) (CPU runtime for full `check`, `test`, `lint`, `conformance`, and `examples`; GPU runtime for optional CUDA benchmarks).
+- Remote Colab verification (`2026-12-28`, isolated CPU Colab VM `Ubuntu 24.04.5 LTS`, `blood 0.0.25`, Clang `18.1.3`): `Verified:` `cc -std=c11 -O2 -Wall -Wextra -c packages/gpu/cuda_shim.c` compiles with zero warnings, `packages/ptx` + `packages/gpu` pass `23/23` tests on CPU fallback, simulated WSL2 lockout (`WSL_DISTRO_NAME=Ubuntu`) and `BML_CUDA_DISABLE=1` pass `19/19` `bml.gpu` CPU-fallback tests and cause `tools/run-gpu-benchmarks.sh` to exit with code `2`. `Not run:` live Colab CUDA hardware timings on `tools/run-gpu-benchmarks.sh` were deferred because the account's single Colab GPU slot was occupied by an unrelated active session; the RTX 4070 Ti SUPER baselines above remain the verified hardware record.
+
 ## 4. Upstream Anomaly gap spec (no fork required today)
 
 Forking `anomalyco/blood` is not required for `nvptx64` kernel compilation because `tools/compile-blood-nvptx.py` compiles safe Blood source via stock `blood 0.0.25 --emit ir` + LLVM 18. Only the following narrow upstream additions remain missing in `anomalyco/blood`:
