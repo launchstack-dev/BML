@@ -175,6 +175,12 @@ pub fn reshape_4d(mut s: Session, a_id: u64, n: u64, c: u64, h: u64, w: u64) -> 
     reshape_nd(mut s, a_id, sh)?
 }
 
+/// Reshape to 5D `(n, c, d, h, w)` keeping row-major element order.
+pub fn reshape_5d(mut s: Session, a_id: u64, n: u64, c: u64, d: u64, h: u64, w: u64) -> u64 fails { bml.core.Error } {
+    let sh = TensorShape.d5(n, c, d, h, w)?
+    reshape_nd(mut s, a_id, sh)?
+}
+
 /// Reshape to 3D `(b, t, d)` keeping row-major element order.
 pub fn reshape_3d(mut s: Session, a_id: u64, b: u64, t: u64, d: u64) -> u64 fails { bml.core.Error } {
     let sh = TensorShape.d3(b, t, d)?

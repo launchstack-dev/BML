@@ -1,0 +1,480 @@
+namespace bml.torch
+
+priv const CEXT_FD_H: f64 = 1.0e-6
+priv const CEXT_FD_TOL: f64 = 1.0e-5
+
+priv fn cext_perturb_linear(a: bml.array.Array, idx: u64, delta: f64) -> bml.array.Array fails { bml.core.Error } {
+    let rows = a.rows()
+    let cols = a.cols()
+    let xs = a.to_f64_vec()
+    xs[idx] += delta
+    bml.array.Array.from_vec_f64(rows, cols, move xs)?
+}
+
+priv fn cext_nonuniform_vec(n: u64, offset: f64, scale: f64) -> Vec<f64> {
+    let out = std.Vec.with_capacity<f64>(n)
+    for k in 0..n {
+        let v = (((k * 11 + 5) % 17).to_f64() - 8.0) * scale + offset + 0.011 * k.to_f64()
+        out.push(v)
+    }
+    out
+}
+
+priv fn cext_target_for(mut s: Session, out_id: u64) -> u64 fails { bml.core.Error } {
+    let ov = s.tensor(out_id)?
+    let tv = cext_nonuniform_vec(ov.len(), -0.12, 0.11)
+    let t_arr = bml.array.Array.from_vec_f64(ov.rows(), ov.cols(), move tv)?
+    Session.leaf(mut s, t_arr)?
+}
+
+priv fn cext_mse_scalar(mut s: Session, pred_id: u64, target_id: u64) -> f64 fails { bml.core.Error } {
+    let loss_id = mse(mut s, pred_id, target_id)?
+    s.tensor(loss_id)?.get(0, 0)?
+}
+
+priv fn cext_assert_kaiming_bounds(vals: [f64], bound: f64) {
+    assert vals.len() > 0
+    let max_abs: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..vals.len() {
+        let v = vals[i]
+        assert v >= -bound - 1.0e-12 && v <= bound + 1.0e-12
+        if v.abs() > max_abs {
+            max_abs = v.abs()
+        }
+        sum += v
+    }
+    assert max_abs > bound * 0.1
+    assert sum.is_finite()
+}
+
+test "Kaiming uniform initialization draws weights and biases from U[-1/sqrt(fan_in), +1/sqrt(fan_in)]" {
+    // 1. Linear.new_kaiming: fan_in = 16 -> bound = 0.25.
+    let s1 = Session.new()
+    let l1 = Linear.new_kaiming(mut s1, 101, 16, 12)?
+    let s2 = Session.new()
+    let l2 = Linear.new_kaiming(mut s2, 101, 16, 12)?
+    let s3 = Session.new()
+    let l3 = Linear.new_kaiming(mut s3, 102, 16, 12)?
+    let lw1 = s1.tensor_vec(l1.weight)?
+    let lb1 = s1.tensor_vec(l1.bias)?
+    let lw2 = s2.tensor_vec(l2.weight)?
+    let lb2 = s2.tensor_vec(l2.bias)?
+    let lw3 = s3.tensor_vec(l3.weight)?
+    cext_assert_kaiming_bounds(lw1, 0.25)
+    cext_assert_kaiming_bounds(lb1, 0.25)
+    assert lw1 == lw2 && lb1 == lb2
+    assert lw1 != lw3
+
+    // Verify large-sample distribution mean and variance match U[-b, b] (var = b^2 / 3).
+    let sl = Session.new()
+    let big = Linear.new_kaiming(mut sl, 777, 25, 40)?
+    let big_w = sl.tensor_vec(big.weight)?
+    let big_b = sl.tensor_vec(big.bias)?
+    let b_bound = 1.0 / (25.0f64).sqrt()
+    cext_assert_kaiming_bounds(big_w, b_bound)
+    cext_assert_kaiming_bounds(big_b, b_bound)
+    let mean: f64 = 0.0
+    let sq: f64 = 0.0
+    for i in 0..big_w.len() {
+        mean += big_w[i]
+        sq += big_w[i] * big_w[i]
+    }
+    let nf = big_w.len().to_f64()
+    let mu = mean / nf
+    let var = sq / nf - mu * mu
+    let expected_var = (b_bound * b_bound) / 3.0
+    assert mu.abs() < 0.03
+    assert (var - expected_var).abs() < expected_var * 0.2
+
+    // 2. Mlp.new_kaiming: layer 1 fan_in = 9 (bound = 1/3), layer 2 fan_in = 16 (bound = 1/4).
+    let sm = Session.new()
+    let mlp = Mlp.new_kaiming(mut sm, 202, 9, 16, 8)?
+    assert mlp.parameters().len() == 4
+    cext_assert_kaiming_bounds(sm.tensor_vec(mlp.layers[0].weight)?, 1.0 / 3.0)
+    cext_assert_kaiming_bounds(sm.tensor_vec(mlp.layers[0].bias)?, 1.0 / 3.0)
+    cext_assert_kaiming_bounds(sm.tensor_vec(mlp.layers[1].weight)?, 0.25)
+    cext_assert_kaiming_bounds(sm.tensor_vec(mlp.layers[1].bias)?, 0.25)
+
+    // 3. Conv1d.new_kaiming: c_in=3, k=3 -> fan_in=9, bound = 1/3.
+    let sc1 = Session.new()
+    let c1 = Conv1d.new_kaiming(mut sc1, 303, 3, 8, 3, 1, 0, true)?
+    cext_assert_kaiming_bounds(sc1.tensor_vec(c1.weight)?, 1.0 / 3.0)
+    let c1_bid = match c1.bias { .Some(id) => id, .None => 0 }
+    cext_assert_kaiming_bounds(sc1.tensor_vec(c1_bid)?, 1.0 / 3.0)
+
+    // 4. Conv2d.new_kaiming: c_in=4, kh=2, kw=2 -> fan_in=16, bound = 0.25.
+    let sc2 = Session.new()
+    let c2 = Conv2d.new_kaiming(mut sc2, 404, 4, 8, 2, 1, 0, true)?
+    cext_assert_kaiming_bounds(sc2.tensor_vec(c2.weight)?, 0.25)
+    let c2_bid = match c2.bias { .Some(id) => id, .None => 0 }
+    cext_assert_kaiming_bounds(sc2.tensor_vec(c2_bid)?, 0.25)
+
+    // 5. ConvTranspose1d.new_kaiming: c_out=4, k=4 -> fan_in=16, bound = 0.25.
+    let sct1 = Session.new()
+    let ct1 = ConvTranspose1d.new_kaiming(mut sct1, 505, 3, 4, 4, 2, 1, 0, true)?
+    cext_assert_kaiming_bounds(sct1.tensor_vec(ct1.weight)?, 0.25)
+    let ct1_bid = match ct1.bias { .Some(id) => id, .None => 0 }
+    cext_assert_kaiming_bounds(sct1.tensor_vec(ct1_bid)?, 0.25)
+
+    // 6. ConvTranspose2d.new_kaiming: c_out=4, kh=2, kw=2 -> fan_in=16, bound = 0.25.
+    let sct2 = Session.new()
+    let ct2 = ConvTranspose2d.new_kaiming(mut sct2, 606, 3, 4, 2, 2, 0, 1, true)?
+    cext_assert_kaiming_bounds(sct2.tensor_vec(ct2.weight)?, 0.25)
+    let ct2_bid = match ct2.bias { .Some(id) => id, .None => 0 }
+    cext_assert_kaiming_bounds(sct2.tensor_vec(ct2_bid)?, 0.25)
+
+    // 7. Conv3d.new_kaiming: c_in=2, kd=2, kh=2, kw=2 -> fan_in=16, bound = 0.25.
+    let sc3 = Session.new()
+    let c3 = Conv3d.new_kaiming(mut sc3, 707, 2, 6, 2, 1, 0, true)?
+    cext_assert_kaiming_bounds(sc3.tensor_vec(c3.weight)?, 0.25)
+    let c3_bid = match c3.bias { .Some(id) => id, .None => 0 }
+    cext_assert_kaiming_bounds(sc3.tensor_vec(c3_bid)?, 0.25)
+}
+
+test "ConvTranspose1d forward and finite difference gradients across stride pad and output_padding" {
+    // 1. Stride=2, pad=1, output_pad=1 with bias: (2, 2, 4) -> (2, 3, 8).
+    let s = Session.new()
+    let x = Session.param_3d(mut s, 2, 2, 4, cext_nonuniform_vec(16, 0.1, 0.14))?
+    let conv = ConvTranspose1d.new_kaiming(mut s, 11, 2, 3, 3, 2, 1, 1, true)?
+    assert ConvTranspose1d.parameters(conv).len() == 2
+    let b_id = match conv.bias { .Some(id) => id, .None => 0 }
+    let y = ConvTranspose1d.forward(conv, mut s, x)?
+    assert s.shape_3d(y)? == (2, 3, 8)
+    let t = cext_target_for(mut s, y)?
+    let loss = mse(mut s, y, t)?
+    s.backward(loss)?
+
+    let check_ids: Vec<u64> = [x, conv.weight, b_id]
+    for ci in 0..check_ids.len() {
+        let pid = check_ids[ci]
+        let orig = s.tensor(pid)?
+        let grad = s.grad_vec(pid)?
+        for k in 0..orig.len() {
+            let plus = cext_perturb_linear(orig, k, CEXT_FD_H)?
+            s.set_param(pid, plus)?
+            let yp = ConvTranspose1d.forward(conv, mut s, x)?
+            let lp = cext_mse_scalar(mut s, yp, t)?
+            let minus = cext_perturb_linear(orig, k, -CEXT_FD_H)?
+            s.set_param(pid, minus)?
+            let ym = ConvTranspose1d.forward(conv, mut s, x)?
+            let lm = cext_mse_scalar(mut s, ym, t)?
+            assert (grad[k] - (lp - lm) / (2.0 * CEXT_FD_H)).abs() <= CEXT_FD_TOL
+        }
+        s.set_param(pid, orig)?
+    }
+
+    // 2. Stride=1, pad=1, output_pad=0 without bias: (1, 2, 5) -> (1, 2, 5).
+    let s2 = Session.new()
+    let x2 = Session.param_3d(mut s2, 1, 2, 5, cext_nonuniform_vec(10, -0.2, 0.13))?
+    let conv2 = ConvTranspose1d.new(mut s2, 13, 2, 2, 3, 1, 1, 0, false)?
+    assert ConvTranspose1d.parameters(conv2).len() == 1
+    let y2 = ConvTranspose1d.forward(conv2, mut s2, x2)?
+    assert s2.shape_3d(y2)? == (1, 2, 5)
+    let t2 = cext_target_for(mut s2, y2)?
+    let l2 = mse(mut s2, y2, t2)?
+    s2.backward(l2)?
+
+    let check2: Vec<u64> = [x2, conv2.weight]
+    for ci in 0..check2.len() {
+        let pid = check2[ci]
+        let orig = s2.tensor(pid)?
+        let grad = s2.grad_vec(pid)?
+        for k in 0..orig.len() {
+            let plus = cext_perturb_linear(orig, k, CEXT_FD_H)?
+            s2.set_param(pid, plus)?
+            let yp = ConvTranspose1d.forward(conv2, mut s2, x2)?
+            let lp = cext_mse_scalar(mut s2, yp, t2)?
+            let minus = cext_perturb_linear(orig, k, -CEXT_FD_H)?
+            s2.set_param(pid, minus)?
+            let ym = ConvTranspose1d.forward(conv2, mut s2, x2)?
+            let lm = cext_mse_scalar(mut s2, ym, t2)?
+            assert (grad[k] - (lp - lm) / (2.0 * CEXT_FD_H)).abs() <= CEXT_FD_TOL
+        }
+        s2.set_param(pid, orig)?
+    }
+}
+
+test "ConvTranspose2d forward and finite difference gradients across asymmetric stride pad and output_padding" {
+    // 1. Asymmetric stride=(2,3), pad=(1,1), output_pad=(1,2), kernel=(3,2) with bias: (2, 2, 3, 3) -> (2, 2, 6, 8).
+    let s = Session.new()
+    let x = Session.param_4d(mut s, 2, 2, 3, 3, cext_nonuniform_vec(36, 0.05, 0.12))?
+    let conv = ConvTranspose2d.new_2d_kaiming(mut s, 21, 2, 2, 3, 2, 2, 3, 1, 1, 1, 2, true)?
+    assert ConvTranspose2d.parameters(conv).len() == 2
+    let b_id = match conv.bias { .Some(id) => id, .None => 0 }
+    let y = ConvTranspose2d.forward(conv, mut s, x)?
+    assert s.shape_4d(y)? == (2, 2, 6, 8)
+    let t = cext_target_for(mut s, y)?
+    let loss = mse(mut s, y, t)?
+    s.backward(loss)?
+
+    let check_ids: Vec<u64> = [x, conv.weight, b_id]
+    for ci in 0..check_ids.len() {
+        let pid = check_ids[ci]
+        let orig = s.tensor(pid)?
+        let grad = s.grad_vec(pid)?
+        for k in 0..orig.len() {
+            let plus = cext_perturb_linear(orig, k, CEXT_FD_H)?
+            s.set_param(pid, plus)?
+            let yp = ConvTranspose2d.forward(conv, mut s, x)?
+            let lp = cext_mse_scalar(mut s, yp, t)?
+            let minus = cext_perturb_linear(orig, k, -CEXT_FD_H)?
+            s.set_param(pid, minus)?
+            let ym = ConvTranspose2d.forward(conv, mut s, x)?
+            let lm = cext_mse_scalar(mut s, ym, t)?
+            assert (grad[k] - (lp - lm) / (2.0 * CEXT_FD_H)).abs() <= CEXT_FD_TOL
+        }
+        s.set_param(pid, orig)?
+    }
+
+    // 2. Stride=(1,1), pad=(0,1), output_pad=(0,0) without bias: (1, 2, 3, 3) -> (1, 2, 4, 2).
+    let s2 = Session.new()
+    let x2 = Session.param_4d(mut s2, 1, 2, 3, 3, cext_nonuniform_vec(18, -0.1, 0.15))?
+    let conv2 = ConvTranspose2d.new_2d(mut s2, 23, 2, 2, 2, 2, 1, 1, 0, 1, 0, 0, false)?
+    assert ConvTranspose2d.parameters(conv2).len() == 1
+    let y2 = ConvTranspose2d.forward(conv2, mut s2, x2)?
+    assert s2.shape_4d(y2)? == (1, 2, 4, 2)
+    let t2 = cext_target_for(mut s2, y2)?
+    let l2 = mse(mut s2, y2, t2)?
+    s2.backward(l2)?
+
+    let check2: Vec<u64> = [x2, conv2.weight]
+    for ci in 0..check2.len() {
+        let pid = check2[ci]
+        let orig = s2.tensor(pid)?
+        let grad = s2.grad_vec(pid)?
+        for k in 0..orig.len() {
+            let plus = cext_perturb_linear(orig, k, CEXT_FD_H)?
+            s2.set_param(pid, plus)?
+            let yp = ConvTranspose2d.forward(conv2, mut s2, x2)?
+            let lp = cext_mse_scalar(mut s2, yp, t2)?
+            let minus = cext_perturb_linear(orig, k, -CEXT_FD_H)?
+            s2.set_param(pid, minus)?
+            let ym = ConvTranspose2d.forward(conv2, mut s2, x2)?
+            let lm = cext_mse_scalar(mut s2, ym, t2)?
+            assert (grad[k] - (lp - lm) / (2.0 * CEXT_FD_H)).abs() <= CEXT_FD_TOL
+        }
+        s2.set_param(pid, orig)?
+    }
+}
+
+test "Conv3d 5D shape forward and finite difference gradients with and without bias" {
+    let sh5 = TensorShape.d5(2, 2, 3, 3, 3)?
+    assert sh5.ndim() == 5 && sh5.numel() == 108
+    let (sh_n, sh_c, sh_d, sh_h, sh_w) = sh5.as_ncdhw()?
+    assert sh_n == 2 && sh_c == 2 && sh_d == 3 && sh_h == 3 && sh_w == 3
+    assert sh5.as_2d_storage() == (2, 54)
+
+    // 1. Asymmetric stride=(1,2,1), pad=(1,0,1), kernel=(2,2,3) with bias: (2, 2, 2, 3, 3) -> (2, 2, 3, 1, 3).
+    let s = Session.new()
+    let x = Session.param_5d(mut s, 2, 2, 2, 3, 3, cext_nonuniform_vec(72, 0.08, 0.12))?
+    assert s.ndim(x)? == 5
+    let (xn, xc, xd, xh, xw) = s.shape_5d(x)?
+    assert xn == 2 && xc == 2 && xd == 2 && xh == 3 && xw == 3
+    let conv = Conv3d.new_3d_kaiming(mut s, 31, 2, 2, 2, 2, 3, 1, 2, 1, 1, 0, 1, true)?
+    assert Conv3d.parameters(conv).len() == 2
+    let b_id = match conv.bias { .Some(id) => id, .None => 0 }
+    let y = Conv3d.forward(conv, mut s, x)?
+    let (yn, yc, yd, yh, yw) = s.shape_5d(y)?
+    assert yn == 2 && yc == 2 && yd == 3 && yh == 1 && yw == 3
+    let t = cext_target_for(mut s, y)?
+    let loss = mse(mut s, y, t)?
+    s.backward(loss)?
+
+    let check_ids: Vec<u64> = [x, conv.weight, b_id]
+    for ci in 0..check_ids.len() {
+        let pid = check_ids[ci]
+        let orig = s.tensor(pid)?
+        let grad = s.grad_vec(pid)?
+        for k in 0..orig.len() {
+            let plus = cext_perturb_linear(orig, k, CEXT_FD_H)?
+            s.set_param(pid, plus)?
+            let yp = Conv3d.forward(conv, mut s, x)?
+            let lp = cext_mse_scalar(mut s, yp, t)?
+            let minus = cext_perturb_linear(orig, k, -CEXT_FD_H)?
+            s.set_param(pid, minus)?
+            let ym = Conv3d.forward(conv, mut s, x)?
+            let lm = cext_mse_scalar(mut s, ym, t)?
+            assert (grad[k] - (lp - lm) / (2.0 * CEXT_FD_H)).abs() <= CEXT_FD_TOL
+        }
+        s.set_param(pid, orig)?
+    }
+
+    // 2. Stride=(2,2,2), pad=(0,1,0) without bias: (1, 2, 3, 2, 3) -> (1, 2, 1, 2, 1).
+    let s2 = Session.new()
+    let x2 = Session.param_5d(mut s2, 1, 2, 3, 2, 3, cext_nonuniform_vec(36, -0.1, 0.14))?
+    let conv2 = Conv3d.new_3d(mut s2, 33, 2, 2, 2, 2, 2, 2, 2, 2, 0, 1, 0, false)?
+    assert Conv3d.parameters(conv2).len() == 1
+    let y2 = Conv3d.forward(conv2, mut s2, x2)?
+    let (y2n, y2c, y2d, y2h, y2w) = s2.shape_5d(y2)?
+    assert y2n == 1 && y2c == 2 && y2d == 1 && y2h == 2 && y2w == 1
+    let t2 = cext_target_for(mut s2, y2)?
+    let l2 = mse(mut s2, y2, t2)?
+    s2.backward(l2)?
+
+    let check2: Vec<u64> = [x2, conv2.weight]
+    for ci in 0..check2.len() {
+        let pid = check2[ci]
+        let orig = s2.tensor(pid)?
+        let grad = s2.grad_vec(pid)?
+        for k in 0..orig.len() {
+            let plus = cext_perturb_linear(orig, k, CEXT_FD_H)?
+            s2.set_param(pid, plus)?
+            let yp = Conv3d.forward(conv2, mut s2, x2)?
+            let lp = cext_mse_scalar(mut s2, yp, t2)?
+            let minus = cext_perturb_linear(orig, k, -CEXT_FD_H)?
+            s2.set_param(pid, minus)?
+            let ym = Conv3d.forward(conv2, mut s2, x2)?
+            let lm = cext_mse_scalar(mut s2, ym, t2)?
+            assert (grad[k] - (lp - lm) / (2.0 * CEXT_FD_H)).abs() <= CEXT_FD_TOL
+        }
+        s2.set_param(pid, orig)?
+    }
+}
+
+test "ConvTranspose1d ConvTranspose2d and Conv3d reject invalid configs with ERR_CONV_CONFIG" {
+    let s = Session.new()
+
+    // output_padding >= stride fails with ERR_CONV_CONFIG.
+    let bad_op1 = try {
+        ConvTranspose1d.new(mut s, 1, 2, 2, 3, 2, 0, 2, true)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code } => code == ERR_CONV_CONFIG,
+        err => fail err,
+    }
+    assert bad_op1
+
+    let bad_op1k = try {
+        ConvTranspose1d.new_kaiming(mut s, 1, 2, 2, 3, 1, 0, 1, true)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code } => code == ERR_CONV_CONFIG,
+        err => fail err,
+    }
+    assert bad_op1k
+
+    let bad_op2 = try {
+        ConvTranspose2d.new_2d(mut s, 1, 2, 2, 3, 3, 2, 2, 0, 0, 1, 2, true)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code } => code == ERR_CONV_CONFIG,
+        err => fail err,
+    }
+    assert bad_op2
+
+    let bad_stride3 = try {
+        Conv3d.new_3d(mut s, 1, 2, 2, 2, 2, 2, 1, 0, 1, 0, 0, 0, true)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code } => code == ERR_CONV_CONFIG,
+        err => fail err,
+    }
+    assert bad_stride3
+
+    // Excessive padding collapsing ConvTranspose1d output length to <= 0 fails with ERR_CONV_CONFIG.
+    let x1 = Session.leaf_3d(mut s, 1, 2, 1, [0.5, -0.5])?
+    let w1 = Session.param_3d(mut s, 2, 2, 2, cext_nonuniform_vec(8, 0.0, 0.1))?
+    let bad_pad1 = try {
+        conv_transpose1d(mut s, x1, w1, .None, 1, 2, 0)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code } => code == ERR_CONV_CONFIG,
+        err => fail err,
+    }
+    assert bad_pad1
+
+    // Excessive padding collapsing ConvTranspose2d output dim to <= 0 fails with ERR_CONV_CONFIG.
+    let x2 = Session.leaf_4d(mut s, 1, 2, 1, 2, [0.1, 0.2, 0.3, 0.4])?
+    let w2 = Session.param_4d(mut s, 2, 2, 2, 2, cext_nonuniform_vec(16, 0.0, 0.1))?
+    let bad_pad2 = try {
+        conv_transpose2d(mut s, x2, w2, .None, 1, 1, 2, 0, 0, 0)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code } => code == ERR_CONV_CONFIG,
+        err => fail err,
+    }
+    assert bad_pad2
+
+    // Kernel larger than padded 3D input fails with ERR_CONV_CONFIG.
+    let x5 = Session.leaf_5d(mut s, 1, 2, 2, 2, 2, cext_nonuniform_vec(16, 0.0, 0.1))?
+    let w5 = Session.param_5d(mut s, 2, 2, 3, 2, 2, cext_nonuniform_vec(48, 0.0, 0.1))?
+    let bad_k3 = try {
+        conv3d(mut s, x5, w5, .None, 1, 1, 1, 0, 0, 0)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code } => code == ERR_CONV_CONFIG,
+        err => fail err,
+    }
+    assert bad_k3
+
+    // Bad bias length fails with ERR_CONV_CONFIG.
+    let bad_b = Session.leaf(mut s, bml.array.Array.from_f64(1, 5, [0.1, 0.2, 0.3, 0.4, 0.5])?)?
+    let bad_bias1 = try {
+        conv_transpose1d(mut s, x1, w1, .Some(bad_b), 1, 0, 0)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code } => code == ERR_CONV_CONFIG,
+        err => fail err,
+    }
+    assert bad_bias1
+
+    // Channel mismatch fails with DimensionMismatch.
+    let w_bad_ch = Session.param_3d(mut s, 3, 2, 2, cext_nonuniform_vec(12, 0.0, 0.1))?
+    let bad_ch = try {
+        conv_transpose1d(mut s, x1, w_bad_ch, .None, 1, 0, 0)?
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true,
+        err => fail err,
+    }
+    assert bad_ch
+}
+
+test "BMT2 ParamMap codec round-trip for Conv1d ConvTranspose1d ConvTranspose2d and Conv3d" {
+    let s1 = Session.new()
+    let c1 = Conv1d.new_kaiming(mut s1, 41, 2, 3, 3, 1, 1, true)?
+    let ct1 = ConvTranspose1d.new_kaiming(mut s1, 42, 2, 3, 3, 2, 1, 1, true)?
+    let ct2 = ConvTranspose2d.new_kaiming(mut s1, 43, 2, 3, 2, 2, 0, 1, true)?
+    let c3 = Conv3d.new_kaiming(mut s1, 44, 2, 3, 2, 1, 0, true)?
+
+    let b_c1 = Conv1d.encode(c1, s1)?
+    let b_ct1 = ConvTranspose1d.encode(ct1, s1)?
+    let b_ct2 = ConvTranspose2d.encode(ct2, s1)?
+    let b_c3 = Conv3d.encode(c3, s1)?
+
+    let s2 = Session.new()
+    let c1_b = Conv1d.new(mut s2, 941, 2, 3, 3, 1, 1, true)?
+    let ct1_b = ConvTranspose1d.new(mut s2, 942, 2, 3, 3, 2, 1, 1, true)?
+    let ct2_b = ConvTranspose2d.new(mut s2, 943, 2, 3, 2, 2, 0, 1, true)?
+    let c3_b = Conv3d.new(mut s2, 944, 2, 3, 2, 1, 0, true)?
+
+    Conv1d.load(c1_b, mut s2, b_c1)?
+    ConvTranspose1d.load(ct1_b, mut s2, b_ct1)?
+    ConvTranspose2d.load(ct2_b, mut s2, b_ct2)?
+    Conv3d.load(c3_b, mut s2, b_c3)?
+
+    let p1 = s1.parameters()
+    let p2 = s2.parameters()
+    assert p1.len() == p2.len()
+    for i in 0..p1.len() {
+        assert s1.shape_nd(p1[i])? == s2.shape_nd(p2[i])?
+        let v1 = s1.tensor_vec(p1[i])?
+        let v2 = s2.tensor_vec(p2[i])?
+        assert v1.len() == v2.len()
+        for k in 0..v1.len() {
+            assert std.f64.to_bits(v1[k]) == std.f64.to_bits(v2[k])
+        }
+    }
+
+    // Verify bit-identical 5D Conv3d forward after BMT2 reload.
+    let v5 = cext_nonuniform_vec(54, 0.1, 0.15)
+    let x5_1 = Session.leaf_5d(mut s1, 1, 2, 3, 3, 3, v5)?
+    let x5_2 = Session.leaf_5d(mut s2, 1, 2, 3, 3, 3, v5)?
+    let o1 = s1.tensor_vec(Conv3d.forward(c3, mut s1, x5_1)?)?
+    let o2 = s2.tensor_vec(Conv3d.forward(c3_b, mut s2, x5_2)?)?
+    assert o1.len() == o2.len()
+    for k in 0..o1.len() {
+        assert std.f64.to_bits(o1[k]) == std.f64.to_bits(o2[k])
+    }
+}

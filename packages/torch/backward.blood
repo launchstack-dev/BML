@@ -1091,6 +1091,120 @@ pub fn Session.backward(mut s: Session, loss_id: u64) -> () fails { bml.core.Err
                         accumulate_into(mut s, w_id, move grads.1)?
                         accumulate_into(mut s, b_id, move db_arr)?
                     }
+                    .ConvTranspose1d(x_id, w_id, stride, pad, _out_pad) => {
+                        let x_rows = s.nodes[x_id].value.rows()
+                        let x_cols = s.nodes[x_id].value.cols()
+                        let x_sh = s.nodes[x_id].shape.as_btd()?
+                        let w_rows = s.nodes[w_id].value.rows()
+                        let w_cols = s.nodes[w_id].value.cols()
+                        let w_sh = s.nodes[w_id].shape.as_btd()?
+                        let out_sh = s.nodes[i].shape.as_btd()?
+                        let grads = {
+                            let xv = node_f64_slice(s, x_id)?
+                            let wv = node_f64_slice(s, w_id)?
+                            let gv = g.as_f64_slice() ?? []
+                            conv_transpose1d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, stride, pad)?
+                        }
+                        accumulate_into(mut s, x_id, move grads.0)?
+                        accumulate_into(mut s, w_id, move grads.1)?
+                    }
+                    .ConvTranspose1dBias(x_id, w_id, b_id, stride, pad, _out_pad) => {
+                        let x_rows = s.nodes[x_id].value.rows()
+                        let x_cols = s.nodes[x_id].value.cols()
+                        let x_sh = s.nodes[x_id].shape.as_btd()?
+                        let w_rows = s.nodes[w_id].value.rows()
+                        let w_cols = s.nodes[w_id].value.cols()
+                        let w_sh = s.nodes[w_id].shape.as_btd()?
+                        let b_rows = s.nodes[b_id].value.rows()
+                        let b_cols = s.nodes[b_id].value.cols()
+                        let out_sh = s.nodes[i].shape.as_btd()?
+                        let grads = {
+                            let xv = node_f64_slice(s, x_id)?
+                            let wv = node_f64_slice(s, w_id)?
+                            let gv = g.as_f64_slice() ?? []
+                            conv_transpose1d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, stride, pad)?
+                        }
+                        let db_arr = bml.array.Array.from_vec_f64(b_rows, b_cols, move grads.2)?
+                        accumulate_into(mut s, x_id, move grads.0)?
+                        accumulate_into(mut s, w_id, move grads.1)?
+                        accumulate_into(mut s, b_id, move db_arr)?
+                    }
+                    .ConvTranspose2d(x_id, w_id, sh, sw, ph, pw, _oph, _opw) => {
+                        let x_rows = s.nodes[x_id].value.rows()
+                        let x_cols = s.nodes[x_id].value.cols()
+                        let x_sh = s.nodes[x_id].shape.as_nchw()?
+                        let w_rows = s.nodes[w_id].value.rows()
+                        let w_cols = s.nodes[w_id].value.cols()
+                        let w_sh = s.nodes[w_id].shape.as_nchw()?
+                        let out_sh = s.nodes[i].shape.as_nchw()?
+                        let grads = {
+                            let xv = node_f64_slice(s, x_id)?
+                            let wv = node_f64_slice(s, w_id)?
+                            let gv = g.as_f64_slice() ?? []
+                            conv_transpose2d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, sh, sw, ph, pw)?
+                        }
+                        accumulate_into(mut s, x_id, move grads.0)?
+                        accumulate_into(mut s, w_id, move grads.1)?
+                    }
+                    .ConvTranspose2dBias(x_id, w_id, b_id, sh, sw, ph, pw, _oph, _opw) => {
+                        let x_rows = s.nodes[x_id].value.rows()
+                        let x_cols = s.nodes[x_id].value.cols()
+                        let x_sh = s.nodes[x_id].shape.as_nchw()?
+                        let w_rows = s.nodes[w_id].value.rows()
+                        let w_cols = s.nodes[w_id].value.cols()
+                        let w_sh = s.nodes[w_id].shape.as_nchw()?
+                        let b_rows = s.nodes[b_id].value.rows()
+                        let b_cols = s.nodes[b_id].value.cols()
+                        let out_sh = s.nodes[i].shape.as_nchw()?
+                        let grads = {
+                            let xv = node_f64_slice(s, x_id)?
+                            let wv = node_f64_slice(s, w_id)?
+                            let gv = g.as_f64_slice() ?? []
+                            conv_transpose2d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, sh, sw, ph, pw)?
+                        }
+                        let db_arr = bml.array.Array.from_vec_f64(b_rows, b_cols, move grads.2)?
+                        accumulate_into(mut s, x_id, move grads.0)?
+                        accumulate_into(mut s, w_id, move grads.1)?
+                        accumulate_into(mut s, b_id, move db_arr)?
+                    }
+                    .Conv3d(x_id, w_id, sd, sh, sw, pd, ph, pw) => {
+                        let x_rows = s.nodes[x_id].value.rows()
+                        let x_cols = s.nodes[x_id].value.cols()
+                        let x_sh = s.nodes[x_id].shape.as_ncdhw()?
+                        let w_rows = s.nodes[w_id].value.rows()
+                        let w_cols = s.nodes[w_id].value.cols()
+                        let w_sh = s.nodes[w_id].shape.as_ncdhw()?
+                        let out_sh = s.nodes[i].shape.as_ncdhw()?
+                        let grads = {
+                            let xv = node_f64_slice(s, x_id)?
+                            let wv = node_f64_slice(s, w_id)?
+                            let gv = g.as_f64_slice() ?? []
+                            conv3d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, sd, sh, sw, pd, ph, pw)?
+                        }
+                        accumulate_into(mut s, x_id, move grads.0)?
+                        accumulate_into(mut s, w_id, move grads.1)?
+                    }
+                    .Conv3dBias(x_id, w_id, b_id, sd, sh, sw, pd, ph, pw) => {
+                        let x_rows = s.nodes[x_id].value.rows()
+                        let x_cols = s.nodes[x_id].value.cols()
+                        let x_sh = s.nodes[x_id].shape.as_ncdhw()?
+                        let w_rows = s.nodes[w_id].value.rows()
+                        let w_cols = s.nodes[w_id].value.cols()
+                        let w_sh = s.nodes[w_id].shape.as_ncdhw()?
+                        let b_rows = s.nodes[b_id].value.rows()
+                        let b_cols = s.nodes[b_id].value.cols()
+                        let out_sh = s.nodes[i].shape.as_ncdhw()?
+                        let grads = {
+                            let xv = node_f64_slice(s, x_id)?
+                            let wv = node_f64_slice(s, w_id)?
+                            let gv = g.as_f64_slice() ?? []
+                            conv3d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, sd, sh, sw, pd, ph, pw)?
+                        }
+                        let db_arr = bml.array.Array.from_vec_f64(b_rows, b_cols, move grads.2)?
+                        accumulate_into(mut s, x_id, move grads.0)?
+                        accumulate_into(mut s, w_id, move grads.1)?
+                        accumulate_into(mut s, b_id, move db_arr)?
+                    }
                     .MaxPool2d(x_id, kh, kw, sh, sw, ph, pw) => {
                         let x_rows = s.nodes[x_id].value.rows()
                         let x_cols = s.nodes[x_id].value.cols()

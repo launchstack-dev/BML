@@ -36,6 +36,32 @@ pub fn Linear.new(mut s: Session, seed: u64, in_features: u64, out_features: u64
     Linear { weight: weight_id, bias: bias_id, in_features, out_features }
 }
 
+/// Create a layer with PyTorch-parity fan-in Kaiming uniform weights and biases
+/// drawn from U[-bound, +bound] via SplitMix64(seed), where bound = 1 / sqrt(in_features).
+pub fn Linear.new_kaiming(mut s: Session, seed: u64, in_features: u64, out_features: u64) -> Linear fails { bml.core.Error } {
+    if in_features == 0 || out_features == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let bound = 1.0 / (in_features.to_f64()).sqrt()
+    let count = in_features * out_features
+    let values = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        let u = rng.next_f64()
+        values.push((2.0 * u - 1.0) * bound)
+    }
+    let weight = bml.array.Array.from_vec_f64(in_features, out_features, move values)?
+    let weight_id = Session.param(mut s, weight)?
+    let b_vals = std.Vec.with_capacity<f64>(out_features)
+    for _ in 0..out_features {
+        let u = rng.next_f64()
+        b_vals.push((2.0 * u - 1.0) * bound)
+    }
+    let bias = bml.array.Array.from_vec_f64(1, out_features, move b_vals)?
+    let bias_id = Session.param(mut s, bias)?
+    Linear { weight: weight_id, bias: bias_id, in_features, out_features }
+}
+
 /// Compute fused `x @ weight + bias` in a single tape node (`Op.Linear`),
 /// pre-seeding bias rows directly into the pooled output buffer before GEMM.
 @overflow(wrap)
@@ -97,6 +123,21 @@ pub fn Mlp.new(mut s: Session, seed: u64, in_features: u64, hidden: u64, out_fea
     let seed2 = rng.next_u64()
     let first = Linear.new(mut s, seed1, in_features, hidden)?
     let second = Linear.new(mut s, seed2, hidden, out_features)?
+    let layers: Vec<Linear> = [first, second]
+    Mlp { layers }
+}
+
+/// Create a two-layer MLP with PyTorch-parity fan-in Kaiming uniform initialization
+/// for both weights and biases across both layers.
+pub fn Mlp.new_kaiming(mut s: Session, seed: u64, in_features: u64, hidden: u64, out_features: u64) -> Mlp fails { bml.core.Error } {
+    if in_features == 0 || hidden == 0 || out_features == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let seed1 = rng.next_u64()
+    let seed2 = rng.next_u64()
+    let first = Linear.new_kaiming(mut s, seed1, in_features, hidden)?
+    let second = Linear.new_kaiming(mut s, seed2, hidden, out_features)?
     let layers: Vec<Linear> = [first, second]
     Mlp { layers }
 }

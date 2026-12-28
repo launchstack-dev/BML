@@ -394,6 +394,67 @@ pub fn Conv2d.load(c: Conv2d, mut s: Session, bytes: [u8]) -> () fails { bml.cor
     Session.load_param_map(mut s, conv2d_param_names(c), Conv2d.parameters(c), map)?
 }
 
+priv fn conv_bias_param_names(has_bias: bool) -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("weight")
+    if has_bias {
+        names.push("bias")
+    }
+    names
+}
+
+pub fn Conv1d.param_map(c: Conv1d, s: Session) -> ParamMap fails { bml.core.Error } {
+    build_named_map(s, conv_bias_param_names(c.bias.is_some()), Conv1d.parameters(c))?
+}
+
+pub fn Conv1d.encode(c: Conv1d, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    encode_param_map(Conv1d.param_map(c, s)?)?
+}
+
+pub fn Conv1d.load(c: Conv1d, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let map = decode_param_map(bytes)?
+    Session.load_param_map(mut s, conv_bias_param_names(c.bias.is_some()), Conv1d.parameters(c), map)?
+}
+
+pub fn ConvTranspose1d.param_map(c: ConvTranspose1d, s: Session) -> ParamMap fails { bml.core.Error } {
+    build_named_map(s, conv_bias_param_names(c.bias.is_some()), ConvTranspose1d.parameters(c))?
+}
+
+pub fn ConvTranspose1d.encode(c: ConvTranspose1d, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    encode_param_map(ConvTranspose1d.param_map(c, s)?)?
+}
+
+pub fn ConvTranspose1d.load(c: ConvTranspose1d, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let map = decode_param_map(bytes)?
+    Session.load_param_map(mut s, conv_bias_param_names(c.bias.is_some()), ConvTranspose1d.parameters(c), map)?
+}
+
+pub fn ConvTranspose2d.param_map(c: ConvTranspose2d, s: Session) -> ParamMap fails { bml.core.Error } {
+    build_named_map(s, conv_bias_param_names(c.bias.is_some()), ConvTranspose2d.parameters(c))?
+}
+
+pub fn ConvTranspose2d.encode(c: ConvTranspose2d, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    encode_param_map(ConvTranspose2d.param_map(c, s)?)?
+}
+
+pub fn ConvTranspose2d.load(c: ConvTranspose2d, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let map = decode_param_map(bytes)?
+    Session.load_param_map(mut s, conv_bias_param_names(c.bias.is_some()), ConvTranspose2d.parameters(c), map)?
+}
+
+pub fn Conv3d.param_map(c: Conv3d, s: Session) -> ParamMap fails { bml.core.Error } {
+    build_named_map(s, conv_bias_param_names(c.bias.is_some()), Conv3d.parameters(c))?
+}
+
+pub fn Conv3d.encode(c: Conv3d, s: Session) -> Vec<u8> fails { bml.core.Error } {
+    encode_param_map(Conv3d.param_map(c, s)?)?
+}
+
+pub fn Conv3d.load(c: Conv3d, mut s: Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let map = decode_param_map(bytes)?
+    Session.load_param_map(mut s, conv_bias_param_names(c.bias.is_some()), Conv3d.parameters(c), map)?
+}
+
 pub fn Embedding.param_map(e: Embedding, s: Session) -> ParamMap fails { bml.core.Error } {
     build_named_map(s, ["weight"], Embedding.parameters(e))?
 }

@@ -908,6 +908,111 @@ def build() -> list[dict[str, Any]]:
             options={"lr": 0.01, "beta1": 0.9, "beta2": 0.999, "eps": 1.0e-8, "weight_decay": 0.05, "steps": 2},
         )
     )
+
+    # --- Wave 5: ConvTranspose1d, ConvTranspose2d, and Conv3d forward/backward ---
+    gen_ext = torch.Generator().manual_seed(9001)
+
+    def rtensor_ext(*shape: int) -> torch.Tensor:
+        return torch.round(torch.randn(*shape, generator=gen_ext, dtype=torch.float64) * 0.6, decimals=4)
+
+    # 1. ConvTranspose1d forward + backward: X(2,2,4), W(2,3,3), bias(1,3), stride=2, pad=1, output_pad=1 -> (2,3,8).
+    ct1_x = rtensor_ext(2, 2, 4)
+    ct1_w = rtensor_ext(2, 3, 3)
+    ct1_b = rtensor_ext(1, 3)
+    ct1_t = rtensor_ext(2, 3, 8)
+    ct1_xm = ct1_x.clone().requires_grad_(True)
+    ct1_wm = ct1_w.clone().requires_grad_(True)
+    ct1_bm = ct1_b.clone().requires_grad_(True)
+    ct1_out = F.conv_transpose1d(ct1_xm, ct1_wm, ct1_bm.reshape(3), stride=2, padding=1, output_padding=1)
+    ct1_loss = torch.mean((ct1_out - ct1_t) ** 2)
+    ct1_loss.backward()
+    fx.append(
+        fixture(
+            "conv_transpose1d_backward",
+            "conv_transpose1d_backward",
+            "torch.nn.functional.conv_transpose1d",
+            {"X": ct1_x, "W": ct1_w, "bias": ct1_b, "target": ct1_t},
+            {
+                "out": ct1_out.detach(),
+                "loss": ct1_loss.detach(),
+                "grad_X": ct1_xm.grad,
+                "grad_W": ct1_wm.grad,
+                "grad_bias": ct1_bm.grad,
+            },
+            TOL_GRAD,
+            "F.conv_transpose1d(X(2,2,4), W(2,3,3), bias(3), stride=2, padding=1, output_padding=1) + MSE backward.",
+            options={"stride": 2, "pad": 1, "output_pad": 1},
+        )
+    )
+
+    # 2. ConvTranspose2d forward + backward: X(2,2,3,3), W(2,3,3,2), bias(1,3),
+    # stride=(2,3), pad=(1,1), output_pad=(1,2) -> (2,3,6,8).
+    ct2_x = rtensor_ext(2, 2, 3, 3)
+    ct2_w = rtensor_ext(2, 3, 3, 2)
+    ct2_b = rtensor_ext(1, 3)
+    ct2_t = rtensor_ext(2, 3, 6, 8)
+    ct2_xm = ct2_x.clone().requires_grad_(True)
+    ct2_wm = ct2_w.clone().requires_grad_(True)
+    ct2_bm = ct2_b.clone().requires_grad_(True)
+    ct2_out = F.conv_transpose2d(
+        ct2_xm,
+        ct2_wm,
+        ct2_bm.reshape(3),
+        stride=(2, 3),
+        padding=(1, 1),
+        output_padding=(1, 2),
+    )
+    ct2_loss = torch.mean((ct2_out - ct2_t) ** 2)
+    ct2_loss.backward()
+    fx.append(
+        fixture(
+            "conv_transpose2d_backward",
+            "conv_transpose2d_backward",
+            "torch.nn.functional.conv_transpose2d",
+            {"X": ct2_x, "W": ct2_w, "bias": ct2_b, "target": ct2_t},
+            {
+                "out": ct2_out.detach(),
+                "loss": ct2_loss.detach(),
+                "grad_X": ct2_xm.grad,
+                "grad_W": ct2_wm.grad,
+                "grad_bias": ct2_bm.grad,
+            },
+            TOL_GRAD,
+            "F.conv_transpose2d(X(2,2,3,3), W(2,3,3,2), bias(3), stride=(2,3), padding=(1,1), output_padding=(1,2)) + MSE backward.",
+            options={"stride_h": 2, "stride_w": 3, "pad_h": 1, "pad_w": 1, "out_pad_h": 1, "out_pad_w": 2},
+        )
+    )
+
+    # 3. Conv3d forward + backward: X(2,2,3,4,4), W(3,2,2,3,2), bias(1,3),
+    # stride=(1,2,2), pad=(1,1,1) -> (2,3,4,2,3).
+    c3_x = rtensor_ext(2, 2, 3, 4, 4)
+    c3_w = rtensor_ext(3, 2, 2, 3, 2)
+    c3_b = rtensor_ext(1, 3)
+    c3_t = rtensor_ext(2, 3, 4, 2, 3)
+    c3_xm = c3_x.clone().requires_grad_(True)
+    c3_wm = c3_w.clone().requires_grad_(True)
+    c3_bm = c3_b.clone().requires_grad_(True)
+    c3_out = F.conv3d(c3_xm, c3_wm, c3_bm.reshape(3), stride=(1, 2, 2), padding=(1, 1, 1))
+    c3_loss = torch.mean((c3_out - c3_t) ** 2)
+    c3_loss.backward()
+    fx.append(
+        fixture(
+            "conv3d_backward",
+            "conv3d_backward",
+            "torch.nn.functional.conv3d",
+            {"X": c3_x, "W": c3_w, "bias": c3_b, "target": c3_t},
+            {
+                "out": c3_out.detach(),
+                "loss": c3_loss.detach(),
+                "grad_X": c3_xm.grad,
+                "grad_W": c3_wm.grad,
+                "grad_bias": c3_bm.grad,
+            },
+            TOL_GRAD,
+            "F.conv3d(X(2,2,3,4,4), W(3,2,2,3,2), bias(3), stride=(1,2,2), padding=(1,1,1)) + MSE backward.",
+            options={"stride_d": 1, "stride_h": 2, "stride_w": 2, "pad_d": 1, "pad_h": 1, "pad_w": 1},
+        )
+    )
     return fx
 
 

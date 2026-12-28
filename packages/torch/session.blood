@@ -76,6 +76,11 @@ pub fn TensorShape.d4(n: u64, c: u64, h: u64, w: u64) -> TensorShape fails { bml
     TensorShape.new([n, c, h, w])?
 }
 
+/// Build a 5D NCDHW volumetric tensor shape `(n, c, d, h, w)`.
+pub fn TensorShape.d5(n: u64, c: u64, d: u64, h: u64, w: u64) -> TensorShape fails { bml.core.Error } {
+    TensorShape.new([n, c, d, h, w])?
+}
+
 /// Number of dimensions (rank).
 pub fn TensorShape.ndim(sh: TensorShape) -> u64 {
     sh.dims.len()
@@ -124,6 +129,14 @@ pub fn TensorShape.as_nchw(sh: TensorShape) -> (u64, u64, u64, u64) fails { bml.
         fail bml.core.Error.InvalidConfig { code: ERR_SHAPE_RANK }
     }
     (sh.dims[0], sh.dims[1], sh.dims[2], sh.dims[3])
+}
+
+/// Unpack a 5D shape as `(n, c, d, h, w)`. Fails if rank != 5.
+pub fn TensorShape.as_ncdhw(sh: TensorShape) -> (u64, u64, u64, u64, u64) fails { bml.core.Error } {
+    if sh.dims.len() != 5 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SHAPE_RANK }
+    }
+    (sh.dims[0], sh.dims[1], sh.dims[2], sh.dims[3], sh.dims[4])
 }
 
 /// Unpack a 3D shape as `(b, t, d)`. Fails if rank != 3.
@@ -192,6 +205,12 @@ pub enum Op {
     AdaptiveAvgPool2d(u64, u64, u64)
     Conv1d(u64, u64, u64, u64)
     Conv1dBias(u64, u64, u64, u64, u64)
+    ConvTranspose1d(u64, u64, u64, u64, u64)
+    ConvTranspose1dBias(u64, u64, u64, u64, u64, u64)
+    ConvTranspose2d(u64, u64, u64, u64, u64, u64, u64, u64)
+    ConvTranspose2dBias(u64, u64, u64, u64, u64, u64, u64, u64, u64)
+    Conv3d(u64, u64, u64, u64, u64, u64, u64, u64)
+    Conv3dBias(u64, u64, u64, u64, u64, u64, u64, u64, u64)
     Embedding(u64, u64)
     SplitHeads(u64, u64, u64, u64, u64)
     MergeHeads(u64, u64, u64, u64, u64)
@@ -586,6 +605,12 @@ pub fn Session.leaf_4d(mut s: Session, n: u64, c: u64, h: u64, w: u64, values: [
     Session.leaf_nd(mut s, sh, values)?
 }
 
+/// Append a 5D NCDHW `(n, c, d, h, w)` non-parameter leaf.
+pub fn Session.leaf_5d(mut s: Session, n: u64, c: u64, d: u64, h: u64, w: u64, values: [f64]) -> u64 fails { bml.core.Error } {
+    let sh = TensorShape.d5(n, c, d, h, w)?
+    Session.leaf_nd(mut s, sh, values)?
+}
+
 /// Append a 3D `(b, t, d)` sequence non-parameter leaf.
 pub fn Session.leaf_3d(mut s: Session, b: u64, t: u64, d: u64, values: [f64]) -> u64 fails { bml.core.Error } {
     let sh = TensorShape.d3(b, t, d)?
@@ -615,6 +640,12 @@ pub fn Session.param_nd(mut s: Session, shape: TensorShape, values: [f64]) -> u6
 /// Append a trainable 4D `(c_out, c_in, kh, kw)` parameter leaf.
 pub fn Session.param_4d(mut s: Session, n: u64, c: u64, h: u64, w: u64, values: [f64]) -> u64 fails { bml.core.Error } {
     let sh = TensorShape.d4(n, c, h, w)?
+    Session.param_nd(mut s, sh, values)?
+}
+
+/// Append a trainable 5D `(c_out, c_in, kd, kh, kw)` parameter leaf.
+pub fn Session.param_5d(mut s: Session, n: u64, c: u64, d: u64, h: u64, w: u64, values: [f64]) -> u64 fails { bml.core.Error } {
+    let sh = TensorShape.d5(n, c, d, h, w)?
     Session.param_nd(mut s, sh, values)?
 }
 
@@ -664,6 +695,12 @@ pub fn Session.ndim(s: Session, id: u64) -> u64 fails { bml.core.Error } {
 pub fn Session.shape_4d(s: Session, id: u64) -> (u64, u64, u64, u64) fails { bml.core.Error } {
     valid_id(s, id)?
     s.nodes[id].shape.as_nchw()?
+}
+
+/// Return `(n, c, d, h, w)` for a 5D node `id`. Fails if rank != 5.
+pub fn Session.shape_5d(s: Session, id: u64) -> (u64, u64, u64, u64, u64) fails { bml.core.Error } {
+    valid_id(s, id)?
+    s.nodes[id].shape.as_ncdhw()?
 }
 
 /// Return `(b, t, d)` for a 3D node `id`. Fails if rank != 3.

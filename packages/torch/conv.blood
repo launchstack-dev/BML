@@ -1,8 +1,9 @@
 namespace bml.torch
 
-// Spatial 2D and 1D convolutional, pooling, and flattening layers over NCHW
-// `(N, C, H, W)` and `(N, C, L)` tensors using general im2col/col2im + pure-Blood
-// SIMD GEMM kernels with exact analytical reverse-mode derivatives.
+// Spatial 1D, 2D, and 3D convolutional, transposed convolutional, pooling, and
+// flattening layers over `(N, C, L)`, `(N, C, H, W)`, and `(N, C, D, H, W)`
+// tensors using general im2col/col2im + pure-Blood SIMD GEMM kernels with exact
+// analytical reverse-mode derivatives.
 
 priv fn conv_out_dim(in_dim: u64, kernel: u64, stride: u64, pad: u64) -> u64 fails { bml.core.Error } {
     if in_dim == 0 || kernel == 0 || stride == 0 {
@@ -13,6 +14,38 @@ priv fn conv_out_dim(in_dim: u64, kernel: u64, stride: u64, pad: u64) -> u64 fai
         fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
     }
     (padded - kernel) / stride + 1
+}
+
+priv fn conv_transpose_out_dim(
+    in_dim: u64,
+    kernel: u64,
+    stride: u64,
+    pad: u64,
+    output_pad: u64,
+) -> u64 fails { bml.core.Error } {
+    if in_dim == 0 || kernel == 0 || stride == 0 || output_pad >= stride {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let step = (in_dim - 1).checked_mul(stride) ?? 0
+    if in_dim > 1 && step / (in_dim - 1) != stride {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let pos_a = step.checked_add(kernel) ?? 0
+    if pos_a < step {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let pos = pos_a.checked_add(output_pad) ?? 0
+    if pos < pos_a {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let neg = pad.checked_mul(2) ?? 0
+    if pad != 0 && neg / pad != 2 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    if pos <= neg {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    pos - neg
 }
 
 priv fn pool_out_dim(in_dim: u64, kernel: u64, stride: u64, pad: u64) -> u64 fails { bml.core.Error } {
@@ -529,6 +562,79 @@ pub fn Conv2d.new(
     use_bias: bool,
 ) -> Conv2d fails { bml.core.Error } {
     Conv2d.new_2d(mut s, seed, in_channels, out_channels, kernel_size, kernel_size, stride, stride, padding, padding, use_bias)?
+}
+
+/// Create a Conv2d layer with asymmetric 2D kernel/stride/padding and
+/// PyTorch-parity fan-in Kaiming uniform weights and biases in U[-bound, +bound],
+/// where bound = 1 / sqrt(in_channels * kernel_h * kernel_w).
+pub fn Conv2d.new_2d_kaiming(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    use_bias: bool,
+) -> Conv2d fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || kernel_h == 0 || kernel_w == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    if stride_h == 0 || stride_w == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let fan_in = in_channels * kernel_h * kernel_w
+    let bound = 1.0 / (fan_in.to_f64()).sqrt()
+    let rng = bml.core.SplitMix64.new(seed)
+    let count = out_channels * in_channels * kernel_h * kernel_w
+    let w_vals = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        let u = rng.next_f64()
+        w_vals.push((2.0 * u - 1.0) * bound)
+    }
+    let weight_id = Session.param_4d(mut s, out_channels, in_channels, kernel_h, kernel_w, w_vals)?
+    let bias_opt: Option<u64> = if use_bias {
+        let b_vals = std.Vec.with_capacity<f64>(out_channels)
+        for _ in 0..out_channels {
+            let u = rng.next_f64()
+            b_vals.push((2.0 * u - 1.0) * bound)
+        }
+        let b_arr = bml.array.Array.from_vec_f64(1, out_channels, move b_vals)?
+        let b_id = Session.param(mut s, b_arr)?
+        .Some(b_id)
+    } else {
+        .None
+    }
+    Conv2d {
+        weight: weight_id,
+        bias: bias_opt,
+        in_channels,
+        out_channels,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        stride_w,
+        pad_h,
+        pad_w,
+    }
+}
+
+/// Create a Conv2d layer with square kernel, stride, and padding using
+/// PyTorch-parity fan-in Kaiming uniform initialization for weights and bias.
+pub fn Conv2d.new_kaiming(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    use_bias: bool,
+) -> Conv2d fails { bml.core.Error } {
+    Conv2d.new_2d_kaiming(mut s, seed, in_channels, out_channels, kernel_size, kernel_size, stride, stride, padding, padding, use_bias)?
 }
 
 /// Tracked parameter IDs `[weight]` or `[weight, bias]`.
@@ -1332,6 +1438,49 @@ pub fn Conv1d.new(
     Conv1d { weight: weight_id, bias: bias_opt, in_channels, out_channels, kernel_size, stride, padding }
 }
 
+/// Create a Conv1d layer with PyTorch-parity fan-in Kaiming uniform weights and
+/// biases in U[-bound, +bound], where bound = 1 / sqrt(in_channels * kernel_size).
+pub fn Conv1d.new_kaiming(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    use_bias: bool,
+) -> Conv1d fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || kernel_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    if stride == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let fan_in = in_channels * kernel_size
+    let bound = 1.0 / (fan_in.to_f64()).sqrt()
+    let rng = bml.core.SplitMix64.new(seed)
+    let count = out_channels * in_channels * kernel_size
+    let w_vals = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        let u = rng.next_f64()
+        w_vals.push((2.0 * u - 1.0) * bound)
+    }
+    let weight_id = Session.param_3d(mut s, out_channels, in_channels, kernel_size, w_vals)?
+    let bias_opt: Option<u64> = if use_bias {
+        let b_vals = std.Vec.with_capacity<f64>(out_channels)
+        for _ in 0..out_channels {
+            let u = rng.next_f64()
+            b_vals.push((2.0 * u - 1.0) * bound)
+        }
+        let b_arr = bml.array.Array.from_vec_f64(1, out_channels, move b_vals)?
+        let b_id = Session.param(mut s, b_arr)?
+        .Some(b_id)
+    } else {
+        .None
+    }
+    Conv1d { weight: weight_id, bias: bias_opt, in_channels, out_channels, kernel_size, stride, padding }
+}
+
 pub fn Conv1d.parameters(c: Conv1d) -> Vec<u64> {
     let out: Vec<u64> = [c.weight]
     if c.bias is .Some(bid) {
@@ -1346,6 +1495,1296 @@ pub fn Conv1d.forward(c: Conv1d, mut s: Session, x_id: u64) -> u64 fails { bml.c
         fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
     }
     conv1d(mut s, x_id, c.weight, c.bias, c.stride, c.padding)?
+}
+
+/// Functional 1D transposed convolution over `(N, C_in, L_in)` input and
+/// `(C_in, C_out, K)` weight, with optional bias of length `C_out`.
+/// Output length is `L_out = (L_in - 1) * stride - 2 * pad + K + output_pad`.
+@overflow(wrap)
+pub fn conv_transpose1d(
+    mut s: Session,
+    x_id: u64,
+    w_id: u64,
+    bias_id: Option<u64>,
+    stride: u64,
+    pad: u64,
+    output_pad: u64,
+) -> u64 fails { bml.core.Error } {
+    let x_sh = s.shape_3d(x_id)?
+    let w_sh = s.shape_3d(w_id)?
+    let n_batch = x_sh.0
+    let c_in = x_sh.1
+    let l_in = x_sh.2
+    let w_cin = w_sh.0
+    let c_out = w_sh.1
+    let kernel = w_sh.2
+    if c_in != w_cin {
+        fail bml.core.Error.DimensionMismatch { lhs: c_in, rhs: w_cin }
+    }
+    let l_out = conv_transpose_out_dim(l_in, kernel, stride, pad, output_pad)?
+    let has_bias = false
+    let bid_checked: u64 = 0
+    if bias_id is .Some(bid) {
+        valid_id(s, bid)?
+        let br = s.nodes[bid].value.rows()
+        let bc = s.nodes[bid].value.cols()
+        if br * bc != c_out || (br != 1 && bc != 1) {
+            fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+        }
+        let _ = node_f64_slice(s, bid)?
+        bid_checked = bid
+        has_bias = true
+    }
+
+    let cl_in = c_in * l_in
+    let ck_out = c_out * kernel
+    let cl_out = c_out * l_out
+    let out_vals = alloc_f64_vec(mut s, n_batch * cl_out, !has_bias)
+    let col = take_conv_col_scratch(mut s, ck_out * l_in)
+    {
+        let xv = node_f64_slice(s, x_id)?
+        let wv = node_f64_slice(s, w_id)?
+        let braw: [f64] = if has_bias { node_f64_slice(s, bid_checked)? } else { [] }
+        let out_s = out_vals.view_of_mut()
+        let col_m = col.view_of_mut()
+
+        let n: u64 = 0
+        while n < n_batch {
+            let o_off = n * cl_out
+            if has_bias {
+                let co: u64 = 0
+                while co < c_out {
+                    let bv = braw[co]
+                    let bv4 = std.simd.f64x4.splat(bv)
+                    let base = o_off + co * l_out
+                    let k: u64 = 0
+                    while k + 4 <= l_out {
+                        std.simd.f64x4.store_slice(bv4, mut out_s, base + k)
+                        k += 4
+                    }
+                    while k < l_out {
+                        out_s[base + k] = bv
+                        k += 1
+                    }
+                    co += 1
+                }
+            }
+            let x_slice = xv[(n * cl_in)..(n * cl_in + cl_in)]
+            bml.array.gemm_f64_tn_into(wv, x_slice, mut col_m[0..(ck_out * l_in)], ck_out, c_in, l_in, false)
+            col2im_1d_add(col_m[0..(ck_out * l_in)], c_out, l_out, kernel, stride, pad, l_in, mut out_s, o_off)
+            n += 1
+        }
+    }
+    put_conv_col_scratch(mut s, move col)
+
+    let out_shape = TensorShape.d3(n_batch, c_out, l_out)?
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_vec_f64(storage.0, storage.1, move out_vals)?
+    out_arr.require_finite()?
+    match bias_id {
+        .Some(bid) => push_node_shaped(mut s, move out_arr, move out_shape, Op.ConvTranspose1dBias(x_id, w_id, bid, stride, pad, output_pad)),
+        .None => push_node_shaped(mut s, move out_arr, move out_shape, Op.ConvTranspose1d(x_id, w_id, stride, pad, output_pad)),
+    }
+}
+
+@overflow(wrap)
+priv fn conv_transpose1d_backward_slices(
+    xv: [f64],
+    x_rows: u64,
+    x_cols: u64,
+    x_sh: (u64, u64, u64),
+    wv: [f64],
+    w_rows: u64,
+    w_cols: u64,
+    w_sh: (u64, u64, u64),
+    gv: [f64],
+    out_sh: (u64, u64, u64),
+    stride: u64,
+    pad: u64,
+) -> (bml.array.Array, bml.array.Array, Vec<f64>) fails { bml.core.Error } {
+    let n_batch = x_sh.0
+    let c_in = x_sh.1
+    let l_in = x_sh.2
+    let c_out = w_sh.1
+    let kernel = w_sh.2
+    let l_out = out_sh.2
+
+    let cl_in = c_in * l_in
+    let ck_out = c_out * kernel
+    let cl_out = c_out * l_out
+
+    let dx = std.Vec.filled<f64>(xv.len(), 0.0)
+    let dw = std.Vec.filled<f64>(wv.len(), 0.0)
+    let db = std.Vec.filled<f64>(c_out, 0.0)
+    let col = std.Vec.filled<f64>(ck_out * l_in, 0.0)
+    let bp_need = bml.array.gemm_f64_scratch_len_for(c_in, ck_out, l_in)
+    let bp = std.Vec.filled<f64>(bp_need, 0.0)
+
+    let dx_s = dx.view_of_mut()
+    let dw_s = dw.view_of_mut()
+    let db_s = db.view_of_mut()
+    let col_m = col.view_of_mut()
+    let bp_m = bp.view_of_mut()
+
+    let n: u64 = 0
+    while n < n_batch {
+        let g_n_base = n * cl_out
+        let co: u64 = 0
+        while co < c_out {
+            let g_off = g_n_base + co * l_out
+            db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + l_out)])
+            co += 1
+        }
+        im2col_1d_into(gv, g_n_base, c_out, l_out, kernel, stride, pad, l_in, mut col_m)
+        let x_n_base = n * cl_in
+        let x_slice = xv[x_n_base..(x_n_base + cl_in)]
+        bml.array.gemm_f64_nt_into(x_slice, col_m, mut dw_s, c_in, l_in, ck_out, true)
+        bml.array.gemm_f64_acc_into_with_bp(wv, col_m, mut dx_s[x_n_base..(x_n_base + cl_in)], c_in, ck_out, l_in, false, mut bp_m)
+        n += 1
+    }
+
+    let dx_arr = bml.array.Array.from_vec_f64(x_rows, x_cols, move dx)?
+    let dw_arr = bml.array.Array.from_vec_f64(w_rows, w_cols, move dw)?
+    (dx_arr, dw_arr, db)
+}
+
+/// 1D transposed convolutional layer over `(N, C_in, L_in)` inputs.
+/// Weight shape is `(C_in, C_out, kernel_size)`; optional bias is `(1, C_out)`.
+@derive(Eq)
+pub struct ConvTranspose1d {
+    pub weight: u64
+    pub bias: Option<u64>
+    pub in_channels: u64
+    pub out_channels: u64
+    pub kernel_size: u64
+    pub stride: u64
+    pub padding: u64
+    pub output_padding: u64
+}
+
+/// Create a ConvTranspose1d layer with Glorot-uniform weights and optional zero bias.
+pub fn ConvTranspose1d.new(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    output_padding: u64,
+    use_bias: bool,
+) -> ConvTranspose1d fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || kernel_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    if stride == 0 || output_padding >= stride {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let fan_in = in_channels * kernel_size
+    let fan_out = out_channels * kernel_size
+    let limit = (6.0 / (fan_in.to_f64() + fan_out.to_f64())).sqrt()
+    let rng = bml.core.SplitMix64.new(seed)
+    let count = in_channels * out_channels * kernel_size
+    let w_vals = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        let u = rng.next_f64()
+        w_vals.push((2.0 * u - 1.0) * limit)
+    }
+    let weight_id = Session.param_3d(mut s, in_channels, out_channels, kernel_size, w_vals)?
+    let bias_opt: Option<u64> = if use_bias {
+        let b_arr = bml.array.Array.zeros(.F64, 1, out_channels)?
+        let b_id = Session.param(mut s, b_arr)?
+        .Some(b_id)
+    } else {
+        .None
+    }
+    ConvTranspose1d { weight: weight_id, bias: bias_opt, in_channels, out_channels, kernel_size, stride, padding, output_padding }
+}
+
+/// Create a ConvTranspose1d layer with PyTorch-parity Kaiming uniform weights
+/// and biases in U[-bound, +bound], where bound = 1 / sqrt(out_channels * kernel_size)
+/// (matching PyTorch `_ConvNd.reset_parameters()` on `(C_in, C_out, K)` weights).
+pub fn ConvTranspose1d.new_kaiming(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    output_padding: u64,
+    use_bias: bool,
+) -> ConvTranspose1d fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || kernel_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    if stride == 0 || output_padding >= stride {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let fan_in = out_channels * kernel_size
+    let bound = 1.0 / (fan_in.to_f64()).sqrt()
+    let rng = bml.core.SplitMix64.new(seed)
+    let count = in_channels * out_channels * kernel_size
+    let w_vals = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        let u = rng.next_f64()
+        w_vals.push((2.0 * u - 1.0) * bound)
+    }
+    let weight_id = Session.param_3d(mut s, in_channels, out_channels, kernel_size, w_vals)?
+    let bias_opt: Option<u64> = if use_bias {
+        let b_vals = std.Vec.with_capacity<f64>(out_channels)
+        for _ in 0..out_channels {
+            let u = rng.next_f64()
+            b_vals.push((2.0 * u - 1.0) * bound)
+        }
+        let b_arr = bml.array.Array.from_vec_f64(1, out_channels, move b_vals)?
+        let b_id = Session.param(mut s, b_arr)?
+        .Some(b_id)
+    } else {
+        .None
+    }
+    ConvTranspose1d { weight: weight_id, bias: bias_opt, in_channels, out_channels, kernel_size, stride, padding, output_padding }
+}
+
+pub fn ConvTranspose1d.parameters(c: ConvTranspose1d) -> Vec<u64> {
+    let out: Vec<u64> = [c.weight]
+    if c.bias is .Some(bid) {
+        out.push(bid)
+    }
+    out
+}
+
+pub fn ConvTranspose1d.forward(c: ConvTranspose1d, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    let w_sh = s.shape_3d(c.weight)?
+    if w_sh.0 != c.in_channels || w_sh.1 != c.out_channels || w_sh.2 != c.kernel_size {
+        fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
+    }
+    conv_transpose1d(mut s, x_id, c.weight, c.bias, c.stride, c.padding, c.output_padding)?
+}
+
+/// Functional 2D transposed convolution over NCHW input `(N, C_in, H_in, W_in)`
+/// and weight `(C_in, C_out, kH, kW)`, with optional bias of length `C_out`.
+@overflow(wrap)
+pub fn conv_transpose2d(
+    mut s: Session,
+    x_id: u64,
+    w_id: u64,
+    bias_id: Option<u64>,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    out_pad_h: u64,
+    out_pad_w: u64,
+) -> u64 fails { bml.core.Error } {
+    let x_sh = s.shape_4d(x_id)?
+    let w_sh = s.shape_4d(w_id)?
+    let n_batch = x_sh.0
+    let c_in = x_sh.1
+    let h_in = x_sh.2
+    let w_in = x_sh.3
+    let w_cin = w_sh.0
+    let c_out = w_sh.1
+    let kh = w_sh.2
+    let kw = w_sh.3
+    if c_in != w_cin {
+        fail bml.core.Error.DimensionMismatch { lhs: c_in, rhs: w_cin }
+    }
+    let h_out = conv_transpose_out_dim(h_in, kh, stride_h, pad_h, out_pad_h)?
+    let w_out = conv_transpose_out_dim(w_in, kw, stride_w, pad_w, out_pad_w)?
+    let has_bias = false
+    let bid_checked: u64 = 0
+    if bias_id is .Some(bid) {
+        valid_id(s, bid)?
+        let br = s.nodes[bid].value.rows()
+        let bc = s.nodes[bid].value.cols()
+        if br * bc != c_out || (br != 1 && bc != 1) {
+            fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+        }
+        let _ = node_f64_slice(s, bid)?
+        bid_checked = bid
+        has_bias = true
+    }
+
+    let hw_in = h_in * w_in
+    let chw_in = c_in * hw_in
+    let k_hw = kh * kw
+    let ck_out = c_out * k_hw
+    let hw_out = h_out * w_out
+    let chw_out = c_out * hw_out
+    let out_vals = alloc_f64_vec(mut s, n_batch * chw_out, !has_bias)
+    let col = take_conv_col_scratch(mut s, ck_out * hw_in)
+    {
+        let xv = node_f64_slice(s, x_id)?
+        let wv = node_f64_slice(s, w_id)?
+        let braw: [f64] = if has_bias { node_f64_slice(s, bid_checked)? } else { [] }
+        let out_s = out_vals.view_of_mut()
+        let col_m = col.view_of_mut()
+
+        let n: u64 = 0
+        while n < n_batch {
+            let o_off = n * chw_out
+            if has_bias {
+                let co: u64 = 0
+                while co < c_out {
+                    let bv = braw[co]
+                    let bv4 = std.simd.f64x4.splat(bv)
+                    let base = o_off + co * hw_out
+                    let k: u64 = 0
+                    while k + 4 <= hw_out {
+                        std.simd.f64x4.store_slice(bv4, mut out_s, base + k)
+                        k += 4
+                    }
+                    while k < hw_out {
+                        out_s[base + k] = bv
+                        k += 1
+                    }
+                    co += 1
+                }
+            }
+            let x_slice = xv[(n * chw_in)..(n * chw_in + chw_in)]
+            bml.array.gemm_f64_tn_into(wv, x_slice, mut col_m[0..(ck_out * hw_in)], ck_out, c_in, hw_in, false)
+            col2im_2d_add(col_m[0..(ck_out * hw_in)], c_out, h_out, w_out, kh, kw, stride_h, stride_w, pad_h, pad_w, h_in, w_in, mut out_s, o_off)
+            n += 1
+        }
+    }
+    put_conv_col_scratch(mut s, move col)
+
+    let out_shape = TensorShape.d4(n_batch, c_out, h_out, w_out)?
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_vec_f64(storage.0, storage.1, move out_vals)?
+    out_arr.require_finite()?
+    match bias_id {
+        .Some(bid) => push_node_shaped(mut s, move out_arr, move out_shape, Op.ConvTranspose2dBias(x_id, w_id, bid, stride_h, stride_w, pad_h, pad_w, out_pad_h, out_pad_w)),
+        .None => push_node_shaped(mut s, move out_arr, move out_shape, Op.ConvTranspose2d(x_id, w_id, stride_h, stride_w, pad_h, pad_w, out_pad_h, out_pad_w)),
+    }
+}
+
+@overflow(wrap)
+priv fn conv_transpose2d_backward_slices(
+    xv: [f64],
+    x_rows: u64,
+    x_cols: u64,
+    x_sh: (u64, u64, u64, u64),
+    wv: [f64],
+    w_rows: u64,
+    w_cols: u64,
+    w_sh: (u64, u64, u64, u64),
+    gv: [f64],
+    out_sh: (u64, u64, u64, u64),
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+) -> (bml.array.Array, bml.array.Array, Vec<f64>) fails { bml.core.Error } {
+    let n_batch = x_sh.0
+    let c_in = x_sh.1
+    let h_in = x_sh.2
+    let w_in = x_sh.3
+    let c_out = w_sh.1
+    let kh = w_sh.2
+    let kw = w_sh.3
+    let h_out = out_sh.2
+    let w_out = out_sh.3
+
+    let hw_in = h_in * w_in
+    let chw_in = c_in * hw_in
+    let k_hw = kh * kw
+    let ck_out = c_out * k_hw
+    let hw_out = h_out * w_out
+    let chw_out = c_out * hw_out
+
+    let dx = std.Vec.filled<f64>(xv.len(), 0.0)
+    let dw = std.Vec.filled<f64>(wv.len(), 0.0)
+    let db = std.Vec.filled<f64>(c_out, 0.0)
+    let col = std.Vec.filled<f64>(ck_out * hw_in, 0.0)
+    let bp_need = bml.array.gemm_f64_scratch_len_for(c_in, ck_out, hw_in)
+    let bp = std.Vec.filled<f64>(bp_need, 0.0)
+
+    let dx_s = dx.view_of_mut()
+    let dw_s = dw.view_of_mut()
+    let db_s = db.view_of_mut()
+    let col_m = col.view_of_mut()
+    let bp_m = bp.view_of_mut()
+
+    let n: u64 = 0
+    while n < n_batch {
+        let g_n_base = n * chw_out
+        let co: u64 = 0
+        while co < c_out {
+            let g_off = g_n_base + co * hw_out
+            db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + hw_out)])
+            co += 1
+        }
+        im2col_2d_into(gv, g_n_base, c_out, h_out, w_out, kh, kw, stride_h, stride_w, pad_h, pad_w, h_in, w_in, mut col_m)
+        let x_n_base = n * chw_in
+        let x_slice = xv[x_n_base..(x_n_base + chw_in)]
+        bml.array.gemm_f64_nt_into(x_slice, col_m, mut dw_s, c_in, hw_in, ck_out, true)
+        bml.array.gemm_f64_acc_into_with_bp(wv, col_m, mut dx_s[x_n_base..(x_n_base + chw_in)], c_in, ck_out, hw_in, false, mut bp_m)
+        n += 1
+    }
+
+    let dx_arr = bml.array.Array.from_vec_f64(x_rows, x_cols, move dx)?
+    let dw_arr = bml.array.Array.from_vec_f64(w_rows, w_cols, move dw)?
+    (dx_arr, dw_arr, db)
+}
+
+/// 2D transposed convolutional layer over NCHW inputs `(N, C_in, H_in, W_in)`.
+/// Weight shape is `(C_in, C_out, kernel_h, kernel_w)`; optional bias is `(1, C_out)`.
+@derive(Eq)
+pub struct ConvTranspose2d {
+    pub weight: u64
+    pub bias: Option<u64>
+    pub in_channels: u64
+    pub out_channels: u64
+    pub kernel_h: u64
+    pub kernel_w: u64
+    pub stride_h: u64
+    pub stride_w: u64
+    pub pad_h: u64
+    pub pad_w: u64
+    pub out_pad_h: u64
+    pub out_pad_w: u64
+}
+
+/// Create a ConvTranspose2d layer with asymmetric 2D parameters and Glorot-uniform weights.
+pub fn ConvTranspose2d.new_2d(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    out_pad_h: u64,
+    out_pad_w: u64,
+    use_bias: bool,
+) -> ConvTranspose2d fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || kernel_h == 0 || kernel_w == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    if stride_h == 0 || stride_w == 0 || out_pad_h >= stride_h || out_pad_w >= stride_w {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let fan_in = in_channels * kernel_h * kernel_w
+    let fan_out = out_channels * kernel_h * kernel_w
+    let limit = (6.0 / (fan_in.to_f64() + fan_out.to_f64())).sqrt()
+    let rng = bml.core.SplitMix64.new(seed)
+    let count = in_channels * out_channels * kernel_h * kernel_w
+    let w_vals = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        let u = rng.next_f64()
+        w_vals.push((2.0 * u - 1.0) * limit)
+    }
+    let weight_id = Session.param_4d(mut s, in_channels, out_channels, kernel_h, kernel_w, w_vals)?
+    let bias_opt: Option<u64> = if use_bias {
+        let b_arr = bml.array.Array.zeros(.F64, 1, out_channels)?
+        let b_id = Session.param(mut s, b_arr)?
+        .Some(b_id)
+    } else {
+        .None
+    }
+    ConvTranspose2d {
+        weight: weight_id,
+        bias: bias_opt,
+        in_channels,
+        out_channels,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        stride_w,
+        pad_h,
+        pad_w,
+        out_pad_h,
+        out_pad_w,
+    }
+}
+
+/// Create a ConvTranspose2d layer with square kernel, stride, padding, and output_padding.
+pub fn ConvTranspose2d.new(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    output_padding: u64,
+    use_bias: bool,
+) -> ConvTranspose2d fails { bml.core.Error } {
+    ConvTranspose2d.new_2d(
+        mut s,
+        seed,
+        in_channels,
+        out_channels,
+        kernel_size,
+        kernel_size,
+        stride,
+        stride,
+        padding,
+        padding,
+        output_padding,
+        output_padding,
+        use_bias,
+    )?
+}
+
+/// Create a ConvTranspose2d layer with asymmetric 2D parameters and PyTorch-parity
+/// Kaiming uniform weights and biases in U[-bound, +bound], where
+/// bound = 1 / sqrt(out_channels * kernel_h * kernel_w).
+pub fn ConvTranspose2d.new_2d_kaiming(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    out_pad_h: u64,
+    out_pad_w: u64,
+    use_bias: bool,
+) -> ConvTranspose2d fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || kernel_h == 0 || kernel_w == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    if stride_h == 0 || stride_w == 0 || out_pad_h >= stride_h || out_pad_w >= stride_w {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let fan_in = out_channels * kernel_h * kernel_w
+    let bound = 1.0 / (fan_in.to_f64()).sqrt()
+    let rng = bml.core.SplitMix64.new(seed)
+    let count = in_channels * out_channels * kernel_h * kernel_w
+    let w_vals = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        let u = rng.next_f64()
+        w_vals.push((2.0 * u - 1.0) * bound)
+    }
+    let weight_id = Session.param_4d(mut s, in_channels, out_channels, kernel_h, kernel_w, w_vals)?
+    let bias_opt: Option<u64> = if use_bias {
+        let b_vals = std.Vec.with_capacity<f64>(out_channels)
+        for _ in 0..out_channels {
+            let u = rng.next_f64()
+            b_vals.push((2.0 * u - 1.0) * bound)
+        }
+        let b_arr = bml.array.Array.from_vec_f64(1, out_channels, move b_vals)?
+        let b_id = Session.param(mut s, b_arr)?
+        .Some(b_id)
+    } else {
+        .None
+    }
+    ConvTranspose2d {
+        weight: weight_id,
+        bias: bias_opt,
+        in_channels,
+        out_channels,
+        kernel_h,
+        kernel_w,
+        stride_h,
+        stride_w,
+        pad_h,
+        pad_w,
+        out_pad_h,
+        out_pad_w,
+    }
+}
+
+/// Create a ConvTranspose2d layer with square kernel/stride/padding/output_padding
+/// using PyTorch-parity Kaiming uniform initialization for weights and bias.
+pub fn ConvTranspose2d.new_kaiming(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    output_padding: u64,
+    use_bias: bool,
+) -> ConvTranspose2d fails { bml.core.Error } {
+    ConvTranspose2d.new_2d_kaiming(
+        mut s,
+        seed,
+        in_channels,
+        out_channels,
+        kernel_size,
+        kernel_size,
+        stride,
+        stride,
+        padding,
+        padding,
+        output_padding,
+        output_padding,
+        use_bias,
+    )?
+}
+
+pub fn ConvTranspose2d.parameters(c: ConvTranspose2d) -> Vec<u64> {
+    let out: Vec<u64> = [c.weight]
+    if c.bias is .Some(bid) {
+        out.push(bid)
+    }
+    out
+}
+
+pub fn ConvTranspose2d.forward(c: ConvTranspose2d, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    let w_sh = s.shape_4d(c.weight)?
+    if w_sh.0 != c.in_channels || w_sh.1 != c.out_channels || w_sh.2 != c.kernel_h || w_sh.3 != c.kernel_w {
+        fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
+    }
+    conv_transpose2d(mut s, x_id, c.weight, c.bias, c.stride_h, c.stride_w, c.pad_h, c.pad_w, c.out_pad_h, c.out_pad_w)?
+}
+
+@overflow(wrap)
+priv fn im2col_3d_into(
+    xv: [f64],
+    x_n_base: u64,
+    c_in: u64,
+    d_in: u64,
+    h_in: u64,
+    w_in: u64,
+    kd: u64,
+    kh: u64,
+    kw: u64,
+    stride_d: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_d: u64,
+    pad_h: u64,
+    pad_w: u64,
+    d_out: u64,
+    h_out: u64,
+    w_out: u64,
+    mut col: [f64],
+) {
+    let hw_in = h_in * w_in
+    let dhw_in = d_in * hw_in
+    let hw_out = h_out * w_out
+    let dhw_out = d_out * hw_out
+    let k_dhw = kd * kh * kw
+    let col_len = c_in * k_dhw * dhw_out
+    assert col.len() >= col_len
+
+    let ci: u64 = 0
+    while ci < c_in {
+        let x_nc = x_n_base + ci * dhw_in
+        let rd: u64 = 0
+        while rd < kd {
+            let dr = valid_out_range(rd, pad_d, stride_d, d_in, d_out)
+            let od_lo = dr.0
+            let od_hi = dr.1
+            let rh: u64 = 0
+            while rh < kh {
+                let hr = valid_out_range(rh, pad_h, stride_h, h_in, h_out)
+                let oh_lo = hr.0
+                let oh_hi = hr.1
+                let rw: u64 = 0
+                while rw < kw {
+                    let col_row = (((ci * kd + rd) * kh + rh) * kw + rw) * dhw_out
+                    if od_lo >= od_hi || oh_lo >= oh_hi {
+                        zero_col_range(mut col, col_row, col_row + dhw_out)
+                    } else {
+                        let wr = valid_out_range(rw, pad_w, stride_w, w_in, w_out)
+                        let ow_lo = wr.0
+                        let ow_hi = wr.1
+                        if ow_lo >= ow_hi {
+                            zero_col_range(mut col, col_row, col_row + dhw_out)
+                        } else {
+                            zero_col_range(mut col, col_row, col_row + od_lo * hw_out)
+                            let od = od_lo
+                            while od < od_hi {
+                                let id = od * stride_d + rd - pad_d
+                                let x_d_base = x_nc + id * hw_in
+                                let c_d_base = col_row + od * hw_out
+                                zero_col_range(mut col, c_d_base, c_d_base + oh_lo * w_out)
+                                let oh = oh_lo
+                                while oh < oh_hi {
+                                    let ih = oh * stride_h + rh - pad_h
+                                    let x_row = x_d_base + ih * w_in
+                                    let c_row = c_d_base + oh * w_out
+                                    zero_col_range(mut col, c_row, c_row + ow_lo)
+                                    if stride_w == 1 {
+                                        let iw_lo = ow_lo + rw - pad_w
+                                        let cnt = ow_hi - ow_lo
+                                        let _ = std.slice.copy_from<f64>(
+                                            mut col[(c_row + ow_lo)..(c_row + ow_hi)],
+                                            xv[(x_row + iw_lo)..(x_row + iw_lo + cnt)],
+                                        )
+                                    } else {
+                                        let ow = ow_lo
+                                        while ow < ow_hi {
+                                            let iw = ow * stride_w + rw - pad_w
+                                            col[c_row + ow] = xv[x_row + iw]
+                                            ow += 1
+                                        }
+                                    }
+                                    zero_col_range(mut col, c_row + ow_hi, c_row + w_out)
+                                    oh += 1
+                                }
+                                zero_col_range(mut col, c_d_base + oh_hi * w_out, c_d_base + hw_out)
+                                od += 1
+                            }
+                            zero_col_range(mut col, col_row + od_hi * hw_out, col_row + dhw_out)
+                        }
+                    }
+                    rw += 1
+                }
+                rh += 1
+            }
+            rd += 1
+        }
+        ci += 1
+    }
+}
+
+@overflow(wrap)
+priv fn col2im_3d_add(
+    col: [f64],
+    c_in: u64,
+    d_in: u64,
+    h_in: u64,
+    w_in: u64,
+    kd: u64,
+    kh: u64,
+    kw: u64,
+    stride_d: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_d: u64,
+    pad_h: u64,
+    pad_w: u64,
+    d_out: u64,
+    h_out: u64,
+    w_out: u64,
+    mut dx: [f64],
+    x_n_base: u64,
+) {
+    let hw_in = h_in * w_in
+    let dhw_in = d_in * hw_in
+    let hw_out = h_out * w_out
+    let dhw_out = d_out * hw_out
+    let ci: u64 = 0
+    while ci < c_in {
+        let x_nc = x_n_base + ci * dhw_in
+        let rd: u64 = 0
+        while rd < kd {
+            let dr = valid_out_range(rd, pad_d, stride_d, d_in, d_out)
+            let od_lo = dr.0
+            let od_hi = dr.1
+            if od_lo < od_hi {
+                let rh: u64 = 0
+                while rh < kh {
+                    let hr = valid_out_range(rh, pad_h, stride_h, h_in, h_out)
+                    let oh_lo = hr.0
+                    let oh_hi = hr.1
+                    if oh_lo < oh_hi {
+                        let rw: u64 = 0
+                        while rw < kw {
+                            let wr = valid_out_range(rw, pad_w, stride_w, w_in, w_out)
+                            let ow_lo = wr.0
+                            let ow_hi = wr.1
+                            if ow_lo < ow_hi {
+                                let col_row = (((ci * kd + rd) * kh + rh) * kw + rw) * dhw_out
+                                let od = od_lo
+                                while od < od_hi {
+                                    let id = od * stride_d + rd - pad_d
+                                    let x_d_base = x_nc + id * hw_in
+                                    let c_d_base = col_row + od * hw_out
+                                    let oh = oh_lo
+                                    while oh < oh_hi {
+                                        let ih = oh * stride_h + rh - pad_h
+                                        let x_row = x_d_base + ih * w_in
+                                        let c_row = c_d_base + oh * w_out
+                                        let ow = ow_lo
+                                        while ow < ow_hi {
+                                            let iw = ow * stride_w + rw - pad_w
+                                            dx[x_row + iw] += col[c_row + ow]
+                                            ow += 1
+                                        }
+                                        oh += 1
+                                    }
+                                    od += 1
+                                }
+                            }
+                            rw += 1
+                        }
+                    }
+                    rh += 1
+                }
+            }
+            rd += 1
+        }
+        ci += 1
+    }
+}
+
+/// Functional 3D cross-correlation over NCDHW input `(N, C_in, D_in, H_in, W_in)`
+/// and weight `(C_out, C_in, kD, kH, kW)`, with optional bias of length `C_out`.
+@overflow(wrap)
+pub fn conv3d(
+    mut s: Session,
+    x_id: u64,
+    w_id: u64,
+    bias_id: Option<u64>,
+    stride_d: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_d: u64,
+    pad_h: u64,
+    pad_w: u64,
+) -> u64 fails { bml.core.Error } {
+    let x_sh = s.shape_5d(x_id)?
+    let w_sh = s.shape_5d(w_id)?
+    let n_batch = x_sh.0
+    let c_in = x_sh.1
+    let d_in = x_sh.2
+    let h_in = x_sh.3
+    let w_in = x_sh.4
+    let c_out = w_sh.0
+    let w_cin = w_sh.1
+    let kd = w_sh.2
+    let kh = w_sh.3
+    let kw = w_sh.4
+    if c_in != w_cin {
+        fail bml.core.Error.DimensionMismatch { lhs: c_in, rhs: w_cin }
+    }
+    let d_out = conv_out_dim(d_in, kd, stride_d, pad_d)?
+    let h_out = conv_out_dim(h_in, kh, stride_h, pad_h)?
+    let w_out = conv_out_dim(w_in, kw, stride_w, pad_w)?
+
+    let has_bias = false
+    let bid_checked: u64 = 0
+    if bias_id is .Some(bid) {
+        valid_id(s, bid)?
+        let br = s.nodes[bid].value.rows()
+        let bc = s.nodes[bid].value.cols()
+        if br * bc != c_out || (br != 1 && bc != 1) {
+            fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+        }
+        let _ = node_f64_slice(s, bid)?
+        bid_checked = bid
+        has_bias = true
+    }
+
+    let dhw_in = d_in * h_in * w_in
+    let cdhw_in = c_in * dhw_in
+    let k_dhw = kd * kh * kw
+    let ck_dhw = c_in * k_dhw
+    let dhw_out = d_out * h_out * w_out
+    let cdhw_out = c_out * dhw_out
+
+    let out_vals = alloc_f64_vec(mut s, n_batch * cdhw_out, false)
+    let col = take_conv_col_scratch(mut s, ck_dhw * dhw_out)
+    let bp_need = bml.array.gemm_f64_scratch_len_for(c_out, ck_dhw, dhw_out)
+    let bp = take_gemm_scratch(mut s, bp_need)
+    {
+        let xv = node_f64_slice(s, x_id)?
+        let wv = node_f64_slice(s, w_id)?
+        let braw: [f64] = if has_bias { node_f64_slice(s, bid_checked)? } else { [] }
+        let out_s = out_vals.view_of_mut()
+        let col_m = col.view_of_mut()
+        let bp_m = bp.view_of_mut()
+
+        let n: u64 = 0
+        while n < n_batch {
+            im2col_3d_into(
+                xv,
+                n * cdhw_in,
+                c_in,
+                d_in,
+                h_in,
+                w_in,
+                kd,
+                kh,
+                kw,
+                stride_d,
+                stride_h,
+                stride_w,
+                pad_d,
+                pad_h,
+                pad_w,
+                d_out,
+                h_out,
+                w_out,
+                mut col_m,
+            )
+            let o_off = n * cdhw_out
+            if has_bias {
+                let co: u64 = 0
+                while co < c_out {
+                    let bv = braw[co]
+                    let bv4 = std.simd.f64x4.splat(bv)
+                    let base = o_off + co * dhw_out
+                    let k: u64 = 0
+                    while k + 4 <= dhw_out {
+                        std.simd.f64x4.store_slice(bv4, mut out_s, base + k)
+                        k += 4
+                    }
+                    while k < dhw_out {
+                        out_s[base + k] = bv
+                        k += 1
+                    }
+                    co += 1
+                }
+            }
+            bml.array.gemm_f64_acc_into_with_bp(
+                wv,
+                col_m[0..(ck_dhw * dhw_out)],
+                mut out_s[o_off..(o_off + cdhw_out)],
+                c_out,
+                ck_dhw,
+                dhw_out,
+                has_bias,
+                mut bp_m,
+            )
+            n += 1
+        }
+    }
+    put_conv_col_scratch(mut s, move col)
+    put_gemm_scratch(mut s, move bp)
+
+    let out_shape = TensorShape.d5(n_batch, c_out, d_out, h_out, w_out)?
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_vec_f64(storage.0, storage.1, move out_vals)?
+    out_arr.require_finite()?
+    match bias_id {
+        .Some(bid) => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv3dBias(x_id, w_id, bid, stride_d, stride_h, stride_w, pad_d, pad_h, pad_w)),
+        .None => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv3d(x_id, w_id, stride_d, stride_h, stride_w, pad_d, pad_h, pad_w)),
+    }
+}
+
+@overflow(wrap)
+priv fn conv3d_backward_slices(
+    xv: [f64],
+    x_rows: u64,
+    x_cols: u64,
+    x_sh: (u64, u64, u64, u64, u64),
+    wv: [f64],
+    w_rows: u64,
+    w_cols: u64,
+    w_sh: (u64, u64, u64, u64, u64),
+    gv: [f64],
+    out_sh: (u64, u64, u64, u64, u64),
+    stride_d: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_d: u64,
+    pad_h: u64,
+    pad_w: u64,
+) -> (bml.array.Array, bml.array.Array, Vec<f64>) fails { bml.core.Error } {
+    let n_batch = x_sh.0
+    let c_in = x_sh.1
+    let d_in = x_sh.2
+    let h_in = x_sh.3
+    let w_in = x_sh.4
+    let c_out = w_sh.0
+    let kd = w_sh.2
+    let kh = w_sh.3
+    let kw = w_sh.4
+    let d_out = out_sh.2
+    let h_out = out_sh.3
+    let w_out = out_sh.4
+
+    let dhw_in = d_in * h_in * w_in
+    let cdhw_in = c_in * dhw_in
+    let k_dhw = kd * kh * kw
+    let ck_dhw = c_in * k_dhw
+    let dhw_out = d_out * h_out * w_out
+    let cdhw_out = c_out * dhw_out
+
+    let dx = std.Vec.filled<f64>(xv.len(), 0.0)
+    let dw = std.Vec.filled<f64>(wv.len(), 0.0)
+    let db = std.Vec.filled<f64>(c_out, 0.0)
+    let col = std.Vec.filled<f64>(ck_dhw * dhw_out, 0.0)
+    let dcol = std.Vec.filled<f64>(ck_dhw * dhw_out, 0.0)
+
+    let dx_s = dx.view_of_mut()
+    let dw_s = dw.view_of_mut()
+    let db_s = db.view_of_mut()
+    let col_m = col.view_of_mut()
+    let dcol_m = dcol.view_of_mut()
+
+    let n: u64 = 0
+    while n < n_batch {
+        let g_n_base = n * cdhw_out
+        let co: u64 = 0
+        while co < c_out {
+            let g_off = g_n_base + co * dhw_out
+            db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + dhw_out)])
+            co += 1
+        }
+        im2col_3d_into(
+            xv,
+            n * cdhw_in,
+            c_in,
+            d_in,
+            h_in,
+            w_in,
+            kd,
+            kh,
+            kw,
+            stride_d,
+            stride_h,
+            stride_w,
+            pad_d,
+            pad_h,
+            pad_w,
+            d_out,
+            h_out,
+            w_out,
+            mut col_m,
+        )
+        let g_slice = gv[g_n_base..(g_n_base + cdhw_out)]
+        bml.array.gemm_f64_nt_into(g_slice, col_m, mut dw_s, c_out, dhw_out, ck_dhw, true)
+        bml.array.gemm_f64_tn_into(wv, g_slice, mut dcol_m, ck_dhw, c_out, dhw_out, false)
+        col2im_3d_add(
+            dcol_m,
+            c_in,
+            d_in,
+            h_in,
+            w_in,
+            kd,
+            kh,
+            kw,
+            stride_d,
+            stride_h,
+            stride_w,
+            pad_d,
+            pad_h,
+            pad_w,
+            d_out,
+            h_out,
+            w_out,
+            mut dx_s,
+            n * cdhw_in,
+        )
+        n += 1
+    }
+
+    let dx_arr = bml.array.Array.from_vec_f64(x_rows, x_cols, move dx)?
+    let dw_arr = bml.array.Array.from_vec_f64(w_rows, w_cols, move dw)?
+    (dx_arr, dw_arr, db)
+}
+
+/// 3D convolutional layer over NCDHW inputs `(N, C_in, D, H, W)`.
+/// Weight shape is `(C_out, C_in, kernel_d, kernel_h, kernel_w)`; optional bias is `(1, C_out)`.
+@derive(Eq)
+pub struct Conv3d {
+    pub weight: u64
+    pub bias: Option<u64>
+    pub in_channels: u64
+    pub out_channels: u64
+    pub kernel_d: u64
+    pub kernel_h: u64
+    pub kernel_w: u64
+    pub stride_d: u64
+    pub stride_h: u64
+    pub stride_w: u64
+    pub pad_d: u64
+    pub pad_h: u64
+    pub pad_w: u64
+}
+
+/// Create a Conv3d layer with asymmetric 3D parameters and Glorot-uniform weights.
+pub fn Conv3d.new_3d(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_d: u64,
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_d: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_d: u64,
+    pad_h: u64,
+    pad_w: u64,
+    use_bias: bool,
+) -> Conv3d fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || kernel_d == 0 || kernel_h == 0 || kernel_w == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    if stride_d == 0 || stride_h == 0 || stride_w == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let fan_in = in_channels * kernel_d * kernel_h * kernel_w
+    let fan_out = out_channels * kernel_d * kernel_h * kernel_w
+    let limit = (6.0 / (fan_in.to_f64() + fan_out.to_f64())).sqrt()
+    let rng = bml.core.SplitMix64.new(seed)
+    let count = out_channels * in_channels * kernel_d * kernel_h * kernel_w
+    let w_vals = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        let u = rng.next_f64()
+        w_vals.push((2.0 * u - 1.0) * limit)
+    }
+    let weight_id = Session.param_5d(mut s, out_channels, in_channels, kernel_d, kernel_h, kernel_w, w_vals)?
+    let bias_opt: Option<u64> = if use_bias {
+        let b_arr = bml.array.Array.zeros(.F64, 1, out_channels)?
+        let b_id = Session.param(mut s, b_arr)?
+        .Some(b_id)
+    } else {
+        .None
+    }
+    Conv3d {
+        weight: weight_id,
+        bias: bias_opt,
+        in_channels,
+        out_channels,
+        kernel_d,
+        kernel_h,
+        kernel_w,
+        stride_d,
+        stride_h,
+        stride_w,
+        pad_d,
+        pad_h,
+        pad_w,
+    }
+}
+
+/// Create a Conv3d layer with cubic kernel, stride, and padding.
+pub fn Conv3d.new(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    use_bias: bool,
+) -> Conv3d fails { bml.core.Error } {
+    Conv3d.new_3d(
+        mut s,
+        seed,
+        in_channels,
+        out_channels,
+        kernel_size,
+        kernel_size,
+        kernel_size,
+        stride,
+        stride,
+        stride,
+        padding,
+        padding,
+        padding,
+        use_bias,
+    )?
+}
+
+/// Create a Conv3d layer with asymmetric 3D parameters and PyTorch-parity fan-in
+/// Kaiming uniform weights and biases in U[-bound, +bound], where
+/// bound = 1 / sqrt(in_channels * kernel_d * kernel_h * kernel_w).
+pub fn Conv3d.new_3d_kaiming(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_d: u64,
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_d: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_d: u64,
+    pad_h: u64,
+    pad_w: u64,
+    use_bias: bool,
+) -> Conv3d fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || kernel_d == 0 || kernel_h == 0 || kernel_w == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    if stride_d == 0 || stride_h == 0 || stride_w == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let fan_in = in_channels * kernel_d * kernel_h * kernel_w
+    let bound = 1.0 / (fan_in.to_f64()).sqrt()
+    let rng = bml.core.SplitMix64.new(seed)
+    let count = out_channels * in_channels * kernel_d * kernel_h * kernel_w
+    let w_vals = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        let u = rng.next_f64()
+        w_vals.push((2.0 * u - 1.0) * bound)
+    }
+    let weight_id = Session.param_5d(mut s, out_channels, in_channels, kernel_d, kernel_h, kernel_w, w_vals)?
+    let bias_opt: Option<u64> = if use_bias {
+        let b_vals = std.Vec.with_capacity<f64>(out_channels)
+        for _ in 0..out_channels {
+            let u = rng.next_f64()
+            b_vals.push((2.0 * u - 1.0) * bound)
+        }
+        let b_arr = bml.array.Array.from_vec_f64(1, out_channels, move b_vals)?
+        let b_id = Session.param(mut s, b_arr)?
+        .Some(b_id)
+    } else {
+        .None
+    }
+    Conv3d {
+        weight: weight_id,
+        bias: bias_opt,
+        in_channels,
+        out_channels,
+        kernel_d,
+        kernel_h,
+        kernel_w,
+        stride_d,
+        stride_h,
+        stride_w,
+        pad_d,
+        pad_h,
+        pad_w,
+    }
+}
+
+/// Create a Conv3d layer with cubic kernel, stride, and padding using
+/// PyTorch-parity fan-in Kaiming uniform initialization for weights and bias.
+pub fn Conv3d.new_kaiming(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    use_bias: bool,
+) -> Conv3d fails { bml.core.Error } {
+    Conv3d.new_3d_kaiming(
+        mut s,
+        seed,
+        in_channels,
+        out_channels,
+        kernel_size,
+        kernel_size,
+        kernel_size,
+        stride,
+        stride,
+        stride,
+        padding,
+        padding,
+        padding,
+        use_bias,
+    )?
+}
+
+pub fn Conv3d.parameters(c: Conv3d) -> Vec<u64> {
+    let out: Vec<u64> = [c.weight]
+    if c.bias is .Some(bid) {
+        out.push(bid)
+    }
+    out
+}
+
+pub fn Conv3d.forward(c: Conv3d, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    let w_sh = s.shape_5d(c.weight)?
+    if w_sh.0 != c.out_channels || w_sh.1 != c.in_channels || w_sh.2 != c.kernel_d || w_sh.3 != c.kernel_h || w_sh.4 != c.kernel_w {
+        fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
+    }
+    conv3d(mut s, x_id, c.weight, c.bias, c.stride_d, c.stride_h, c.stride_w, c.pad_d, c.pad_h, c.pad_w)?
 }
 
 /// Flatten an N-D tensor `(d0, d1, ..., dk)` into a 2D `(d0, d1 * ... * dk)` tensor.
