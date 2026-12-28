@@ -58,8 +58,8 @@
 <rect x="290" y="222.5" width="544.0" height="15" rx="2.5" fill="#4338ca"/>
 <text x="862.0" y="234.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#4338ca" text-anchor="start">431 == 431 (exact)</text>
 <text x="278.0" y="262.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">March Mania: sm_logit_brier</text>
-<rect x="290" y="250.5" width="529.8" height="15" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="262.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#c81e1e" text-anchor="start">2.78e-17 (abs)</text>
+<rect x="290" y="250.5" width="520.2" height="15" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="262.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#c81e1e" text-anchor="start">5.55e-17 (abs)</text>
 <rect x="20" y="272" width="1000" height="28" fill="#f1f5f9" fill-opacity="0.4"/>
 <text x="278.0" y="290.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Titanic: lr_auc</text>
 <rect x="290" y="278.5" width="510.5" height="15" rx="2.5" fill="#c81e1e"/>
@@ -79,8 +79,8 @@
 <rect x="290" y="390.5" width="442.5" height="15" rx="2.5" fill="#2563eb"/>
 <text x="862.0" y="402.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#2563eb" text-anchor="start">1.49e-14 (rel)</text>
 <text x="278.0" y="430.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Spoken Digits: mfcc_sum</text>
-<rect x="290" y="418.5" width="436.6" height="15" rx="2.5" fill="#2563eb"/>
-<text x="862.0" y="430.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#2563eb" text-anchor="start">2.27e-14 (rel)</text>
+<rect x="290" y="418.5" width="436.8" height="15" rx="2.5" fill="#2563eb"/>
+<text x="862.0" y="430.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="600" fill="#2563eb" text-anchor="start">2.24e-14 (rel)</text>
 <rect x="20" y="440" width="1000" height="28" fill="#f1f5f9" fill-opacity="0.4"/>
 <text x="278.0" y="458.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="500" fill="#0f172a" text-anchor="end">Bike Sharing: ols_rmsle</text>
 <rect x="290" y="446.5" width="432.5" height="15" rx="2.5" fill="#c81e1e"/>

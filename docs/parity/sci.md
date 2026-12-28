@@ -7,7 +7,7 @@
 
 ## Comparator notes
 
-Because Blood 0.0.19 closures are call-site literals that cannot be stored inside structs, `bml.sci` exposes both higher-order call-site functions (`brentq`, `minimize_scalar_golden`, `nelder_mead`, `quad`, `solve_ivp_rk4`) and storable closed specification enums (`ScalarFn`, `OdeSystem`) where needed. FFT supports exact radix-2 Cooley-Tukey and general non-power-of-two lengths via Bluestein's chirp-z algorithm.
+Because Blood 0.0.25 closures are call-site literals that cannot be stored inside structs, `bml.sci` exposes both higher-order call-site functions (`brentq`, `minimize_scalar_golden`, `nelder_mead`, `quad`, `solve_ivp_rk4`) and storable closed specification enums (`ScalarFn`, `OdeSystem`) where needed. FFT supports exact radix-2 Cooley-Tukey and general non-power-of-two lengths via Bluestein's chirp-z algorithm.
 
 ## API families
 

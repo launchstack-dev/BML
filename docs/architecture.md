@@ -1,6 +1,6 @@
 # Architecture
 
-Blood AI is a pure Blood machine learning stack. The design starts from Blood's language model rather than porting Python library signatures. The pinned compiler is Blood 0.0.19, which is pre-1.0 and has no compatibility promise across compiler releases.
+Blood AI is a pure Blood machine learning stack. The design starts from Blood's language model rather than porting Python library signatures. The pinned compiler is Blood 0.0.25, which is pre-1.0 and has no compatibility promise across compiler releases.
 
 ## Design constraints from Blood
 
@@ -10,7 +10,7 @@ Blood AI is a pure Blood machine learning stack. The design starts from Blood's 
 - No implicit sharing and no garbage collector. Ownership and copies are explicit.
 - Closures are second class and cannot be stored in fields. Pipelines, metrics, and optimizers therefore use closed enums and generics, not callback fields.
 - Failures are explicit with `fails { ... }` and `?`. Typed errors are values, not exceptions.
-- No central package registry. Dependencies use workspace paths or `source: .Blood` declarations pinned to `anomalyco/blood@v0.0.19` in the tracked `package.lock` (9 verified entries: 7 zero-FFI default packages `blas`, `arrow`, `parquet`, `csv`, `gguf`, `image`, `flac`, transitive `lz4`, and opt-in `gpu` for `bml.gpu`).
+- No central package registry. Dependencies use workspace paths or `source: .Blood` declarations pinned to `anomalyco/blood@v0.0.25` in the tracked `package.lock` (10 verified entries: 7 zero-FFI default packages `blas`, `arrow`, `parquet`, `csv`, `gguf`, `image`, `flac`, transitive `lz4` and `snappy`, and opt-in `gpu` for `bml.gpu`).
 - Workspace members are declared in `workspace.blood` as `members: ["packages/*"]`.
 
 ## Package layers
@@ -26,7 +26,7 @@ Blood AI is a pure Blood machine learning stack. The design starts from Blood's 
 | Classical ML | `bml.ml` | Estimators, preprocessing, pipelines, model selection, metrics, `DBSCAN`, `OneVsRest*`, text vectorizers (`CountVectorizer`, `Tfidf*`) | `bml.core`, `bml.array`, `bml.linalg`, `bml.sci` |
 | Deep learning | `bml.torch` | Tensors, explicit Session/Tape autograd, layers, losses, optimizers, persistence, GGUF v2/v3 tensor loader | `bml.core`, `bml.array`, `bml.linalg`, official `gguf` (`source: .Blood`) |
 | Modalities | `bml.vision`, `bml.audio` | Transforms, local dataset adapters, models, PNG/JPEG/WebP/BMP/QOI/GIF/Lanczos and FLAC codecs | `bml.core`, `bml.array`, `bml.torch`, official `image` / `flac` (`source: .Blood`) |
-| PTX compiler | `bml.ptx` | Pure-Blood (`caps: []`, zero FFI) typed PTX IR, verifier, emitter, `f16`/`bf16`/`fp8` codecs, `sm_70`/`sm_89` Tensor Core generators, CPU-runnable NVPTX64 kernels | `bml.core` |
+| PTX compiler | `bml.ptx` | Standalone pure-Blood (`caps: []`, `deps: []`, zero FFI) typed PTX IR, verifier, emitter, `f16`/`bf16`/`fp8` codecs, `sm_70`/`sm_89` Tensor Core generators, CPU-runnable NVPTX64 kernels | Blood `std` only |
 | GPU (opt-in) | `bml.gpu` | Optional runtime `dlopen("libcuda.so.1")` CUDA PTX / `sm_89` Tensor Core + zero-fork Blood->NVPTX64 backend with automatic CPU fallback | `bml.core`, `bml.array`, `bml.ptx`, official `gpu` (`source: .Blood`) |
 | Verification | `bml.conformance` | Cassette replay and result comparators | Tested packages, as a dev and test layer |
 | Examples | `packages/examples` | Runnable end-to-end workflows | Public packages plus first-party I/O with explicit capabilities |
@@ -42,7 +42,7 @@ bml.linalg + bml.sci + bml.frame -> bml.statsmodels
 bml.core + bml.array + bml.linalg + bml.sci -> bml.ml
 bml.frame -. optional later .-> bml.ml
 bml.core + bml.array + bml.linalg -> bml.torch -> bml.vision, bml.audio
-bml.core -> bml.ptx
+bml.ptx (standalone, Blood std only)
 bml.core + bml.array + bml.ptx + official gpu -. opt-in .-> bml.gpu
 bml.conformance -> tested packages (dev/test only)
 packages/examples -> public packages + first-party I/O (explicit caps)
@@ -53,7 +53,7 @@ Rules:
 
 - Dependencies point downward only. There are no cycles between packages.
 - Numerical packages declare `caps: []`. They do not read files, use clocks, spawn processes, or touch the network.
-- Official zero-FFI `caps: []` `.Blood` packages from `anomalyco/blood@v0.0.19` (`blas`, `arrow`, `parquet`, `csv`, `gguf`, `image`, `flac`, transitive `lz4`, plus `gpu` in opt-in `bml.gpu`) are consumed via `source: .Blood` and pinned in `package.lock` (9 locked entries); FFI/scheduler packages (`blas.cblas`, `kmeans`) stay outside default `bml.*` dependencies.
+- Official zero-FFI `caps: []` `.Blood` packages from `anomalyco/blood@v0.0.25` (`blas`, `arrow`, `parquet`, `csv`, `gguf`, `image`, `flac`, transitive `lz4` and `snappy`, plus `gpu` in opt-in `bml.gpu`) are consumed via `source: .Blood` and pinned in `package.lock` (10 locked entries); FFI/scheduler packages (`blas.cblas`, `kmeans`) stay outside default `bml.*` dependencies.
 - `Array.matmul` and `Array.matvec` execute pure-Blood BLIS-style `6x8` `f64x4` SIMD FMA kernels (`packages/array/kernels.blood`, with zero-alloc streaming `f32 -> f64` panel packing for `f32`). `bml.array` also exposes `matmul_blas`, `matvec_blas`, `dot_blas`, and `pub layer SimdBlas: blas.Blas` so `needs { blas.Blas }` callers can run `SimdBlas`, `blas.Ref`, or external `blas.cblas.Live` without adding `-lopenblas` to BML.
 - File, stdin/stdout, and environment effects live only at the edges (`bml.examples`, `bml.conformance`, tests) with explicit capabilities.
 - `reference/` is a dev-only Python harness. It is never imported, linked, or invoked by Blood packages at runtime.
@@ -199,4 +199,4 @@ Flow details:
 5. Persistence serializes the fitted pipeline into the canonical payload, wraps it with `bml.core.seal`, and lets the example write bytes to disk. Loading reverses the steps and rejects checksum or version failures.
 6. The dev-only Python harness runs pinned scikit-learn, NumPy, and SciPy to generate fixtures with exact inputs and expected outputs. A dev generator turns fixture inputs into `packages/conformance/generated_cases.blood`; the compiled pure-Blood binary computes actual outputs, and `reference/judge.py` compares them. Python never runs inside the Blood workflow.
 
-The initial Stage 1 slice completed with 126 tests and 98/98 cassettes (`77` Stage 1 + `21` initial numeric-core). The full workspace now passes **410/410 unit tests** (`395` pure-Blood + `15` opt-in `bml.gpu`) and **299/299 conformance cassettes** across 15 modules via `tools/stage1-e2e.sh`, alongside the standalone `bml.examples` binary.
+The initial Stage 1 slice completed with 126 tests and 98/98 cassettes (`77` Stage 1 + `21` initial numeric-core). The full workspace now passes **443/443 unit tests** (`424` pure-Blood + `19` opt-in `bml.gpu`) and **311/311 conformance cassettes** across 15 modules via `tools/stage1-e2e.sh`, alongside the standalone `bml.examples` binary.

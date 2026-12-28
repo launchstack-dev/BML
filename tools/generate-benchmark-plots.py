@@ -867,7 +867,7 @@ def plot_conformance_kpi_coverage(judge: dict, kaggle: dict) -> None:
     k_pass = sum(1 for c in k_checks if c.get("pass"))
     k_total = len(k_checks)
     tiles = [
-        ("442 / 442", "Unit tests", "423 pure + 19 bml.gpu", BML_RED),
+        ("443 / 443", "Unit tests", "424 pure + 19 bml.gpu", BML_RED),
         (f"{passed} / {total}", "Oracle cassettes", "15 API families", PY_BLUE),
         (f"{k_pass} / {k_total}", "Kaggle parity", "shapes & convex", BML_RED),
         ("6 / 6", "Sealed reloads", "BMML/BMW3/BMV1/BMA1", INDIGO),
@@ -1218,10 +1218,10 @@ def plot_blood_nvptx64_kernels(gpu_bench: dict) -> None:
     parts = svg_open(
         W, H,
         "Zero-Fork Blood-Source to NVPTX64 Kernel Benchmarks",
-        "Pure-Blood CPU 1T vs stock blood 0.0.19 --emit ir, opt-18, and llc-18 compiled sm_89 PTX resident compute and E2E latency, speedup, effective bandwidth, and relative L2 error.",
+        "Pure-Blood CPU 1T vs stock blood 0.0.25 --emit ir, opt-18, and llc-18 compiled sm_89 PTX resident compute and E2E latency, speedup, effective bandwidth, and relative L2 error.",
     )
     parts.append(tx(28, 34, "Zero-Fork Blood-Source -> LLVM IR -> NVPTX64 (sm_89) Kernels", 18, TEXT, 700))
-    parts.append(tx(28, 55, f"Stock unforked blood 0.0.19 --emit ir + opt-18 -O3 + llc-18 ({gpu_bench['cuda_device']}, sm_{gpu_bench['cuda_compute_cap'].replace('.', '')}, 0B spills) vs Ryzen 7 9800X3D 1T.", 11.4, MUTED))
+    parts.append(tx(28, 55, f"Stock unforked blood 0.0.25 --emit ir + opt-18 -O3 + llc-18 ({gpu_bench['cuda_device']}, sm_{gpu_bench['cuda_compute_cap'].replace('.', '')}, 0B spills) vs Ryzen 7 9800X3D 1T.", 11.4, MUTED))
 
     parts.append(f'<rect x="28" y="72" width="11" height="11" rx="2" fill="{BML_RED}"/>')
     parts.append(tx(44, 82, "Pure-Blood CPU 1T (bml.ptx stubs)", 11.4, TEXT))

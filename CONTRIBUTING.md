@@ -12,11 +12,11 @@ Thank you for contributing to Blood AI (`bml.*`).
 
 ## Development setup
 
-Install the pinned Blood `0.0.19` compiler in WSL2 Ubuntu or Linux (`x86_64` or `arm64`):
+Install the pinned Blood `0.0.25` compiler in WSL2 Ubuntu or Linux (`x86_64` or `arm64`):
 
 ```sh
 bash tools/bootstrap-blood.sh
-export PATH="$HOME/.local/blood-0.0.19:$PATH"
+export PATH="$HOME/.local/blood-0.0.25:$PATH"
 blood --version
 ```
 

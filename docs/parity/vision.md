@@ -19,7 +19,7 @@
 | Seeded random augmentations (`random_crop`, `random_horizontal_flip`, `color_jitter`) | adapted | built (`SplitMix64` draws delegating to parity-checked deterministic kernels) | unit tests + deterministic draw helpers covered by cassettes |
 | Detection ops (`Box`, `box_area`, pairwise `box_iou`, `nms` with lowest-index tie-break) | parity | built | 2 cassettes pass (`box_iou_pairwise`, `nms_with_score_ties`) |
 | Local dataset batching & CNN model (`ImageDataset`, `ImageBatch`, `SmallConvNet` over `bml.torch` `Conv2d` + `MaxPool2d` + `Linear`, sealed `BMV1` weights) | adapted | built | `vision_tests.blood` end-to-end training & bit-exact `BMV1` reload test |
-| Official `image` codecs & Lanczos resize (`decode_image`, `decode_image_rgb`, `encode_png`, `encode_jpeg`, `resize_lanczos`) | adapted | built (`source: .Blood` official `image@v0.0.19`: PNG, JPEG, GIF, WebP, BMP, QOI, PPM + Lanczos, zero FFI) | `codecs_tests.blood` PNG RGB/RGBA lossless, JPEG MAE, Lanczos, corruption tests pass |
+| Official `image` codecs & Lanczos resize (`decode_image`, `decode_image_rgb`, `encode_png`, `encode_jpeg`, `resize_lanczos`) | adapted | built (`source: .Blood` official `image@v0.0.25`: PNG, JPEG, GIF, WebP, BMP, QOI, PPM + Lanczos, zero FFI) | `codecs_tests.blood` PNG RGB/RGBA lossless, JPEG MAE, Lanczos, corruption tests pass |
 | Large ResNet/ViT backbones, video decoding | pending | not started | none yet |
 
 ## Explicit exclusions

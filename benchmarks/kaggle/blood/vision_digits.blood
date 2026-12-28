@@ -75,7 +75,7 @@ priv fn dg_train_cnn(d: DigitsData) -> (bml.torch.Session, bml.vision.SmallConvN
     let n_tr = ds_tr.len()
     let bsz: u64 = 32
     let s = bml.torch.Session.new()
-    let net = bml.vision.SmallConvNet.new(mut s, 42, 1, 28, 28, 8, 3, 2, 1, 2, 10)?
+    let net = bml.vision.SmallConvNet.new_kaiming(mut s, 42, 1, 28, 28, 8, 3, 2, 1, 2, 10)?
     let opt = bml.torch.Adam { lr: 0.005, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 1.0e-4 }
     let state = bml.torch.Adam.init(opt, s, net.parameters())
 

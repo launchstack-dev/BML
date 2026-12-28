@@ -26,107 +26,107 @@
 <text x="327.5" y="798.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#2563eb" text-anchor="middle">&lt;- Python faster</text>
 <text x="612.5" y="798.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#c81e1e" text-anchor="middle">Pure Blood faster -&gt;</text>
 <text x="264.0" y="126.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">MM: MLP AdamW</text>
-<rect x="375.0" y="114.0" width="426.2" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="126.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">22.42x</text>
+<rect x="375.0" y="114.0" width="459.3" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="126.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">28.54x</text>
 <text x="1016.0" y="126.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">torch/ta</text>
 <rect x="18" y="136" width="1004" height="28" fill="#f1f5f9" fill-opacity="0.45"/>
 <text x="264.0" y="154.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Titanic: 5-fold MLP</text>
-<rect x="375.0" y="142.0" width="372.3" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="154.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">15.13x</text>
+<rect x="375.0" y="142.0" width="385.1" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="154.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">16.60x</text>
 <text x="1016.0" y="154.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">torch/ta</text>
 <text x="264.0" y="182.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">MM: parse/Elo/CG FE</text>
-<rect x="375.0" y="170.0" width="323.4" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="182.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">10.59x</text>
+<rect x="375.0" y="170.0" width="323.9" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="182.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">10.63x</text>
 <text x="1016.0" y="182.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
 <rect x="18" y="192" width="1004" height="28" fill="#f1f5f9" fill-opacity="0.45"/>
 <text x="264.0" y="210.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">FSDD: MLP</text>
-<rect x="375.0" y="198.0" width="306.0" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="210.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">9.33x</text>
+<rect x="375.0" y="198.0" width="302.1" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="210.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">9.07x</text>
 <text x="1016.0" y="210.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">torch/ta</text>
-<text x="264.0" y="238.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Bike: MLP AdamW+Cos</text>
-<rect x="375.0" y="226.0" width="257.1" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="238.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">6.53x</text>
-<text x="1016.0" y="238.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">torch/ta</text>
+<text x="264.0" y="238.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Titanic: 5-fold LR/RF/Ada</text>
+<rect x="375.0" y="226.0" width="296.0" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="238.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">8.67x</text>
+<text x="1016.0" y="238.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
 <rect x="18" y="248" width="1004" height="28" fill="#f1f5f9" fill-opacity="0.45"/>
-<text x="264.0" y="266.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">HP: parse &amp; FE</text>
-<rect x="375.0" y="254.0" width="250.2" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="266.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">6.21x</text>
-<text x="1016.0" y="266.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">pandas</text>
-<text x="264.0" y="294.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Titanic: 5-fold LR/RF/Ada</text>
-<rect x="375.0" y="282.0" width="250.1" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="294.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">6.20x</text>
-<text x="1016.0" y="294.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
+<text x="264.0" y="266.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Bike: MLP AdamW+Cos</text>
+<rect x="375.0" y="254.0" width="286.7" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="266.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">8.10x</text>
+<text x="1016.0" y="266.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">torch/ta</text>
+<text x="264.0" y="294.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">HP: parse &amp; FE</text>
+<rect x="375.0" y="282.0" width="248.6" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="294.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">6.13x</text>
+<text x="1016.0" y="294.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">pandas</text>
 <rect x="18" y="304" width="1004" height="28" fill="#f1f5f9" fill-opacity="0.45"/>
-<text x="264.0" y="322.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">MM: LR + Iso + RF</text>
-<rect x="375.0" y="310.0" width="191.4" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="322.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">4.04x</text>
-<text x="1016.0" y="322.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
-<text x="264.0" y="350.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Titanic: parse &amp; FE</text>
-<rect x="375.0" y="338.0" width="170.9" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="350.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">3.48x</text>
-<text x="1016.0" y="350.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">pandas</text>
+<text x="264.0" y="322.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Titanic: parse &amp; FE</text>
+<rect x="375.0" y="310.0" width="240.8" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="322.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">5.80x</text>
+<text x="1016.0" y="322.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">pandas</text>
+<text x="264.0" y="350.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">MM: LR + Iso + RF</text>
+<rect x="375.0" y="338.0" width="218.0" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="350.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">4.91x</text>
+<text x="1016.0" y="350.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
 <rect x="18" y="360" width="1004" height="28" fill="#f1f5f9" fill-opacity="0.45"/>
 <text x="264.0" y="378.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Bike: GBR decomposed</text>
-<rect x="375.0" y="366.0" width="166.8" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="378.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">3.38x</text>
+<rect x="375.0" y="366.0" width="181.0" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="378.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">3.75x</text>
 <text x="1016.0" y="378.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
 <text x="264.0" y="406.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">FSDD: WAV + MFCC</text>
-<rect x="375.0" y="394.0" width="165.5" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="406.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">3.34x</text>
+<rect x="375.0" y="394.0" width="179.2" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="406.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">3.70x</text>
 <text x="1016.0" y="406.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">torch/ta</text>
 <rect x="18" y="416" width="1004" height="28" fill="#f1f5f9" fill-opacity="0.45"/>
 <text x="264.0" y="434.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Bike: OLS</text>
-<rect x="375.0" y="422.0" width="149.4" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="434.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">2.98x</text>
+<rect x="375.0" y="422.0" width="172.8" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="434.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">3.53x</text>
 <text x="1016.0" y="434.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">statsmodels</text>
 <text x="264.0" y="462.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Digits: CNN infer (200)</text>
-<rect x="375.0" y="450.0" width="93.7" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="462.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.98x</text>
+<rect x="375.0" y="450.0" width="119.4" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="462.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">2.39x</text>
 <text x="1016.0" y="462.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">torch/ta</text>
 <rect x="18" y="472" width="1004" height="28" fill="#f1f5f9" fill-opacity="0.45"/>
-<text x="264.0" y="490.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">FSDD: RF</text>
-<rect x="375.0" y="478.0" width="82.1" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="490.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.82x</text>
-<text x="1016.0" y="490.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
-<text x="264.0" y="518.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Digits: CNN train (8 ep)</text>
-<rect x="375.0" y="506.0" width="80.7" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="518.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.80x</text>
-<text x="1016.0" y="518.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">torch/ta</text>
+<text x="264.0" y="490.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">FSDD: Conv1d AdamW</text>
+<rect x="375.0" y="478.0" width="96.9" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="490.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">2.03x</text>
+<text x="1016.0" y="490.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">torch/ta</text>
+<text x="264.0" y="518.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">HP: 5-fold GBR</text>
+<rect x="375.0" y="506.0" width="95.9" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="518.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">2.01x</text>
+<text x="1016.0" y="518.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
 <rect x="18" y="528" width="1004" height="28" fill="#f1f5f9" fill-opacity="0.45"/>
-<text x="264.0" y="546.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">FSDD: Conv1d AdamW</text>
-<rect x="375.0" y="534.0" width="77.9" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="546.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.76x</text>
+<text x="264.0" y="546.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Digits: CNN train (8 ep)</text>
+<rect x="375.0" y="534.0" width="80.1" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="546.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.79x</text>
 <text x="1016.0" y="546.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">torch/ta</text>
-<text x="264.0" y="574.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">HP: 5-fold GBR</text>
-<rect x="375.0" y="562.0" width="71.9" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="574.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.69x</text>
+<text x="264.0" y="574.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">FSDD: RF</text>
+<rect x="375.0" y="562.0" width="69.7" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="574.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.66x</text>
 <text x="1016.0" y="574.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
 <rect x="18" y="584" width="1004" height="28" fill="#f1f5f9" fill-opacity="0.45"/>
-<text x="264.0" y="602.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Bike: parse &amp; FE</text>
-<rect x="375.0" y="590.0" width="65.4" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="602.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.61x</text>
-<text x="1016.0" y="602.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">pandas</text>
-<text x="264.0" y="630.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Titanic: 5-fold RBF SVM</text>
-<rect x="375.0" y="618.0" width="59.3" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="630.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.54x</text>
+<text x="264.0" y="602.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Titanic: 5-fold RBF SVM</text>
+<rect x="375.0" y="590.0" width="66.6" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="602.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.63x</text>
+<text x="1016.0" y="602.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
+<text x="264.0" y="630.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">HP: 5-fold linear stack</text>
+<rect x="375.0" y="618.0" width="49.1" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="630.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.43x</text>
 <text x="1016.0" y="630.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
 <rect x="18" y="640" width="1004" height="28" fill="#f1f5f9" fill-opacity="0.45"/>
-<text x="264.0" y="658.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">HP: 5-fold linear stack</text>
-<rect x="375.0" y="646.0" width="34.6" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="658.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.29x</text>
-<text x="1016.0" y="658.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
-<text x="264.0" y="686.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">MM: Logit</text>
-<rect x="375.0" y="674.0" width="22.6" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="686.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.18x</text>
-<text x="1016.0" y="686.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">statsmodels</text>
+<text x="264.0" y="658.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">MM: Logit</text>
+<rect x="375.0" y="646.0" width="42.6" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="658.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.36x</text>
+<text x="1016.0" y="658.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">statsmodels</text>
+<text x="264.0" y="686.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Bike: parse &amp; FE</text>
+<rect x="375.0" y="674.0" width="42.0" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="686.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.36x</text>
+<text x="1016.0" y="686.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">pandas</text>
 <rect x="18" y="696" width="1004" height="28" fill="#f1f5f9" fill-opacity="0.45"/>
 <text x="264.0" y="714.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Digits: parse &amp; norm</text>
-<rect x="375.0" y="702.0" width="20.6" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="714.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.16x</text>
+<rect x="375.0" y="702.0" width="8.7" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="714.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.07x</text>
 <text x="1016.0" y="714.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">pandas+tv</text>
 <text x="264.0" y="742.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="500" fill="#0f172a" text-anchor="end">Bike: RF decomposed</text>
-<rect x="375.0" y="730.0" width="16.7" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="742.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.13x</text>
+<rect x="375.0" y="730.0" width="7.7" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="742.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#c81e1e" text-anchor="start">1.06x</text>
 <text x="1016.0" y="742.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="end">sklearn/scipy</text>
 <line x1="375.0" y1="102" x2="375.0" y2="756" stroke="#0f172a" stroke-width="1.5"/>
 <text x="862.0" y="94.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="600" fill="#475569" text-anchor="start">Py / BML</text>

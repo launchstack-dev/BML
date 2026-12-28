@@ -6,9 +6,9 @@
 <text x="28.0" y="55.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Verified via tools/stage1-e2e.sh and tools/run-kaggle-benchmarks.sh (all pure-Blood default runtime checks green).</text>
 <rect x="28.0" y="72.0" width="152.0" height="74.0" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
 <rect x="28.0" y="72.0" width="4" height="74.0" rx="2" fill="#c81e1e"/>
-<text x="42.0" y="101.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="20" font-weight="700" fill="#c81e1e" text-anchor="start">442 / 442</text>
+<text x="42.0" y="101.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="20" font-weight="700" fill="#c81e1e" text-anchor="start">443 / 443</text>
 <text x="42.0" y="120.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">Unit tests</text>
-<text x="42.0" y="135.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="10.2" font-weight="400" fill="#64748b" text-anchor="start">423 pure + 19 bml.gpu</text>
+<text x="42.0" y="135.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="10.2" font-weight="400" fill="#64748b" text-anchor="start">424 pure + 19 bml.gpu</text>
 <rect x="194.0" y="72.0" width="152.0" height="74.0" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
 <rect x="194.0" y="72.0" width="4" height="74.0" rx="2" fill="#2563eb"/>
 <text x="208.0" y="101.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="20" font-weight="700" fill="#2563eb" text-anchor="start">311 / 311</text>

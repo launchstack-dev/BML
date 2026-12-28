@@ -1,6 +1,6 @@
 # Benchmarks
 
-All timings in this document are verified engineering baselines measured in strict compliance with [benchmark-policy.md](benchmark-policy.md). Correctness was verified first via `bash tools/stage1-e2e.sh` (**442/442 workspace unit tests** = `423` pure-Blood incl. `135` `bml.ml`, `4` `bml.ptx` + `19` opt-in `bml.gpu`, **311/311 oracle conformance cassettes**, all standalone examples and sealed binary reloads passed) and the 11-package CI `blood lint` gate (**0 lint findings** across `core`, `array`, `linalg`, `sci`, `statsmodels`, `ml`, `vision`, `audio`, `ptx`, `gpu`, `examples`). Pure-Blood CPU results and optional `bml.gpu` CUDA PTX results are reported separately; default `bml.*` builds and `bml.ptx` never link or require CUDA or native libraries (`DT_NEEDED = [libc.so.6]`). See [gpu-architecture.md](gpu-architecture.md) for the Anomaly `pkg/gpu`, pure-Blood `bml.ptx`, zero-fork Blood-to-NVPTX64 pipeline, `GpuAutograd`, and `sm_89` Tensor Core architecture summary, and [upstream-anomaly-watch.md](upstream-anomaly-watch.md) for the upstream compiler and `pkg/*` watch report.
+All timings in this document are verified engineering baselines measured in strict compliance with [benchmark-policy.md](benchmark-policy.md). Correctness was verified first via `bash tools/stage1-e2e.sh` (**443/443 workspace unit tests** = `424` pure-Blood incl. `135` `bml.ml`, `4` `bml.ptx` + `19` opt-in `bml.gpu`, **311/311 oracle conformance cassettes**, all standalone examples and sealed binary reloads passed) and the 11-package CI `blood lint` gate (**0 lint findings** across `core`, `array`, `linalg`, `sci`, `statsmodels`, `ml`, `vision`, `audio`, `ptx`, `gpu`, `examples`). Pure-Blood CPU results and optional `bml.gpu` CUDA PTX results are reported separately; default `bml.*` builds and `bml.ptx` never link or require CUDA or native libraries (`DT_NEEDED = [libc.so.6]`). See [gpu-architecture.md](gpu-architecture.md) for the Anomaly `pkg/gpu`, pure-Blood `bml.ptx`, zero-fork Blood-to-NVPTX64 pipeline, `GpuAutograd`, and `sm_89` Tensor Core architecture summary, and [upstream-anomaly-watch.md](upstream-anomaly-watch.md) for the upstream compiler and `pkg/*` watch report.
 
 ## Visual summary
 
@@ -36,25 +36,24 @@ Regenerate all nine vector SVG plots directly from `artifacts/benchmarks-raw.jso
   ```
   `tools/run-benchmarks.sh` stages an isolated ephemeral workspace in `/tmp/bml-bench-ws` (on WSL ext4 `/tmp`), copies `package.lock`, runs `blood pkg fetch`, builds `/tmp/bml-bench-ws/bml-bench` with `--release --opt 3 --lto thin` against `/tmp/bml-bench-db`, checks thread-count invariance across `BLOOD_THREADS` in `{1, 2, 4, 16}`, runs the timed suite, and writes raw JSON evidence to `artifacts/benchmarks-raw.json`.
   `tools/run-gpu-benchmarks.sh` stages `/tmp/bml-gpu-bench-ws`, builds `bml.gpubench.main` with `--release --opt 3 --lto thin`, enforces strict `is_finite()` checks (`bml.core.Error.NonFinite`), verifies `100%` of every output matrix (`check_rows = n`, including all `16,777,216` elements at `4096x4096`), runs non-oracle static FP8 activation scaling on a disjoint unseen batch (`seed_base + 101`, `1.05x` headroom), benchmarks `256..2048` GEMM (`f32`, `f32_exact`, `f64`), `512..4096` `sm_89` Tensor Core GEMMs (`f16`, `bf16`, `fp8 e4m3` NN/NT, plus `4096` `f32_simt`), two 3-layer MLP inference chains (`256x512->512->256->10` and `2048x2048->2048->2048->64`), and five zero-fork Blood-source NVPTX64 kernels (including DRAM-bound `saxpy_16m_f32` at `192 MiB`), writing `artifacts/gpu-benchmarks-raw.json` (`bml.gpu_benchmarks.v2`).
-- **Revision**: git base `cd3adb60aa0c84aa6f49c9ae8994740d7efb4571` (`git_dirty: true`, pure-Blood `bml.ptx` compiler + zero-fork Blood-source NVPTX64 pipeline + `sm_70` `64x64x16` small-grid dispatch + `sm_89` PTX ISA 8.7 Tensor Core integration + `16`-byte `mod_key` kernel cache lookup + hardened verification harnesses). File SHA-256 digests:
+- **Revision**: git base `44db600f87bcabfda303b1e10b0660da8c77f8cd` (`git_dirty: true`, Blood `v0.0.25` upgrade + standalone `bml.ptx` (`deps: []`) + zero-alloc general `SimdBlas` + 32-lane warp-cooperative NVPTX64 `row_softmax_f32`/`row_layernorm_f32` + `sm_89` PTX ISA 8.7 Tensor Core integration + `16`-byte `mod_key` kernel cache lookup + hardened verification harnesses). File SHA-256 digests:
   - `tools/run-benchmarks.sh`: `ecd217287371aeb37f642e8b924987e4b0e538cc2b78f28471052a4f50b5138e`
-  - `tools/run-gpu-benchmarks.sh`: `853ca0ccd2145fdaeda0321bb6ce0fed1b6d8b44e4f215aa8c45444ba419800e`
+  - `tools/run-gpu-benchmarks.sh`: `8856940206546b21759d1c782c6e77a324b66a1d32ed340d040ead4db941de97`
   - `tools/run-kaggle-benchmarks.sh`: `fd079ccd554c26cbb49f599d11410fedad565739caa01e954b91b6b026b9883b`
-  - `tools/compile-blood-nvptx.py`: `afac67199f49bfb98c96a615b00054793012fa87a86db52c10daf483e56c17d2`
+  - `tools/compile-blood-nvptx.py`: `fa1529598c21168ac959535a53efa6e4e04f378f88c64538fc10ec0cc58868ca`
   - `tools/stage1-e2e.sh`: `f616ad0a437c59c989f7e33542545aed60cc41fa5c85ceb70313474f662afb8f`
-  - `packages/ptx/blood_kernels.blood`: `de1e41465ef91f87e5a37bcea8fe16fe3c596ce9acdf07ce2ff34053ce2295db`
-  - `packages/gpu/blood_nvptx_gen.blood`: `12f2d52235f13d09f076e87d6fc3a54e05be295bb206784119bed25dbe195d55`
+  - `packages/ptx/blood_kernels.blood`: `4ad76a335161390c295eb15c180e0c1684a1bfa6c0fd6bae6efa90a5e7fe8c92`
+  - `packages/gpu/blood_nvptx_gen.blood`: `8c6bfc8f91bcdf9253cb2ca7f0291b1607265ce7dd9989db31454fe8f4304996`
   - `packages/examples/data/linear.csv`: `a351f00ebb8f72aa282b679054020ca230a78636f5056e579cf8a6416553df70`
-  - `artifacts/benchmarks-raw.json`: `e42dac2d395d4d717d6c6b80c04b84af2db2ccf61eed6826b38abb49f9e7a291`
-  - `artifacts/gpu-benchmarks-raw.json`: `79915c1139de57ec576dbdf67baf601b532bddb3778825b06bec809ac00bde8b`
-  - `artifacts/kaggle-benchmarks-raw.json`: `9d2f80c769b8d577ba7bcaee008e3e2d56672f2a808f9003af7cb8812221c089`
-  - `artifacts/stage1-judge-report.json` (311 cassettes, refreshed 2026-12-28): `1eb1f34dfeef9f7f908686b674e0b0249412baece18663bf77c777c7c3705e99`
+  - `artifacts/benchmarks-raw.json`: `7e91247b54ef855f2e1787ba933ba7086020222a2b36de036113f5722f7e0f3c`
+  - `artifacts/gpu-benchmarks-raw.json`: `85b85dd1abd14ee950703f631188e42e61308d2882cb8a9bad270317bd6c5217`
+  - `artifacts/kaggle-benchmarks-raw.json`: `a014138995ce91296225c2411533bb6aeef0d9303891819d138bc6986a6e6eeb`
+  - `artifacts/stage1-judge-report.json` (311 cassettes, Blood `0.0.25`): `1eb1f34dfeef9f7f908686b674e0b0249412baece18663bf77c777c7c3705e99`
 - **Timestamps and provenance** (Observed in JSON `environment` objects):
-  - `benchmarks-raw.json`: `2026-12-27T21:44:25.154001+00:00`
-  - `gpu-benchmarks-raw.json`: `2026-12-27T21:45:17.697956+00:00` (`full_matrix_verified: true`, `fp8_scaling: "static_disjoint_calibration_1.05x"`)
-  - Note: JSON `environment.nvidia_smi` reads `"unknown"` because WSL2 places `nvidia-smi` at `/usr/lib/wsl/lib/nvidia-smi` (off default `PATH`). Invoked separately (Observed): `NVIDIA GeForce RTX 4070 Ti SUPER, driver 621.47, 2640 MHz SM, 10501 MHz mem, 54.30 C, 56.84 W, 16376 MiB`.
+  - `benchmarks-raw.json`: `2026-12-28T18:25:01.100379+00:00` (`nvidia_smi`: `NVIDIA GeForce RTX 4070 Ti SUPER, 621.47, 1725 MHz, 5001 MHz, 48.00, 58.10 W, 16376 MiB`)
+  - `gpu-benchmarks-raw.json`: `2026-12-28T18:26:11.218947+00:00` (`full_matrix_verified: true`, `fp8_scaling: "static_disjoint_calibration_1.05x"`, `nvidia_smi`: `NVIDIA GeForce RTX 4070 Ti SUPER, 621.47, 1740 MHz, 5001 MHz, 48.00, 58.20 W, 16376 MiB`)
 - **Compiler and build**:
-  - `blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)`
+  - `blood 0.0.25 (store vintage #e480e909)`
   - Target: `x86_64-unknown-linux-gnu` (`--release --opt 3 --lto thin`; `@overflow(wrap)` and upfront `assert` bounds checks applied only to verified inner numerical kernels).
 - **Machine and OS**:
   - CPU: `AMD Ryzen 7 9800X3D 8-Core Processor` (1 socket, 8 physical cores, 16 logical threads; 384 KiB L1d, 256 KiB L1i, 8 MiB L2, 96 MiB L3; AVX2, FMA, AVX-512).
@@ -81,25 +80,36 @@ Verified from `tools/run-benchmarks.sh` step `[2/3]` across `BLOOD_THREADS` in `
 
 ## Pure-Blood CPU baselines (`--release --opt 3 --lto thin`, `BLOOD_THREADS=1`)
 
-Observed from `artifacts/benchmarks-raw.json` (`AMD Ryzen 7 9800X3D`):
+Observed from `artifacts/benchmarks-raw.json` (`AMD Ryzen 7 9800X3D`, Blood `0.0.25`):
 
 | Workload | Shape / config | Dtype | Seed | Warmup / Samples | Median (ms) | p95 (ms) | Min (ms) | Max (ms) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `bml.array.matmul` | `128x128@128x128` | `f64` | `101` | `5 / 30` | `0.103` | `0.121` | `0.065` | `0.125` |
-| `bml.array.matmul` | `128x128@128x128` | `f32` | `103` | `5 / 30` | `0.132` | `0.138` | `0.075` | `0.148` |
-| `bml.array.matmul` | `256x256@256x256` | `f64` | `201` | `3 / 20` | `0.672` | `0.898` | `0.518` | `0.973` |
-| `bml.array.matmul` | `256x256@256x256` | `f32` | `203` | `3 / 20` | `0.611` | `0.930` | `0.565` | `0.950` |
-| `bml.array.matmul` | `512x512@512x512` | `f64` | `501` | `3 / 20` | `4.346` | `4.916` | `3.979` | `5.148` |
-| `bml.array.matmul` | `512x512@512x512` | `f32` | `503` | `3 / 20` | `4.602` | `5.209` | `4.243` | `5.997` |
-| `bml.linalg.solve` | `64x64` | `f64` | `601` | `5 / 30` | `0.013` | `0.013` | `0.013` | `0.013` |
-| `bml.linalg.qr` | `64x64` | `f64` | `601` | `5 / 30` | `0.049` | `0.073` | `0.049` | `0.085` |
-| `bml.linalg.svd` | `64x64` | `f64` | `601` | `3 / 25` | `2.249` | `2.929` | `1.840` | `3.274` |
-| `bml.ml.Ridge.fit_predict` | `512x16` | `f64` | `701` | `5 / 30` | `0.028` | `0.033` | `0.026` | `0.042` |
-| `bml.ml.RandomForestClassifier.fit_predict` | `128x8 (25 trees, depth<=6)` | `f64` | `801` | `3 / 25` | `0.516` | `0.577` | `0.404` | `0.590` |
-| `bml.torch.Mlp.train_step` | `64x16->32->1` | `f64` | `901` | `5 / 30` | `0.027` | `0.027` | `0.026` | `0.039` |
-| `bml.torch.Conv2d.train_step` | `4x3x16x16->8 (k=3,s=1,p=1)` | `f64` | `951` | `3 / 20` | `0.151` | `0.192` | `0.145` | `0.194` |
-| `bml.audio.stft` | `16000 (n_fft=512,hop=160,win=400)` | `f64` | `0` | `3 / 20` | `0.370` | `0.390` | `0.230` | `0.514` |
-| `bml.audio.mfcc` | `16000 (13x40,n_fft=512,hop=160)` | `f64` | `0` | `3 / 20` | `0.318` | `0.380` | `0.295` | `0.438` |
+| `bml.array.matmul` | `128x128@128x128` | `f64` | `101` | `5 / 30` | `0.116` | `0.146` | `0.088` | `0.356` |
+| `bml.array.matmul` | `128x128@128x128` | `f32` | `103` | `5 / 30` | `0.127` | `0.296` | `0.067` | `0.321` |
+| `bml.array.matmul` | `256x256@256x256` | `f64` | `201` | `3 / 20` | `0.785` | `0.883` | `0.635` | `0.898` |
+| `bml.array.matmul` | `256x256@256x256` | `f32` | `203` | `3 / 20` | `0.761` | `0.996` | `0.538` | `1.194` |
+| `bml.array.matmul` | `512x512@512x512` | `f64` | `501` | `3 / 20` | `5.486` | `7.420` | `4.326` | `9.090` |
+| `bml.array.matmul` | `512x512@512x512` | `f32` | `503` | `3 / 20` | `6.446` | `8.867` | `5.095` | `9.215` |
+| `bml.linalg.solve` | `64x64` | `f64` | `601` | `5 / 30` | `0.025` | `0.030` | `0.020` | `0.032` |
+| `bml.linalg.qr` | `64x64` | `f64` | `601` | `5 / 30` | `0.093` | `0.711` | `0.069` | `0.921` |
+| `bml.linalg.svd` | `64x64` | `f64` | `601` | `3 / 25` | `2.947` | `4.250` | `2.331` | `4.713` |
+| `bml.ml.Ridge.fit_predict` | `512x16` | `f64` | `701` | `5 / 30` | `0.054` | `0.201` | `0.050` | `0.993` |
+| `bml.ml.RandomForestClassifier.fit_predict` | `128x8 (25 trees, depth<=6)` | `f64` | `801` | `3 / 25` | `0.633` | `1.171` | `0.562` | `1.190` |
+| `bml.torch.Mlp.train_step` | `64x16->32->1` | `f64` | `901` | `5 / 30` | `0.023` | `0.136` | `0.022` | `0.183` |
+| `bml.torch.Conv2d.train_step` | `4x3x16x16->8 (k=3,s=1,p=1)` | `f64` | `951` | `3 / 20` | `0.130` | `0.181` | `0.077` | `0.191` |
+| `bml.audio.stft` | `16000 (n_fft=512,hop=160,win=400)` | `f64` | `0` | `3 / 20` | `0.315` | `0.362` | `0.264` | `0.363` |
+| `bml.audio.mfcc` | `16000 (13x40,n_fft=512,hop=160)` | `f64` | `0` | `3 / 20` | `0.420` | `0.681` | `0.275` | `0.956` |
+
+### Pure-Blood `bml.array.SimdBlas` vs `blas.Ref` (`BLOOD_THREADS=1`, Blood `0.0.25`)
+
+Measured on `AMD Ryzen 7 9800X3D` (`--release --opt 3 --lto thin`, `BLOOD_THREADS=1`, zero FFI, zero `m * n` temporary allocations on `alpha != 1.0`, full `(.Trans, .Trans)` and general leading dimension `ld = n + 7` support):
+
+| Operation | `blas.Ref` median (ms / GF/s) | `SimdBlas` median (ms / GF/s) | Speedup vs `blas.Ref` | `max_abs_diff` vs non-FMA `blas.Ref` |
+| --- | ---: | ---: | ---: | ---: |
+| `dgemm` `256^3` NN (`alpha=1.0, beta=0.0`, packed) | `14.180 / 2.37` | `0.571 / 58.81` | `24.85x` | `1.07e-14` |
+| `dgemm` `512^3` NN (`alpha=1.0, beta=0.0`, packed) | `180.300 / 1.49` | `4.503 / 59.62` | `40.04x` | `7.11e-14` |
+| `dgemm` `256^3` TT (`alpha=-0.75, beta=0.5, pad=+7`) | `11.113 / 3.02` | `0.590 / 56.85` | `18.83x` | `8.88e-15` |
+| `dgemm` `512^3` TT (`alpha=-0.75, beta=0.5, pad=+7`) | `91.216 / 2.94` | `4.237 / 63.36` | `21.53x` | `5.33e-14` |
 
 ## Optional `bml.gpu` CUDA PTX vs Pure-Blood CPU (per-call `artifacts/benchmarks-raw.json`)
 
@@ -107,29 +117,29 @@ This GPU path is optional and off by default. Every timed `bml.gpu.matmul` call 
 
 | Shape | Dtype | Seed | Pure-Blood CPU Median / p95 (ms) | `bml.gpu` CUDA PTX Median / p95 (ms) | Prior Naive PTX (ms) | Winner (median) | `max_abs_err` vs CPU |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `256x256@256x256` | `f64` | `201` | `0.672 / 0.898` | `0.346 / 0.486` | `1.320` | GPU `1.94x` | `0.0` |
-| `256x256@256x256` | `f32` | `203` | `0.611 / 0.930` | `0.202 / 0.247` | `1.232` | GPU `3.02x` | `1.526e-5` |
-| `512x512@512x512` | `f64` | `501` | `4.346 / 4.916` | `1.266 / 1.576` | `3.467` | GPU `3.43x` | `6.395e-14` |
-| `512x512@512x512` | `f32` | `503` | `4.602 / 5.209` | `0.459 / 0.562` | `3.470` | GPU `10.03x` | `3.052e-5` |
+| `256x256@256x256` | `f64` | `201` | `0.785 / 0.883` | `0.608 / 1.871` | `1.320` | GPU `1.29x` | `0.0` |
+| `256x256@256x256` | `f32` | `203` | `0.761 / 0.996` | `0.524 / 1.241` | `1.232` | GPU `1.45x` | `1.526e-5` |
+| `512x512@512x512` | `f64` | `501` | `5.486 / 7.420` | `2.651 / 16.126` | `3.467` | GPU `2.07x` | `6.395e-14` |
+| `512x512@512x512` | `f32` | `503` | `6.446 / 8.867` | `0.957 / 8.386` | `3.470` | GPU `6.74x` | `3.052e-5` |
 
 ## Optional `bml.gpu` scaling: SIMT GEMM `256..2048` (`artifacts/gpu-benchmarks-raw.json`)
 
-Measured on `NVIDIA GeForce RTX 4070 Ti SUPER` (`sm_89`, `66` SMs, `16,376 MiB` VRAM, CUDA Driver `13050`) vs single-thread pure-Blood BLIS `6x8` SIMD CPU (`AMD Ryzen 7 9800X3D`, `BLOOD_THREADS=1`). Resident GPU loops use `warmup=5, samples=30`; CPU `1024`/`2048` use `warmup=1, samples=5`. `f32` dispatches `bml.ptx`'s `64x64x16` kernel when `ceil(M/128) * ceil(N/128) < 66` (`256`, `512`) and `128x128x8` otherwise (`1024`, `2048`, `4096`):
+Measured on `NVIDIA GeForce RTX 4070 Ti SUPER` (`sm_89`, `66` SMs, `16,376 MiB` VRAM, CUDA Driver `13050`) vs single-thread pure-Blood BLIS `6x8` SIMD CPU (`AMD Ryzen 7 9800X3D`, `BLOOD_THREADS=1`, Blood `0.0.25`). Resident GPU loops use `warmup=5, samples=30`; CPU `1024`/`2048` use `warmup=1, samples=5`. `f32` dispatches `bml.ptx`'s `64x64x16` kernel when `ceil(M/128) * ceil(N/128) < 66` (`256`, `512`) and `128x128x8` otherwise (`1024`, `2048`, `4096`):
 
 | Shape | Dtype | CPU Median (ms) | Per-Call GPU Median (ms) | Resident GPU Median (ms) | Resident GFLOP/s | Resident vs CPU | `max_abs_err` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `256x256` | `f32` | `0.585` | `0.220` | `0.036` | `929.1` | `16.21x` | `1.72e-5` |
-| `256x256` | `f32_exact` | `0.586` | `0.270` | `0.118` | `284.9` | `4.98x` | `0.0` |
-| `256x256` | `f64` | `0.519` | `0.312` | `0.124` | `271.3` | `4.19x` | `0.0` |
-| `512x512` | `f32` | `4.633` | `0.458` | `0.066` | `4,055.7` | `69.99x` | `3.24e-5` |
-| `512x512` | `f32_exact` | `5.027` | `0.852` | `0.498` | `539.3` | `10.10x` | `0.0` |
-| `512x512` | `f64` | `4.859` | `1.115` | `0.450` | `596.7` | `10.80x` | `6.04e-14` |
-| `1024x1024` | `f32` | `47.490` | `1.243` | `0.175` | `12,249.9` | `270.90x` | `8.20e-5` |
-| `1024x1024` | `f32_exact` | `40.410` | `5.155` | `3.794` | `566.1` | `10.65x` | `0.0` |
-| `1024x1024` | `f64` | `42.899` | `5.806` | `3.774` | `569.0` | `11.37x` | `1.35e-13` |
-| `2048x2048` | `f32` | `390.108` | `6.082` | `0.726` | `23,679.8` | `537.70x` | `1.49e-4` |
-| `2048x2048` | `f32_exact` | `336.755` | `36.457` | `33.174` | `517.9` | `10.15x` | `0.0` |
-| `2048x2048` | `f64` | `339.412` | `47.528` | `28.531` | `602.1` | `11.90x` | `4.05e-13` |
+| `256x256` | `f32` | `0.746` | `0.349` | `0.046` | `735.6` | `16.35x` | `1.72e-5` |
+| `256x256` | `f32_exact` | `1.019` | `0.220` | `0.101` | `330.9` | `10.05x` | `0.0` |
+| `256x256` | `f64` | `0.511` | `0.365` | `0.100` | `335.5` | `5.11x` | `0.0` |
+| `512x512` | `f32` | `7.039` | `0.422` | `0.096` | `2,797.7` | `73.36x` | `3.24e-5` |
+| `512x512` | `f32_exact` | `4.947` | `0.999` | `0.620` | `432.6` | `7.97x` | `0.0` |
+| `512x512` | `f64` | `6.913` | `1.706` | `0.574` | `467.4` | `12.04x` | `6.04e-14` |
+| `1024x1024` | `f32` | `47.798` | `1.381` | `0.178` | `12,062.6` | `268.49x` | `8.20e-5` |
+| `1024x1024` | `f32_exact` | `45.587` | `10.186` | `4.181` | `513.6` | `10.90x` | `0.0` |
+| `1024x1024` | `f64` | `45.980` | `7.023` | `3.905` | `550.0` | `11.78x` | `1.35e-13` |
+| `2048x2048` | `f32` | `422.560` | `6.641` | `1.889` | `9,095.1` | `223.71x` | `1.49e-4` |
+| `2048x2048` | `f32_exact` | `519.074` | `46.116` | `38.901` | `441.6` | `13.34x` | `0.0` |
+| `2048x2048` | `f64` | `415.646` | `65.289` | `35.757` | `480.5` | `11.62x` | `4.05e-13` |
 
 ## Pure-Blood `bml.ptx` `sm_89` Tensor Core GEMMs (`artifacts/gpu-benchmarks-raw.json`)
 
@@ -137,86 +147,86 @@ Compiled at runtime from `packages/ptx` typed IR (`PTX ISA 8.7`, `ldmatrix` + `m
 
 | Kernel / dtype | `512` med (ms / TF/s) | `1024` med (ms / TF/s) | `2048` med (ms / TF/s) | `4096` med (ms / TF/s) | `4096` `rel_l2_err` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `f32_simt` (`128x128x8`) | `0.066 / 4.06` | `0.175 / 12.25` | `0.726 / 23.68` | `6.166 / 22.29` | `1.15e-6` |
-| `f16_f32acc` (`m16n8k16`) | `0.033 / 8.08` | `0.087 / 24.58` | `0.301 / 57.01` | `2.233 / 61.56` | `3.33e-4` |
-| `f16_f16acc` (`m16n8k16`) | `0.029 / 9.40` | `0.075 / 28.51` | `0.228 / 75.25` | `1.256 / 109.40` | `3.33e-3` |
-| `bf16_f32acc` (`m16n8k16`) | `0.047 / 5.74` | `0.085 / 25.15` | `0.321 / 53.52` | `2.259 / 60.85` | `2.67e-3` |
-| `fp8_e4m3_nn_f32acc` (`m16n8k32`) | `0.058 / 4.60` | `0.078 / 27.50` | `0.292 / 58.86` | `2.097 / 65.53` | `3.61e-2` |
-| `fp8_e4m3_nt_f32acc` (`m16n8k32`) | `0.079 / 3.41` | `0.049 / 44.07` | `0.225 / 76.24` | `1.023 / 134.38` | `3.61e-2` |
-| `fp8_e4m3_nn_f16acc` (`m16n8k32`) | `0.056 / 4.75` | `0.097 / 22.19` | `0.334 / 51.43` | `1.782 / 77.13` | `3.35e-2` |
-| `fp8_e4m3_nt_f16acc` (`m16n8k32`) | `0.052 / 5.20` | `0.100 / 21.50` | `0.165 / 104.39` | `0.726 / 189.30` | `3.35e-2` |
+| `f32_simt` (`128x128x8`) | `0.096 / 2.80` | `0.178 / 12.06` | `1.889 / 9.10` | `9.677 / 14.20` | `1.15e-6` |
+| `f16_f32acc` (`m16n8k16`) | `0.054 / 4.98` | `0.064 / 33.40` | `0.276 / 62.31` | `2.645 / 51.97` | `3.33e-4` |
+| `f16_f16acc` (`m16n8k16`) | `0.051 / 5.27` | `0.065 / 33.26` | `0.384 / 44.75` | `1.490 / 92.26` | `3.33e-3` |
+| `bf16_f32acc` (`m16n8k16`) | `0.034 / 7.91` | `0.100 / 21.58` | `0.396 / 43.39` | `2.360 / 58.24` | `2.67e-3` |
+| `fp8_e4m3_nn_f32acc` (`m16n8k32`) | `0.029 / 9.24` | `0.091 / 23.72` | `0.416 / 41.28` | `2.727 / 50.41` | `3.61e-2` |
+| `fp8_e4m3_nt_f32acc` (`m16n8k32`) | `0.024 / 11.36` | `0.042 / 51.42` | `0.241 / 71.41` | `0.968 / 142.00` | `3.61e-2` |
+| `fp8_e4m3_nn_f16acc` (`m16n8k32`) | `0.033 / 8.21` | `0.083 / 26.03` | `0.305 / 56.35` | `1.932 / 71.15` | `3.35e-2` |
+| `fp8_e4m3_nt_f16acc` (`m16n8k32`) | `0.030 / 9.06` | `0.050 / 43.25` | `0.173 / 99.57` | `0.680 / 202.17` | `3.35e-2` |
 
 ## Zero-fork Blood-source to NVPTX64 (`sm_89`) kernels (`artifacts/gpu-benchmarks-raw.json`)
 
-Compiled from safe-slice Blood source (`packages/ptx/blood_kernels.blood`, `caps: []`, zero `std.Unsafe`, zero FFI) via stock unforked `blood 0.0.19 --emit ir`, `opt-18 -O3`, and `llc-18 -mtriple=nvptx64-nvidia-cuda -mcpu=sm_89 -O3` (`local = 0B` spills on all kernels). `gpu_resident_e2e` includes uploading `x` (and `y` for SAXPY), running the kernel, and downloading `out` over PCIe. `saxpy_f32` (`48 MiB`) fits inside the RTX 4070 Ti SUPER `48 MiB` L2 cache; `saxpy_16m_f32` (`192 MiB`) exceeds both GPU `48 MiB` L2 and CPU `96 MiB` L3 to measure true GDDR6X DRAM streaming (`557.1 GB/s`, `82.9%` of `672.3 GB/s` theoretical peak). `actual_passes_bytes` tracks multi-pass memory traffic (`80 MiB` for 3-pass `row_softmax_f32`, `64 MiB` for 3-pass `row_layernorm_f32`).
+Compiled from safe-slice Blood source (`packages/ptx/blood_kernels.blood`, `caps: []`, `deps: []`, zero `std.Unsafe`, zero FFI) via stock unforked `blood 0.0.25 --emit ir`, `opt-18 -O3`, and `llc-18 -mtriple=nvptx64-nvidia-cuda -mcpu=sm_89 -O3` (`local = 0B` spills on all kernels). `gpu_resident_e2e` includes uploading `x` (and `y` for SAXPY), running the kernel, and downloading `out` over PCIe. `saxpy_f32` (`48 MiB`) fits inside the RTX 4070 Ti SUPER `48 MiB` L2 cache; `saxpy_16m_f32` (`192 MiB`) exceeds both GPU `48 MiB` L2 and CPU `96 MiB` L3 to measure true GDDR6X DRAM streaming (`580.9 GB/s`, `86.4%` of `672.3 GB/s` theoretical peak). `row_softmax_f32` and `row_layernorm_f32` use 32-lane warp-cooperative `shfl.sync` reductions (`rows * 32` threads, block size `256`, `0B` SMEM); `actual_passes_bytes` tracks multi-pass memory traffic (`80 MiB` for 3-pass `row_softmax_f32`, `64 MiB` for 3-pass `row_layernorm_f32`).
 
 | Kernel | Shape / ideal (actual) traffic | Regs | CPU `1T` med (ms / GB/s) | Compute med (ms / ideal / actual GB/s) | E2E med (ms / GB/s) | Speedup (comp / E2E) | `max_abs_err` / `rel_l2_err` |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `blood_nv_saxpy_f32` | `4,194,304` (`48 MiB`, L2-res) | `18` | `0.451 / 111.7` | `0.075 / 670.2 / 670.2` | `4.480 / 11.2` | `6.0x / 0.1x` | `0.0 / 0.0` |
-| `blood_nv_saxpy_16m_f32` | `16,777,216` (`192 MiB`, DRAM) | `18` | `4.780 / 42.1` | `0.361 / 557.1 / 557.1` | `44.082 / 4.6` | `13.2x / 0.1x` | `0.0 / 0.0` |
-| `blood_nv_gelu_f32` | `4,194,304` (`32 MiB`) | `22` | `41.912 / 0.8` | `0.068 / 494.7 / 494.7` | `3.064 / 11.0` | `617.9x / 13.7x` | `2.38e-7 / 2.33e-8` |
-| `blood_nv_row_softmax_f32` | `4096x1024` (`32 / 80 MiB`) | `36` | `20.467 / 1.6` | `0.646 / 52.0 / 129.9` | `4.114 / 8.2` | `31.7x / 5.0x` | `1.63e-9 / 7.64e-8` |
-| `blood_nv_row_layernorm_f32` | `4096x1024` (`32 / 64 MiB`) | `38` | `3.614 / 9.3` | `0.483 / 69.5 / 138.9` | `3.655 / 9.2` | `7.5x / 1.0x` | `2.38e-7 / 4.72e-8` |
+| `blood_nv_saxpy_f32` | `4,194,304` (`48 MiB`, L2-res) | `18` | `0.419 / 120.0` | `0.069 / 732.0 / 732.0` | `4.713 / 10.7` | `6.1x / 0.1x` | `0.0 / 0.0` |
+| `blood_nv_saxpy_16m_f32` | `16,777,216` (`192 MiB`, DRAM) | `18` | `4.634 / 43.4` | `0.347 / 580.9 / 580.9` | `46.964 / 4.3` | `13.4x / 0.1x` | `0.0 / 0.0` |
+| `blood_nv_gelu_f32` | `4,194,304` (`32 MiB`) | `22` | `41.212 / 0.8` | `0.051 / 652.9 / 652.9` | `3.127 / 10.7` | `801.9x / 13.2x` | `2.38e-7 / 2.33e-8` |
+| `blood_nv_row_softmax_f32` | `4096x1024` (`32 / 80 MiB`) | `37` | `20.506 / 1.6` | `0.125 / 269.1 / 672.8` | `3.214 / 10.4` | `164.5x / 6.4x` | `6.98e-9 / 4.41e-7` |
+| `blood_nv_row_layernorm_f32` | `4096x1024` (`32 / 64 MiB`) | `38` | `3.505 / 9.6` | `0.051 / 657.6 / 1315.2` | `3.553 / 9.4` | `68.7x / 1.0x` | `1.67e-6 / 2.52e-7` |
 
 ## 3-layer MLP inference chains across 5 precisions (`artifacts/gpu-benchmarks-raw.json`)
 
 FP8 hidden-layer activation scales (`cal_h1`, `cal_h2`) are calibrated statically on a disjoint unseen batch (`seed_base + 101`) with `1.05x` headroom (`fp8_scaling: "static_disjoint_calibration_1.05x"`), avoiding oracle test-batch scaling.
 
-### `256x512 -> 512 -> 256 -> 10` (`CPU f64 = 4.763 ms`, `CPU f32 = 5.121 ms`)
+### `256x512 -> 512 -> 256 -> 10` (`CPU f64 = 5.754 ms`, `CPU f32 = 5.886 ms`)
 
 | Precision / mode | Resident E2E (ms) | Resident Compute (ms) | Compute rate | Speedup vs CPU `f64` (E2E / comp) | `rel_l2_err` vs `f64` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `f64` (per-call: `3.548 ms`) | `0.735` | `0.581` | `348.9 GFLOP/s` | `6.5x / 8.2x` | `4.55e-16` |
-| `f32` (per-call: `2.099 ms`) | `0.244` | `0.132` | `1.53 TFLOP/s` | `19.5x / 36.1x` | `2.70e-7` |
-| `f16_f32acc` | `0.199` | `0.138` | `1.47 TFLOP/s` | `23.9x / 34.5x` | `4.26e-4` |
-| `f16_f16acc` | `0.201` | `0.067` | `3.02 TFLOP/s` | `23.7x / 71.0x` | `1.04e-3` |
-| `bf16_f32acc` | `0.184` | `0.078` | `2.61 TFLOP/s` | `25.8x / 61.3x` | `3.19e-3` |
-| `fp8_e4m3_f32acc` (fused NT) | `0.166` | `0.047` | `4.28 TFLOP/s` | `28.8x / 100.7x` | `3.04e-2` |
-| `fp8_e4m3_f16acc` (fused NT) | `0.154` | `0.051` | `3.97 TFLOP/s` | `30.9x / 93.4x` | `3.09e-2` |
+| `f64` (per-call: `9.503 ms`) | `0.575` | `0.461` | `439.3 GFLOP/s` | `10.0x / 12.5x` | `4.55e-16` |
+| `f32` (per-call: `3.617 ms`) | `0.225` | `0.091` | `2.23 TFLOP/s` | `25.6x / 63.2x` | `2.70e-7` |
+| `f16_f32acc` | `0.270` | `0.052` | `3.90 TFLOP/s` | `21.3x / 110.7x` | `4.26e-4` |
+| `f16_f16acc` | `0.160` | `0.136` | `1.49 TFLOP/s` | `35.9x / 42.4x` | `1.04e-3` |
+| `bf16_f32acc` | `0.230` | `0.060` | `3.38 TFLOP/s` | `25.0x / 96.1x` | `3.19e-3` |
+| `fp8_e4m3_f32acc` (fused NT) | `0.288` | `0.053` | `3.83 TFLOP/s` | `20.0x / 108.8x` | `3.04e-2` |
+| `fp8_e4m3_f16acc` (fused NT) | `0.215` | `0.060` | `3.35 TFLOP/s` | `26.7x / 95.2x` | `3.09e-2` |
 
-### `2048x2048 -> 2048 -> 2048 -> 64` (`CPU f64 = 684.707 ms`, `CPU f32 = 653.120 ms`)
+### `2048x2048 -> 2048 -> 2048 -> 64` (`CPU f64 = 830.911 ms`, `CPU f32 = 689.535 ms`)
 
 | Precision / mode | Resident E2E (ms) | Resident Compute (ms) | Compute rate | Speedup vs CPU `f64` (E2E / comp) | `rel_l2_err` vs `f64` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `f64` | `61.145` | `57.559` | `606.3 GFLOP/s` | `11.2x / 11.9x` | `1.58e-15` |
-| `f32` | `3.973` | `1.495` | `23.34 TFLOP/s` | `172.4x / 458.0x` | `8.88e-7` |
-| `f16_f32acc` | `2.683` | `0.620` | `56.24 TFLOP/s` | `255.2x / 1,103.6x` | `4.96e-4` |
-| `f16_f16acc` | `2.488` | `0.404` | `86.44 TFLOP/s` | `275.2x / 1,696.1x` | `3.22e-3` |
-| `bf16_f32acc` | `2.654` | `0.610` | `57.21 TFLOP/s` | `258.0x / 1,122.6x` | `3.94e-3` |
-| `fp8_e4m3_f32acc` (fused NT) | `2.298` | `0.330` | `105.77 TFLOP/s` | `298.0x / 2,075.4x` | `4.99e-2` |
-| `fp8_e4m3_f16acc` (fused NT) | `2.178` | `0.253` | `137.97 TFLOP/s` | `314.4x / 2,707.1x` | `4.79e-2` |
+| `f64` | `76.210` | `72.962` | `478.3 GFLOP/s` | `10.9x / 11.4x` | `1.58e-15` |
+| `f32` | `4.476` | `1.691` | `20.63 TFLOP/s` | `185.7x / 491.2x` | `8.88e-7` |
+| `f16_f32acc` | `2.954` | `0.553` | `63.15 TFLOP/s` | `281.3x / 1,503.7x` | `4.96e-4` |
+| `f16_f16acc` | `2.615` | `0.404` | `86.41 TFLOP/s` | `317.7x / 2,057.6x` | `3.22e-3` |
+| `bf16_f32acc` | `2.705` | `0.566` | `61.70 TFLOP/s` | `307.2x / 1,469.0x` | `3.94e-3` |
+| `fp8_e4m3_f32acc` (fused NT) | `2.175` | `0.308` | `113.30 TFLOP/s` | `382.1x / 2,697.8x` | `4.99e-2` |
+| `fp8_e4m3_f16acc` (fused NT) | `2.185` | `0.234` | `149.09 TFLOP/s` | `380.3x / 3,549.8x` | `4.79e-2` |
 
 Notes on hardware peak utilization and benchmark scope:
 - Replacing the per-launch `1.55 MB` `sm89_ptx` BLAKE3 re-hash inside `ensure_kernel_from_module` with a `16`-byte `mod_key` hash removed `~0.55 ms` of CPU launch overhead per kernel call.
-- Resident `2048x2048 f32` reaches **23.68 TFLOP/s** median (`0.697 ms` min = **24.65 TFLOP/s**, **53.1% to 55.9%** of the `44.1` to `44.6 TFLOP/s` FP32 SIMT ceiling); `2048x2048 f64` reaches **602.1 GFLOP/s** median (`27.45 ms` min = **625.8 GFLOP/s**, **86.4% to 89.8%** of the `697 GFLOP/s` FP64 SIMT ceiling); and `2048x2048->2048->2048->64` `f64` MLP reaches **606.3 GFLOP/s** (**87.0%** of FP64 peak).
-- On `4096x4096` (100% output verified = `16,777,216` elements), `bml.ptx` `sm_89` Tensor Cores hit **189.30 TFLOP/s** (`fp8_e4m3_nt_f16acc`, `0.706 ms` min = **194.63 TFLOP/s**, `8.49x` over `f32` SIMT), **134.38 TFLOP/s** (`fp8_e4m3_nt_f32acc`, `~76%` peak), **109.40 TFLOP/s** (`f16_f16acc`, `~61%` peak), **60.85 TFLOP/s** (`bf16_f32acc`, `min 1.998 ms = 68.79 TF/s`, `~78%` peak), and **61.56 TFLOP/s** (`f16_f32acc`, `min 1.994 ms = 68.93 TF/s`, `~78%` peak).
+- On `4096x4096` (100% output verified = `16,777,216` elements) under Blood `0.0.25`, `bml.ptx` `sm_89` Tensor Cores hit **202.17 TFLOP/s** median (`fp8_e4m3_nt_f16acc`, `0.638 ms` min = **215.43 TFLOP/s**), **142.00 TFLOP/s** (`fp8_e4m3_nt_f32acc`, `min 0.912 ms = 150.76 TF/s`), **92.26 TFLOP/s** (`f16_f16acc`, `min 1.124 ms = 122.23 TF/s`), **58.24 TFLOP/s** (`bf16_f32acc`, `min 1.802 ms = 76.28 TF/s`), and **51.97 TFLOP/s** (`f16_f32acc`, `min 1.809 ms = 75.98 TF/s`). Large 3-layer FP8 MLP (`2048x2048->2048->2048->64`) reaches **149.09 TFLOP/s** compute (`0.234 ms`, `3,549.8x` vs CPU `f64`).
+- Upgrading `blood_nv_row_softmax_f32` and `blood_nv_row_layernorm_f32` to 32-lane warp-cooperative `shfl.sync` reductions (`0B` SMEM) raised effective compute bandwidth to `269.1 GB/s` ideal / `672.8 GB/s` actual (`164.5x` over CPU 1T) and `657.6 GB/s` ideal / `1315.2 GB/s` actual (`68.7x` over CPU 1T), while `blood_nv_saxpy_16m_f32` (`192 MiB`) sustained `580.9 GB/s` (`86.4%` of `672.3 GB/s` GDDR6X peak).
 - Steady-state GPU medians run after warmup and exclude one-time cold CUDA context creation (`~175 ms`) and PTX-to-SASS JIT compilation. `mlp_infer` / `mlp_large` `gpu_resident_e2e` timings include uploading a host `f32` batch, casting on GPU (`cast_into`), executing the 3 fused layers, and downloading `f32` logits.
 
 ## Before vs. after optimization summary
 
-Comparing `artifacts/benchmarks-raw-before.json` (scalar CPU loops, naive global-memory PTX, earlier WSL2 session) against `artifacts/benchmarks-raw.json` (BLIS `6x8` SIMD CPU kernels, `bml.ptx` `64x64x16` / `128x128x8` / `32x32x16` tiled PTX + persistent scratch pool):
+Comparing `artifacts/benchmarks-raw-before.json` (scalar CPU loops, naive global-memory PTX, Blood `0.0.19`) against `artifacts/benchmarks-raw.json` (BLIS `6x8` SIMD CPU kernels, `bml.ptx` `64x64x16` / `128x128x8` / `32x32x16` tiled PTX + persistent scratch pool, Blood `0.0.25`):
 
 | Workload | Backend | Shape | Dtype | Before (ms) | After (ms) | Ratio |
 | --- | --- | --- | --- | --- | --- | --- |
-| `bml.array.matmul` | `pure` | `128x128@128x128` | `f64` | `1.740` | `0.103` | `16.94x` |
-| `bml.array.matmul` | `pure` | `128x128@128x128` | `f32` | `2.421` | `0.132` | `18.33x` |
-| `bml.array.matmul` | `pure` | `256x256@256x256` | `f64` | `18.231` | `0.672` | `27.11x` |
-| `bml.array.matmul` | `pure` | `256x256@256x256` | `f32` | `19.498` | `0.611` | `31.90x` |
-| `bml.array.matmul` | `pure` | `512x512@512x512` | `f64` | `313.916` | `4.346` | `72.23x` |
-| `bml.array.matmul` | `pure` | `512x512@512x512` | `f32` | `230.741` | `4.602` | `50.14x` |
-| `bml.linalg.solve` | `pure` | `64x64` | `f64` | `0.038` | `0.013` | `2.89x` |
-| `bml.linalg.qr` | `pure` | `64x64` | `f64` | `0.406` | `0.049` | `8.21x` |
-| `bml.linalg.svd` | `pure` | `64x64` | `f64` | `3.044` | `2.249` | `1.35x` |
-| `bml.ml.Ridge.fit_predict` | `pure` | `512x16` | `f64` | `0.127` | `0.028` | `4.57x` |
-| `bml.ml.RandomForestClassifier.fit_predict` | `pure` | `128x8 (25 trees, depth<=6)` | `f64` | `2.491` | `0.516` | `4.83x` |
-| `bml.torch.Mlp.train_step` | `pure` | `64x16->32->1` | `f64` | `0.147` | `0.027` | `5.53x` |
-| `bml.torch.Conv2d.train_step` | `pure` | `4x3x16x16->8 (k=3,s=1,p=1)` | `f64` | `0.972` | `0.151` | `6.44x` |
-| `bml.audio.stft` | `pure` | `16000 (n_fft=512,hop=160,win=400)` | `f64` | `0.916` | `0.370` | `2.47x` |
-| `bml.audio.mfcc` | `pure` | `16000 (13x40,n_fft=512,hop=160)` | `f64` | `1.895` | `0.318` | `5.95x` |
-| `bml.gpu.matmul` | `bml.gpu (CUDA PTX)` | `256x256@256x256` | `f64` | `2.194` | `0.346` | `6.34x` |
-| `bml.gpu.matmul` | `bml.gpu (CUDA PTX)` | `256x256@256x256` | `f32` | `3.385` | `0.202` | `16.75x` |
-| `bml.gpu.matmul` | `bml.gpu (CUDA PTX)` | `512x512@512x512` | `f64` | `15.031` | `1.266` | `11.87x` |
-| `bml.gpu.matmul` | `bml.gpu (CUDA PTX)` | `512x512@512x512` | `f32` | `11.982` | `0.459` | `26.13x` |
+| `bml.array.matmul` | `pure` | `128x128@128x128` | `f64` | `1.740` | `0.116` | `15.01x` |
+| `bml.array.matmul` | `pure` | `128x128@128x128` | `f32` | `2.421` | `0.127` | `19.13x` |
+| `bml.array.matmul` | `pure` | `256x256@256x256` | `f64` | `18.231` | `0.785` | `23.23x` |
+| `bml.array.matmul` | `pure` | `256x256@256x256` | `f32` | `19.498` | `0.761` | `25.62x` |
+| `bml.array.matmul` | `pure` | `512x512@512x512` | `f64` | `313.916` | `5.486` | `57.22x` |
+| `bml.array.matmul` | `pure` | `512x512@512x512` | `f32` | `230.741` | `6.446` | `35.80x` |
+| `bml.linalg.solve` | `pure` | `64x64` | `f64` | `0.038` | `0.025` | `1.52x` |
+| `bml.linalg.qr` | `pure` | `64x64` | `f64` | `0.406` | `0.093` | `4.34x` |
+| `bml.linalg.svd` | `pure` | `64x64` | `f64` | `3.044` | `2.947` | `1.03x` |
+| `bml.ml.Ridge.fit_predict` | `pure` | `512x16` | `f64` | `0.127` | `0.054` | `2.35x` |
+| `bml.ml.RandomForestClassifier.fit_predict` | `pure` | `128x8 (25 trees, depth<=6)` | `f64` | `2.491` | `0.633` | `3.93x` |
+| `bml.torch.Mlp.train_step` | `pure` | `64x16->32->1` | `f64` | `0.147` | `0.023` | `6.38x` |
+| `bml.torch.Conv2d.train_step` | `pure` | `4x3x16x16->8 (k=3,s=1,p=1)` | `f64` | `0.972` | `0.130` | `7.46x` |
+| `bml.audio.stft` | `pure` | `16000 (n_fft=512,hop=160,win=400)` | `f64` | `0.916` | `0.315` | `2.91x` |
+| `bml.audio.mfcc` | `pure` | `16000 (13x40,n_fft=512,hop=160)` | `f64` | `1.895` | `0.420` | `4.51x` |
+| `bml.gpu.matmul` | `bml.gpu (CUDA PTX)` | `256x256@256x256` | `f64` | `2.194` | `0.608` | `3.61x` |
+| `bml.gpu.matmul` | `bml.gpu (CUDA PTX)` | `256x256@256x256` | `f32` | `3.385` | `0.524` | `6.46x` |
+| `bml.gpu.matmul` | `bml.gpu (CUDA PTX)` | `512x512@512x512` | `f64` | `15.031` | `2.651` | `5.67x` |
+| `bml.gpu.matmul` | `bml.gpu (CUDA PTX)` | `512x512@512x512` | `f32` | `11.982` | `0.957` | `12.52x` |
 
 ## Kaggle competition end-to-end benchmarks
 

@@ -177,7 +177,7 @@ priv fn ad_run_mlp(d: AudioData) -> (f64, bool) fails { bml.core.Error } {
     let ds_tr = bml.audio.AudioDataset.from_features(x_tr_s, d.y_tr, 10)?
     let n_tr = ds_tr.len()
     let s = bml.torch.Session.new()
-    let clf = bml.audio.AudioClassifier.new(mut s, 23, 26, 32, 10)?
+    let clf = bml.audio.AudioClassifier.new_kaiming(mut s, 23, 26, 32, 10)?
     let opt = bml.torch.Adam { lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
     let state = bml.torch.Adam.init(opt, s, clf.parameters())
     let bsz: u64 = 32
@@ -224,8 +224,8 @@ priv fn ad_run_conv1d_adamw(d: AudioData) -> (f64, f64, f64) fails { bml.core.Er
     let bsz: u64 = 32
 
     let s = bml.torch.Session.new()
-    let conv = bml.torch.Conv1d.new(mut s, 31, 13, 16, 3, 1, 1, true)?
-    let head = bml.torch.Linear.new(mut s, 37, 16 * 24, 10)?
+    let conv = bml.torch.Conv1d.new_kaiming(mut s, 31, 13, 16, 3, 1, 1, true)?
+    let head = bml.torch.Linear.new_kaiming(mut s, 37, 16 * 24, 10)?
     let params: Vec<u64> = []
     for id in bml.torch.Conv1d.parameters(conv) { params.push(id) }
     params.push(head.weight)

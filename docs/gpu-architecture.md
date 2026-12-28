@@ -1,8 +1,8 @@
 # GPU architecture: Anomaly `pkg/gpu`, pure-Blood `bml.ptx`, and zero-fork NVPTX64
 
-This document records what Anomaly (`anomalyco/blood`, inspected at `v0.0.19` commit `2d107f137191b2c89b36998034017627a48fbf34` and `dev`) provides for GPU compute, how pure-Blood `packages/ptx` (`bml.ptx`) compiles typed IR into verified PTX ISA 7.0 and 8.7 modules with zero FFI, how stock unforked `blood 0.0.19 --emit ir` compiles freestanding Blood functions to `sm_89` NVPTX64 PTX, how optional `packages/gpu` (`bml.gpu`) executes those kernels on CUDA hardware, and the exact upstream gap spec for `anomalyco/blood`.
+This document records what Anomaly (`anomalyco/blood`, upgraded to `v0.0.25` commit `427981f4d5a53da52eaa1f70b75170bd23c2de46` and inspected through `dev`) provides for GPU compute, how standalone pure-Blood `packages/ptx` (`bml.ptx`) compiles typed IR into verified PTX ISA 7.0 and 8.7 modules with zero FFI and zero dependencies, how stock unforked `blood 0.0.25 --emit ir` compiles freestanding Blood functions to `sm_89` NVPTX64 PTX, how optional `packages/gpu` (`bml.gpu`) executes those kernels on CUDA hardware, and the exact upstream gap spec for `anomalyco/blood`.
 
-## 1. Status of GPU support in Blood (`v0.0.19` / `dev`)
+## 1. Status of GPU support in Blood (`v0.0.25` / `dev`)
 
 | Component | Status (Verified) | Compute support | External backend extensibility |
 | --- | --- | --- | --- |
@@ -18,7 +18,7 @@ Observed WSL2 host hardware and driver environment (`NVIDIA GeForce RTX 4070 Ti 
 
 ## 2. Pure-Blood PTX compiler package (`packages/ptx`, `bml.ptx`)
 
-Modeled after Anomaly's pure-Blood `pkg/shader`, `packages/ptx` has **`caps: []`**, zero FFI, and depends only on `bml.core` (`4/4` unit tests passing, `0` `blood lint` findings). Default `bml.*` packages stay 100% pure Blood with `DT_NEEDED = [libc.so.6]`, and `bml.array.DType` remains `{ F32, F64 }`.
+Modeled after Anomaly's pure-Blood `pkg/shader`, `packages/ptx` is a 100% standalone package with **`caps: []`**, **`deps: []`**, and zero FFI (`4/4` unit tests passing, `0` `blood lint` findings). Default `bml.*` packages stay 100% pure Blood with `DT_NEEDED = [libc.so.6]`, and `bml.array.DType` remains `{ F32, F64 }`.
 
 | File | Responsibility |
 | --- | --- |
@@ -42,11 +42,11 @@ Verified via `cuFuncGetAttribute` on RTX 4070 Ti SUPER: all 15 inspected `sm_70`
 
 ### Zero-fork Blood-source to NVPTX64 pipeline (`tools/compile-blood-nvptx.py`)
 
-`anomalyco/blood` does not need to be forked to compile Blood functions to PTX. Although `compiler/package.blood` (`trust: .Compiler`) cannot be imported as a library and stock `blood 0.0.19 --target nvptx64-nvidia-cuda` rejects native linking, stock `blood 0.0.19 --emit ir` exports LLVM IR shards for any pure-Blood package without unresolved `extern service` symbols.
+`anomalyco/blood` does not need to be forked to compile Blood functions to PTX. Although `compiler/package.blood` (`trust: .Compiler`) cannot be imported as a library and stock `blood 0.0.25 --target nvptx64-nvidia-cuda` rejects native linking, stock `blood 0.0.25 --emit ir` exports LLVM IR shards for any pure-Blood package without unresolved `extern service` symbols.
 
 1. `packages/ptx/blood_kernels.blood` defines four safe-slice (`[f32]`, `mut [f32]`), `@overflow(wrap)` kernels with zero `std.Unsafe` and zero FFI. Default `nv_*` placeholder functions (including `nv_warp_size() -> 1u32`, `nv_shfl_down_f32`, and `nv_shfl_idx_f32`) let the same source execute single-lane per row directly on CPU during `blood test`, while NVPTX64 runs 1 warp (32 coalesced lanes) per row with unrolled `shfl.sync.down.b32` / `shfl.sync.idx.b32` reductions and zero shared memory.
-2. `tools/compile-blood-nvptx.py` (stdlib-only Python 3) invokes stock `blood 0.0.19 --emit ir` (32 LLVM IR shards), extracts the four Blood definitions, rewrites `nv_*` calls to LLVM NVVM intrinsics (`tid.x`, `ctaid.x`, `ntid.x`, `nctaid.x`, `i32 32`, `shfl.sync.down.f32`, `shfl.sync.idx.f32`, `ex2.approx.f`, `sqrt.rn.f`), lowers `@__blood_trap*` calls to `@llvm.trap()`, strips host `!prof` metadata references that collide with `!nvvm.annotations`, wraps each body in a `ptx_kernel` entry point, and runs `opt-18 -O3` followed by `llc-18 -mtriple=nvptx64-nvidia-cuda -mcpu=sm_89 -O3`.
-3. The script validates the resulting `19,069 B` `sm_89` PTX via `cuModuleLoadDataEx` and `cuFuncGetAttribute` (all 4 kernels load cleanly with `local = 0B` spills: `18`, `22`, `37`, and `38` registers, `0B` SMEM, `maxT = 1024`) and writes `packages/gpu/blood_nvptx_gen.blood` (`20,434 B`, escaping literal `$` as `$$` for Blood strings, recording `BLOOD_NVPTX_SOURCE_SHA256 = d957cf18e1139cb24f80e178bc0a5f776836d02fdc5bfa181c2397d23bee4d8a`). `GpuSession` launches `row_softmax_f32` and `row_layernorm_f32` with `rows * 32` threads (block size `256`, 8 warps per block).
+2. `tools/compile-blood-nvptx.py` (stdlib-only Python 3) invokes stock `blood 0.0.25 --emit ir` (32 LLVM IR shards), extracts the four Blood definitions, rewrites `nv_*` calls to LLVM NVVM intrinsics (`tid.x`, `ctaid.x`, `ntid.x`, `nctaid.x`, `i32 32`, `shfl.sync.down.f32`, `shfl.sync.idx.f32`, `ex2.approx.f`, `sqrt.rn.f`), lowers `@__blood_trap*` calls to `@llvm.trap()`, strips host `!prof` metadata references that collide with `!nvvm.annotations`, wraps each body in a `ptx_kernel` entry point, and runs `opt-18 -O3` followed by `llc-18 -mtriple=nvptx64-nvidia-cuda -mcpu=sm_89 -O3`.
+3. The script validates the resulting `19,069 B` `sm_89` PTX via `cuModuleLoadDataEx` and `cuFuncGetAttribute` (all 4 kernels load cleanly with `local = 0B` spills: `18`, `22`, `37`, and `38` registers, `0B` SMEM, `maxT = 1024`) and writes `packages/gpu/blood_nvptx_gen.blood` (`20,434 B`, escaping literal `$` as `$$` for Blood strings, recording `BLOOD_NVPTX_SOURCE_SHA256 = 4ad76a335161390c295eb15c180e0c1684a1bfa6c0fd6bae6efa90a5e7fe8c92`). `GpuSession` launches `row_softmax_f32` and `row_layernorm_f32` with `rows * 32` threads (block size `256`, 8 warps per block).
 
 ## 3. Hybrid runtime and opt-in GPU autograd in `packages/gpu` (`bml.gpu`)
 
@@ -58,33 +58,33 @@ Optional `packages/gpu` combines Anomaly's official `pkg/gpu` primitives (`Lease
 - **Multi-precision `DeviceArray` and `GpuSession` API.** Adds `DeviceDType { F64, F32, F16, Bf16, Fp8E4m3, Fp8E5m2 }`, `AccumMode { F32, F16 }`, `alloc_device_zeros`, `upload_{f16,bf16,fp8_e4m3,fp8_e4m3_with_scale,fp8_e5m2,fp8_e5m2_with_scale}`, `download_{u16,u8,to_f32}`, `cast_into`, `matmul_tc_into`, `matmul_nt_tc_into`, `matmul_bias_relu_tc_into`, `matmul_nt_bias_relu_fp8_into`, and `matmul_nt_bias_fp8_into`.
 - **Sealed FFI, linear VRAM ownership, and DMA safety.** All `CudaSys` bindings stay `priv fn`; `DeviceArray` is a `pub linear struct` fenced by `LeaseTracker` + `CUevent` inside `GpuSession.destroy`; concurrent sessions isolate physical `CUfunction` slots and reference-counted `CUmodule` entries; `FrameRing` allocates pinned memory before `grow_active` and falls back to synchronous `cuMemcpyHtoD_v2` above `16 MiB` (`STAGING_MAX_BYTES`).
 
-### Verified throughput on RTX 4070 Ti SUPER (`artifacts/gpu-benchmarks-raw.json`)
+### Verified throughput on RTX 4070 Ti SUPER (`artifacts/gpu-benchmarks-raw.json`, Blood `0.0.25`)
 
-Measured with `warmup=5, samples=30` resident loops, `100%` full-matrix exact `f64` verification (`full_matrix_verified: true`, including all `16,777,216` elements at `4096x4096`), strict `is_finite()` checks, and non-oracle static FP8 activation calibration (`seed_base + 101`, `1.05x` headroom):
+Measured with `warmup=5, samples=30` resident loops under `blood 0.0.25 (store vintage #e480e909)`, `100%` full-matrix exact `f64` verification (`full_matrix_verified: true`, including all `16,777,216` elements at `4096x4096`), strict `is_finite()` checks, and non-oracle static FP8 activation calibration (`seed_base + 101`, `1.05x` headroom):
 
 | Kernel / Workload | Size | Resident median | Throughput | `rel_l2_err` vs exact `f64` |
 | --- | --- | ---: | ---: | ---: |
-| `matmul_f64` (`sm_70` `32x32x16`) | `2048x2048` | `28.531 ms` | `602.1 GFLOP/s` (`86.4%` FP64 peak) | `1.58e-15` |
-| `matmul_f32_f64acc` (`sm_70` hoisted) | `2048x2048` | `33.174 ms` | `517.9 GFLOP/s` (`74.3%` FP64 peak) | `0.0` |
-| `matmul_f32` (`sm_70` `128x128x8`) | `2048x2048` | `0.726 ms` | `23.68 TFLOP/s` (`53.1%` to `53.7%` FP32 peak) | `8.10e-7` |
-| `matmul_f32` (`sm_70` `128x128x8`) | `4096x4096` | `6.166 ms` | `22.29 TFLOP/s` | `1.15e-6` |
-| `matmul_bf16_f32acc_128` (`sm_89` TC) | `4096x4096` | `2.259 ms` | `60.85 TFLOP/s` (`min 1.998 ms = 68.79 TF/s`) | `2.67e-3` |
-| `matmul_f16_f32acc_128` (`sm_89` TC) | `4096x4096` | `2.233 ms` | `61.56 TFLOP/s` (`min 1.994 ms = 68.93 TF/s`) | `3.33e-4` |
-| `matmul_f16_f16acc_128` (`sm_89` TC) | `4096x4096` | `1.256 ms` | `109.40 TFLOP/s` (`~61%` peak) | `3.33e-3` |
-| `matmul_nt_fp8_e4m3_f32acc_128` (`sm_89` TC) | `4096x4096` | `1.023 ms` | `134.38 TFLOP/s` (`~76%` peak) | `3.61e-2` |
-| `matmul_nt_fp8_e4m3_f16acc_128` (`sm_89` TC) | `4096x4096` | `0.726 ms` | `189.30 TFLOP/s` (`min 0.706 ms = 194.63 TF/s`) | `3.35e-2` |
-| 3-layer MLP `fp8_e4m3_f16acc` (fused NT) | `2048x2048->2048->2048->64` | `0.253 ms` compute | `137.97 TFLOP/s` (`2,707x` vs CPU `f64`) | `4.79e-2` |
-| `blood_nv_saxpy_f32` (Blood -> NVPTX64, L2) | `4,194,304` (`48 MiB`) | `0.075 ms` compute | `670.2 GB/s` (`6.0x` vs CPU `1T`) | `0.0` (bit-exact) |
-| `blood_nv_saxpy_16m_f32` (Blood -> NVPTX64, DRAM) | `16,777,216` (`192 MiB`) | `0.361 ms` compute | `557.1 GB/s` (`82.9%` GDDR6X peak, `13.2x` vs CPU `1T`) | `0.0` (bit-exact) |
-| `blood_nv_gelu_f32` (Blood -> NVPTX64) | `4,194,304` (`32 MiB`) | `0.068 ms` compute | `494.7 GB/s` / `618.4 GF/s` (`617.9x` vs CPU `1T`) | `2.33e-8` |
-| `blood_nv_row_softmax_f32` (Blood -> NVPTX64) | `4096x1024` (`32 / 80 MiB`) | `0.646 ms` compute | `52.0 GB/s` ideal / `129.9 GB/s` actual (`31.7x`) | `7.64e-8` |
-| `blood_nv_row_layernorm_f32` (Blood -> NVPTX64) | `4096x1024` (`32 / 64 MiB`) | `0.483 ms` compute | `69.5 GB/s` ideal / `138.9 GB/s` actual (`7.5x`) | `4.72e-8` |
+| `matmul_f64` (`sm_70` `32x32x16`) | `2048x2048` | `35.757 ms` | `480.5 GFLOP/s` (`min 33.801 ms = 508.3 GF/s`) | `1.58e-15` |
+| `matmul_f32_f64acc` (`sm_70` hoisted) | `2048x2048` | `38.901 ms` | `441.6 GFLOP/s` (`min 35.288 ms = 486.8 GF/s`) | `0.0` |
+| `matmul_f32` (`sm_70` `128x128x8`) | `2048x2048` | `1.889 ms` | `9.10 TFLOP/s` (`min 0.650 ms = 26.44 TF/s`) | `8.10e-7` |
+| `matmul_f32` (`sm_70` `128x128x8`) | `4096x4096` | `9.677 ms` | `14.20 TFLOP/s` (`min 5.403 ms = 25.44 TF/s`) | `1.15e-6` |
+| `matmul_bf16_f32acc_128` (`sm_89` TC) | `4096x4096` | `2.360 ms` | `58.24 TFLOP/s` (`min 1.802 ms = 76.28 TF/s`) | `2.67e-3` |
+| `matmul_f16_f32acc_128` (`sm_89` TC) | `4096x4096` | `2.645 ms` | `51.97 TFLOP/s` (`min 1.809 ms = 75.98 TF/s`) | `3.33e-4` |
+| `matmul_f16_f16acc_128` (`sm_89` TC) | `4096x4096` | `1.490 ms` | `92.26 TFLOP/s` (`min 1.124 ms = 122.23 TF/s`) | `3.33e-3` |
+| `matmul_nt_fp8_e4m3_f32acc_128` (`sm_89` TC) | `4096x4096` | `0.968 ms` | `142.00 TFLOP/s` (`min 0.912 ms = 150.76 TF/s`) | `3.61e-2` |
+| `matmul_nt_fp8_e4m3_f16acc_128` (`sm_89` TC) | `4096x4096` | `0.680 ms` | `202.17 TFLOP/s` (`min 0.638 ms = 215.43 TF/s`) | `3.35e-2` |
+| 3-layer MLP `fp8_e4m3_f16acc` (fused NT) | `2048x2048->2048->2048->64` | `0.234 ms` compute | `149.09 TFLOP/s` (`3,549.8x` vs CPU `f64`) | `4.79e-2` |
+| `blood_nv_saxpy_f32` (Blood -> NVPTX64, L2) | `4,194,304` (`48 MiB`) | `0.069 ms` compute | `732.0 GB/s` (`6.1x` vs CPU `1T`) | `0.0` (bit-exact) |
+| `blood_nv_saxpy_16m_f32` (Blood -> NVPTX64, DRAM) | `16,777,216` (`192 MiB`) | `0.347 ms` compute | `580.9 GB/s` (`86.4%` GDDR6X peak, `13.4x` vs CPU `1T`) | `0.0` (bit-exact) |
+| `blood_nv_gelu_f32` (Blood -> NVPTX64) | `4,194,304` (`32 MiB`) | `0.051 ms` compute | `652.9 GB/s` / `816.1 GF/s` (`801.9x` vs CPU `1T`) | `2.33e-8` |
+| `blood_nv_row_softmax_f32` (32-lane warp NVPTX64) | `4096x1024` (`32 / 80 MiB`) | `0.125 ms` compute | `269.1 GB/s` ideal / `672.8 GB/s` actual (`164.5x`) | `4.41e-7` |
+| `blood_nv_row_layernorm_f32` (32-lane warp NVPTX64) | `4096x1024` (`32 / 64 MiB`) | `0.051 ms` compute | `657.6 GB/s` ideal / `1315.2 GB/s` actual (`68.7x`) | `2.52e-7` |
 
-Note: The `artifacts/gpu-benchmarks-raw.json` table above records the prior baseline before upgrading `blood_nv_row_softmax_f32` and `blood_nv_row_layernorm_f32` to 32-lane warp-cooperative `shfl.sync` reductions (`rows * 32` threads, block size `256`). `blood_nv_saxpy_f32` (`48 MiB`) fits in the `48 MiB` L2 cache, so `blood_nv_saxpy_16m_f32` (`192 MiB`) isolates true GDDR6X DRAM throughput (`557.1 GB/s` vs `672.3 GB/s` peak). Note: `nvidia-smi` sits at `/usr/lib/wsl/lib/nvidia-smi` on WSL2 (off default `PATH`), observed separately as driver `621.47`, `2640 MHz` SM, `10501 MHz` mem, `54.30 C`, `56.84 W`.
+Upgrading `blood_nv_row_softmax_f32` and `blood_nv_row_layernorm_f32` from 1-thread/row to 32-lane warp-cooperative `shfl.sync` reductions (`rows * 32` threads, block size `256`, `0B` SMEM) accelerated `row_softmax_f32` by `5.2x` over the prior single-lane `0.646 ms` baseline (`269.1` vs `52.0 GB/s` ideal) and `row_layernorm_f32` by `9.5x` (`657.6` vs `69.5 GB/s` ideal). `blood_nv_saxpy_f32` (`48 MiB`) fits in the `48 MiB` L2 cache, so `blood_nv_saxpy_16m_f32` (`192 MiB`) isolates true GDDR6X DRAM throughput (`580.9 GB/s` vs `672.3 GB/s` peak = `86.4%`). Observed `nvidia-smi` during `gpu-benchmarks-raw.json`: driver `621.47`, `1740 MHz` SM, `5001 MHz` mem, `48.00 C`, `58.20 W`, `16376 MiB`.
 
 ## 4. Upstream Anomaly gap spec (no fork required today)
 
-Forking `anomalyco/blood` is not required for `nvptx64` kernel compilation because `tools/compile-blood-nvptx.py` compiles safe Blood source via stock `blood 0.0.19 --emit ir` + LLVM 18. Only the following narrow upstream additions remain missing in `anomalyco/blood`:
+Forking `anomalyco/blood` is not required for `nvptx64` kernel compilation because `tools/compile-blood-nvptx.py` compiles safe Blood source via stock `blood 0.0.25 --emit ir` + LLVM 18. Only the following narrow upstream additions remain missing in `anomalyco/blood`:
 
 1. **`pkg/gpu` raw-handle bridge.** Expose a capability-gated adapter inside `pkg/gpu` so external native backends like `bml.gpu` can construct and inspect linear GPU handles while keeping payload fields private to ordinary callers.
 2. **`ShaderFormat.Ptx` variant.** Extend `pub enum ShaderFormat` in `pkg/gpu/handles.blood` with `Ptx` (and optionally `Cubin` / `Fatbin`) so CUDA Driver API backends can implement `service Gpu` directly via `Gpu.compile_shader(.Ptx, ptx_bytes)`.

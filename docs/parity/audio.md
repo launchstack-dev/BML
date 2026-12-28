@@ -19,7 +19,7 @@
 | Resampling (`resample`, `resample_sinc`, `resample_linear`) | adapted | built (bandlimited windowed-sinc polyphase resampling + fast linear option) | `resample_sinc_down_and_up` passes |
 | Audio augmentation (`time_masking`, `freq_masking`, `add_noise` + deterministic range/injected helpers) | adapted | built (`SplitMix64` seeded wrappers over deterministic kernels) | `audio_tests.blood` unit tests |
 | Local dataset batching & classifier (`AudioFeatureConfig`, `extract_mfcc_summary`, `AudioDataset`, `AudioBatch`, `AudioClassifier` MLP with sealed `BMA1` persistence) | adapted | built | `audio_tests.blood` training & bit-exact `BMA1` reload test |
-| Official RFC 9639 FLAC codec (`probe_flac`, `encode_flac`, `decode_flac`) | adapted | built (`source: .Blood` official `flac@v0.0.19`: 16-bit encode, 16/24-bit mono/stereo decode, zero FFI) | `flac_codec_tests.blood` mono/stereo bit-exact lossless & corruption tests pass |
+| Official RFC 9639 FLAC codec (`probe_flac`, `encode_flac`, `decode_flac`) | adapted | built (`source: .Blood` official `flac@v0.0.25`: 16-bit encode, 16/24-bit mono/stereo decode, zero FFI) | `flac_codec_tests.blood` mono/stereo bit-exact lossless & corruption tests pass |
 | MP3/Opus codecs, RNN-T/Conformer speech models, optional FFmpeg FFI | pending | not started | none yet |
 
 ## Explicit exclusions

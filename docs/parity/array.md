@@ -2,7 +2,7 @@
 
 - Upstream reference: NumPy `ndarray` semantics.
 - Pinned oracle version: NumPy `2.5.5` (`reference/.venv`).
-- Blood package state: built with **21 passing unit tests** and **60 NumPy 2.5.5 cassettes** (`array/*`), covering owned f32/f64 1D `Vector`, dense 2D `Array`, arbitrary-rank strided f64 `NdArray` views, `BoolNdArray` and `I64NdArray`, boolean mask indexing (`mask_select`, broadcasted `where_mask`), negative-wrapping integer fancy indexing (`take_flat`, `take_axis`), stable NaN-last `argsort_f64`, broadcasting, axis reductions, non-finite masks, cache-packed BLIS `6x8` `f64x4` SIMD FMA GEMM, and the official `blas` (`anomalyco/blood@v0.0.19`) `blas.Blas` service bridge (`SimdBlas` and `blas.Ref`).
+- Blood package state: built with **22 passing unit tests** and **60 NumPy 2.5.5 cassettes** (`array/*`), covering owned f32/f64 1D `Vector`, dense 2D `Array`, arbitrary-rank strided f64 `NdArray` views, `BoolNdArray` and `I64NdArray`, boolean mask indexing (`mask_select`, broadcasted `where_mask`), negative-wrapping integer fancy indexing (`take_flat`, `take_axis`), stable NaN-last `argsort_f64`, broadcasting, axis reductions, non-finite masks, cache-packed BLIS `6x8` `f64x4` SIMD FMA GEMM, and the official `blas` (`anomalyco/blood@v0.0.25`) `blas.Blas` service bridge (zero-alloc general `SimdBlas` and `blas.Ref`).
 - Comparator and cassettes: [parity README](README.md).
 
 ## Comparator notes
@@ -17,7 +17,7 @@ Shape and dtype are exact. Default numeric tolerances (`f64.default`: `atol=1e-1
 | 2D dense f32/f64 `Array` construction, access, `transpose`, `reshape`, builders | parity | built | `transpose_f64`, `transpose_f32` pass + unit tests |
 | 2D elementwise arithmetic (`add`, `sub`, `mul`, `div`) & broadcasting | adapted | built (f32/f64 + mixed f64/f32 promotion) | 28 cassettes pass (`{add,sub,mul,div}_{f32,f64}_{same,bcast_row,bcast_col}` + `{add,sub,mul,div}_mixed_f64_f32`) |
 | `matmul`, `matvec` (f32 and f64) | adapted | built (cache-packed BLIS `6x8` `f64x4` SIMD FMA kernels; streaming zero-alloc `f32 -> f64` panel packing preserves `f64` accumulation; shape-invariant IEEE-754 `NaN`/`Inf` propagation) | 4 cassettes pass (`matmul_f64`, `matmul_f32`, `matvec_f64`, `matvec_f32`) |
-| `blas.Blas` service bridge (`matmul_blas`, `matvec_blas`, `dot_blas`, `SimdBlas`) | adapted | built (`source: .Blood` official `blas@v0.0.19`; exports pure-Blood `SimdBlas` layer alongside `blas.Ref`, external callers may swap `blas.cblas.Live`) | `blas_bridge.blood` unit tests pass |
+| `blas.Blas` service bridge (`matmul_blas`, `matvec_blas`, `dot_blas`, `SimdBlas`) | adapted | built (`source: .Blood` official `blas@v0.0.25`; exports pure-Blood zero-alloc general `SimdBlas` layer alongside `blas.Ref`, external callers may swap `blas.cblas.Live`) | `blas_bridge.blood` unit tests pass |
 | 2D reductions (`sum`, `mean`, axis 0/1, `keepdims`) | adapted | built | 20 cassettes pass (`{sum,mean}_{f32,f64}_{all,all_keepdims,axis0,axis1,axis1_keepdims}`) |
 | General N-D `NdArray`: strided views, `slice`, `slice_axis`, `permute`, `transpose`, `reshape`, `to_contiguous` | adapted | built (f64 arbitrary rank with offset + strides) | `ndarray_views_slice_permute_transpose` passes + 6 `ndarray_tests.blood` suites |
 | N-D broadcasting arithmetic and arbitrary-axis reductions (`sum_axis`, `mean_axis`, `min_axis`, `max_axis`) | adapted | built (f64 `NdArray`) | `ndarray_broadcast_3d`, `ndarray_axis_reductions_3d` pass |
