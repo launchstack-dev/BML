@@ -1,0 +1,289 @@
+namespace bml.ml
+
+test "SpectralClustering separates two tight clusters and concentric rings" {
+    // 1. Two well-separated 2D clusters
+    let x = bml.array.Array.from_f64(8, 2, [
+        0.0, 0.0,
+        0.2, 0.1,
+       -0.1, 0.2,
+        0.1, -0.2,
+        5.0, 5.0,
+        5.2, 5.1,
+        4.9, 5.2,
+        5.1, 4.8,
+    ])?
+    let sc = (SpectralClustering { n_clusters: 2, gamma: 0.5, seed: 0 }).fit(x)?
+    assert sc.n_clusters() == 2
+    let labels = sc.labels()
+    assert labels.len() == 8
+    // Canonical first-occurrence labels: cluster 0 for rows 0..4, cluster 1 for rows 4..8
+    for i in 0..4 {
+        assert labels.get(i)? == 0.0
+    }
+    for i in 4..8 {
+        assert labels.get(i)? == 1.0
+    }
+    let emb = sc.embedding()
+    assert emb.shape() == (8, 2)
+    for i in 0..8 {
+        let r0 = emb.get(i, 0)?
+        let r1 = emb.get(i, 1)?
+        assert ((r0 * r0 + r1 * r1).sqrt() - 1.0).abs() < 1e-10
+    }
+    let aff = sc.affinity_matrix()
+    assert aff.shape() == (8, 8)
+    for i in 0..8 {
+        assert (aff.get(i, i)? - 1.0).abs() < 1e-12
+    }
+    let fp = (SpectralClustering { n_clusters: 2, gamma: 0.5, seed: 0 }).fit_predict(x)?
+    for i in 0..8 {
+        assert fp.get(i)? == labels.get(i)?
+    }
+
+    // 2. Non-convex concentric rings (linear KMeans fails; spectral clustering separates them)
+    let rings = bml.array.Array.from_f64(16, 2, [
+        0.4,  0.0,
+        0.28, 0.28,
+        0.0,  0.4,
+       -0.28, 0.28,
+       -0.4,  0.0,
+       -0.28, -0.28,
+        0.0, -0.4,
+        0.28, -0.28,
+        2.4,  0.0,
+        1.70, 1.70,
+        0.0,  2.4,
+       -1.70, 1.70,
+       -2.4,  0.0,
+       -1.70, -1.70,
+        0.0, -2.4,
+        1.70, -1.70,
+    ])?
+    let sc_rings = (SpectralClustering { n_clusters: 2, gamma: 1.5, n_init: 10, seed: 7 }).fit(rings)?
+    let rl = sc_rings.labels()
+    for i in 0..8 {
+        assert rl.get(i)? == 0.0
+    }
+    for i in 8..16 {
+        assert rl.get(i)? == 1.0
+    }
+}
+
+test "SpectralClustering validation errors" {
+    let x = bml.array.Array.from_f64(4, 2, [0.0, 0.0, 0.1, 0.1, 3.0, 3.0, 3.1, 3.1])?
+
+    let bad_k0 = try {
+        let _ = (SpectralClustering { n_clusters: 0 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 50 } => true,
+        err => fail err,
+    }
+    assert bad_k0
+
+    let bad_k_big = try {
+        let _ = (SpectralClustering { n_clusters: 5 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 51 } => true,
+        err => fail err,
+    }
+    assert bad_k_big
+
+    let bad_gamma = try {
+        let _ = (SpectralClustering { gamma: 0.0 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 52 } => true,
+        err => fail err,
+    }
+    assert bad_gamma
+
+    let bad_nan = try {
+        let xn = bml.array.Array.from_f64(2, 2, [0.0, std.f64.NAN, 1.0, 2.0])?
+        let _ = (SpectralClustering { n_clusters: 2 }).fit(xn)?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 1 } => true,
+        err => fail err,
+    }
+    assert bad_nan
+}
+
+test "TSNE reduces KL divergence, separates clusters, and is deterministic" {
+    // Three well-separated 4D clusters (4 points each = 12 points)
+    let x = bml.array.Array.from_f64(12, 4, [
+        0.0, 0.0, 0.0, 0.0,
+        0.1, -0.1, 0.05, 0.0,
+       -0.1, 0.1, -0.05, 0.1,
+        0.05, 0.05, 0.1, -0.05,
+        8.0, 0.0, 0.0, 0.0,
+        8.1, 0.1, -0.05, 0.0,
+        7.9, -0.1, 0.05, 0.1,
+        8.05, -0.05, 0.1, -0.05,
+        0.0, 8.0, 0.0, 0.0,
+        0.1, 8.1, -0.05, 0.0,
+       -0.1, 7.9, 0.05, 0.1,
+        0.05, 8.05, 0.1, -0.05,
+    ])?
+
+    let early = (TSNE {
+        n_components: 2
+        perplexity: 3.0
+        learning_rate: 50.0
+        max_iter: 1
+        early_exaggeration: 4.0
+        early_exaggeration_iter: 1
+        seed: 42
+    }).fit(x)?
+    let full1 = (TSNE {
+        n_components: 2
+        perplexity: 3.0
+        learning_rate: 50.0
+        max_iter: 200
+        early_exaggeration: 4.0
+        early_exaggeration_iter: 40
+        seed: 42
+    }).fit(x)?
+    let full2 = (TSNE {
+        n_components: 2
+        perplexity: 3.0
+        learning_rate: 50.0
+        max_iter: 200
+        early_exaggeration: 4.0
+        early_exaggeration_iter: 40
+        seed: 42
+    }).fit(x)?
+
+    assert full1.n_iter == 200
+    assert full1.embedding.shape() == (12, 2)
+    assert full1.kl_divergence.is_finite()
+    assert early.kl_divergence.is_finite()
+    assert full1.kl_divergence < early.kl_divergence
+
+    // Bit-identical determinism for same seed
+    assert std.f64.to_bits(full1.kl_divergence) == std.f64.to_bits(full2.kl_divergence)
+    for i in 0..12 {
+        for c in 0..2 {
+            let v1 = full1.embedding.get(i, c)?
+            let v2 = full2.embedding.get(i, c)?
+            assert v1.is_finite()
+            assert std.f64.to_bits(v1) == std.f64.to_bits(v2)
+        }
+    }
+
+    // Intra-cluster mean distance must be much smaller than inter-cluster mean distance
+    let intra_sum: f64 = 0.0
+    let intra_n: u64 = 0
+    let inter_sum: f64 = 0.0
+    let inter_n: u64 = 0
+    for i in 0..12 {
+        let ci = i / 4
+        for j in (i + 1)..12 {
+            let cj = j / 4
+            let dx = full1.embedding.get(i, 0)? - full1.embedding.get(j, 0)?
+            let dy = full1.embedding.get(i, 1)? - full1.embedding.get(j, 1)?
+            let dist = (dx * dx + dy * dy).sqrt()
+            if ci == cj {
+                intra_sum += dist
+                intra_n += 1
+            } else {
+                inter_sum += dist
+                inter_n += 1
+            }
+        }
+    }
+    let intra_mean = intra_sum / intra_n.to_f64()
+    let inter_mean = inter_sum / inter_n.to_f64()
+    assert inter_mean > intra_mean * 3.0
+
+    let ft = (TSNE {
+        n_components: 2
+        perplexity: 3.0
+        learning_rate: 50.0
+        max_iter: 200
+        early_exaggeration: 4.0
+        early_exaggeration_iter: 40
+        seed: 42
+    }).fit_transform(x)?
+    assert ft.shape() == (12, 2)
+    assert std.f64.to_bits(ft.get(0, 0)?) == std.f64.to_bits(full1.embedding.get(0, 0)?)
+}
+
+test "TSNE validation errors" {
+    let x = bml.array.Array.from_f64(4, 2, [0.0, 0.0, 0.1, 0.1, 3.0, 3.0, 3.1, 3.1])?
+
+    let too_few = try {
+        let x1 = bml.array.Array.from_f64(1, 2, [1.0, 2.0])?
+        let _ = (TSNE { perplexity: 0.5 }).fit(x1)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 60 } => true,
+        err => fail err,
+    }
+    assert too_few
+
+    let bad_comp = try {
+        let _ = (TSNE { n_components: 0, perplexity: 2.0 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 61 } => true,
+        err => fail err,
+    }
+    assert bad_comp
+
+    let bad_perp_hi = try {
+        let _ = (TSNE { perplexity: 4.0 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 62 } => true,
+        err => fail err,
+    }
+    assert bad_perp_hi
+
+    let bad_perp_lo = try {
+        let _ = (TSNE { perplexity: 0.0 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 62 } => true,
+        err => fail err,
+    }
+    assert bad_perp_lo
+
+    let bad_lr = try {
+        let _ = (TSNE { perplexity: 2.0, learning_rate: -1.0 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 63 } => true,
+        err => fail err,
+    }
+    assert bad_lr
+
+    let bad_iter = try {
+        let _ = (TSNE { perplexity: 2.0, max_iter: 0 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 64 } => true,
+        err => fail err,
+    }
+    assert bad_iter
+
+    let bad_exag = try {
+        let _ = (TSNE { perplexity: 2.0, early_exaggeration: 0.5 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 65 } => true,
+        err => fail err,
+    }
+    assert bad_exag
+
+    let bad_inf = try {
+        let xi = bml.array.Array.from_f64(3, 2, [0.0, 0.0, std.f64.INFINITY, 1.0, 2.0, 2.0])?
+        let _ = (TSNE { perplexity: 1.5 }).fit(xi)?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 2 } => true,
+        err => fail err,
+    }
+    assert bad_inf
+}

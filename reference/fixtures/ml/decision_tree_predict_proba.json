@@ -1,0 +1,227 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/decision_tree_predict_proba",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.tree.DecisionTreeClassifier"
+  },
+  "operation": "decision_tree_predict_proba",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        12,
+        2
+      ],
+      "data": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.5,
+          0.2
+        ],
+        [
+          1.0,
+          0.1
+        ],
+        [
+          1.2,
+          1.8
+        ],
+        [
+          1.5,
+          2.0
+        ],
+        [
+          1.7,
+          2.2
+        ],
+        [
+          4.0,
+          0.1
+        ],
+        [
+          4.2,
+          0.4
+        ],
+        [
+          4.5,
+          0.2
+        ],
+        [
+          4.8,
+          2.0
+        ],
+        [
+          5.0,
+          2.2
+        ],
+        [
+          5.3,
+          2.4
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "i64",
+      "shape": [
+        12
+      ],
+      "data": [
+        0,
+        0,
+        1,
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+        0,
+        2,
+        2
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        2
+      ],
+      "data": [
+        [
+          0.3,
+          0.1
+        ],
+        [
+          1.4,
+          2.1
+        ],
+        [
+          4.3,
+          0.3
+        ],
+        [
+          5.1,
+          2.3
+        ]
+      ]
+    },
+    "y_eval": {
+      "dtype": "i64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0,
+        1,
+        2,
+        2
+      ]
+    }
+  },
+  "options": {
+    "criterion": 0,
+    "max_depth": 2,
+    "min_samples_split": 2,
+    "min_samples_leaf": 2
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "classes": {
+        "dtype": "i64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0,
+          1,
+          2
+        ]
+      },
+      "predict_proba": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          3
+        ],
+        "data": [
+          [
+            0.75,
+            0.25,
+            0.0
+          ],
+          [
+            0.0,
+            1.0,
+            0.0
+          ],
+          [
+            0.0,
+            0.0,
+            1.0
+          ],
+          [
+            0.3333333333333333,
+            0.0,
+            0.6666666666666666
+          ]
+        ]
+      },
+      "predict": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0,
+          1,
+          2,
+          2
+        ]
+      },
+      "score": 1.0,
+      "depth": 2,
+      "n_leaves": 4
+    }
+  },
+  "comparators": {
+    "classes": {
+      "kind": "int_exact"
+    },
+    "predict_proba": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "predict": {
+      "kind": "int_exact"
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "depth": {
+      "kind": "int_exact"
+    },
+    "n_leaves": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "DecisionTreeClassifier(criterion='gini', max_depth=2, min_samples_leaf=2) on 12x2 3-class data with impure leaves.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

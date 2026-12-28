@@ -1,0 +1,235 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/adaboost_samme_stumps",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.ensemble.AdaBoostClassifier"
+  },
+  "operation": "adaboost_samme_stumps",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        10,
+        2
+      ],
+      "data": [
+        [
+          -2.2,
+          -2.0
+        ],
+        [
+          -1.8,
+          0.8
+        ],
+        [
+          -2.0,
+          2.1
+        ],
+        [
+          0.9,
+          -2.1
+        ],
+        [
+          2.1,
+          -1.7
+        ],
+        [
+          1.1,
+          1.0
+        ],
+        [
+          1.3,
+          2.2
+        ],
+        [
+          2.0,
+          1.2
+        ],
+        [
+          2.4,
+          2.5
+        ],
+        [
+          -0.4,
+          0.2
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "i64",
+      "shape": [
+        10
+      ],
+      "data": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        2
+      ],
+      "data": [
+        [
+          -2.0,
+          -1.5
+        ],
+        [
+          -1.5,
+          1.5
+        ],
+        [
+          1.5,
+          -1.5
+        ],
+        [
+          1.8,
+          1.8
+        ]
+      ]
+    },
+    "y_eval": {
+      "dtype": "i64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  },
+  "options": {
+    "n_estimators": 5,
+    "learning_rate": 0.8
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "classes": {
+        "dtype": "i64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0,
+          1
+        ]
+      },
+      "estimator_weights": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          1.1090354888959124,
+          1.4375877197346838,
+          1.410135424475378,
+          1.090991074686643,
+          1.1008192665973602
+        ]
+      },
+      "predict_proba": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          2
+        ],
+        "data": [
+          [
+            0.8807970779778823,
+            0.11920292202211755
+          ],
+          [
+            0.5862827303291741,
+            0.41371726967082584
+          ],
+          [
+            0.638475936419599,
+            0.361524063580401
+          ],
+          [
+            0.2530095270320798,
+            0.7469904729679203
+          ]
+        ]
+      },
+      "predict": {
+        "dtype": "i64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      "score": 1.0,
+      "feature_importances": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.3578111545541909,
+          0.642188845445809
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "classes": {
+      "kind": "int_exact"
+    },
+    "estimator_weights": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "predict_proba": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "predict": {
+      "kind": "int_exact"
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "feature_importances": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-09
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "AdaBoostClassifier(n_estimators=5, learning_rate=0.8) with Gini depth-1 stumps and SAMME log-odds predict_proba.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

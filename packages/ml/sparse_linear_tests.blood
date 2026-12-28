@@ -175,3 +175,47 @@ test "SGDRegressor squared and absolute losses and HuberRegressor outlier robust
     }
     assert sgd_div
 }
+
+test "HuberRegressor joint MAD scale fit_mad and fit_scale match Owen Huber optimum" {
+    let x = bml.array.Array.from_f64(8, 2, [
+        1.0,  0.2,
+        2.0, -0.5,
+        3.0,  0.8,
+        4.0, -1.0,
+        5.0,  0.3,
+        6.0,  1.2,
+        7.0, -0.4,
+        8.0,  0.9,
+    ])?
+    let y = bml.array.Vector.from_f64([2.5, 4.1, 6.8, 25.0, 10.2, 13.5, 13.8, 17.1])
+
+    let hm = (HuberRegressor { alpha: 0.1, delta: 1.35, fit_intercept: true, max_iter: 200, tol: 1e-10 }).fit_mad(x, y)?
+    assert hm.scale() > 0.0 && hm.scale().is_finite()
+    assert hm.n_iter() > 0
+    assert (hm.coefficients().get(0)? - 1.993368).abs() < 1e-4
+    assert (hm.coefficients().get(1)? - 0.711235).abs() < 1e-4
+    assert (hm.intercept() - 0.402386).abs() < 1e-4
+    assert (hm.scale() - 0.21179).abs() < 1e-4
+
+    // fit_scale = true through HuberRegressor.fit produces identical linear parameters
+    let hf = (HuberRegressor { alpha: 0.1, delta: 1.35, fit_intercept: true, max_iter: 200, tol: 1e-10, fit_scale: true }).fit(x, y)?
+    assert std.f64.to_bits(hf.coefficients().get(0)?) == std.f64.to_bits(hm.coefficients().get(0)?)
+    assert std.f64.to_bits(hf.coefficients().get(1)?) == std.f64.to_bits(hm.coefficients().get(1)?)
+    assert std.f64.to_bits(hf.intercept()) == std.f64.to_bits(hm.intercept())
+
+    // fit_intercept = false
+    let hm_noint = (HuberRegressor { alpha: 0.0001, delta: 1.35, fit_intercept: false, max_iter: 200, tol: 1e-10 }).fit_mad(x, y)?
+    assert hm_noint.intercept() == 0.0
+    assert (hm_noint.coefficients().get(0)? - 2.067056).abs() < 1e-4
+    assert (hm_noint.scale() - 0.300564).abs() < 1e-4
+
+    // Reject epsilon <= 1.0 in fit_mad
+    let bad_eps = try {
+        let _ = (HuberRegressor { delta: 1.0 }).fit_mad(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 35 } => true,
+        err => fail err,
+    }
+    assert bad_eps
+}

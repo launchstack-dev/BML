@@ -1,0 +1,175 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/huber_regressor_mad",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.linear_model.HuberRegressor"
+  },
+  "operation": "huber_regressor_mad",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          0.2
+        ],
+        [
+          2.0,
+          -0.5
+        ],
+        [
+          3.0,
+          0.8
+        ],
+        [
+          4.0,
+          -1.0
+        ],
+        [
+          5.0,
+          0.3
+        ],
+        [
+          6.0,
+          1.2
+        ],
+        [
+          7.0,
+          -0.4
+        ],
+        [
+          8.0,
+          0.9
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        2.5,
+        4.1,
+        6.8,
+        25.0,
+        10.2,
+        13.5,
+        13.8,
+        17.1
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        2
+      ],
+      "data": [
+        [
+          1.5,
+          0.0
+        ],
+        [
+          4.5,
+          0.5
+        ],
+        [
+          7.5,
+          -0.2
+        ]
+      ]
+    },
+    "y_eval": {
+      "dtype": "f64",
+      "shape": [
+        3
+      ],
+      "data": [
+        3.4,
+        9.7,
+        15.2
+      ]
+    }
+  },
+  "options": {
+    "epsilon": 1.35,
+    "alpha": 0.1,
+    "fit_intercept": true,
+    "max_iter": 500,
+    "tol": 1e-10
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "coef": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          1.9933687285686248,
+          0.7112349812873197
+        ]
+      },
+      "intercept": 0.4023856440627151,
+      "scale": 0.21179189967130002,
+      "predict": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          3.3924387369156523,
+          9.728162413265187,
+          15.210404112069938
+        ]
+      },
+      "score": 0.9999862528955686
+    }
+  },
+  "comparators": {
+    "coef": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "intercept": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "scale": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "predict": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-05,
+    "atol": 1e-05
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "HuberRegressor(epsilon=1.35, alpha=0.1, fit_intercept=True) joint (w, intercept, sigma) Owen loss on 8x2 data with one strong outlier.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

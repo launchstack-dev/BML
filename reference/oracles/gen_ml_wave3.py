@@ -8,13 +8,15 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from sklearn.cluster import DBSCAN, SpectralClustering
+from sklearn.ensemble import AdaBoostClassifier
 from sklearn.feature_extraction.text import CountVectorizer, TfidfTransformer, TfidfVectorizer
 from sklearn.feature_selection import RFE, SelectKBest, VarianceThreshold, chi2, f_classif
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF
 from sklearn.impute import SimpleImputer
 from sklearn.isotonic import IsotonicRegression
-from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, LogisticRegression, Ridge
+from sklearn.linear_model import ElasticNet, HuberRegressor, Lasso, LinearRegression, LogisticRegression, Ridge
 from sklearn.multiclass import OneVsRestClassifier
 from sklearn.metrics import (
     confusion_matrix,
@@ -28,8 +30,8 @@ from sklearn.metrics import (
 from sklearn.model_selection import GridSearchCV, KFold, cross_val_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, PolynomialFeatures, RobustScaler, StandardScaler
-from sklearn.cluster import DBSCAN
 from sklearn.svm import SVC
+from sklearn.tree import DecisionTreeClassifier
 
 ORACLES_DIR = Path(__file__).resolve().parent
 if str(ORACLES_DIR) not in sys.path:
@@ -829,6 +831,168 @@ def build() -> list[dict[str, Any]]:
             },
             "TfidfTransformer() default on fixed 3x3 counts; smooth idf and L2-normalized output.",
             options={},
+        )
+    )
+
+    # 28. DecisionTreeClassifier per-leaf predict_proba calibration (impure leaves).
+    X_dtp = np.array(
+        [
+            [0.0, 0.0],
+            [0.5, 0.2],
+            [1.0, 0.1],
+            [1.2, 1.8],
+            [1.5, 2.0],
+            [1.7, 2.2],
+            [4.0, 0.1],
+            [4.2, 0.4],
+            [4.5, 0.2],
+            [4.8, 2.0],
+            [5.0, 2.2],
+            [5.3, 2.4],
+        ],
+        dtype=np.float64,
+    )
+    y_dtp = np.array([0, 0, 1, 0, 1, 1, 1, 2, 2, 0, 2, 2], dtype=np.int64)
+    Xe_dtp = np.array([[0.3, 0.1], [1.4, 2.1], [4.3, 0.3], [5.1, 2.3]], dtype=np.float64)
+    ye_dtp = np.array([0, 1, 2, 2], dtype=np.int64)
+    dtp = DecisionTreeClassifier(
+        criterion="gini", max_depth=2, min_samples_split=2, min_samples_leaf=2, random_state=0
+    ).fit(X_dtp, y_dtp)
+    out.append(
+        fx(
+            "decision_tree_predict_proba",
+            "sklearn.tree.DecisionTreeClassifier",
+            "decision_tree_predict_proba",
+            {"X": arr(X_dtp, "f64"), "y": arr(y_dtp, "i64"), "X_eval": arr(Xe_dtp, "f64"), "y_eval": arr(ye_dtp, "i64")},
+            {
+                "classes": arr(dtp.classes_, "i64"),
+                "predict_proba": arr(dtp.predict_proba(Xe_dtp), "f64"),
+                "predict": arr(dtp.predict(Xe_dtp), "i64"),
+                "score": scalar(dtp.score(Xe_dtp, ye_dtp), "f64"),
+                "depth": scalar(dtp.get_depth(), "i64"),
+                "n_leaves": scalar(dtp.get_n_leaves(), "i64"),
+            },
+            "DecisionTreeClassifier(criterion='gini', max_depth=2, min_samples_leaf=2) on 12x2 3-class data with impure leaves.",
+            options={"criterion": 0, "max_depth": 2, "min_samples_split": 2, "min_samples_leaf": 2},
+            int_keys={"classes", "predict", "depth", "n_leaves"},
+        )
+    )
+
+    # 29. AdaBoostClassifier Gini SAMME stumps (5 estimators, learning_rate=0.8).
+    X_ada = np.array(
+        [
+            [-2.2, -2.0],
+            [-1.8, 0.8],
+            [-2.0, 2.1],
+            [0.9, -2.1],
+            [2.1, -1.7],
+            [1.1, 1.0],
+            [1.3, 2.2],
+            [2.0, 1.2],
+            [2.4, 2.5],
+            [-0.4, 0.2],
+        ],
+        dtype=np.float64,
+    )
+    y_ada = np.array([0, 0, 0, 0, 0, 1, 1, 1, 1, 1], dtype=np.int64)
+    Xe_ada = np.array([[-2.0, -1.5], [-1.5, 1.5], [1.5, -1.5], [1.8, 1.8]], dtype=np.float64)
+    ye_ada = np.array([0, 0, 0, 1], dtype=np.int64)
+    ada = AdaBoostClassifier(n_estimators=5, learning_rate=0.8, random_state=0).fit(X_ada, y_ada)
+    out.append(
+        fx(
+            "adaboost_samme_stumps",
+            "sklearn.ensemble.AdaBoostClassifier",
+            "adaboost_samme_stumps",
+            {"X": arr(X_ada, "f64"), "y": arr(y_ada, "i64"), "X_eval": arr(Xe_ada, "f64"), "y_eval": arr(ye_ada, "i64")},
+            {
+                "classes": arr(ada.classes_, "i64"),
+                "estimator_weights": arr(ada.estimator_weights_, "f64"),
+                "predict_proba": arr(ada.predict_proba(Xe_ada), "f64"),
+                "predict": arr(ada.predict(Xe_ada), "i64"),
+                "score": scalar(ada.score(Xe_ada, ye_ada), "f64"),
+                "feature_importances": arr(ada.feature_importances_, "f64"),
+            },
+            "AdaBoostClassifier(n_estimators=5, learning_rate=0.8) with Gini depth-1 stumps and SAMME log-odds predict_proba.",
+            options={"n_estimators": 5, "learning_rate": 0.8},
+            int_keys={"classes", "predict"},
+            tol=TOL_FEAT,
+        )
+    )
+
+    # 30. HuberRegressor joint (w, intercept, sigma) Owen Huber loss with outlier.
+    X_hub = np.array(
+        [
+            [1.0, 0.2],
+            [2.0, -0.5],
+            [3.0, 0.8],
+            [4.0, -1.0],
+            [5.0, 0.3],
+            [6.0, 1.2],
+            [7.0, -0.4],
+            [8.0, 0.9],
+        ],
+        dtype=np.float64,
+    )
+    y_hub = np.array([2.5, 4.1, 6.8, 25.0, 10.2, 13.5, 13.8, 17.1], dtype=np.float64)
+    Xe_hub = np.array([[1.5, 0.0], [4.5, 0.5], [7.5, -0.2]], dtype=np.float64)
+    ye_hub = np.array([3.4, 9.7, 15.2], dtype=np.float64)
+    hub = HuberRegressor(epsilon=1.35, alpha=0.1, fit_intercept=True, max_iter=1000, tol=1e-12).fit(X_hub, y_hub)
+    out.append(
+        fx(
+            "huber_regressor_mad",
+            "sklearn.linear_model.HuberRegressor",
+            "huber_regressor_mad",
+            {"X": arr(X_hub, "f64"), "y": arr(y_hub, "f64"), "X_eval": arr(Xe_hub, "f64"), "y_eval": arr(ye_hub, "f64")},
+            {
+                "coef": arr(hub.coef_, "f64"),
+                "intercept": scalar(float(hub.intercept_), "f64"),
+                "scale": scalar(float(hub.scale_), "f64"),
+                "predict": arr(hub.predict(Xe_hub), "f64"),
+                "score": scalar(hub.score(Xe_hub, ye_hub), "f64"),
+            },
+            "HuberRegressor(epsilon=1.35, alpha=0.1, fit_intercept=True) joint (w, intercept, sigma) Owen loss on 8x2 data with one strong outlier.",
+            options={"epsilon": 1.35, "alpha": 0.1, "fit_intercept": True, "max_iter": 500, "tol": 1e-10},
+            tol={"rtol": 1e-5, "atol": 1e-5},
+        )
+    )
+
+    # 31. SpectralClustering on two well-separated clusters (RBF affinity, canonicalized labels).
+    X_sc = np.array(
+        [
+            [0.0, 0.0],
+            [0.2, 0.1],
+            [-0.1, 0.2],
+            [0.1, -0.2],
+            [5.0, 5.0],
+            [5.2, 5.1],
+            [4.9, 5.2],
+            [5.1, 4.8],
+        ],
+        dtype=np.float64,
+    )
+    sc = SpectralClustering(n_clusters=2, affinity="rbf", gamma=0.5, random_state=0).fit(X_sc)
+    raw_sc_labels = sc.labels_.astype(np.int64)
+    remap: dict[int, int] = {}
+    canon_sc_labels = np.empty_like(raw_sc_labels)
+    for idx_i, lbl in enumerate(raw_sc_labels):
+        iv = int(lbl)
+        if iv not in remap:
+            remap[iv] = len(remap)
+        canon_sc_labels[idx_i] = remap[iv]
+    out.append(
+        fx(
+            "spectral_clustering_two_clusters",
+            "sklearn.cluster.SpectralClustering",
+            "spectral_clustering",
+            {"X": arr(X_sc, "f64")},
+            {
+                "labels": arr(canon_sc_labels, "i64"),
+                "n_clusters": int(len(remap)),
+                "affinity_matrix": arr(sc.affinity_matrix_, "f64"),
+            },
+            "SpectralClustering(n_clusters=2, affinity='rbf', gamma=0.5) on 8x2 two tight clusters; cluster labels canonicalized by first occurrence.",
+            options={"n_clusters": 2, "gamma": 0.5, "n_init": 10, "max_iter": 100, "tol": 1e-4, "seed": 0},
+            int_keys={"labels", "n_clusters"},
         )
     )
 

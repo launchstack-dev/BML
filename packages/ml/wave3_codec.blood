@@ -310,6 +310,34 @@ priv fn w3c_check_importances(importances: [f64], n_features: u64) -> () fails {
     }
 }
 
+priv fn w3c_check_node_probs(node_probs: [f64], nodes: [TreeNode], classes: [f64]) -> () fails { bml.core.Error } {
+    let nc = classes.len()
+    let expected = nodes.len().checked_mul(nc) ?? 0
+    if expected == 0 || node_probs.len() != expected || !w3c_all_finite(node_probs) {
+        fail bml.core.Error.InvalidFormat
+    }
+    for idx in 0..nodes.len() {
+        let base = idx * nc
+        let sum: f64 = 0.0
+        for c in 0..nc {
+            let p = node_probs[base + c]
+            if p < 0.0 || p > 1.0 {
+                fail bml.core.Error.InvalidFormat
+            }
+            sum += p
+        }
+        if (sum - 1.0).abs() > 1e-9 {
+            fail bml.core.Error.InvalidFormat
+        }
+        if nodes[idx].is_leaf {
+            let best = tree_argmax_proba(node_probs, base, nc)
+            if classes[best] != nodes[idx].value {
+                fail bml.core.Error.InvalidFormat
+            }
+        }
+    }
+}
+
 priv fn w3c_encode_forest(mut out: Vec<u8>, trees: [Vec<TreeNode>]) {
     bml.core.push_u64_le(mut out, trees.len())
     for t in 0..trees.len() {
@@ -436,6 +464,7 @@ pub fn FittedDecisionTreeClassifier.to_bytes(f: FittedDecisionTreeClassifier) ->
     w3c_encode_f64_vec(mut payload, f.classes)
     w3c_encode_f64_vec(mut payload, f.importances)
     w3c_encode_tree_nodes(mut payload, f.nodes)
+    w3c_encode_f64_vec(mut payload, f.node_probs)
     w3c_seal_payload(payload)
 }
 
@@ -459,11 +488,15 @@ pub fn FittedDecisionTreeClassifier.from_bytes(bytes: [u8]) -> FittedDecisionTre
     w3c_check_importances(importances, n_features)?
     let (nodes, next3) = w3c_decode_tree_nodes(payload, at, n_features, true, classes)?
     at = next3
+    let (node_probs, next4) = w3c_decode_f64_vec(payload, at)?
+    at = next4
     if at != payload.len() {
         fail bml.core.Error.InvalidFormat
     }
+    w3c_check_node_probs(node_probs, nodes, classes)?
     FittedDecisionTreeClassifier {
         nodes
+        node_probs
         classes
         n_features
         depth
@@ -773,14 +806,17 @@ pub fn FittedSvmRegressor.from_bytes(bytes: [u8]) -> FittedSvmRegressor fails { 
 // ===========================================================================
 // 5. Ensembles (Bagging, RandomForest, AdaBoost, GradientBoosting)
 
-priv fn w3c_encode_forest_clf_body(mut out: Vec<u8>, trees: [Vec<TreeNode>], classes: [f64], n_features: u64, importances: [f64]) {
+priv fn w3c_encode_forest_clf_body(mut out: Vec<u8>, trees: [Vec<TreeNode>], tree_probs: [Vec<f64>], classes: [f64], n_features: u64, importances: [f64]) {
     bml.core.push_u64_le(mut out, n_features)
     w3c_encode_f64_vec(mut out, classes)
     w3c_encode_f64_vec(mut out, importances)
     w3c_encode_forest(mut out, trees)
+    for t in 0..tree_probs.len() {
+        w3c_encode_f64_vec(mut out, tree_probs[t])
+    }
 }
 
-priv fn w3c_decode_forest_clf_body(payload: [u8], start: u64) -> (Vec<Vec<TreeNode>>, Vec<f64>, u64, Vec<f64>) fails { bml.core.Error } {
+priv fn w3c_decode_forest_clf_body(payload: [u8], start: u64) -> (Vec<Vec<TreeNode>>, Vec<Vec<f64>>, Vec<f64>, u64, Vec<f64>) fails { bml.core.Error } {
     let at = start
     let n_features = w3c_read_u64(payload, at)?
     at += 8
@@ -795,10 +831,17 @@ priv fn w3c_decode_forest_clf_body(payload: [u8], start: u64) -> (Vec<Vec<TreeNo
     w3c_check_importances(importances, n_features)?
     let (trees, next3) = w3c_decode_forest(payload, at, n_features, true, classes)?
     at = next3
+    let tree_probs: Vec<Vec<f64>> = []
+    for t in 0..trees.len() {
+        let (tp, next_tp) = w3c_decode_f64_vec(payload, at)?
+        at = next_tp
+        w3c_check_node_probs(tp, trees[t], classes)?
+        tree_probs.push(tp)
+    }
     if at != payload.len() {
         fail bml.core.Error.InvalidFormat
     }
-    (trees, classes, n_features, importances)
+    (trees, tree_probs, classes, n_features, importances)
 }
 
 priv fn w3c_encode_forest_reg_body(mut out: Vec<u8>, trees: [Vec<TreeNode>], n_features: u64, importances: [f64]) {
@@ -829,15 +872,15 @@ priv fn w3c_decode_forest_reg_body(payload: [u8], start: u64) -> (Vec<Vec<TreeNo
 pub fn FittedBaggingClassifier.to_bytes(f: FittedBaggingClassifier) -> Vec<u8> {
     let payload: Vec<u8> = []
     w3c_write_header(mut payload, W3C_TAG_BAGGING_CLF)
-    w3c_encode_forest_clf_body(mut payload, f.trees, f.classes, f.n_features, f.importances)
+    w3c_encode_forest_clf_body(mut payload, f.trees, f.tree_probs, f.classes, f.n_features, f.importances)
     w3c_seal_payload(payload)
 }
 
 pub fn FittedBaggingClassifier.from_bytes(bytes: [u8]) -> FittedBaggingClassifier fails { bml.core.Error } {
     let payload = bml.core.unseal(bytes)?
     let at = w3c_check_header(payload, W3C_TAG_BAGGING_CLF)?
-    let (trees, classes, n_features, importances) = w3c_decode_forest_clf_body(payload, at)?
-    FittedBaggingClassifier { trees, classes, n_features, importances }
+    let (trees, tree_probs, classes, n_features, importances) = w3c_decode_forest_clf_body(payload, at)?
+    FittedBaggingClassifier { trees, tree_probs, classes, n_features, importances }
 }
 
 pub fn FittedBaggingRegressor.to_bytes(f: FittedBaggingRegressor) -> Vec<u8> {
@@ -857,15 +900,15 @@ pub fn FittedBaggingRegressor.from_bytes(bytes: [u8]) -> FittedBaggingRegressor 
 pub fn FittedRandomForestClassifier.to_bytes(f: FittedRandomForestClassifier) -> Vec<u8> {
     let payload: Vec<u8> = []
     w3c_write_header(mut payload, W3C_TAG_RF_CLF)
-    w3c_encode_forest_clf_body(mut payload, f.trees, f.classes, f.n_features, f.importances)
+    w3c_encode_forest_clf_body(mut payload, f.trees, f.tree_probs, f.classes, f.n_features, f.importances)
     w3c_seal_payload(payload)
 }
 
 pub fn FittedRandomForestClassifier.from_bytes(bytes: [u8]) -> FittedRandomForestClassifier fails { bml.core.Error } {
     let payload = bml.core.unseal(bytes)?
     let at = w3c_check_header(payload, W3C_TAG_RF_CLF)?
-    let (trees, classes, n_features, importances) = w3c_decode_forest_clf_body(payload, at)?
-    FittedRandomForestClassifier { trees, classes, n_features, importances }
+    let (trees, tree_probs, classes, n_features, importances) = w3c_decode_forest_clf_body(payload, at)?
+    FittedRandomForestClassifier { trees, tree_probs, classes, n_features, importances }
 }
 
 pub fn FittedRandomForestRegressor.to_bytes(f: FittedRandomForestRegressor) -> Vec<u8> {

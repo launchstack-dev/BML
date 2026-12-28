@@ -3,7 +3,8 @@ namespace bml.ml
 /// Bootstrap aggregating classifier over CART decision trees.
 /// Each estimator `t` draws `ceil(n_samples * max_samples)` rows with
 /// replacement using `SplitMix64` seeded with `seed.wrapping_add(t)`.
-/// Predictions use majority vote across trees (lowest class index on ties).
+/// Predictions average per-leaf class probability distributions across trees
+/// and select the lowest-index `argmax(proba)` matching scikit-learn.
 @derive(Copy)
 pub struct BaggingClassifier {
     pub n_estimators: u64 = 10
@@ -85,6 +86,7 @@ struct DecisionStump {
 /// Fitted bagging classifier.
 pub struct FittedBaggingClassifier {
     priv trees: Vec<Vec<TreeNode>>
+    priv tree_probs: Vec<Vec<f64>>
     priv classes: Vec<f64>
     priv n_features: u64
     priv importances: Vec<f64>
@@ -100,6 +102,7 @@ pub struct FittedBaggingRegressor {
 /// Fitted random forest classifier.
 pub struct FittedRandomForestClassifier {
     priv trees: Vec<Vec<TreeNode>>
+    priv tree_probs: Vec<Vec<f64>>
     priv classes: Vec<f64>
     priv n_features: u64
     priv importances: Vec<f64>
@@ -217,11 +220,15 @@ priv fn ens_fit_tree_classifier(
     mut counts: [u64],
     mut left_counts: [u64],
     mut right_counts: [u64],
-) -> (Vec<TreeNode>, Vec<f64>) {
+) -> (Vec<TreeNode>, Vec<f64>, Vec<f64>) {
     let nc = classes.len()
     let importances = std.Vec.filled<f64>(p, 0.0)
     let nodes: Vec<TreeNode> = [TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: classes[0] }]
-    if n_unique == 0 { return (nodes, importances) }
+    let node_probs = std.Vec.filled<f64>(nc, 0.0)
+    if n_unique == 0 {
+        if nc > 0 { node_probs[0] = 1.0 }
+        return (nodes, node_probs, importances)
+    }
     let tasks: Vec<TreeTaskRange> = [TreeTaskRange { node: 0, start: 0, end: n_unique, depth: 0 }]
     let cursor: u64 = 0
     while cursor < tasks.len() {
@@ -241,6 +248,9 @@ priv fn ens_fit_tree_classifier(
             total_w += w
             t0 += 1
         }
+        let inv_tw = 1.0 / total_w.to_f64()
+        let prob_base = node_id * nc
+        for c in 0..nc { node_probs[prob_base + c] = counts[c].to_f64() * inv_tw }
         let majority = tree_majority(counts)
         let pure = for c in 0..nc { if counts[c] == total_w { break true } } else { false }
         let too_small = total_w < min_samples_leaf || (total_w - min_samples_leaf < min_samples_leaf)
@@ -289,8 +299,10 @@ priv fn ens_fit_tree_classifier(
                     if decrease > 0.0 { importances[sf] += decrease }
                     let left_node = nodes.len()
                     nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: 0.0 })
+                    for _ in 0..nc { node_probs.push(0.0) }
                     let right_node = nodes.len()
                     nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: 0.0 })
+                    for _ in 0..nc { node_probs.push(0.0) }
                     nodes[node_id] = TreeNode { is_leaf: false, feature: sf, threshold: thr, left: left_node, right: right_node, value: 0.0 }
                     tasks.push(TreeTaskRange { node: right_node, start: mid, end, depth: task_depth + 1 })
                     tasks.push(TreeTaskRange { node: left_node, start, end: mid, depth: task_depth + 1 })
@@ -303,7 +315,7 @@ priv fn ens_fit_tree_classifier(
     if total_imp > 0.0 {
         for j in 0..p { importances[j] /= total_imp }
     }
-    (nodes, importances)
+    (nodes, node_probs, importances)
 }
 
 /// Fit one regression tree over unique `samples[0..n_unique]` with
@@ -454,56 +466,63 @@ priv fn ens_normalize_importances(raw: [f64]) -> Vec<f64> {
 }
 
 @overflow(wrap)
-priv fn ens_forest_vote_proba(trees: [Vec<TreeNode>], classes: [f64], n_features: u64, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+priv fn ens_forest_vote_proba(trees: [Vec<TreeNode>], tree_probs: [Vec<f64>], classes: [f64], n_features: u64, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
     s4_check_predict_x(x, n_features)?
     let rows = x.rows()
     let nc = classes.len()
-    let nt = trees.len().to_f64()
+    let inv_nt = 1.0 / trees.len().to_f64()
     let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
     let xv = match x.as_f64_slice() {
         .Some(s) => s,
         .None => x_owned.view_of(),
     }
     let out = std.Vec.with_capacity<f64>(rows * nc)
-    let counts = std.Vec.filled<u64>(nc, 0)
+    let prob_acc = std.Vec.filled<f64>(nc, 0.0)
     for i in 0..rows {
-        let cm = counts.view_of_mut()
-        for c in 0..nc { cm[c] = 0 }
+        let pm = prob_acc.view_of_mut()
+        for c in 0..nc { pm[c] = 0.0 }
         let row_off = i * n_features
         for t in 0..trees.len() {
-            let pred = ens_eval_tree_flat(trees[t].view_of(), xv, row_off)
+            let leaf = tree_leaf_index_flat(trees[t].view_of(), xv, row_off)
+            let tp = tree_probs[t].view_of()
+            let base = leaf * nc
             for c in 0..nc {
-                if classes[c] == pred { cm[c] += 1; break }
+                pm[c] += tp[base + c]
             }
         }
-        for c in 0..nc { out.push(cm[c].to_f64() / nt) }
+        for c in 0..nc { out.push(pm[c] * inv_nt) }
     }
     bml.array.Array.from_vec_f64(rows, nc, move out)?
 }
 
 @overflow(wrap)
-priv fn ens_forest_vote_predict(trees: [Vec<TreeNode>], classes: [f64], n_features: u64, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+priv fn ens_forest_vote_predict(trees: [Vec<TreeNode>], tree_probs: [Vec<f64>], classes: [f64], n_features: u64, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
     s4_check_predict_x(x, n_features)?
     let rows = x.rows()
     let nc = classes.len()
+    let inv_nt = 1.0 / trees.len().to_f64()
     let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
     let xv = match x.as_f64_slice() {
         .Some(s) => s,
         .None => x_owned.view_of(),
     }
     let out = std.Vec.with_capacity<f64>(rows)
-    let counts = std.Vec.filled<u64>(nc, 0)
+    let prob_acc = std.Vec.filled<f64>(nc, 0.0)
     for i in 0..rows {
-        let cm = counts.view_of_mut()
-        for c in 0..nc { cm[c] = 0 }
+        let pm = prob_acc.view_of_mut()
+        for c in 0..nc { pm[c] = 0.0 }
         let row_off = i * n_features
         for t in 0..trees.len() {
-            let pred = ens_eval_tree_flat(trees[t].view_of(), xv, row_off)
+            let leaf = tree_leaf_index_flat(trees[t].view_of(), xv, row_off)
+            let tp = tree_probs[t].view_of()
+            let base = leaf * nc
             for c in 0..nc {
-                if classes[c] == pred { cm[c] += 1; break }
+                pm[c] += tp[base + c]
             }
         }
-        out.push(classes[tree_majority(counts.view_of())])
+        for c in 0..nc { pm[c] *= inv_nt }
+        let best = tree_argmax_proba(prob_acc.view_of(), 0, nc)
+        out.push(classes[best])
     }
     bml.array.Vector.from_vec_f64(move out)
 }
@@ -567,6 +586,7 @@ pub fn BaggingClassifier.fit(model: BaggingClassifier, x: bml.array.Array, y: bm
     let raw_m = (n.to_f64() * model.max_samples).ceil().to_u64()
     let boot_m = if raw_m > 1 { raw_m } else { 1 }
     let trees: Vec<Vec<TreeNode>> = []
+    let tree_probs: Vec<Vec<f64>> = []
     let imp_acc = std.Vec.filled<f64>(p, 0.0)
     let sample_mult = std.Vec.filled<u64>(n, 0)
     let unique_samples = std.Vec.with_capacity<u64>(n)
@@ -579,7 +599,7 @@ pub fn BaggingClassifier.fit(model: BaggingClassifier, x: bml.array.Array, y: bm
         let rng = bml.core.SplitMix64.new(model.seed.wrapping_add(t))
         let _ = ens_bootstrap_counts(n, boot_m, mut rng, mut sample_mult.view_of_mut(), mut unique_samples)
         let n_u = unique_samples.len()
-        let (nodes, imp) = ens_fit_tree_classifier(
+        let (nodes, nprobs, imp) = ens_fit_tree_classifier(
             xcs,
             gos,
             n,
@@ -603,9 +623,11 @@ pub fn BaggingClassifier.fit(model: BaggingClassifier, x: bml.array.Array, y: bm
         )
         for j in 0..p { imp_acc[j] += imp[j] }
         trees.push(move nodes)
+        tree_probs.push(move nprobs)
     }
     FittedBaggingClassifier {
         trees
+        tree_probs
         classes
         n_features: p
         importances: ens_normalize_importances(imp_acc)
@@ -613,11 +635,11 @@ pub fn BaggingClassifier.fit(model: BaggingClassifier, x: bml.array.Array, y: bm
 }
 
 pub fn FittedBaggingClassifier.predict(f: FittedBaggingClassifier, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
-    ens_forest_vote_predict(f.trees, f.classes, f.n_features, x)?
+    ens_forest_vote_predict(f.trees, f.tree_probs, f.classes, f.n_features, x)?
 }
 
 pub fn FittedBaggingClassifier.predict_proba(f: FittedBaggingClassifier, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
-    ens_forest_vote_proba(f.trees, f.classes, f.n_features, x)?
+    ens_forest_vote_proba(f.trees, f.tree_probs, f.classes, f.n_features, x)?
 }
 
 pub fn FittedBaggingClassifier.score(f: FittedBaggingClassifier, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
@@ -743,6 +765,7 @@ pub fn RandomForestClassifier.fit(model: RandomForestClassifier, x: bml.array.Ar
     let global_order = tree_presort_columns(xcs, n, p)
     let gos = global_order.view_of()
     let trees: Vec<Vec<TreeNode>> = []
+    let tree_probs: Vec<Vec<f64>> = []
     let imp_acc = std.Vec.filled<f64>(p, 0.0)
     let sample_mult = std.Vec.filled<u64>(n, 0)
     let unique_samples = std.Vec.with_capacity<u64>(n)
@@ -755,7 +778,7 @@ pub fn RandomForestClassifier.fit(model: RandomForestClassifier, x: bml.array.Ar
         let rng = bml.core.SplitMix64.new(model.seed.wrapping_add(t))
         let _ = ens_bootstrap_counts(n, n, mut rng, mut sample_mult.view_of_mut(), mut unique_samples)
         let n_u = unique_samples.len()
-        let (nodes, imp) = ens_fit_tree_classifier(
+        let (nodes, nprobs, imp) = ens_fit_tree_classifier(
             xcs,
             gos,
             n,
@@ -779,9 +802,11 @@ pub fn RandomForestClassifier.fit(model: RandomForestClassifier, x: bml.array.Ar
         )
         for j in 0..p { imp_acc[j] += imp[j] }
         trees.push(move nodes)
+        tree_probs.push(move nprobs)
     }
     FittedRandomForestClassifier {
         trees
+        tree_probs
         classes
         n_features: p
         importances: ens_normalize_importances(imp_acc)
@@ -789,11 +814,11 @@ pub fn RandomForestClassifier.fit(model: RandomForestClassifier, x: bml.array.Ar
 }
 
 pub fn FittedRandomForestClassifier.predict(f: FittedRandomForestClassifier, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
-    ens_forest_vote_predict(f.trees, f.classes, f.n_features, x)?
+    ens_forest_vote_predict(f.trees, f.tree_probs, f.classes, f.n_features, x)?
 }
 
 pub fn FittedRandomForestClassifier.predict_proba(f: FittedRandomForestClassifier, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
-    ens_forest_vote_proba(f.trees, f.classes, f.n_features, x)?
+    ens_forest_vote_proba(f.trees, f.tree_probs, f.classes, f.n_features, x)?
 }
 
 pub fn FittedRandomForestClassifier.score(f: FittedRandomForestClassifier, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
@@ -898,7 +923,12 @@ priv fn ens_weighted_argmax(weights: [f64]) -> u64 {
 @overflow(wrap)
 priv fn ens_best_stump(x_col: [f64], global_order: [u64], n: u64, p: u64, y_class: [u64], sample_w: [f64], nc: u64) -> (DecisionStump, f64) {
     let total_w = std.Vec.filled<f64>(nc, 0.0)
-    for i in 0..n { total_w[y_class[i]] += sample_w[i] }
+    let w_all: f64 = 0.0
+    for i in 0..n {
+        let wi = sample_w[i]
+        total_w[y_class[i]] += wi
+        w_all += wi
+    }
     let fallback_cls = ens_weighted_argmax(total_w.view_of())
     let best_stump = DecisionStump {
         feature: 0
@@ -906,7 +936,11 @@ priv fn ens_best_stump(x_col: [f64], global_order: [u64], n: u64, p: u64, y_clas
         left_class: fallback_cls
         right_class: fallback_cls
     }
-    let best_err = 1.0 - total_w[fallback_cls]
+    // Maximize weighted Gini reduction proxy: sum_c lw[c]^2 / w_l + sum_c rw[c]^2 / w_r
+    // (equivalent to minimizing weighted Gini impurity w_l * gini(L) + w_r * gini(R)).
+    let parent_sq: f64 = 0.0
+    for c in 0..nc { parent_sq += total_w[c] * total_w[c] }
+    let best_proxy: f64 = if w_all > 0.0 { parent_sq / w_all } else { 0.0 }
     let found_split = false
     let left_w = std.Vec.filled<f64>(nc, 0.0)
     let right_w = std.Vec.filled<f64>(nc, 0.0)
@@ -918,39 +952,60 @@ priv fn ens_best_stump(x_col: [f64], global_order: [u64], n: u64, p: u64, y_clas
         let lw = left_w.view_of_mut()
         let rw = right_w.view_of_mut()
         for c in 0..nc { lw[c] = 0.0; rw[c] = total_w[c] }
+        let w_l: f64 = 0.0
         let t: u64 = 0
         while t < n {
             let idx0 = ord[t]
             let v = col_s[idx0]
             let c0 = y_class[idx0]
-            lw[c0] += sample_w[idx0]
-            rw[c0] -= sample_w[idx0]
+            let sw0 = sample_w[idx0]
+            lw[c0] += sw0
+            rw[c0] -= sw0
+            w_l += sw0
             t += 1
             while t < n {
                 let idx = ord[t]
                 if col_s[idx] != v { break }
                 let c = y_class[idx]
-                lw[c] += sample_w[idx]
-                rw[c] -= sample_w[idx]
+                let sw = sample_w[idx]
+                lw[c] += sw
+                rw[c] -= sw
+                w_l += sw
                 t += 1
             }
             if t < n {
-                let next_v = col_s[ord[t]]
-                let threshold = tree_split_midpoint(v, next_v)
-                let cl = ens_weighted_argmax(lw)
-                let cr = ens_weighted_argmax(rw)
-                let correct_w = lw[cl] + rw[cr]
-                let err_raw = 1.0 - correct_w
-                let err = if err_raw > 0.0 { err_raw } else { 0.0 }
-                if !found_split || err < best_err {
-                    found_split = true
-                    best_err = err
-                    best_stump = DecisionStump { feature: j, threshold, left_class: cl, right_class: cr }
+                let w_r = w_all - w_l
+                if w_l > 0.0 && w_r > 0.0 {
+                    let sum_l2: f64 = 0.0
+                    let sum_r2: f64 = 0.0
+                    for c in 0..nc {
+                        sum_l2 += lw[c] * lw[c]
+                        sum_r2 += rw[c] * rw[c]
+                    }
+                    let proxy = sum_l2 / w_l + sum_r2 / w_r
+                    if !found_split || proxy > best_proxy + 1e-15 {
+                        let next_v = col_s[ord[t]]
+                        let threshold = tree_split_midpoint(v, next_v)
+                        let cl = ens_weighted_argmax(lw)
+                        let cr = ens_weighted_argmax(rw)
+                        found_split = true
+                        best_proxy = proxy
+                        best_stump = DecisionStump { feature: j, threshold, left_class: cl, right_class: cr }
+                    }
                 }
             }
         }
     }
-    (best_stump, best_err)
+    let err: f64 = 0.0
+    let col_base = best_stump.feature * n
+    for i in 0..n {
+        let pred_c = if x_col[col_base + i] <= best_stump.threshold { best_stump.left_class } else { best_stump.right_class }
+        if pred_c != y_class[i] {
+            err += sample_w[i]
+        }
+    }
+    if w_all > 0.0 { err /= w_all }
+    (best_stump, err)
 }
 
 @overflow(wrap)
@@ -1071,6 +1126,9 @@ pub fn FittedAdaBoostClassifier.predict_proba(f: FittedAdaBoostClassifier, x: bm
     s4_check_predict_x(x, f.n_features)?
     let rows = x.rows()
     let nc = f.classes.len()
+    let kf = nc.to_f64()
+    let km1 = kf - 1.0
+    let scale = kf / (km1 * km1)
     let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
     let xv = match x.as_f64_slice() {
         .Some(s) => s,
@@ -1080,7 +1138,20 @@ pub fn FittedAdaBoostClassifier.predict_proba(f: FittedAdaBoostClassifier, x: bm
     let out = std.Vec.with_capacity<f64>(rows * nc)
     for i in 0..rows {
         ada_class_scores_flat(f, xv, i * f.n_features, mut scores.view_of_mut())
-        for c in 0..nc { out.push(scores[c]) }
+        let max_z = scale * scores[0]
+        for c in 1..nc {
+            let z = scale * scores[c]
+            if z > max_z { max_z = z }
+        }
+        let sum_e: f64 = 0.0
+        let sm = scores.view_of_mut()
+        for c in 0..nc {
+            let e = (scale * sm[c] - max_z).exp()
+            sm[c] = e
+            sum_e += e
+        }
+        let inv_e = 1.0 / sum_e
+        for c in 0..nc { out.push(sm[c] * inv_e) }
     }
     bml.array.Array.from_vec_f64(rows, nc, move out)?
 }

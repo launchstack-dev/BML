@@ -58,6 +58,7 @@ struct TreeTaskRange {
 /// Fitted CART classification tree.
 pub struct FittedDecisionTreeClassifier {
     priv nodes: Vec<TreeNode>
+    priv node_probs: Vec<f64>
     priv classes: Vec<f64>
     priv n_features: u64
     priv depth: u64
@@ -500,6 +501,7 @@ pub fn DecisionTreeClassifier.fit(model: DecisionTreeClassifier, x: bml.array.Ar
     let ycs = y_class.view_of()
     let importances = std.Vec.filled<f64>(p, 0.0)
     let nodes: Vec<TreeNode> = [TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: classes[0] }]
+    let node_probs = std.Vec.filled<f64>(nc, 0.0)
     let samples = std.Vec.with_capacity<u64>(n)
     for i in 0..n { samples.push(i) }
     let sm = samples.view_of_mut()
@@ -522,6 +524,9 @@ pub fn DecisionTreeClassifier.fit(model: DecisionTreeClassifier, x: bml.array.Ar
         let cm = counts.view_of_mut()
         for c in 0..nc { cm[c] = 0 }
         for t in start..end { cm[ycs[sm[t]]] += 1 }
+        let inv_m = 1.0 / m.to_f64()
+        let prob_base = node_id * nc
+        for c in 0..nc { node_probs[prob_base + c] = counts[c].to_f64() * inv_m }
         let majority = tree_majority(counts.view_of())
         let pure = for c in 0..nc { if counts[c] == m { break true } } else { false }
         let too_small = m < model.min_samples_leaf || (m - model.min_samples_leaf < model.min_samples_leaf)
@@ -573,8 +578,10 @@ pub fn DecisionTreeClassifier.fit(model: DecisionTreeClassifier, x: bml.array.Ar
                     if decrease > 0.0 { importances[sf] += decrease }
                     let left_node = nodes.len()
                     nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: 0.0 })
+                    for _ in 0..nc { node_probs.push(0.0) }
                     let right_node = nodes.len()
                     nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: 0.0 })
+                    for _ in 0..nc { node_probs.push(0.0) }
                     nodes[node_id] = TreeNode { is_leaf: false, feature: sf, threshold: thr, left: left_node, right: right_node, value: 0.0 }
                     stack.push(TreeTaskRange { node: right_node, start: mid, end, depth: task_depth + 1 })
                     stack.push(TreeTaskRange { node: left_node, start, end: mid, depth: task_depth + 1 })
@@ -589,6 +596,7 @@ pub fn DecisionTreeClassifier.fit(model: DecisionTreeClassifier, x: bml.array.Ar
     }
     FittedDecisionTreeClassifier {
         nodes
+        node_probs
         classes
         n_features: p
         depth: depth_max
@@ -741,8 +749,79 @@ priv fn tree_predict_core(nodes: [TreeNode], p: u64, x: bml.array.Array) -> bml.
     bml.array.Vector.from_vec_f64(move out)
 }
 
+@inline(always)
+@overflow(wrap)
+priv fn tree_leaf_index_flat(nodes: [TreeNode], xv: [f64], row_off: u64) -> u64 {
+    loop (cur: u64 = 0) {
+        let node = nodes[cur]
+        if node.is_leaf {
+            break cur
+        }
+        if xv[row_off + node.feature] <= node.threshold {
+            continue(node.left)
+        } else {
+            continue(node.right)
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn tree_argmax_proba(probs: [f64], base: u64, nc: u64) -> u64 {
+    let best: u64 = 0
+    let best_p = probs[base]
+    for c in 1..nc {
+        let p = probs[base + c]
+        if p > best_p {
+            best_p = p
+            best = c
+        }
+    }
+    best
+}
+
+@overflow(wrap)
+pub fn FittedDecisionTreeClassifier.predict_proba(f: FittedDecisionTreeClassifier, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features)?
+    let rows = x.rows()
+    let nc = f.classes.len()
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
+    let nodes = f.nodes.view_of()
+    let probs = f.node_probs.view_of()
+    let out = std.Vec.with_capacity<f64>(rows * nc)
+    for i in 0..rows {
+        let leaf = tree_leaf_index_flat(nodes, xv, i * f.n_features)
+        let base = leaf * nc
+        for c in 0..nc {
+            out.push(probs[base + c])
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, nc, move out)?
+}
+
+@overflow(wrap)
 pub fn FittedDecisionTreeClassifier.predict(f: FittedDecisionTreeClassifier, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
-    tree_predict_core(f.nodes, f.n_features, x)?
+    s4_check_predict_x(x, f.n_features)?
+    let rows = x.rows()
+    let nc = f.classes.len()
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
+    let nodes = f.nodes.view_of()
+    let probs = f.node_probs.view_of()
+    let out = std.Vec.with_capacity<f64>(rows)
+    for i in 0..rows {
+        let leaf = tree_leaf_index_flat(nodes, xv, i * f.n_features)
+        let best = tree_argmax_proba(probs, leaf * nc, nc)
+        out.push(f.classes[best])
+    }
+    bml.array.Vector.from_vec_f64(move out)
 }
 pub fn FittedDecisionTreeClassifier.score(f: FittedDecisionTreeClassifier, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
     let pred = f.predict(x)?

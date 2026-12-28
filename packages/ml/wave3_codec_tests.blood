@@ -101,12 +101,41 @@ test "wave3 codec: DecisionTree classifier and regressor round trip and cycle re
     let y_cls = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0])
     let y_reg = bml.array.Vector.from_f64([1.0, 1.5, 4.0, 4.5, 5.0, 5.5, 9.0, 9.5])
 
-    let dtc = (DecisionTreeClassifier { max_depth: 3 }).fit(x, y_cls)?
+    let dtc = (DecisionTreeClassifier { max_depth: 1 }).fit(x, y_cls)?
     let dtc_bytes = dtc.to_bytes()
     let dtc2 = FittedDecisionTreeClassifier.from_bytes(dtc_bytes)?
     assert dtc2.depth() == dtc.depth() && dtc2.n_leaves() == dtc.n_leaves()
     w3c_assert_vec_bits_eq(dtc.predict(x)?, dtc2.predict(x)?)?
+    w3c_assert_arr_bits_eq(dtc.predict_proba(x)?, dtc2.predict_proba(x)?)?
     w3c_assert_vec_bits_eq(dtc.feature_importances(), dtc2.feature_importances())?
+
+    // Truncated node_probs payload on DecisionTreeClassifier must be rejected
+    let dtc_payload = bml.core.unseal(dtc_bytes)?
+    let dtc_trunc = dtc_payload.slice(0, dtc_payload.len() - 8)
+    let dtc_trunc_err = try {
+        let _ = FittedDecisionTreeClassifier.from_bytes(w3c_test_reseal(dtc_trunc))?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        err => fail err,
+    }
+    assert dtc_trunc_err
+
+    // Corrupted probability (last f64 of node_probs set to 5.0) must be rejected
+    let dtc_bad_prob = dtc_payload.clone()
+    let bad_bits = std.f64.to_bits(5.0)
+    let p_off = dtc_bad_prob.len() - 8
+    for b in 0..8 {
+        dtc_bad_prob[p_off + b] = ((bad_bits >> (b * 8)) & 0xFF).to_u8()
+    }
+    let dtc_prob_err = try {
+        let _ = FittedDecisionTreeClassifier.from_bytes(w3c_test_reseal(dtc_bad_prob))?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        err => fail err,
+    }
+    assert dtc_prob_err
 
     let dtr = (DecisionTreeRegressor { max_depth: 3 }).fit(x, y_reg)?
     let dtr_bytes = dtr.to_bytes()
@@ -207,8 +236,9 @@ test "wave3 codec: all 6 Ensembles and GaussianProcessRegressor round trip and v
     let y_cls = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
     let y_reg = bml.array.Vector.from_f64([-3.0, -3.5, 0.0, 1.5, -1.5, 0.0, 3.5, 3.0])
 
-    let bc = (BaggingClassifier { n_estimators: 5, seed: 3 }).fit(x, y_cls)?
-    let bc2 = FittedBaggingClassifier.from_bytes(bc.to_bytes())?
+    let bc = (BaggingClassifier { n_estimators: 5, max_depth: 1, seed: 3 }).fit(x, y_cls)?
+    let bc_bytes = bc.to_bytes()
+    let bc2 = FittedBaggingClassifier.from_bytes(bc_bytes)?
     w3c_assert_vec_bits_eq(bc.predict(x)?, bc2.predict(x)?)?
     w3c_assert_arr_bits_eq(bc.predict_proba(x)?, bc2.predict_proba(x)?)?
 
@@ -216,10 +246,24 @@ test "wave3 codec: all 6 Ensembles and GaussianProcessRegressor round trip and v
     let br2 = FittedBaggingRegressor.from_bytes(br.to_bytes())?
     w3c_assert_vec_bits_eq(br.predict(x)?, br2.predict(x)?)?
 
-    let rfc = (RandomForestClassifier { n_estimators: 6, seed: 5 }).fit(x, y_cls)?
-    let rfc2 = FittedRandomForestClassifier.from_bytes(rfc.to_bytes())?
+    let rfc = (RandomForestClassifier { n_estimators: 6, max_depth: 1, seed: 5 }).fit(x, y_cls)?
+    let rfc_bytes = rfc.to_bytes()
+    let rfc2 = FittedRandomForestClassifier.from_bytes(rfc_bytes)?
     w3c_assert_vec_bits_eq(rfc.predict(x)?, rfc2.predict(x)?)?
+    w3c_assert_arr_bits_eq(rfc.predict_proba(x)?, rfc2.predict_proba(x)?)?
     w3c_assert_vec_bits_eq(rfc.feature_importances(), rfc2.feature_importances())?
+
+    // Truncated forest tree_probs payload on RF must be rejected
+    let rfc_payload = bml.core.unseal(rfc_bytes)?
+    let rfc_trunc = rfc_payload.slice(0, rfc_payload.len() - 8)
+    let rfc_trunc_err = try {
+        let _ = FittedRandomForestClassifier.from_bytes(w3c_test_reseal(rfc_trunc))?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        err => fail err,
+    }
+    assert rfc_trunc_err
 
     let rfr = (RandomForestRegressor { n_estimators: 6, seed: 5 }).fit(x, y_reg)?
     let rfr2 = FittedRandomForestRegressor.from_bytes(rfr.to_bytes())?

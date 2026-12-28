@@ -1,0 +1,478 @@
+namespace bml.ml
+
+/// Spectral clustering using an RBF affinity matrix, normalized symmetric
+/// Laplacian `L_sym = I - D^(-1/2) W D^(-1/2)`, k-smallest eigenvectors via
+/// `bml.linalg.eigh`, row L2 normalization, and seeded `KMeans`.
+///
+/// Cluster labels are canonicalized in ascending order of first occurrence
+/// so equivalent partitions have deterministic label ids (`0..n_clusters`).
+@derive(Copy)
+pub struct SpectralClustering {
+    pub n_clusters: u64 = 2
+    pub gamma: f64 = 1.0
+    pub n_init: u64 = 10
+    pub max_iter: u64 = 100
+    pub tol: f64 = 1e-4
+    pub seed: u64 = 0
+}
+
+/// Fitted spectral clustering model.
+pub struct FittedSpectralClustering {
+    priv labels_v: Vec<u64>
+    priv embedding_v: bml.array.Array
+    priv affinity_v: bml.array.Array
+    priv k: u64
+}
+
+/// t-Distributed Stochastic Neighbor Embedding (t-SNE) with exact pairwise
+/// affinities, perplexity binary search, early exaggeration, and momentum
+/// gradient descent on Student-t KL divergence.
+@derive(Copy)
+pub struct TSNE {
+    pub n_components: u64 = 2
+    pub perplexity: f64 = 30.0
+    pub learning_rate: f64 = 200.0
+    pub max_iter: u64 = 250
+    pub early_exaggeration: f64 = 12.0
+    pub early_exaggeration_iter: u64 = 50
+    pub seed: u64 = 0
+}
+
+/// Fitted t-SNE embedding result.
+pub struct FittedTsne {
+    pub embedding: bml.array.Array
+    pub kl_divergence: f64
+    pub n_iter: u64
+}
+
+@overflow(wrap)
+priv fn manifold_pairwise_sq_dists(xv: [f64], n: u64, p: u64) -> Vec<f64> {
+    let dists = std.Vec.filled<f64>(n * n, 0.0)
+    let dm = dists.view_of_mut()
+    for i in 0..n {
+        let i_off = i * p
+        for j in (i + 1)..n {
+            let d2 = bml.array.sq_dist_f64_offset(xv, i_off, xv, j * p, p)
+            dm[i * n + j] = d2
+            dm[j * n + i] = d2
+        }
+    }
+    dists
+}
+
+/// Canonicalize cluster labels in ascending order of first appearance.
+priv fn manifold_canonicalize_labels(raw: [u64], k: u64) -> Vec<u64> {
+    let n = raw.len()
+    let sentinel = k + 1
+    let remap = std.Vec.filled<u64>(k, sentinel)
+    let rm = remap.view_of_mut()
+    let next_id: u64 = 0
+    let out = std.Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let c = raw[i]
+        let mapped = rm[c]
+        if mapped == sentinel {
+            rm[c] = next_id
+            out.push(next_id)
+            next_id += 1
+        } else {
+            out.push(mapped)
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn SpectralClustering.fit(model: SpectralClustering, x: bml.array.Array) -> FittedSpectralClustering fails { bml.core.Error } {
+    validate_design_matrix(x)?
+    let n = x.rows()
+    let p = x.cols()
+    if model.n_clusters == 0 {
+        fail bml.core.Error.InvalidConfig { code: 50 }
+    }
+    if model.n_clusters > n {
+        fail bml.core.Error.InvalidConfig { code: 51 }
+    }
+    if !model.gamma.is_finite() || model.gamma <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 52 }
+    }
+    if model.n_init == 0 {
+        fail bml.core.Error.InvalidConfig { code: 53 }
+    }
+    if model.max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 54 }
+    }
+    if !model.tol.is_finite() || model.tol < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 55 }
+    }
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
+    let k = model.n_clusters
+
+    // 1. RBF affinity matrix W_ij = exp(-gamma * ||x_i - x_j||^2).
+    let d2 = manifold_pairwise_sq_dists(xv, n, p)
+    let w_data = std.Vec.filled<f64>(n * n, 0.0)
+    let wm = w_data.view_of_mut()
+    let deg = std.Vec.filled<f64>(n, 0.0)
+    let degm = deg.view_of_mut()
+    for i in 0..n {
+        wm[i * n + i] = 1.0
+        degm[i] += 1.0
+        for j in (i + 1)..n {
+            let a = (-model.gamma * d2[i * n + j]).exp()
+            wm[i * n + j] = a
+            wm[j * n + i] = a
+            degm[i] += a
+            degm[j] += a
+        }
+    }
+    let inv_sqrt_d = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        inv_sqrt_d.push(1.0 / deg[i].sqrt())
+    }
+
+    // 2. Normalized symmetric Laplacian L_sym = I - D^(-1/2) W D^(-1/2).
+    let lap_data = std.Vec.filled<f64>(n * n, 0.0)
+    let lm = lap_data.view_of_mut()
+    for i in 0..n {
+        let isdi = inv_sqrt_d[i]
+        for j in 0..n {
+            let s = isdi * w_data[i * n + j] * inv_sqrt_d[j]
+            lm[i * n + j] = if i == j { 1.0 - s } else { -s }
+        }
+    }
+    let lap = bml.array.Array.from_vec_f64(n, n, move lap_data)?
+
+    // 3. Eigendecomposition: take k smallest eigenvectors (columns 0..k).
+    let eig = bml.linalg.eigh(lap)?
+    let ev = eig.vectors.to_f64_vec()
+
+    // 4. Row L2 normalization of the n x k spectral embedding.
+    let emb_data = std.Vec.filled<f64>(n * k, 0.0)
+    let em = emb_data.view_of_mut()
+    for i in 0..n {
+        let sq: f64 = 0.0
+        for c in 0..k {
+            let v = ev[i * n + c]
+            em[i * k + c] = v
+            sq += v * v
+        }
+        let norm = sq.sqrt()
+        if norm > 1e-15 {
+            let inv = 1.0 / norm
+            for c in 0..k {
+                em[i * k + c] *= inv
+            }
+        }
+    }
+    let embedding_v = bml.array.Array.from_vec_f64(n, k, move emb_data)?
+
+    // 5. Seeded KMeans on row-normalized eigenvectors, then canonicalize labels.
+    let km = (KMeans {
+        n_clusters: k
+        max_iter: model.max_iter
+        tol: model.tol
+        seed: model.seed
+        n_init: model.n_init
+    }).fit(embedding_v)?
+    let km_labels = km.labels()
+    let raw_labels = std.Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        raw_labels.push((km_labels.get(i)?).to_u64())
+    }
+    let labels_v = manifold_canonicalize_labels(raw_labels.view_of(), k)
+    let affinity_v = bml.array.Array.from_vec_f64(n, n, move w_data)?
+
+    FittedSpectralClustering {
+        labels_v
+        embedding_v
+        affinity_v
+        k
+    }
+}
+
+pub fn SpectralClustering.fit_predict(model: SpectralClustering, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let fitted = model.fit(x)?
+    fitted.labels()
+}
+
+pub fn FittedSpectralClustering.labels(f: FittedSpectralClustering) -> bml.array.Vector {
+    let out = std.Vec.with_capacity<f64>(f.labels_v.len())
+    for i in 0..f.labels_v.len() {
+        out.push(f.labels_v[i].to_f64())
+    }
+    bml.array.Vector.from_vec_f64(move out)
+}
+
+pub fn FittedSpectralClustering.embedding(f: FittedSpectralClustering) -> bml.array.Array {
+    f.embedding_v.clone()
+}
+
+pub fn FittedSpectralClustering.affinity_matrix(f: FittedSpectralClustering) -> bml.array.Array {
+    f.affinity_v.clone()
+}
+
+pub fn FittedSpectralClustering.n_clusters(f: FittedSpectralClustering) -> u64 {
+    f.k
+}
+
+// ===========================================================================
+// TSNE (exact pairwise t-SNE with perplexity binary search & Student-t KL)
+
+/// Binary search for precision `beta_i` matching `target_h = ln(perplexity)`.
+@overflow(wrap)
+priv fn tsne_conditional_row(d2_row: [f64], i: u64, n: u64, target_h: f64, mut out_row: [f64]) {
+    let d_min: f64 = 0.0
+    let have_min = false
+    for j in 0..n {
+        if j == i { continue }
+        let dv = d2_row[j]
+        if !have_min || dv < d_min {
+            d_min = dv
+            have_min = true
+        }
+    }
+    let beta: f64 = 1.0
+    let beta_min: f64 = 0.0
+    let beta_max: f64 = 0.0
+    let has_min = false
+    let has_max = false
+    for _step in 0..60 {
+        let sum_e: f64 = 0.0
+        for j in 0..n {
+            if j == i {
+                out_row[j] = 0.0
+            } else {
+                let e = (-beta * (d2_row[j] - d_min)).exp()
+                out_row[j] = e
+                sum_e += e
+            }
+        }
+        let inv_z = if sum_e > 1e-300 { 1.0 / sum_e } else { 0.0 }
+        let weighted_d: f64 = 0.0
+        for j in 0..n {
+            if j != i {
+                let pj = out_row[j] * inv_z
+                out_row[j] = pj
+                weighted_d += pj * (d2_row[j] - d_min)
+            }
+        }
+        let h = if sum_e > 1e-300 { sum_e.ln() + beta * weighted_d } else { 0.0 }
+        let h_diff = h - target_h
+        if h_diff.abs() <= 1e-5 {
+            break
+        }
+        if h_diff > 0.0 {
+            beta_min = beta
+            has_min = true
+            if !has_max {
+                beta *= 2.0
+            } else {
+                beta = 0.5 * (beta + beta_max)
+            }
+        } else {
+            beta_max = beta
+            has_max = true
+            if !has_min {
+                beta *= 0.5
+            } else {
+                beta = 0.5 * (beta + beta_min)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn tsne_symmetrized_p(d2: [f64], n: u64, perplexity: f64) -> Vec<f64> {
+    let target_h = perplexity.ln()
+    let p_cond = std.Vec.filled<f64>(n * n, 0.0)
+    let row_buf = std.Vec.filled<f64>(n, 0.0)
+    let pcm = p_cond.view_of_mut()
+    for i in 0..n {
+        tsne_conditional_row(d2[(i * n)..((i + 1) * n)], i, n, target_h, mut row_buf.view_of_mut())
+        for j in 0..n {
+            pcm[i * n + j] = row_buf[j]
+        }
+    }
+    let p_sym = std.Vec.filled<f64>(n * n, 0.0)
+    let psm = p_sym.view_of_mut()
+    let inv_2n = 1.0 / (2.0 * n.to_f64())
+    let p_sum: f64 = 0.0
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let raw = (p_cond[i * n + j] + p_cond[j * n + i]) * inv_2n
+            let v = if raw > 1e-12 { raw } else { 1e-12 }
+            psm[i * n + j] = v
+            psm[j * n + i] = v
+            p_sum += 2.0 * v
+        }
+    }
+    if p_sum > 0.0 {
+        let inv_s = 1.0 / p_sum
+        for k in 0..(n * n) {
+            psm[k] *= inv_s
+        }
+    }
+    p_sym
+}
+
+@overflow(wrap)
+priv fn tsne_compute_q_and_kl(y: [f64], p_sym: [f64], n: u64, d: u64, mut w_inv: [f64], mut q_mat: [f64]) -> f64 {
+    let z_q: f64 = 0.0
+    for i in 0..n {
+        w_inv[i * n + i] = 0.0
+        q_mat[i * n + i] = 0.0
+        let i_off = i * d
+        for j in (i + 1)..n {
+            let dist2 = bml.array.sq_dist_f64_offset(y, i_off, y, j * d, d)
+            let w = 1.0 / (1.0 + dist2)
+            w_inv[i * n + j] = w
+            w_inv[j * n + i] = w
+            z_q += 2.0 * w
+        }
+    }
+    let inv_z = if z_q > 1e-12 { 1.0 / z_q } else { 1.0 / 1e-12 }
+    let kl: f64 = 0.0
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let idx1 = i * n + j
+            let idx2 = j * n + i
+            let raw_q = w_inv[idx1] * inv_z
+            let qv = if raw_q > 1e-12 { raw_q } else { 1e-12 }
+            q_mat[idx1] = qv
+            q_mat[idx2] = qv
+            let pv = p_sym[idx1]
+            if pv > 0.0 {
+                kl += 2.0 * pv * (pv / qv).ln()
+            }
+        }
+    }
+    kl
+}
+
+@overflow(wrap)
+pub fn TSNE.fit(model: TSNE, x: bml.array.Array) -> FittedTsne fails { bml.core.Error } {
+    validate_design_matrix(x)?
+    let n = x.rows()
+    let p = x.cols()
+    if n < 2 {
+        fail bml.core.Error.InvalidConfig { code: 60 }
+    }
+    if model.n_components == 0 {
+        fail bml.core.Error.InvalidConfig { code: 61 }
+    }
+    if !model.perplexity.is_finite() || model.perplexity <= 0.0 || model.perplexity >= n.to_f64() {
+        fail bml.core.Error.InvalidConfig { code: 62 }
+    }
+    if !model.learning_rate.is_finite() || model.learning_rate <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 63 }
+    }
+    if model.max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 64 }
+    }
+    if !model.early_exaggeration.is_finite() || model.early_exaggeration < 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 65 }
+    }
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
+    let d = model.n_components
+    let d2 = manifold_pairwise_sq_dists(xv, n, p)
+    let p_sym = tsne_symmetrized_p(d2.view_of(), n, model.perplexity)
+
+    // Deterministic Box-Muller Gaussian initialization with std = 1e-4.
+    let rng = bml.core.SplitMix64.new(model.seed)
+    let two_pi: f64 = 6.28318530717958647692
+    let y = std.Vec.with_capacity<f64>(n * d)
+    for _ in 0..(n * d) {
+        let u1_raw = rng.next_f64()
+        let u1 = if u1_raw > 1e-12 { u1_raw } else { 1e-12 }
+        let u2 = rng.next_f64()
+        let z = (-2.0 * u1.ln()).sqrt() * (two_pi * u2).cos() * 1e-4
+        y.push(z)
+    }
+
+    let vel = std.Vec.filled<f64>(n * d, 0.0)
+    let gains = std.Vec.filled<f64>(n * d, 1.0)
+    let grad = std.Vec.filled<f64>(n * d, 0.0)
+    let w_inv = std.Vec.filled<f64>(n * n, 0.0)
+    let q_mat = std.Vec.filled<f64>(n * n, 0.0)
+    let col_means = std.Vec.filled<f64>(d, 0.0)
+    let inv_n = 1.0 / n.to_f64()
+
+    for iter in 0..model.max_iter {
+        let _ = tsne_compute_q_and_kl(y.view_of(), p_sym.view_of(), n, d, mut w_inv.view_of_mut(), mut q_mat.view_of_mut())
+        let exag = if iter < model.early_exaggeration_iter { model.early_exaggeration } else { 1.0 }
+        let momentum = if iter < model.early_exaggeration_iter { 0.5 } else { 0.8 }
+
+        let gm = grad.view_of_mut()
+        for k in 0..(n * d) { gm[k] = 0.0 }
+        for i in 0..n {
+            let i_row = i * n
+            let i_off = i * d
+            for j in 0..n {
+                if j == i { continue }
+                let coeff = 4.0 * (exag * p_sym[i_row + j] - q_mat[i_row + j]) * w_inv[i_row + j]
+                let j_off = j * d
+                for c in 0..d {
+                    gm[i_off + c] += coeff * (y[i_off + c] - y[j_off + c])
+                }
+            }
+        }
+
+        let ym = y.view_of_mut()
+        let vm = vel.view_of_mut()
+        let gainm = gains.view_of_mut()
+        for k in 0..(n * d) {
+            let gk = gm[k]
+            let vk = vm[k]
+            let same_sign = (gk > 0.0 && vk > 0.0) || (gk < 0.0 && vk < 0.0)
+            let ng = if same_sign { gainm[k] * 0.8 } else { gainm[k] + 0.2 }
+            let clamped_g = if ng < 0.01 { 0.01 } else { ng }
+            gainm[k] = clamped_g
+            let nv = momentum * vk - model.learning_rate * clamped_g * gk
+            vm[k] = nv
+            ym[k] += nv
+        }
+
+        // Center embedding per dimension and check finiteness.
+        let cmm = col_means.view_of_mut()
+        for c in 0..d { cmm[c] = 0.0 }
+        for i in 0..n {
+            let off = i * d
+            for c in 0..d { cmm[c] += ym[off + c] }
+        }
+        for c in 0..d { cmm[c] *= inv_n }
+        for i in 0..n {
+            let off = i * d
+            for c in 0..d {
+                let val = ym[off + c] - cmm[c]
+                if !val.is_finite() {
+                    fail bml.core.Error.NonFinite { index: off + c }
+                }
+                ym[off + c] = val
+            }
+        }
+    }
+
+    let final_kl = tsne_compute_q_and_kl(y.view_of(), p_sym.view_of(), n, d, mut w_inv.view_of_mut(), mut q_mat.view_of_mut())
+    if !final_kl.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let embedding = bml.array.Array.from_vec_f64(n, d, move y)?
+    FittedTsne {
+        embedding
+        kl_divergence: final_kl
+        n_iter: model.max_iter
+    }
+}
+
+pub fn TSNE.fit_transform(model: TSNE, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let fitted = model.fit(x)?
+    fitted.embedding
+}
