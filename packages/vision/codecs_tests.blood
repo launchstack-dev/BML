@@ -1,0 +1,91 @@
+namespace bml.vision
+
+test "PNG lossless round-trip for RGB and RGBA images" {
+    let rgb_u8: Vec<u8> = [
+        0u8, 64u8, 255u8,    128u8, 32u8, 16u8,
+        200u8, 100u8, 50u8,  10u8, 240u8, 99u8,
+    ]
+    let rgb = ImageTensor.from_u8_hwc(2, 2, 3, rgb_u8)?
+    let png = encode_png(rgb)?
+    assert png.len() > 8
+    assert png[0] == 0x89u8 && png[1] == 'P' && png[2] == 'N' && png[3] == 'G'
+
+    let dec = decode_image(png)?
+    assert dec.shape() == (3, 2, 2)
+    assert dec.to_u8_hwc() == rgb_u8
+
+    // 4-channel RGBA with non-opaque alpha preserves 4 channels in decode_image
+    // and drops alpha in decode_image_rgb.
+    let rgba_u8: Vec<u8> = [
+        255u8, 0u8, 0u8, 128u8,   0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 64u8,    20u8, 40u8, 60u8, 200u8,
+    ]
+    let rgba = ImageTensor.from_u8_hwc(2, 2, 4, rgba_u8)?
+    let png_a = encode_png(rgba)?
+    let dec_a = decode_image(png_a.clone())?
+    assert dec_a.shape() == (4, 2, 2)
+    assert dec_a.to_u8_hwc() == rgba_u8
+
+    let dec_rgb = decode_image_rgb(png_a)?
+    assert dec_rgb.shape() == (3, 2, 2)
+}
+
+test "JPEG encode/decode round-trip and Lanczos resampling" {
+    let hw: u64 = 16
+    let data: Vec<u8> = []
+    for y in 0..hw {
+        for x in 0..hw {
+            data.push((x * 16).to_u8())
+            data.push((y * 16).to_u8())
+            data.push(((x + y) * 8).to_u8())
+        }
+    }
+    let img = ImageTensor.from_u8_hwc(hw, hw, 3, data)?
+    let jpg = encode_jpeg(img.clone(), 92u8)?
+    assert jpg.len() > 4 && jpg[0] == 0xffu8 && jpg[1] == 0xd8u8
+
+    let dec = decode_image_rgb(jpg)?
+    assert dec.shape() == (3, hw, hw)
+    let mae: f64 = 0.0
+    for c in 0..3u64 {
+        for y in 0..hw {
+            for x in 0..hw {
+                mae += (dec.get(c, y, x)? - img.get(c, y, x)?).abs()
+            }
+        }
+    }
+    mae = mae / (3.0 * hw.to_f64() * hw.to_f64())
+    assert mae < 0.08
+
+    let up = resize_lanczos(img, 24, 20)?
+    assert up.shape() == (3, 24, 20)
+    for c in 0..3u64 {
+        for y in 0..24u64 {
+            for x in 0..20u64 {
+                let v = up.get(c, y, x)?
+                assert v.is_finite() && v >= 0.0 && v <= 1.0
+            }
+        }
+    }
+}
+
+test "image codecs reject corrupted bytes and invalid JPEG quality" {
+    let bad_dec = try {
+        let _ = decode_image([0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8])?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => false
+    }
+    assert bad_dec
+
+    let img = ImageTensor.zeros(3, 4, 4)?
+    let bad_q = try {
+        let _ = encode_jpeg(img, 0u8)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG } => true
+        _ => false
+    }
+    assert bad_q
+}

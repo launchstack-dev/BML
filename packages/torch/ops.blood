@@ -1,125 +1,222 @@
 namespace bml.torch
 
-// Forward CPU ops. Every op reads f64 node values, validates shapes, appends
-// one node with a fresh f64 value, and never mutates existing node values.
+// Forward CPU ops. Every op borrows f64 node values directly (no redundant
+// tensor clones), reuses Session-pooled buffers where safe, validates shapes,
+// appends one node with a fresh f64 value, and never mutates caller-visible
+// node values.
 
 pub fn add(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
-    let av = s.tensor(a_id)?
-    let bv = s.tensor(b_id)?
-    let out = av.add(bv)?
-    let sh = binary_result_shape(s, a_id, b_id, out.clone())
+    valid_id(s, a_id)?
+    valid_id(s, b_id)?
+    let out = s.nodes[a_id].value.add(s.nodes[b_id].value)?
+    let sh = binary_result_shape(s, a_id, b_id, out.rows(), out.cols())
     push_node_shaped(mut s, move out, move sh, Op.Add(a_id, b_id))
 }
 
 pub fn sub(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
-    let av = s.tensor(a_id)?
-    let bv = s.tensor(b_id)?
-    let out = av.sub(bv)?
-    let sh = binary_result_shape(s, a_id, b_id, out.clone())
+    valid_id(s, a_id)?
+    valid_id(s, b_id)?
+    let out = s.nodes[a_id].value.sub(s.nodes[b_id].value)?
+    let sh = binary_result_shape(s, a_id, b_id, out.rows(), out.cols())
     push_node_shaped(mut s, move out, move sh, Op.Sub(a_id, b_id))
 }
 
 pub fn mul(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
-    let av = s.tensor(a_id)?
-    let bv = s.tensor(b_id)?
-    let out = av.mul(bv)?
-    let sh = binary_result_shape(s, a_id, b_id, out.clone())
+    valid_id(s, a_id)?
+    valid_id(s, b_id)?
+    let out = s.nodes[a_id].value.mul(s.nodes[b_id].value)?
+    let sh = binary_result_shape(s, a_id, b_id, out.rows(), out.cols())
     push_node_shaped(mut s, move out, move sh, Op.Mul(a_id, b_id))
 }
 
 pub fn matmul(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
-    let av = s.tensor(a_id)?
-    let bv = s.tensor(b_id)?
-    if av.cols() != bv.rows() {
-        fail bml.core.Error.DimensionMismatch { lhs: av.cols(), rhs: bv.rows() }
+    valid_id(s, a_id)?
+    valid_id(s, b_id)?
+    let m = s.nodes[a_id].value.rows()
+    let a_cols = s.nodes[a_id].value.cols()
+    let b_rows = s.nodes[b_id].value.rows()
+    let n = s.nodes[b_id].value.cols()
+    if a_cols != b_rows {
+        fail bml.core.Error.DimensionMismatch { lhs: a_cols, rhs: b_rows }
     }
-    let out = av.matmul(bv)?
+    let out_vals = alloc_f64_vec(mut s, m * n, false)
+    let scratch_need = bml.array.gemm_f64_scratch_len_for(m, a_cols, n)
+    let bp = take_gemm_scratch(mut s, scratch_need)
+    {
+        let av = node_f64_slice(s, a_id)?
+        let bv = node_f64_slice(s, b_id)?
+        bml.array.gemm_f64_acc_into_with_bp(
+            av,
+            bv,
+            mut out_vals.view_of_mut(),
+            m,
+            a_cols,
+            n,
+            false,
+            mut bp.view_of_mut(),
+        )
+    }
+    put_gemm_scratch(mut s, move bp)
+    let out = bml.array.Array.from_vec_f64(m, n, move out_vals)?
     push_node(mut s, move out, Op.Matmul(a_id, b_id))
 }
 
+@overflow(wrap)
 pub fn relu(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
-    let x = s.tensor(a_id)?
-    let xs = x.to_f64_vec()
-    let ys: Vec<f64> = []
-    for v in xs {
-        ys.push(if v > 0.0 { v } else { 0.0 })
+    valid_id(s, a_id)?
+    let rows = s.nodes[a_id].value.rows()
+    let cols = s.nodes[a_id].value.cols()
+    let n = rows * cols
+    let ys = alloc_f64_vec(mut s, n, false)
+    {
+        let xs = node_f64_slice(s, a_id)?
+        let dst = ys.view_of_mut()
+        let zero = std.simd.f64x4.splat(0.0)
+        let i: u64 = 0
+        while i + 4 <= n {
+            std.simd.f64x4.store_slice(std.simd.f64x4.max(std.simd.f64x4.load_slice(xs, i), zero), mut dst, i)
+            i += 4
+        }
+        while i < n {
+            let v = xs[i]
+            dst[i] = if v > 0.0 { v } else { 0.0 }
+            i += 1
+        }
     }
-    let out = bml.array.Array.from_f64(x.rows(), x.cols(), ys)?
-    let sh = unary_result_shape(s, a_id, out.clone())
+    let out = bml.array.Array.from_vec_f64(rows, cols, move ys)?
+    let sh = unary_result_shape(s, a_id, rows, cols)
     push_node_shaped(mut s, move out, move sh, Op.Relu(a_id))
 }
 
-pub fn sigmoid(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
-    let x = s.tensor(a_id)?
-    let xs = x.to_f64_vec()
-    let ys: Vec<f64> = []
-    for v in xs {
-        ys.push(bml.sci.sigmoid(v))
+/// Apply ReLU in place on a freshly produced unaliased activation node when
+/// autograd recording is disabled (`!s.grad_enabled`); otherwise fall back to `relu`.
+@overflow(wrap)
+pub fn relu_inplace_no_grad(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    if s.grad_enabled || s.params.contains(a_id) {
+        return relu(mut s, a_id)?
     }
-    let out = bml.array.Array.from_f64(x.rows(), x.cols(), ys)?
-    let sh = unary_result_shape(s, a_id, out.clone())
+    valid_id(s, a_id)?
+    let rows = s.nodes[a_id].value.rows()
+    let cols = s.nodes[a_id].value.cols()
+    let ys = s.nodes[a_id].value.take_f64_vec()
+    let dst = ys.view_of_mut()
+    let n = dst.len()
+    let zero = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.f64x4.store_slice(std.simd.f64x4.max(std.simd.f64x4.load_slice(dst, i), zero), mut dst, i)
+        i += 4
+    }
+    while i < n {
+        if !(dst[i] > 0.0) {
+            dst[i] = 0.0
+        }
+        i += 1
+    }
+    s.nodes[a_id].value = bml.array.Array.from_vec_f64(rows, cols, move ys)?
+    a_id
+}
+
+@overflow(wrap)
+pub fn sigmoid(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    valid_id(s, a_id)?
+    let rows = s.nodes[a_id].value.rows()
+    let cols = s.nodes[a_id].value.cols()
+    let n = rows * cols
+    let ys = alloc_f64_vec(mut s, n, false)
+    {
+        let xs = node_f64_slice(s, a_id)?
+        let dst = ys.view_of_mut()
+        let i: u64 = 0
+        while i < n {
+            dst[i] = bml.sci.sigmoid(xs[i])
+            i += 1
+        }
+    }
+    let out = bml.array.Array.from_vec_f64(rows, cols, move ys)?
+    let sh = unary_result_shape(s, a_id, rows, cols)
     push_node_shaped(mut s, move out, move sh, Op.Sigmoid(a_id))
 }
 
+@overflow(wrap)
 pub fn tanh(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
-    let x = s.tensor(a_id)?
-    let xs = x.to_f64_vec()
-    let ys: Vec<f64> = []
-    for v in xs {
-        ys.push(v.tanh())
+    valid_id(s, a_id)?
+    let rows = s.nodes[a_id].value.rows()
+    let cols = s.nodes[a_id].value.cols()
+    let n = rows * cols
+    let ys = alloc_f64_vec(mut s, n, false)
+    {
+        let xs = node_f64_slice(s, a_id)?
+        let dst = ys.view_of_mut()
+        let i: u64 = 0
+        while i < n {
+            dst[i] = xs[i].tanh()
+            i += 1
+        }
     }
-    let out = bml.array.Array.from_f64(x.rows(), x.cols(), ys)?
-    let sh = unary_result_shape(s, a_id, out.clone())
+    let out = bml.array.Array.from_vec_f64(rows, cols, move ys)?
+    let sh = unary_result_shape(s, a_id, rows, cols)
     push_node_shaped(mut s, move out, move sh, Op.Tanh(a_id))
 }
 
 /// Row-wise softmax with max-shift for numerical stability.
+@overflow(wrap)
 pub fn softmax_rows(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
-    let x = s.tensor(a_id)?
-    let rows = x.rows()
-    let cols = x.cols()
-    let ys: Vec<f64> = []
-    for i in 0..rows {
-        let mx = x.get(i, 0)?
-        for j in 1..cols {
-            let v = x.get(i, j)?
-            if v > mx {
-                mx = v
+    valid_id(s, a_id)?
+    let rows = s.nodes[a_id].value.rows()
+    let cols = s.nodes[a_id].value.cols()
+    let ys = alloc_f64_vec(mut s, rows * cols, false)
+    {
+        let xs = node_f64_slice(s, a_id)?
+        let dst = ys.view_of_mut()
+        let i: u64 = 0
+        while i < rows {
+            let base = i * cols
+            let mx = xs[base]
+            let j: u64 = 1
+            while j < cols {
+                let v = xs[base + j]
+                if v > mx { mx = v }
+                j += 1
             }
-        }
-        let exps: Vec<f64> = []
-        let sum: f64 = 0.0
-        for j in 0..cols {
-            let e = (x.get(i, j)? - mx).exp()
-            exps.push(e)
-            sum += e
-        }
-        for j in 0..cols {
-            ys.push(exps[j] / sum)
+            let sum: f64 = 0.0
+            let k: u64 = 0
+            while k < cols {
+                let e = (xs[base + k] - mx).exp()
+                dst[base + k] = e
+                sum += e
+                k += 1
+            }
+            let inv = 1.0 / sum
+            let m: u64 = 0
+            while m < cols {
+                dst[base + m] *= inv
+                m += 1
+            }
+            i += 1
         }
     }
-    let out = bml.array.Array.from_f64(rows, cols, ys)?
+    let out = bml.array.Array.from_vec_f64(rows, cols, move ys)?
     push_node(mut s, move out, Op.SoftmaxRows(a_id))
 }
 
 /// Mean squared error: mean((pred - target)^2), returned as a 1 x 1 tensor.
+@overflow(wrap)
 pub fn mse(mut s: Session, pred_id: u64, target_id: u64) -> u64 fails { bml.core.Error } {
-    let p = s.tensor(pred_id)?
-    let t = s.tensor(target_id)?
-    if p.rows() != t.rows() || p.cols() != t.cols() {
-        fail bml.core.Error.ShapeMismatch { rows: p.rows(), cols: p.cols(), len: t.len() }
+    let pv = node_f64_slice(s, pred_id)?
+    let tv = node_f64_slice(s, target_id)?
+    let pr = s.nodes[pred_id].value.rows()
+    let pc = s.nodes[pred_id].value.cols()
+    let tr = s.nodes[target_id].value.rows()
+    let tc = s.nodes[target_id].value.cols()
+    if pr != tr || pc != tc {
+        fail bml.core.Error.ShapeMismatch { rows: pr, cols: pc, len: tv.len() }
     }
-    let n = p.len()
+    let n = pv.len()
     if n == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let pv = p.to_f64_vec()
-    let tv = t.to_f64_vec()
-    let acc: f64 = 0.0
-    for i in 0..n {
-        let d = pv[i] - tv[i]
-        acc += d * d
-    }
+    let acc = bml.array.sq_dist_f64_offset(pv, 0, tv, 0, n)
     let loss = acc / n.to_f64()
     let out = bml.array.Array.from_f64(1, 1, [loss])?
     push_node(mut s, move out, Op.Mse(pred_id, target_id))
@@ -128,26 +225,31 @@ pub fn mse(mut s: Session, pred_id: u64, target_id: u64) -> u64 fails { bml.core
 /// Mean binary cross-entropy with logits:
 /// mean(softplus(logit) - target * logit), returned as a 1 x 1 tensor.
 /// Target values must lie in [0, 1].
+@overflow(wrap)
 pub fn bce_with_logits(mut s: Session, logits_id: u64, target_id: u64) -> u64 fails { bml.core.Error } {
-    let z = s.tensor(logits_id)?
-    let t = s.tensor(target_id)?
-    if z.rows() != t.rows() || z.cols() != t.cols() {
-        fail bml.core.Error.ShapeMismatch { rows: z.rows(), cols: z.cols(), len: t.len() }
+    let zv = node_f64_slice(s, logits_id)?
+    let tv = node_f64_slice(s, target_id)?
+    let zr = s.nodes[logits_id].value.rows()
+    let zc = s.nodes[logits_id].value.cols()
+    let tr = s.nodes[target_id].value.rows()
+    let tc = s.nodes[target_id].value.cols()
+    if zr != tr || zc != tc {
+        fail bml.core.Error.ShapeMismatch { rows: zr, cols: zc, len: tv.len() }
     }
-    let n = z.len()
+    let n = zv.len()
     if n == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let zv = z.to_f64_vec()
-    let tv = t.to_f64_vec()
     let acc: f64 = 0.0
-    for i in 0..n {
+    let i: u64 = 0
+    while i < n {
         let ti = tv[i]
         if !(ti >= 0.0 && ti <= 1.0) {
             fail bml.core.Error.InvalidConfig { code: ERR_TARGET_RANGE }
         }
         let zi = zv[i]
         acc += bml.sci.softplus(zi) - ti * zi
+        i += 1
     }
     let loss = acc / n.to_f64()
     let out = bml.array.Array.from_f64(1, 1, [loss])?

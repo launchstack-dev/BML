@@ -829,6 +829,85 @@ def build() -> list[dict[str, Any]]:
             options={"max_norm": 0.25},
         )
     )
+
+    # --- Wave 4: Conv1d forward/backward and AdamW decoupled decay ---
+    CX1 = torch.tensor(
+        [
+            [[0.5, -1.0, 2.0, 0.25, 1.5], [1.0, 0.5, -0.5, 2.0, -1.0]],
+            [[-0.25, 1.5, 0.75, -2.0, 0.5], [2.0, -1.0, 0.0, 1.0, 0.5]],
+        ],
+        dtype=torch.float64,
+    )
+    CW1 = torch.tensor(
+        [
+            [[0.3, -0.6, 0.9], [1.2, 0.4, -0.2]],
+            [[-0.8, 0.5, 0.1], [0.2, -1.1, 0.7]],
+        ],
+        dtype=torch.float64,
+    )
+    CB1 = torch.tensor([[0.15, -0.05]], dtype=torch.float64)
+    CT1 = torch.tensor(
+        [
+            [[0.2, -0.4, 1.0], [-0.3, 0.6, 0.0]],
+            [[0.7, 0.1, -0.2], [-0.1, 0.9, 0.4]],
+        ],
+        dtype=torch.float64,
+    )
+    fx.append(
+        fixture(
+            "conv1d_forward",
+            "conv1d",
+            "torch.nn.functional.conv1d",
+            {"X": CX1, "W": CW1, "bias": CB1},
+            {"out": F.conv1d(CX1, CW1, CB1.reshape(2), stride=2, padding=1)},
+            TOL_FWD,
+            "F.conv1d(X(2,2,5), W(2,2,3), bias, stride=2, padding=1) -> (2,2,3).",
+            options={"stride": 2, "padding": 1},
+        )
+    )
+    CX1m = CX1.clone().requires_grad_(True)
+    CW1m = CW1.clone().requires_grad_(True)
+    CB1m = CB1.clone().requires_grad_(True)
+    c1_out = F.conv1d(CX1m, CW1m, CB1m.reshape(2), stride=2, padding=1)
+    c1_loss = torch.mean((c1_out - CT1) ** 2)
+    c1_loss.backward()
+    fx.append(
+        fixture(
+            "conv1d_backward",
+            "conv1d_backward",
+            "torch.autograd",
+            {"X": CX1, "W": CW1, "bias": CB1, "target": CT1},
+            {"loss": c1_loss.detach(), "grad_X": CX1m.grad, "grad_W": CW1m.grad, "grad_bias": CB1m.grad},
+            TOL_GRAD,
+            "out=F.conv1d(X,W,bias,stride=2,padding=1); loss=MSE(out,target); gradients wrt X, W, bias.",
+            options={"stride": 2, "padding": 1},
+        )
+    )
+
+    def run_adamw() -> tuple[torch.Tensor, torch.Tensor, float]:
+        ww = W0.clone().requires_grad_(True)
+        bb = B0.clone().requires_grad_(True)
+        opt = torch.optim.AdamW([ww, bb], lr=0.01, betas=(0.9, 0.999), eps=1.0e-8, weight_decay=0.05)
+        for _ in range(2):
+            opt.zero_grad()
+            loss = torch.mean((SX @ ww + bb - Y2) ** 2)
+            loss.backward()
+            opt.step()
+        return ww.detach(), bb.detach(), float(torch.mean((SX @ ww.detach() + bb.detach() - Y2) ** 2))
+
+    aw2, ab2, al2 = run_adamw()
+    fx.append(
+        fixture(
+            "adamw_two_steps",
+            "adamw_two_steps",
+            "torch.optim.AdamW",
+            {"X": SX, "y": Y2, "W0": W0, "b0": B0},
+            {"W": aw2, "b": ab2, "loss": al2},
+            TOL_TRAIN,
+            "Two AdamW steps (lr=0.01, betas=(0.9,0.999), eps=1e-8, weight_decay=0.05 decoupled) on MSE(X@W+b, y).",
+            options={"lr": 0.01, "beta1": 0.9, "beta2": 0.999, "eps": 1.0e-8, "weight_decay": 0.05, "steps": 2},
+        )
+    )
     return fx
 
 

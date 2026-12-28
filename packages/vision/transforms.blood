@@ -231,8 +231,9 @@ pub fn center_crop(img: ImageTensor, crop_h: u64, crop_w: u64) -> ImageTensor fa
 }
 
 /// Per-channel normalization: `out[c, y, x] = (img[c, y, x] - mean[c]) / std[c]`.
+@overflow(wrap)
 pub fn normalize(img: ImageTensor, mean: [f64], std_dev: [f64]) -> ImageTensor fails { bml.core.Error } {
-    let _ = validate_image(img)?
+    let total = validate_image(img)?
     if mean.len() != img.channels {
         fail bml.core.Error.DimensionMismatch { lhs: img.channels, rhs: mean.len() }
     }
@@ -250,17 +251,30 @@ pub fn normalize(img: ImageTensor, mean: [f64], std_dev: [f64]) -> ImageTensor f
             fail bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG }
         }
     }
-    let out: Vec<f64> = []
+    let out = std.Vec.filled<f64>(total, 0.0)
+    let dst = out.view_of_mut()
+    let src = img.data.view_of()
     let hw = img.height * img.width
+    assert src.len() >= total && dst.len() >= total
     for c in 0..img.channels {
         let m = mean[c]
         let inv_s = 1.0 / std_dev[c]
+        let mv = std.simd.f64x4.splat(m)
+        let sv = std.simd.f64x4.splat(inv_s)
         let c_base = c * hw
-        for k in 0..hw {
-            out.push((img.data[c_base + k] - m) * inv_s)
+        let k: u64 = 0
+        while k + 4 <= hw {
+            let v = std.simd.f64x4.load_slice(src, c_base + k)
+            let r = std.simd.f64x4.mul(std.simd.f64x4.sub(v, mv), sv)
+            std.simd.f64x4.store_slice(r, mut dst, c_base + k)
+            k += 4
+        }
+        while k < hw {
+            dst[c_base + k] = (src[c_base + k] - m) * inv_s
+            k += 1
         }
     }
-    ImageTensor { channels: img.channels, height: img.height, width: img.width, data: out }
+    ImageTensor { channels: img.channels, height: img.height, width: img.width, data: move out }
 }
 
 /// Flip image left-to-right along the width axis `W`.

@@ -163,8 +163,11 @@ pub struct DataBatch {
 /// Append `batch.features` (preserving `batch.feature_shape`) and `batch.targets`
 /// as non-parameter leaves on `s`, returning `(features_id, targets_id)`.
 pub fn DataBatch.to_leaves(batch: DataBatch, mut s: Session) -> (u64, u64) fails { bml.core.Error } {
-    let x_id = Session.leaf_nd(mut s, batch.feature_shape.clone(), batch.features.to_f64_vec())?
-    let y_id = Session.leaf(mut s, batch.targets.clone())?
+    let x_id = match batch.features.as_f64_slice() {
+        .Some(fv) => Session.leaf_nd(mut s, batch.feature_shape.clone(), fv)?,
+        .None => Session.leaf_nd(mut s, batch.feature_shape.clone(), batch.features.to_f64_vec())?,
+    }
+    let y_id = Session.leaf(mut s, batch.targets)?
     (x_id, y_id)
 }
 
@@ -280,34 +283,37 @@ pub fn DataLoader.num_batches(dl: DataLoader) -> u64 {
 }
 
 /// Materialize mini-batch `batch_idx` without advancing the iteration cursor.
+@overflow(wrap)
 pub fn DataLoader.batch_at(dl: DataLoader, batch_idx: u64) -> DataBatch fails { bml.core.Error } {
     let idxs = BatchSampler.batch_indices(dl.sampler, batch_idx)?
     let bsz = idxs.len()
     let f_cols = dl.features.cols()
     let t_cols = dl.targets.cols()
-    let fv = dl.features.to_f64_vec()
-    let tv = dl.targets.to_f64_vec()
-    let f_out: Vec<f64> = []
-    let t_out: Vec<f64> = []
-    for k in 0..bsz {
+    let fv = dl.features.as_f64_slice() ?? []
+    let tv = dl.targets.as_f64_slice() ?? []
+    let f_out = std.Vec.filled<f64>(bsz * f_cols, 0.0)
+    let t_out = std.Vec.filled<f64>(bsz * t_cols, 0.0)
+    let f_dst = f_out.view_of_mut()
+    let t_dst = t_out.view_of_mut()
+    let k: u64 = 0
+    while k < bsz {
         let row = idxs[k]
         let fb = row * f_cols
-        for j in 0..f_cols {
-            f_out.push(fv[fb + j])
-        }
+        let fd = k * f_cols
+        let _ = std.slice.copy_from<f64>(mut f_dst[fd..(fd + f_cols)], fv[fb..(fb + f_cols)])
         let tb = row * t_cols
-        for j in 0..t_cols {
-            t_out.push(tv[tb + j])
-        }
+        let td = k * t_cols
+        let _ = std.slice.copy_from<f64>(mut t_dst[td..(td + t_cols)], tv[tb..(tb + t_cols)])
+        k += 1
     }
-    let batch_dims: Vec<u64> = []
+    let batch_dims = std.Vec.with_capacity<u64>(dl.feature_shape.ndim())
     batch_dims.push(bsz)
     for d_i in 1..dl.feature_shape.ndim() {
         batch_dims.push(dl.feature_shape.dims[d_i])
     }
     let batch_shape = TensorShape.new(batch_dims)?
-    let f_arr = bml.array.Array.from_f64(bsz, f_cols, f_out)?
-    let t_arr = bml.array.Array.from_f64(bsz, t_cols, t_out)?
+    let f_arr = bml.array.Array.from_vec_f64(bsz, f_cols, move f_out)?
+    let t_arr = bml.array.Array.from_vec_f64(bsz, t_cols, move t_out)?
     DataBatch { features: f_arr, feature_shape: batch_shape, targets: t_arr, indices: idxs }
 }
 

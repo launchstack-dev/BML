@@ -24,34 +24,66 @@ pub fn Linear.new(mut s: Session, seed: u64, in_features: u64, out_features: u64
     let rng = bml.core.SplitMix64.new(seed)
     let limit = (6.0 / (in_features.to_f64() + out_features.to_f64())).sqrt()
     let count = in_features * out_features
-    let values: Vec<f64> = []
+    let values = std.Vec.with_capacity<f64>(count)
     for _ in 0..count {
         let u = rng.next_f64()
         values.push((2.0 * u - 1.0) * limit)
     }
-    let weight = bml.array.Array.from_f64(in_features, out_features, values)?
+    let weight = bml.array.Array.from_vec_f64(in_features, out_features, move values)?
     let weight_id = Session.param(mut s, weight)?
     let bias = bml.array.Array.zeros(.F64, 1, out_features)?
     let bias_id = Session.param(mut s, bias)?
     Linear { weight: weight_id, bias: bias_id, in_features, out_features }
 }
 
-/// Compute x @ weight + bias and return the new node ID.
+/// Compute fused `x @ weight + bias` in a single tape node (`Op.Linear`),
+/// pre-seeding bias rows directly into the pooled output buffer before GEMM.
+@overflow(wrap)
 pub fn Linear.forward(l: Linear, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
-    let x = s.tensor(x_id)?
-    if x.cols() != l.in_features {
-        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: l.in_features }
+    valid_id(s, x_id)?
+    valid_id(s, l.weight)?
+    valid_id(s, l.bias)?
+    let m = s.nodes[x_id].value.rows()
+    let x_cols = s.nodes[x_id].value.cols()
+    if x_cols != l.in_features {
+        fail bml.core.Error.DimensionMismatch { lhs: x_cols, rhs: l.in_features }
     }
-    let w = s.tensor(l.weight)?
-    let b = s.tensor(l.bias)?
-    if w.rows() != l.in_features || w.cols() != l.out_features {
+    if s.nodes[l.weight].value.rows() != l.in_features || s.nodes[l.weight].value.cols() != l.out_features {
         fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
     }
-    if b.rows() != 1 || b.cols() != l.out_features {
+    if s.nodes[l.bias].value.rows() != 1 || s.nodes[l.bias].value.cols() != l.out_features {
         fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
     }
-    let prod = matmul(mut s, x_id, l.weight)?
-    add(mut s, prod, l.bias)?
+    let k = l.in_features
+    let n = l.out_features
+    let out_vals = alloc_f64_vec(mut s, m * n, false)
+    let scratch_need = bml.array.gemm_f64_scratch_len_for(m, k, n)
+    let bp = take_gemm_scratch(mut s, scratch_need)
+    {
+        let xv = node_f64_slice(s, x_id)?
+        let wv = node_f64_slice(s, l.weight)?
+        let bv = node_f64_slice(s, l.bias)?
+        let out_s = out_vals.view_of_mut()
+        let r: u64 = 0
+        while r < m {
+            let base = r * n
+            let _ = std.slice.copy_from<f64>(mut out_s[base..(base + n)], bv[0..n])
+            r += 1
+        }
+        bml.array.gemm_f64_acc_into_with_bp(
+            xv,
+            wv,
+            mut out_s,
+            m,
+            k,
+            n,
+            true,
+            mut bp.view_of_mut(),
+        )
+    }
+    put_gemm_scratch(mut s, move bp)
+    let out_arr = bml.array.Array.from_vec_f64(m, n, move out_vals)?
+    push_node(mut s, move out_arr, Op.Linear(x_id, l.weight, l.bias))
 }
 
 /// Create a two-layer MLP. Two child seeds are derived in order from
@@ -65,9 +97,7 @@ pub fn Mlp.new(mut s: Session, seed: u64, in_features: u64, hidden: u64, out_fea
     let seed2 = rng.next_u64()
     let first = Linear.new(mut s, seed1, in_features, hidden)?
     let second = Linear.new(mut s, seed2, hidden, out_features)?
-    let layers: Vec<Linear> = []
-    layers.push(first)
-    layers.push(second)
+    let layers: Vec<Linear> = [first, second]
     Mlp { layers }
 }
 
@@ -79,13 +109,13 @@ pub fn Mlp.forward(m: Mlp, mut s: Session, x_id: u64) -> u64 fails { bml.core.Er
     let first = m.layers[0]
     let second = m.layers[1]
     let pre = Linear.forward(first, mut s, x_id)?
-    let hidden = relu(mut s, pre)?
+    let hidden = relu_inplace_no_grad(mut s, pre)?
     Linear.forward(second, mut s, hidden)?
 }
 
 /// Parameter IDs in layer order: [W1, b1, W2, b2, ...].
 pub fn Mlp.parameters(m: Mlp) -> Vec<u64> {
-    let out: Vec<u64> = []
+    let out = std.Vec.with_capacity<u64>(m.layers.len() * 2)
     for i in 0..m.layers.len() {
         let layer = m.layers[i]
         out.push(layer.weight)

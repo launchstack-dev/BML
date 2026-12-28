@@ -1,0 +1,124 @@
+namespace bml.audio
+
+// Official `flac` (anomalyco/blood@v0.0.19) RFC 9639 lossless FLAC audio bridge.
+// Pure Blood, caps: [], zero FFI.
+
+/// Metadata returned by `probe_flac` without decoding audio frames.
+@derive(Copy, Eq, Show)
+pub struct FlacInfo {
+    pub sample_rate: u64
+    pub channels: u64
+    pub bits_per_sample: u64
+    pub total_samples: u64
+}
+
+priv fn map_flac_err(_e: flac.Error) -> bml.core.Error {
+    bml.core.Error.InvalidFormat
+}
+
+/// Probe a native `fLaC` stream's metadata via official `flac.probe`.
+pub fn probe_flac(bytes: [u8]) -> FlacInfo fails { bml.core.Error } {
+    let info = try {
+        flac.probe(bytes)?
+    } catch {
+        e => fail map_flac_err(e)
+    }
+    FlacInfo {
+        sample_rate: info.format.sample_rate.to_u64(),
+        channels: info.format.channels.to_u64(),
+        bits_per_sample: info.format.bits_per_sample.to_u64(),
+        total_samples: info.samples_per_channel,
+    }
+}
+
+/// Encode a mono or stereo `Waveform` as a 16-bit lossless native RFC 9639 FLAC stream.
+pub fn encode_flac(wf: Waveform) -> Vec<u8> fails { bml.core.Error } {
+    if wf.channels == 0 || wf.channels > 2 {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    if wf.sample_rate == 0 || wf.sample_rate > 1048575 {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let frames = wf.num_frames()
+    if frames == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let pcm_le: Vec<u8> = []
+    for t in 0..frames {
+        for c in 0..wf.channels {
+            let x = wf.samples[c * frames + t]
+            if !x.is_finite() {
+                fail bml.core.Error.NonFinite { index: c * frames + t }
+            }
+            let clamped = if x <= -1.0 { -1.0 } else if x >= 1.0 { 1.0 } else { x }
+            let scaled = (clamped * 32768.0).round()
+            let s_i64: i64 = if scaled < -32768.0 {
+                -32768i64
+            } else if scaled > 32767.0 {
+                32767i64
+            } else {
+                scaled.to_i64()
+            }
+            let raw = (s_i64 & 0xffffi64).to_u32()
+            push_u16_le(mut pcm_le, raw)
+        }
+    }
+    let fmt = flac.Format {
+        sample_rate: wf.sample_rate.to_u32(),
+        channels: wf.channels.to_u8(),
+        bits_per_sample: 16u8,
+    }
+    try {
+        flac.encode(fmt, pcm_le)?
+    } catch {
+        e => fail map_flac_err(e)
+    }
+}
+
+/// Decode a native 16-bit or 24-bit mono/stereo FLAC stream (bounded by `byte_limit`
+/// decoded PCM bytes) into a channel-major `[C, T]` `Waveform` normalized to `[-1.0, 1.0)`.
+pub fn decode_flac(bytes: [u8], byte_limit: u64) -> Waveform fails { bml.core.Error } {
+    let audio = try {
+        flac.decode(bytes, byte_limit)?
+    } catch {
+        e => fail map_flac_err(e)
+    }
+    let ch = audio.format.channels.to_u64()
+    let bps = audio.format.bits_per_sample.to_u64()
+    let sr = audio.format.sample_rate.to_u64()
+    let sample_bytes = bps / 8
+    let frame_bytes = ch * sample_bytes
+    if frame_bytes == 0 || audio.pcm_le.len() % frame_bytes != 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let frames = audio.pcm_le.len() / frame_bytes
+    let samples: Vec<f64> = []
+    for _ in 0..(ch * frames) { samples.push(0.0) }
+    if bps == 16 {
+        let inv = 1.0 / 32768.0
+        for t in 0..frames {
+            for c in 0..ch {
+                let off = (t * ch + c) * 2
+                let u = std.bytes.load_u16_le(audio.pcm_le, off).to_i64()
+                let signed = if u >= 32768i64 { u - 65536i64 } else { u }
+                samples[c * frames + t] = signed.to_f64() * inv
+            }
+        }
+    } else if bps == 24 {
+        let inv = 1.0 / 8388608.0
+        for t in 0..frames {
+            for c in 0..ch {
+                let off = (t * ch + c) * 3
+                let b0 = audio.pcm_le[off].to_i64()
+                let b1 = audio.pcm_le[off + 1].to_i64()
+                let b2 = audio.pcm_le[off + 2].to_i64()
+                let u = b0 | (b1 << 8) | (b2 << 16)
+                let signed = if u >= 8388608i64 { u - 16777216i64 } else { u }
+                samples[c * frames + t] = signed.to_f64() * inv
+            }
+        }
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+    Waveform.new(sr, ch, samples)?
+}

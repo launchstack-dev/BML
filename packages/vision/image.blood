@@ -40,7 +40,7 @@ pub fn ImageTensor.new(channels: u64, height: u64, width: u64, data: [f64]) -> I
     if data.len() != expected {
         fail bml.core.Error.ShapeMismatch { rows: channels, cols: height * width, len: data.len() }
     }
-    let out: Vec<f64> = []
+    let out = std.Vec.with_capacity<f64>(expected)
     for i in 0..expected {
         let v = data[i]
         if !v.is_finite() {
@@ -48,7 +48,7 @@ pub fn ImageTensor.new(channels: u64, height: u64, width: u64, data: [f64]) -> I
         }
         out.push(v)
     }
-    ImageTensor { channels, height, width, data: out }
+    ImageTensor { channels, height, width, data: move out }
 }
 
 /// Construct a `[C, H, W]` image tensor filled with `value`.
@@ -57,11 +57,8 @@ pub fn ImageTensor.filled(channels: u64, height: u64, width: u64, value: f64) ->
     if !value.is_finite() {
         fail bml.core.Error.NonFinite { index: 0 }
     }
-    let out: Vec<f64> = []
-    for _ in 0..total {
-        out.push(value)
-    }
-    ImageTensor { channels, height, width, data: out }
+    let out = std.Vec.filled<f64>(total, value)
+    ImageTensor { channels, height, width, data: move out }
 }
 
 /// Construct a zero-filled `[C, H, W]` image tensor.
@@ -195,13 +192,14 @@ pub fn images_to_nchw_leaf(images: [ImageTensor], mut s: bml.torch.Session) -> u
     let w = images[0].width
     let chw = checked_chw_len(c, h, w)?
     let n = images.len()
-    let flat: Vec<f64> = []
+    let flat = std.Vec.with_capacity<f64>(n * chw)
     for i in 0..n {
         if images[i].channels != c || images[i].height != h || images[i].width != w || images[i].data.len() != chw {
             fail bml.core.Error.DimensionMismatch { lhs: chw, rhs: images[i].data.len() }
         }
+        let img_d = images[i].data.view_of()
         for k in 0..chw {
-            flat.push(images[i].data[k])
+            flat.push(img_d[k])
         }
     }
     bml.torch.Session.leaf_4d(mut s, n, c, h, w, flat)?

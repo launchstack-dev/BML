@@ -1,0 +1,162 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "torch/conv1d_forward",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.nn.functional.conv1d"
+  },
+  "operation": "conv1d",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2,
+        5
+      ],
+      "data": [
+        [
+          [
+            0.5,
+            -1.0,
+            2.0,
+            0.25,
+            1.5
+          ],
+          [
+            1.0,
+            0.5,
+            -0.5,
+            2.0,
+            -1.0
+          ]
+        ],
+        [
+          [
+            -0.25,
+            1.5,
+            0.75,
+            -2.0,
+            0.5
+          ],
+          [
+            2.0,
+            -1.0,
+            0.0,
+            1.0,
+            0.5
+          ]
+        ]
+      ]
+    },
+    "W": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2,
+        3
+      ],
+      "data": [
+        [
+          [
+            0.3,
+            -0.6,
+            0.9
+          ],
+          [
+            1.2,
+            0.4,
+            -0.2
+          ]
+        ],
+        [
+          [
+            -0.8,
+            0.5,
+            0.1
+          ],
+          [
+            0.2,
+            -1.1,
+            0.7
+          ]
+        ]
+      ]
+    },
+    "bias": {
+      "dtype": "f64",
+      "shape": [
+        1,
+        2
+      ],
+      "data": [
+        [
+          0.15,
+          -0.05
+        ]
+      ]
+    }
+  },
+  "options": {
+    "stride": 2,
+    "padding": 1
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "out": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          2,
+          3
+        ],
+        "data": [
+          [
+            [
+              -0.75,
+              -1.125,
+              1.3249999999999997
+            ],
+            [
+              -0.65,
+              3.8249999999999997,
+              2.0
+            ]
+          ],
+          [
+            [
+              2.6500000000000004,
+              -3.0500000000000003,
+              0.6500000000000001
+            ],
+            [
+              -2.925,
+              -0.5750000000000002,
+              1.4500000000000004
+            ]
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "out": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-10,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_torch.py",
+    "recipe": "F.conv1d(X(2,2,5), W(2,2,3), bias, stride=2, padding=1) -> (2,2,3).",
+    "notes": "PyTorch CPU f64 oracle; Blood explicit Session/Tape f64 semantics.",
+    "generated_on": "2026-12-23"
+  }
+}

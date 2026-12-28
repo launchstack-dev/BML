@@ -1,0 +1,165 @@
+namespace bml.torch
+
+priv fn push_u16_le_gguf(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8) & 0xffu16).to_u8())
+}
+
+priv fn push_gguf_str(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    bml.core.push_u64_le(mut out, b.len())
+    out.push_bytes(b)
+}
+
+priv fn align_up(mut out: Vec<u8>, alignment: u64) {
+    let rem = out.len() % alignment
+    if rem != 0 {
+        for _ in 0..(alignment - rem) { out.push(0u8) }
+    }
+}
+
+/// Build a valid GGUF v3 buffer containing `general.architecture = "bml-test"` and
+/// three tensors:
+/// - `w_f32`: F32 (tag 0), inner-first dims `[3, 2]` -> row-major shape `[2, 3]`
+/// - `b_f16`: F16 (tag 1), dims `[4]` (`[1.0, -0.5, 2.0, 0.25]`)
+/// - `k_f64`: F64 (tag 28), inner-first dims `[2, 1, 2, 1]` -> row-major shape `[1, 2, 1, 2]`
+priv fn make_synthetic_gguf_v3() -> Vec<u8> {
+    let buf: Vec<u8> = []
+    // Magic "GGUF"
+    buf.push('G')
+    buf.push('G')
+    buf.push('U')
+    buf.push('F')
+    // Version 3
+    bml.core.push_u32_le(mut buf, 3u32)
+    // tensor_count = 3, kv_count = 1
+    bml.core.push_u64_le(mut buf, 3u64)
+    bml.core.push_u64_le(mut buf, 1u64)
+    // KV: general.architecture = string (type 8) "bml-test"
+    push_gguf_str(mut buf, "general.architecture")
+    bml.core.push_u32_le(mut buf, 8u32)
+    push_gguf_str(mut buf, "bml-test")
+
+    // Tensor 0: w_f32 (6 f32 = 24 bytes, offset 0)
+    push_gguf_str(mut buf, "w_f32")
+    bml.core.push_u32_le(mut buf, 2u32)
+    bml.core.push_u64_le(mut buf, 3u64)
+    bml.core.push_u64_le(mut buf, 2u64)
+    bml.core.push_u32_le(mut buf, 0u32)
+    bml.core.push_u64_le(mut buf, 0u64)
+
+    // Tensor 1: b_f16 (4 f16 = 8 bytes, aligned to 32 -> offset 32)
+    push_gguf_str(mut buf, "b_f16")
+    bml.core.push_u32_le(mut buf, 1u32)
+    bml.core.push_u64_le(mut buf, 4u64)
+    bml.core.push_u32_le(mut buf, 1u32)
+    bml.core.push_u64_le(mut buf, 32u64)
+
+    // Tensor 2: k_f64 (4 f64 = 32 bytes, aligned to 32 -> offset 64)
+    push_gguf_str(mut buf, "k_f64")
+    bml.core.push_u32_le(mut buf, 4u32)
+    bml.core.push_u64_le(mut buf, 2u64)
+    bml.core.push_u64_le(mut buf, 1u64)
+    bml.core.push_u64_le(mut buf, 2u64)
+    bml.core.push_u64_le(mut buf, 1u64)
+    bml.core.push_u32_le(mut buf, 28u32)
+    bml.core.push_u64_le(mut buf, 64u64)
+
+    // Pad header to 32-byte alignment
+    align_up(mut buf, 32u64)
+
+    // Data offset 0: w_f32 = [1.0, -2.0, 3.0, 0.5, 4.0, -1.5]
+    let w_vals: [f32; 6] = [1.0f32, -2.0f32, 3.0f32, 0.5f32, 4.0f32, -1.5f32]
+    for v in w_vals {
+        bml.core.push_u32_le(mut buf, std.f32.to_bits(v))
+    }
+    align_up(mut buf, 32u64)
+
+    // Data offset 32: b_f16 = [1.0, -0.5, 2.0, 0.25] in IEEE-754 binary16
+    push_u16_le_gguf(mut buf, 0x3c00u16)
+    push_u16_le_gguf(mut buf, 0xb800u16)
+    push_u16_le_gguf(mut buf, 0x4000u16)
+    push_u16_le_gguf(mut buf, 0x3400u16)
+    align_up(mut buf, 32u64)
+
+    // Data offset 64: k_f64 = [1.25, -2.5, 3.75, -0.125]
+    let k_vals: [f64; 4] = [1.25, -2.5, 3.75, -0.125]
+    for v in k_vals {
+        bml.core.push_u64_le(mut buf, std.f64.to_bits(v))
+    }
+    buf
+}
+
+test "GGUF v3 inspect, tensor listing, F32/F16/F64 loading, and backward step" {
+    let raw = make_synthetic_gguf_v3()
+    let summary = inspect_gguf(raw)?
+    assert summary.version == 3u32
+    assert summary.tensor_count == 3
+    assert summary.kv_count == 1
+    assert summary.alignment == 32
+    assert summary.architecture == "bml-test"
+
+    let names = gguf_tensor_names(raw)?
+    assert names.len() == 3
+    assert names[0] == "w_f32"
+    assert names[1] == "b_f16"
+    assert names[2] == "k_f64"
+
+    let s = Session.new()
+    let w_id = load_gguf_tensor(mut s, raw, "w_f32", true)?
+    let b_id = load_gguf_tensor(mut s, raw, "b_f16", false)?
+    let k_id = load_gguf_tensor(mut s, raw, "k_f64", false)?
+
+    assert s.shape_nd(w_id)? == TensorShape.d2(2, 3)?
+    assert s.shape_nd(b_id)? == TensorShape.d1(4)?
+    assert s.shape_nd(k_id)? == TensorShape.d4(1, 2, 1, 2)?
+
+    let wv = s.tensor_vec(w_id)?
+    assert wv == [1.0, -2.0, 3.0, 0.5, 4.0, -1.5]
+    let bv = s.tensor_vec(b_id)?
+    assert bv == [1.0, -0.5, 2.0, 0.25]
+    let kv = s.tensor_vec(k_id)?
+    assert kv == [1.25, -2.5, 3.75, -0.125]
+
+    // Verify loaded parameter participates in autograd forward + backward
+    let x_id = Session.leaf_nd(mut s, TensorShape.d2(3, 1)?, [1.0, 2.0, 3.0])?
+    let y_id = matmul(mut s, w_id, x_id)?
+    let loss_id = sum_all(mut s, y_id)?
+    Session.backward(mut s, loss_id)?
+    let g = s.grad(w_id)?
+    assert g.shape() == (2, 3)
+    assert g.get(0, 0)? == 1.0 && g.get(0, 1)? == 2.0 && g.get(0, 2)? == 3.0
+    assert g.get(1, 0)? == 1.0 && g.get(1, 1)? == 2.0 && g.get(1, 2)? == 3.0
+}
+
+test "GGUF loader rejects bad magic, truncation, and missing tensors" {
+    let raw = make_synthetic_gguf_v3()
+    let bad_magic = raw.clone()
+    bad_magic[0] = 'X'
+    let e1 = try { let _ = inspect_gguf(bad_magic)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => false
+    }
+    assert e1
+
+    let trunc = raw[0..48].to_vec()
+    let e2 = try {
+        let s = Session.new()
+        let _ = load_gguf_tensor(mut s, trunc, "w_f32", true)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => false
+    }
+    assert e2
+
+    let e3 = try {
+        let s = Session.new()
+        let _ = load_gguf_tensor(mut s, raw, "does_not_exist", false)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 404 } => true
+        _ => false
+    }
+    assert e3
+}

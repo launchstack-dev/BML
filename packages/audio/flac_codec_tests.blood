@@ -1,0 +1,80 @@
+namespace bml.audio
+
+priv fn make_flac_test_wave(sr: u64, ch: u64, frames: u64) -> Waveform fails { bml.core.Error } {
+    let samples: Vec<f64> = []
+    for c in 0..ch {
+        let freq = if c == 0 { 440.0 } else { 660.0 }
+        for t in 0..frames {
+            let phase = 6.28318530717958647692 * freq * t.to_f64() / sr.to_f64()
+            let raw = (0.5 * phase.sin() * 32768.0).round()
+            samples.push(if raw == 0.0 { 0.0 } else { raw / 32768.0 })
+        }
+    }
+    Waveform.new(sr, ch, samples)?
+}
+
+test "FLAC 16-bit mono and stereo lossless round-trip and compression" {
+    let mono = make_flac_test_wave(16000, 1, 2048)?
+    let flac_m = encode_flac(mono.clone())?
+    assert flac_m.len() > 4
+    assert flac_m[0] == 'f' && flac_m[1] == 'L' && flac_m[2] == 'a' && flac_m[3] == 'C'
+
+    let wav_m = encode_wav_pcm16(mono.clone())?
+    assert flac_m.len() < wav_m.len()
+
+    let info_m = probe_flac(flac_m.clone())?
+    assert info_m.sample_rate == 16000
+    assert info_m.channels == 1
+    assert info_m.bits_per_sample == 16
+    assert info_m.total_samples == 2048
+
+    let dec_m = decode_flac(flac_m, 1024 * 1024)?
+    assert dec_m.sample_rate == 16000 && dec_m.channels == 1 && dec_m.num_frames() == 2048
+    for i in 0..mono.samples.len() {
+        assert std.f64.to_bits(dec_m.samples[i]) == std.f64.to_bits(mono.samples[i])
+    }
+
+    let stereo = make_flac_test_wave(16000, 2, 1024)?
+    let flac_s = encode_flac(stereo.clone())?
+    let info_s = probe_flac(flac_s.clone())?
+    assert info_s.channels == 2 && info_s.total_samples == 1024
+
+    let dec_s = decode_flac(flac_s, 1024 * 1024)?
+    assert dec_s.channels == 2 && dec_s.num_frames() == 1024
+    for i in 0..stereo.samples.len() {
+        assert std.f64.to_bits(dec_s.samples[i]) == std.f64.to_bits(stereo.samples[i])
+    }
+}
+
+test "FLAC rejects bad magic, truncation, and unsupported channel count" {
+    let bad_probe = try {
+        let _ = probe_flac(std.bytes.of_str("RIFF0000WAVE"))?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => false
+    }
+    assert bad_probe
+
+    let mono = make_flac_test_wave(16000, 1, 256)?
+    let encoded = encode_flac(mono)?
+    let trunc = encoded[0..(encoded.len() / 2)].to_vec()
+    let bad_dec = try {
+        let _ = decode_flac(trunc, 1024 * 1024)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => false
+    }
+    assert bad_dec
+
+    let three_ch = Waveform.new(16000, 3, [0.0, 0.0, 0.0])?
+    let bad_ch = try {
+        let _ = encode_flac(three_ch)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG } => true
+        _ => false
+    }
+    assert bad_ch
+}

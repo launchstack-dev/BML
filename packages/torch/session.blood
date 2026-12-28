@@ -18,6 +18,8 @@ priv const ERR_CONV_CONFIG: u64 = 14
 priv const ERR_ATTN_CONFIG: u64 = 15
 priv const ERR_DATA_CONFIG: u64 = 16
 
+priv const SESSION_POOL_MAX_BUFS: u64 = 64
+
 /// N-dimensional tensor shape metadata stored alongside every tape node.
 /// All dimensions must be >= 1 and their product equals the flat element count.
 @derive(Eq)
@@ -47,7 +49,7 @@ priv fn checked_shape_product(dims: [u64]) -> u64 fails { bml.core.Error } {
 /// Build a validated N-D tensor shape from `dims` (rank >= 1, every dim >= 1).
 pub fn TensorShape.new(dims: Vec<u64>) -> TensorShape fails { bml.core.Error } {
     let _ = checked_shape_product(dims)?
-    let copied: Vec<u64> = []
+    let copied = std.Vec.with_capacity<u64>(dims.len())
     for d in dims {
         copied.push(d)
     }
@@ -147,6 +149,7 @@ pub enum Op {
     Sub(u64, u64)
     Mul(u64, u64)
     Matmul(u64, u64)
+    Linear(u64, u64, u64)
     Relu(u64)
     Sigmoid(u64)
     Tanh(u64)
@@ -187,6 +190,8 @@ pub enum Op {
     MaxPool2d(u64, u64, u64, u64, u64, u64, u64)
     AvgPool2d(u64, u64, u64, u64, u64, u64, u64, u64)
     AdaptiveAvgPool2d(u64, u64, u64)
+    Conv1d(u64, u64, u64, u64)
+    Conv1dBias(u64, u64, u64, u64, u64)
     Embedding(u64, u64)
     SplitHeads(u64, u64, u64, u64, u64)
     MergeHeads(u64, u64, u64, u64, u64)
@@ -196,21 +201,27 @@ pub enum Op {
 
 /// One tape entry: owned forward value, owned gradient buffer, logical N-D
 /// shape metadata, and its op. `stamp` records the last backward pass that
-/// wrote a non-leaf gradient.
+/// wrote a non-leaf gradient. `lazy_loss_node` (`loss_id + 1`) defers target-leaf
+/// gradient allocation until `Session.grad` is explicitly queried.
 pub struct Node {
     priv value: bml.array.Array
     priv grad: bml.array.Array
     priv shape: TensorShape
     priv op: Op
     priv stamp: u64
+    priv lazy_loss_node: u64
+    priv lazy_loss_gw: f64
 }
 
-/// Owned arena for tensors, gradients, and parameters. There is no global
-/// graph: every node lives in this session and every forward op appends to it.
+/// Owned arena for tensors, gradients, parameters, and recycled workspace buffers.
+/// There is no global graph: every node lives in this session and every forward op appends to it.
 pub struct Session {
     priv nodes: Vec<Node>
     priv params: Vec<u64>
     priv index_buffers: Vec<Vec<u64>>
+    priv buf_pool: Vec<Vec<f64>>
+    priv conv_col_scratch: Vec<f64>
+    priv gemm_scratch: Vec<f64>
     priv epoch: u64
     priv grad_enabled: bool
 }
@@ -225,14 +236,129 @@ priv fn validate_nonempty_finite(a: bml.array.Array) -> () fails { bml.core.Erro
 // Copy any owned array into a fresh f64 array after validating its shape and values.
 priv fn normalize_f64(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
     validate_nonempty_finite(a)?
+    if a.dtype() == .F64 {
+        return a.clone()
+    }
     let rows = a.rows()
     let cols = a.cols()
     let xs = a.to_f64_vec()
-    bml.array.Array.from_f64(rows, cols, xs)?
+    bml.array.Array.from_vec_f64(rows, cols, move xs)?
 }
 
 priv fn zeros_like(a: bml.array.Array) -> bml.array.Array {
-    a.scale(0.0)
+    bml.array.Array.zeros(.F64, a.rows(), a.cols()) ?? a.scale(0.0)
+}
+
+priv fn empty_grad() -> bml.array.Array {
+    bml.array.Array.from_vec_f64(0, 0, []) ?? bml.array.Array.zeros(.F64, 0, 0) ?? bml.array.Array.identity(0)
+}
+
+@overflow(wrap)
+priv fn alloc_f64_vec(mut s: Session, len: u64, zeroed: bool) -> Vec<f64> {
+    if len >= 16 {
+        let best_idx: u64 = u64.MAX
+        let best_cap: u64 = u64.MAX
+        let n_pool = s.buf_pool.len()
+        let idx: u64 = 0
+        while idx < n_pool {
+            let l = s.buf_pool[idx].len()
+            if l == len {
+                best_idx = idx
+                break
+            }
+            let c = s.buf_pool[idx].cap()
+            if c >= len && c <= len * 2 && c < best_cap {
+                best_idx = idx
+                best_cap = c
+            }
+            idx += 1
+        }
+        if best_idx != u64.MAX {
+            let buf = s.buf_pool.swap_remove(best_idx) ?? std.Vec.filled<f64>(len, 0.0)
+            if buf.len() > len {
+                buf.truncate(len)
+            } else if buf.len() < len {
+                buf.reserve(len - buf.len())
+                while buf.len() < len {
+                    buf.push(0.0)
+                }
+            }
+            if zeroed {
+                let dst = buf.view_of_mut()
+                let zv = std.simd.f64x4.splat(0.0)
+                let i: u64 = 0
+                while i + 4 <= len {
+                    std.simd.f64x4.store_slice(zv, mut dst, i)
+                    i += 4
+                }
+                while i < len {
+                    dst[i] = 0.0
+                    i += 1
+                }
+            }
+            return buf
+        }
+    }
+    std.Vec.filled<f64>(len, 0.0)
+}
+
+priv fn recycle_array(mut s: Session, mut arr: bml.array.Array) {
+    if arr.dtype() == .F64 && arr.len() >= 16 && s.buf_pool.len() < SESSION_POOL_MAX_BUFS {
+        let v = arr.take_f64_vec()
+        if v.cap() >= 16 {
+            s.buf_pool.push(move v)
+        }
+    }
+}
+
+priv fn take_gemm_scratch(mut s: Session, min_len: u64) -> Vec<f64> {
+    let sc = std.mem.replace(mut s.gemm_scratch, [])
+    if sc.len() < min_len {
+        if sc.cap() >= min_len {
+            sc.reserve(min_len - sc.len())
+            while sc.len() < min_len {
+                sc.push(0.0)
+            }
+            sc
+        } else {
+            std.Vec.filled<f64>(min_len, 0.0)
+        }
+    } else {
+        sc
+    }
+}
+
+priv fn put_gemm_scratch(mut s: Session, move sc: Vec<f64>) {
+    s.gemm_scratch = move sc
+}
+
+priv fn take_conv_col_scratch(mut s: Session, min_len: u64) -> Vec<f64> {
+    let sc = std.mem.replace(mut s.conv_col_scratch, [])
+    if sc.len() < min_len {
+        if sc.cap() >= min_len {
+            sc.reserve(min_len - sc.len())
+            while sc.len() < min_len {
+                sc.push(0.0)
+            }
+            sc
+        } else {
+            std.Vec.filled<f64>(min_len, 0.0)
+        }
+    } else {
+        sc
+    }
+}
+
+priv fn put_conv_col_scratch(mut s: Session, move sc: Vec<f64>) {
+    s.conv_col_scratch = move sc
+}
+
+priv fn node_f64_slice(s: Session, id: u64) -> [f64] from { s } fails { bml.core.Error } {
+    valid_id(s, id)?
+    match s.nodes[id].value.as_f64_slice() {
+        .Some(xs) => xs,
+        .None => fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN },
+    }
 }
 
 priv fn valid_id(s: Session, id: u64) -> () fails { bml.core.Error } {
@@ -253,12 +379,86 @@ priv fn ensure_param(s: Session, id: u64) -> () fails { bml.core.Error } {
     }
 }
 
+// Reconstruct deferred target-leaf gradient on demand when queried via `Session.grad`.
+@overflow(wrap)
+priv fn compute_lazy_target_grad(s: Session, target_id: u64) -> Option<bml.array.Array> fails { bml.core.Error } {
+    let encoded = s.nodes[target_id].lazy_loss_node
+    if encoded == 0 {
+        return .None
+    }
+    let loss_idx = encoded - 1
+    if loss_idx >= s.nodes.len() {
+        return .None
+    }
+    let gw = s.nodes[target_id].lazy_loss_gw
+    let rows = s.nodes[target_id].value.rows()
+    let cols = s.nodes[target_id].value.cols()
+    match s.nodes[loss_idx].op {
+        .Mse(a, b) => {
+            if b != target_id { return .None }
+            let pv = node_f64_slice(s, a)?
+            let tv = node_f64_slice(s, b)?
+            let n = pv.len()
+            let factor = gw * 2.0 / n.to_f64()
+            let dtv = std.Vec.with_capacity<f64>(n)
+            for k in 0..n {
+                dtv.push(-(pv[k] - tv[k]) * factor)
+            }
+            .Some(bml.array.Array.from_vec_f64(rows, cols, move dtv)?)
+        }
+        .BceWithLogits(a, b) => {
+            if b != target_id { return .None }
+            let zv = node_f64_slice(s, a)?
+            let n = zv.len()
+            let factor = gw / n.to_f64()
+            let dtv = std.Vec.with_capacity<f64>(n)
+            for k in 0..n {
+                dtv.push(factor * (-zv[k]))
+            }
+            .Some(bml.array.Array.from_vec_f64(rows, cols, move dtv)?)
+        }
+        .CrossEntropyLogits(a, b) => {
+            if b != target_id { return .None }
+            let zz = node_f64_slice(s, a)?
+            let factor = gw / rows.to_f64()
+            let dtv = std.Vec.with_capacity<f64>(rows * cols)
+            for i2 in 0..rows {
+                let base = i2 * cols
+                let mx = zz[base]
+                for j2 in 1..cols {
+                    if zz[base + j2] > mx {
+                        mx = zz[base + j2]
+                    }
+                }
+                let shifted_sum: f64 = 0.0
+                for j2 in 0..cols {
+                    shifted_sum += (zz[base + j2] - mx).exp()
+                }
+                let lse = mx + shifted_sum.ln()
+                for j2 in 0..cols {
+                    dtv.push(factor * (-(zz[base + j2] - lse)))
+                }
+            }
+            .Some(bml.array.Array.from_vec_f64(rows, cols, move dtv)?)
+        }
+        _ => .None
+    }
+}
+
 // Append a computed f64 value with explicit logical shape and return its node ID.
+// Non-parameter leaf gradients start empty and allocate lazily if touched by backward.
 priv fn push_node_shaped(mut s: Session, move value: bml.array.Array, move shape: TensorShape, op: Op) -> u64 {
-    let grad = zeros_like(value)
     let recorded_op = if s.grad_enabled { op } else { Op.Leaf }
     let id = s.nodes.len()
-    s.nodes.push(Node { value, grad, shape, op: recorded_op, stamp: 0 })
+    s.nodes.push(Node {
+        value,
+        grad: empty_grad(),
+        shape,
+        op: recorded_op,
+        stamp: 0,
+        lazy_loss_node: 0,
+        lazy_loss_gw: 0.0,
+    })
     id
 }
 
@@ -270,31 +470,33 @@ priv fn push_node(mut s: Session, move value: bml.array.Array, op: Op) -> u64 {
     push_node_shaped(mut s, move value, TensorShape { dims }, op)
 }
 
-priv fn unary_result_shape(s: Session, a_id: u64, out: bml.array.Array) -> TensorShape {
+priv fn unary_result_shape(s: Session, a_id: u64, out_rows: u64, out_cols: u64) -> TensorShape {
+    let out_len = out_rows * out_cols
     let sh = s.nodes[a_id].shape.clone()
-    if sh.numel() == out.len() {
+    if sh.numel() == out_len {
         sh
     } else {
-        TensorShape { dims: [out.rows(), out.cols()] }
+        TensorShape { dims: [out_rows, out_cols] }
     }
 }
 
-priv fn binary_result_shape(s: Session, a_id: u64, b_id: u64, out: bml.array.Array) -> TensorShape {
+priv fn binary_result_shape(s: Session, a_id: u64, b_id: u64, out_rows: u64, out_cols: u64) -> TensorShape {
+    let out_len = out_rows * out_cols
     let ash = s.nodes[a_id].shape.clone()
     let bsh = s.nodes[b_id].shape.clone()
-    if ash == bsh && ash.numel() == out.len() {
+    if ash == bsh && ash.numel() == out_len {
         ash
-    } else if ash.ndim() > 2 && ash.numel() == out.len() && (bsh.numel() == 1 || bsh.numel() == out.rows()) {
+    } else if ash.ndim() > 2 && ash.numel() == out_len && (bsh.numel() == 1 || bsh.numel() == out_rows) {
         ash
-    } else if bsh.ndim() > 2 && bsh.numel() == out.len() && (ash.numel() == 1 || ash.numel() == out.rows()) {
+    } else if bsh.ndim() > 2 && bsh.numel() == out_len && (ash.numel() == 1 || ash.numel() == out_rows) {
         bsh
     } else {
-        TensorShape { dims: [out.rows(), out.cols()] }
+        TensorShape { dims: [out_rows, out_cols] }
     }
 }
 
 priv fn push_index_buffer(mut s: Session, indices: [u64]) -> u64 {
-    let buf: Vec<u64> = []
+    let buf = std.Vec.with_capacity<u64>(indices.len())
     for idx in indices {
         buf.push(idx)
     }
@@ -305,7 +507,16 @@ priv fn push_index_buffer(mut s: Session, indices: [u64]) -> u64 {
 
 /// Create an empty session with no tape nodes and no parameters.
 pub fn Session.new() -> Session {
-    Session { nodes: [], params: [], index_buffers: [], epoch: 0, grad_enabled: true }
+    Session {
+        nodes: [],
+        params: [],
+        index_buffers: [],
+        buf_pool: [],
+        conv_col_scratch: [],
+        gemm_scratch: [],
+        epoch: 0,
+        grad_enabled: true,
+    }
 }
 
 /// Whether forward operations currently record autograd edges on the tape.
@@ -332,8 +543,25 @@ pub fn Session.exit_no_grad(mut s: Session, guard: NoGradGuard) {
 
 /// Append a non-parameter leaf (input or target) holding an owned f64 copy of `x`.
 pub fn Session.leaf(mut s: Session, x: bml.array.Array) -> u64 fails { bml.core.Error } {
-    let value = normalize_f64(x)?
-    let shape = TensorShape { dims: [value.rows(), value.cols()] }
+    validate_nonempty_finite(x)?
+    let rows = x.rows()
+    let cols = x.cols()
+    let total = rows * cols
+    let buf = alloc_f64_vec(mut s, total, false)
+    let dst = buf.view_of_mut()
+    match x.as_f64_slice() {
+        .Some(src) => {
+            let _ = std.slice.copy_from<f64>(mut dst, src)
+        }
+        .None => {
+            let src32 = x.as_f32_slice() ?? []
+            for i in 0..total {
+                dst[i] = src32[i].to_f64()
+            }
+        }
+    }
+    let value = bml.array.Array.from_vec_f64(rows, cols, move buf)?
+    let shape = TensorShape { dims: [rows, cols] }
     push_node_shaped(mut s, move value, move shape, Op.Leaf)
 }
 
@@ -345,7 +573,9 @@ pub fn Session.leaf_nd(mut s: Session, shape: TensorShape, values: [f64]) -> u64
     if values.len() != total {
         fail bml.core.Error.ShapeMismatch { rows: storage.0, cols: storage.1, len: values.len() }
     }
-    let arr = bml.array.Array.from_f64(storage.0, storage.1, values)?
+    let buf = alloc_f64_vec(mut s, total, false)
+    let _ = std.slice.copy_from<f64>(mut buf.view_of_mut(), values)
+    let arr = bml.array.Array.from_vec_f64(storage.0, storage.1, move buf)?
     arr.require_finite()?
     push_node_shaped(mut s, move arr, move validated, Op.Leaf)
 }
@@ -365,6 +595,9 @@ pub fn Session.leaf_3d(mut s: Session, b: u64, t: u64, d: u64, values: [f64]) ->
 /// Append a trainable leaf and record it in the session parameter list.
 pub fn Session.param(mut s: Session, x: bml.array.Array) -> u64 fails { bml.core.Error } {
     let id = Session.leaf(mut s, x)?
+    if s.nodes[id].grad.is_empty() {
+        s.nodes[id].grad = zeros_like(s.nodes[id].value)
+    }
     s.params.push(id)
     id
 }
@@ -372,6 +605,9 @@ pub fn Session.param(mut s: Session, x: bml.array.Array) -> u64 fails { bml.core
 /// Append a trainable N-D parameter leaf and record it in the parameter list.
 pub fn Session.param_nd(mut s: Session, shape: TensorShape, values: [f64]) -> u64 fails { bml.core.Error } {
     let id = Session.leaf_nd(mut s, shape, values)?
+    if s.nodes[id].grad.is_empty() {
+        s.nodes[id].grad = zeros_like(s.nodes[id].value)
+    }
     s.params.push(id)
     id
 }
@@ -398,6 +634,18 @@ pub fn Session.tensor(s: Session, id: u64) -> bml.array.Array fails { bml.core.E
 pub fn Session.tensor_vec(s: Session, id: u64) -> Vec<f64> fails { bml.core.Error } {
     valid_id(s, id)?
     s.nodes[id].value.to_f64_vec()
+}
+
+/// Borrow the row-major `f64` backing slice of node `id` without copying.
+pub fn Session.value_f64_slice(s: Session, id: u64) -> Option<[f64]> from { s } fails { bml.core.Error } {
+    valid_id(s, id)?
+    s.nodes[id].value.as_f64_slice()
+}
+
+/// Return `(rows, cols)` of node `id` without cloning its buffer.
+pub fn Session.value_shape(s: Session, id: u64) -> (u64, u64) fails { bml.core.Error } {
+    valid_id(s, id)?
+    s.nodes[id].value.shape()
 }
 
 /// Return an owned copy of the logical N-D shape of node `id`.
@@ -430,12 +678,25 @@ pub fn Session.shape_3d(s: Session, id: u64) -> (u64, u64, u64) fails { bml.core
 pub fn Session.grad(s: Session, id: u64) -> bml.array.Array fails { bml.core.Error } {
     valid_id(s, id)?
     match s.nodes[id].op {
-        .Leaf => s.nodes[id].grad.clone(),
+        .Leaf => {
+            let lazy_opt = compute_lazy_target_grad(s, id)?
+            if s.nodes[id].grad.is_empty() {
+                match move lazy_opt {
+                    .Some(lg) => lg,
+                    .None => zeros_like(s.nodes[id].value),
+                }
+            } else {
+                match move lazy_opt {
+                    .Some(lg) => s.nodes[id].grad.add(lg)?,
+                    .None => s.nodes[id].grad.clone(),
+                }
+            }
+        }
         _ => {
-            if s.nodes[id].stamp == s.epoch {
+            if s.nodes[id].stamp == s.epoch && !s.nodes[id].grad.is_empty() {
                 s.nodes[id].grad.clone()
             } else {
-                s.nodes[id].grad.scale(0.0)
+                zeros_like(s.nodes[id].value)
             }
         }
     }
@@ -447,18 +708,21 @@ pub fn Session.grad_vec(s: Session, id: u64) -> Vec<f64> fails { bml.core.Error 
     g.to_f64_vec()
 }
 
-/// Zero the gradient of every node and invalidate non-leaf gradient stamps.
+/// Zero the gradient of every node in place and invalidate non-leaf gradient stamps.
 pub fn Session.zero_grad(mut s: Session) {
     for node in mut s.nodes {
-        let cleared = node.grad.scale(0.0)
-        node.grad = cleared
+        if !node.grad.is_empty() {
+            node.grad.zero_in_place()
+        }
+        node.lazy_loss_node = 0
+        node.lazy_loss_gw = 0.0
     }
     s.epoch += 1
 }
 
 /// Return the IDs of all tracked parameters in creation order.
 pub fn Session.parameters(s: Session) -> Vec<u64> {
-    let out: Vec<u64> = []
+    let out = std.Vec.with_capacity<u64>(s.params.len())
     for i in 0..s.params.len() {
         out.push(s.params[i])
     }
@@ -475,7 +739,8 @@ pub fn Session.set_param(mut s: Session, id: u64, value: bml.array.Array) -> () 
     if next.rows() != old_rows || next.cols() != old_cols {
         fail bml.core.Error.ShapeMismatch { rows: old_rows, cols: old_cols, len: next.len() }
     }
-    s.nodes[id].value = next
+    let prev = std.mem.replace(mut s.nodes[id].value, move next)
+    recycle_array(mut s, mut prev)
 }
 
 /// Replace the value of a tracked parameter leaf from flat `values` after
@@ -494,7 +759,8 @@ pub fn Session.set_param_nd(mut s: Session, id: u64, shape: TensorShape, values:
     }
     let arr = bml.array.Array.from_f64(storage.0, storage.1, values)?
     arr.require_finite()?
-    s.nodes[id].value = arr
+    let prev = std.mem.replace(mut s.nodes[id].value, move arr)
+    recycle_array(mut s, mut prev)
 }
 
 /// Create a detached non-parameter leaf copy of node `id` (same value and N-D
@@ -503,19 +769,35 @@ pub fn Session.detach(mut s: Session, id: u64) -> u64 fails { bml.core.Error } {
     valid_id(s, id)?
     let value = s.nodes[id].value.clone()
     let shape = s.nodes[id].shape.clone()
-    let grad = zeros_like(value)
     let new_id = s.nodes.len()
-    s.nodes.push(Node { value, grad, shape, op: Op.Leaf, stamp: 0 })
+    s.nodes.push(Node {
+        value,
+        grad: empty_grad(),
+        shape,
+        op: Op.Leaf,
+        stamp: 0,
+        lazy_loss_node: 0,
+        lazy_loss_gw: 0.0,
+    })
     new_id
 }
 
 /// Compact the tape while preserving all tracked parameter IDs, parameter
 /// values, N-D parameter shapes, and parameter gradients. Transient forward
-/// nodes above the highest parameter ID are truncated; any non-parameter slots
-/// below that watermark are replaced with 1x1 detached leaves so parameter IDs
-/// never shift.
+/// nodes above the highest parameter ID are recycled into the session buffer
+/// pool and truncated; any non-parameter slots below that watermark are
+/// replaced with 1x1 detached leaves so parameter IDs never shift.
 pub fn Session.compact_tape(mut s: Session) {
+    let total_nodes = s.nodes.len()
     if s.params.is_empty() {
+        let idx: u64 = 0
+        while idx < total_nodes {
+            let val_arr = std.mem.replace(mut s.nodes[idx].value, empty_grad())
+            let grad_arr = std.mem.replace(mut s.nodes[idx].grad, empty_grad())
+            recycle_array(mut s, mut val_arr)
+            recycle_array(mut s, mut grad_arr)
+            idx += 1
+        }
         s.nodes.clear()
         s.index_buffers.clear()
         s.epoch += 1
@@ -528,20 +810,29 @@ pub fn Session.compact_tape(mut s: Session) {
         }
     }
     let keep = max_param + 1
-    if keep < s.nodes.len() {
+    if keep < total_nodes {
+        let idx = keep
+        while idx < total_nodes {
+            let val_arr = std.mem.replace(mut s.nodes[idx].value, empty_grad())
+            let grad_arr = std.mem.replace(mut s.nodes[idx].grad, empty_grad())
+            recycle_array(mut s, mut val_arr)
+            recycle_array(mut s, mut grad_arr)
+            idx += 1
+        }
         s.nodes.truncate(keep)
     }
     for idx in 0..s.nodes.len() {
         if !s.params.contains(idx) {
             let dummy = bml.array.Array.from_f64(1, 1, [0.0]) ?? s.nodes[idx].value.scale(0.0)
-            let zero_g = dummy.scale(0.0)
-            s.nodes[idx] = Node {
-                value: dummy,
-                grad: zero_g,
-                shape: TensorShape { dims: [1, 1] },
-                op: Op.Leaf,
-                stamp: 0,
-            }
+            let old_val = std.mem.replace(mut s.nodes[idx].value, move dummy)
+            let old_grad = std.mem.replace(mut s.nodes[idx].grad, empty_grad())
+            recycle_array(mut s, mut old_val)
+            recycle_array(mut s, mut old_grad)
+            s.nodes[idx].shape = TensorShape { dims: [1, 1] }
+            s.nodes[idx].op = Op.Leaf
+            s.nodes[idx].stamp = 0
+            s.nodes[idx].lazy_loss_node = 0
+            s.nodes[idx].lazy_loss_gw = 0.0
         }
     }
     s.index_buffers.clear()
@@ -559,31 +850,40 @@ pub fn Session.node_count(s: Session) -> u64 {
     s.nodes.len()
 }
 
-/// Drop every tape node, every tracked parameter, and all gradients.
+/// Drop every tape node, every tracked parameter, all gradients, and pooled scratch.
 /// All previously returned node IDs become invalid.
 pub fn Session.reset(mut s: Session) {
     s.nodes.clear()
     s.params.clear()
     s.index_buffers.clear()
+    s.buf_pool.clear()
+    s.conv_col_scratch.clear()
+    s.gemm_scratch.clear()
     s.epoch = 0
     s.grad_enabled = true
 }
 
-/// Drop every node with ID >= `keep` and every parameter among them.
-/// IDs below `keep` are unchanged, so no remapping is needed: a kept node
-/// only ever references earlier nodes, which are all still present.
-/// Gradients of kept nodes are preserved. Fails if `keep` exceeds the
-/// current node count.
+/// Drop every node with ID >= `keep` and every parameter among them, recycling
+/// dropped transient buffers into `Session`'s buffer pool.
+/// IDs below `keep` are unchanged, so no remapping is needed.
 pub fn Session.truncate(mut s: Session, keep: u64) -> () fails { bml.core.Error } {
     let count = s.nodes.len()
     if keep > count {
         fail bml.core.Error.IndexOutOfBounds { index: keep, len: count }
     }
+    let idx = keep
+    while idx < count {
+        let val_arr = std.mem.replace(mut s.nodes[idx].value, empty_grad())
+        let grad_arr = std.mem.replace(mut s.nodes[idx].grad, empty_grad())
+        recycle_array(mut s, mut val_arr)
+        recycle_array(mut s, mut grad_arr)
+        idx += 1
+    }
     s.nodes.truncate(keep)
     if keep == 0 {
         s.index_buffers.clear()
     }
-    let kept_params: Vec<u64> = []
+    let kept_params = std.Vec.with_capacity<u64>(s.params.len())
     for i in 0..s.params.len() {
         let id = s.params[i]
         if id < keep {

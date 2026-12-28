@@ -351,3 +351,24 @@ test "invalid operation shapes and configs fail typed" {
     let bad_bce_neg = try { bce_with_logits(mut s, good_matmul, neg_target)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
     assert bad_bce_neg
 }
+
+test "div backward avoids premature b^2 underflow and overflow" {
+    let s = Session.new()
+    let a = s.param(bml.array.Array.from_f64(1, 1, [1.0e-200])?)?
+    let b = s.param(bml.array.Array.from_f64(1, 1, [1.0e-200])?)?
+    let q = div(mut s, a, b)?
+    assert (s.tensor(q)?.get(0, 0)? - 1.0).abs() <= 1.0e-12
+    s.backward(q)?
+    let ga = s.grad(a)?.get(0, 0)?
+    let gb = s.grad(b)?.get(0, 0)?
+    assert ga.is_finite() && (ga - 1.0e200).abs() <= 1.0e188
+    assert gb.is_finite() && (gb - (-1.0e200)).abs() <= 1.0e188
+
+    let s2 = Session.new()
+    let a2 = s2.param(bml.array.Array.from_f64(1, 1, [1.0e200])?)?
+    let b2 = s2.param(bml.array.Array.from_f64(1, 1, [1.0e200])?)?
+    let q2 = div(mut s2, a2, b2)?
+    s2.backward(q2)?
+    let gb2 = s2.grad(b2)?.get(0, 0)?
+    assert gb2.is_finite() && (gb2 - (-1.0e-200)).abs() <= 1.0e-212
+}

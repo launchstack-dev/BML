@@ -7,5 +7,6 @@ Package {
         Dep { name: "bml.array", source: .Path { path: "../array" } }
         Dep { name: "bml.linalg", source: .Path { path: "../linalg" } }
         Dep { name: "bml.sci", source: .Path { path: "../sci" } }
+        Dep { name: "gguf", source: .Blood }
     ]
 }

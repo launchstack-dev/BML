@@ -1,0 +1,112 @@
+namespace bml.torch
+
+priv fn adamw_test_run(wd: f64, decoupled: bool) -> bml.array.Array fails { bml.core.Error } {
+    let s = Session.new()
+    let p0 = bml.array.Array.from_f64(1, 2, [1.0, 2.0])?
+    let p = s.param(p0.clone())?
+    let t = s.leaf(bml.array.Array.from_f64(1, 2, [0.0, 0.0])?)?
+    let loss = mse(mut s, p, t)?
+    s.backward(loss)?
+    let params: Vec<u64> = [p]
+    if decoupled {
+        let opt = AdamW { lr: 0.1, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: wd }
+        let state = AdamW.init(opt, s, params.clone())
+        AdamW.step(opt, mut s, params, mut state)?
+    } else {
+        let opt = Adam { lr: 0.1, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: wd }
+        let state = Adam.init(opt, s, params.clone())
+        Adam.step(opt, mut s, params, mut state)?
+    }
+    s.tensor(p)?
+}
+
+test "Conv1d forward and finite difference gradients with and without bias" {
+    // Padded Conv1d with bias: input (2, 2, 5), weight (3, 2, 3), stride=1, pad=1 -> (2, 3, 5).
+    let s = Session.new()
+    let x_vals: Vec<f64> = []
+    for i in 0..20 {
+        x_vals.push(-0.6 + 0.13 * i.to_f64())
+    }
+    let x = Session.param_3d(mut s, 2, 2, 5, x_vals)?
+    let conv = Conv1d.new(mut s, 41, 2, 3, 3, 1, 1, true)?
+    assert Conv1d.parameters(conv).len() == 2
+    let y = Conv1d.forward(conv, mut s, x)?
+    assert s.shape_3d(y)? == (2, 3, 5)
+    let target = Session.leaf(mut s, bml.array.Array.from_f64(2, 15, [
+        0.1, -0.2, 0.3, 0.4, -0.1, 0.2, 0.0, 0.5, -0.3, 0.1, 0.6, -0.4, 0.2, 0.3, -0.2,
+        -0.5, 0.4, 0.1, -0.2, 0.3, 0.0, 0.2, -0.1, 0.4, 0.1, -0.3, 0.2, 0.5, -0.1, 0.0,
+    ])?)?
+    let loss = mse(mut s, y, target)?
+    s.backward(loss)?
+    let params = Conv1d.parameters(conv)
+    let h = 1.0e-6
+    for pi in 0..params.len() {
+        let pid = params[pi]
+        let base = s.tensor(pid)?
+        let grad = s.grad(pid)?
+        for a in 0..base.rows() {
+            for b in 0..base.cols() {
+                let plus = test_perturb(base.clone(), a, b, h)?
+                s.set_param(pid, plus)?
+                let lp = s.tensor(mse(mut s, Conv1d.forward(conv, mut s, x)?, target)?)?.get(0, 0)?
+                let minus = test_perturb(base.clone(), a, b, -h)?
+                s.set_param(pid, minus)?
+                let lm = s.tensor(mse(mut s, Conv1d.forward(conv, mut s, x)?, target)?)?.get(0, 0)?
+                assert (grad.get(a, b)? - (lp - lm) / (2.0 * h)).abs() <= 1.0e-6
+            }
+        }
+        s.set_param(pid, base)?
+    }
+    // Stride-2 no-bias Conv1d: input (1, 2, 6), kernel (3, 2, 2), stride=2, pad=0 -> (1, 3, 3).
+    let s2 = Session.new()
+    let x2_vals: Vec<f64> = []
+    for i in 0..12 {
+        x2_vals.push(-0.4 + 0.11 * i.to_f64())
+    }
+    let x2 = Session.param_3d(mut s2, 1, 2, 6, x2_vals)?
+    let conv2 = Conv1d.new(mut s2, 43, 2, 3, 2, 2, 0, false)?
+    assert Conv1d.parameters(conv2).len() == 1
+    let y2 = Conv1d.forward(conv2, mut s2, x2)?
+    assert s2.shape_3d(y2)? == (1, 3, 3)
+    // Input gradient check on the stride-2 graph.
+    let t2 = Session.leaf(mut s2, bml.array.Array.from_f64(1, 9, [0.2, -0.1, 0.3, 0.0, 0.4, -0.2, 0.1, 0.5, -0.3])?)?
+    let loss2 = mse(mut s2, y2, t2)?
+    s2.backward(loss2)?
+    let gx = s2.grad(x2)?
+    let x2_base = s2.tensor(x2)?
+    for a in 0..x2_base.rows() {
+        for b in 0..x2_base.cols() {
+            let plus = test_perturb(x2_base.clone(), a, b, h)?
+            s2.set_param(x2, plus)?
+            let lp = s2.tensor(mse(mut s2, Conv1d.forward(conv2, mut s2, x2)?, t2)?)?.get(0, 0)?
+            let minus = test_perturb(x2_base.clone(), a, b, -h)?
+            s2.set_param(x2, minus)?
+            let lm = s2.tensor(mse(mut s2, Conv1d.forward(conv2, mut s2, x2)?, t2)?)?.get(0, 0)?
+            assert (gx.get(a, b)? - (lp - lm) / (2.0 * h)).abs() <= 1.0e-6
+        }
+    }
+}
+
+test "AdamW decoupled decay first step matches closed form and differs from Adam L2" {
+    let after_w = adamw_test_run(0.1, true)?
+    let after_adam = adamw_test_run(0.1, false)?
+    // MSE on [1,2] vs [0,0]: grads are [1, 2]. First AdamW step:
+    // p - lr*wd*p - lr * g/(|g|+eps).
+    let g0: f64 = 1.0
+    let g1: f64 = 2.0
+    assert (after_w.get(0, 0)? - (1.0 - 0.1 * 0.1 * 1.0 - 0.1 * g0 / (g0.abs() + 1.0e-8))).abs() <= 1.0e-12
+    assert (after_w.get(0, 1)? - (2.0 - 0.1 * 0.1 * 2.0 - 0.1 * g1 / (g1.abs() + 1.0e-8))).abs() <= 1.0e-12
+    // Adam with L2 adds wd*p to the gradient before moments: g' = [1.1, 2.2].
+    let ga0: f64 = 1.1
+    let ga1: f64 = 2.2
+    assert (after_adam.get(0, 0)? - (1.0 - 0.1 * ga0 / (ga0.abs() + 1.0e-8))).abs() <= 1.0e-12
+    assert (after_adam.get(0, 1)? - (2.0 - 0.1 * ga1 / (ga1.abs() + 1.0e-8))).abs() <= 1.0e-12
+    assert (after_w.get(0, 0)? - after_adam.get(0, 0)?).abs() > 1.0e-4
+    // Zero decay AdamW equals Adam with zero decay.
+    let plain_w = adamw_test_run(0.0, true)?
+    let plain_a = adamw_test_run(0.0, false)?
+    assert (plain_w.get(0, 0)? - plain_a.get(0, 0)?).abs() <= 1.0e-15
+    assert (plain_w.get(0, 1)? - plain_a.get(0, 1)?).abs() <= 1.0e-15
+    let copied = AdamW.with_lr(AdamW { lr: 0.01, beta1: 0.8, beta2: 0.95, eps: 1.0e-7, weight_decay: 0.3 }, 0.05)
+    assert copied.lr == 0.05 && copied.beta1 == 0.8 && copied.weight_decay == 0.3
+}

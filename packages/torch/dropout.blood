@@ -15,7 +15,7 @@ pub fn dropout_with_mask(mut s: Session, a_id: u64, mask_id: u64) -> u64 fails {
     }
     let out = x.mul(m)?
     out.require_finite()?
-    let sh = unary_result_shape(s, a_id, out.clone())
+    let sh = unary_result_shape(s, a_id, out.rows(), out.cols())
     push_node_shaped(mut s, move out, move sh, Op.Dropout(a_id, mask_id))
 }
 

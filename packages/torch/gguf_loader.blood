@@ -1,0 +1,141 @@
+namespace bml.torch
+
+// Official `gguf` (anomalyco/blood@v0.0.19) zero-copy GGUF v2/v3 model header,
+// metadata, and tensor loader into `Session`/`Tape` N-D tensors.
+// Supports `F32` (tag 0), `F16` (tag 1), and `F64` (tag 28) tensors with exact
+// IEEE-754 decoding and bounds/alignment validation.
+
+/// Summary of a validated GGUF v2/v3 file.
+pub struct GgufSummary {
+    pub version: u32
+    pub tensor_count: u64
+    pub kv_count: u64
+    pub alignment: u64
+    pub architecture: str
+}
+
+/// Inspect a GGUF v2/v3 byte buffer using official `gguf.inspect`.
+pub fn inspect_gguf(bytes: [u8]) -> GgufSummary fails { bml.core.Error } {
+    let info = gguf.inspect(bytes, bytes.len())
+    if !info.is_ok() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let arch = match info.arch {
+        .Some(sp) => sp.to_str(bytes) ?? ""
+        .None => gguf.get_str(bytes, "general.architecture") ?? ""
+    }
+    GgufSummary {
+        version: info.version,
+        tensor_count: info.tensor_count,
+        kv_count: info.kv_count,
+        alignment: info.alignment,
+        architecture: arch,
+    }
+}
+
+/// List tensor names inside a validated GGUF buffer using `gguf.TensorIter`.
+pub fn gguf_tensor_names(bytes: [u8]) -> Vec<str> fails { bml.core.Error } {
+    let info = gguf.inspect(bytes, bytes.len())
+    if !info.is_ok() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let it = gguf.TensorIter.new(info)
+    let names: Vec<str> = []
+    loop {
+        match it.next(bytes) {
+            .Some(t) => {
+                match t.name.to_str(bytes) {
+                    .Some(s) => names.push(s)
+                    .None => fail bml.core.Error.InvalidFormat
+                }
+            }
+            .None => break
+        }
+    }
+    names
+}
+
+/// Decode one IEEE-754 binary16 (little-endian `u16`) value to `f64`.
+priv fn f16_bits_to_f64(bits: u16) -> f64 {
+    let sign = ((bits >> 15) & 1u16).to_u64()
+    let exp = ((bits >> 10) & 0x1fu16).to_u64()
+    let frac = (bits & 0x03ffu16).to_u64()
+    let sign_bit = sign << 63
+    if exp == 0 {
+        if frac == 0 {
+            return std.f64.from_bits(sign_bit)
+        }
+        // Subnormal: value = (-1)^s * frac * 2^-24
+        let mag = frac.to_f64() * std.f64.from_bits(0x3e70_0000_0000_0000u64)
+        if sign != 0 { -mag } else { mag }
+    } else if exp == 31 {
+        let out_bits = sign_bit | (0x7ffu64 << 52) | (frac << 42)
+        std.f64.from_bits(out_bits)
+    } else {
+        let out_exp = (exp + (1023u64 - 15u64)) << 52
+        std.f64.from_bits(sign_bit | out_exp | (frac << 42))
+    }
+}
+
+/// Load a named `F32` (tag 0), `F16` (tag 1), or `F64` (tag 28) tensor from a
+/// GGUF v2/v3 buffer into `s` as either a trainable parameter or a leaf tensor.
+/// Note: GGUF stores dimensions inner-first (`dims[0]` fastest-varying), so
+/// `TensorShape` reverses them to row-major `[dims[n_dims-1], ..., dims[0]]`.
+pub fn load_gguf_tensor(mut s: Session, bytes: [u8], tensor_name: str, as_param: bool) -> u64 fails { bml.core.Error } {
+    let info = gguf.inspect(bytes, bytes.len())
+    if !info.is_ok() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let t = match gguf.find_tensor(bytes, info, tensor_name) {
+        .Some(ti) => ti
+        .None => fail bml.core.Error.InvalidConfig { code: 404 }
+    }
+    let sp = match gguf.tensor_data_span(info, t) {
+        .Some(span) => span
+        .None => fail bml.core.Error.InvalidFormat
+    }
+    let data = match sp.slice(bytes) {
+        .Some(sl) => sl
+        .None => fail bml.core.Error.InvalidFormat
+    }
+    let nd = t.n_dims.to_u64()
+    if nd == 0 || nd > 4 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let shape_dims: Vec<u64> = []
+    let numel: u64 = 1
+    for i in 0..nd {
+        let d = t.dims[nd - 1 - i]
+        shape_dims.push(d)
+        numel = numel * d
+    }
+    let vals: Vec<f64> = []
+    if t.elem_type == 0u32 {
+        // F32
+        if data.len() != numel * 4 { fail bml.core.Error.InvalidFormat }
+        for i in 0..numel {
+            let v = std.f32.from_bits(std.bytes.load_u32_le(data, i * 4)).to_f64()
+            vals.push(v)
+        }
+    } else if t.elem_type == 1u32 {
+        // F16
+        if data.len() != numel * 2 { fail bml.core.Error.InvalidFormat }
+        for i in 0..numel {
+            vals.push(f16_bits_to_f64(std.bytes.load_u16_le(data, i * 2)))
+        }
+    } else if t.elem_type == 28u32 {
+        // F64
+        if data.len() != numel * 8 { fail bml.core.Error.InvalidFormat }
+        for i in 0..numel {
+            vals.push(std.f64.from_bits(std.bytes.load_u64_le(data, i * 8)))
+        }
+    } else {
+        fail bml.core.Error.InvalidConfig { code: 415 }
+    }
+    let shape = TensorShape.new(shape_dims)?
+    if as_param {
+        Session.param_nd(mut s, shape, vals)?
+    } else {
+        Session.leaf_nd(mut s, shape, vals)?
+    }
+}

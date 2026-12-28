@@ -106,16 +106,16 @@ pub fn RnnCell.parameters(cell: RnnCell) -> Vec<u64> {
 /// One RNN step from input `x_id` `(batch x input)` and previous hidden `h_id`
 /// `(batch x hidden)`; returns the new hidden node `(batch x hidden)`.
 pub fn RnnCell.forward(cell: RnnCell, mut s: Session, x_id: u64, h_id: u64) -> u64 fails { bml.core.Error } {
-    let x = s.tensor(x_id)?
-    let h = s.tensor(h_id)?
-    if x.cols() != cell.input_features {
-        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: cell.input_features }
+    let (x_rows, x_cols) = s.value_shape(x_id)?
+    let (h_rows, h_cols) = s.value_shape(h_id)?
+    if x_cols != cell.input_features {
+        fail bml.core.Error.DimensionMismatch { lhs: x_cols, rhs: cell.input_features }
     }
-    if h.cols() != cell.hidden_features {
-        fail bml.core.Error.DimensionMismatch { lhs: h.cols(), rhs: cell.hidden_features }
+    if h_cols != cell.hidden_features {
+        fail bml.core.Error.DimensionMismatch { lhs: h_cols, rhs: cell.hidden_features }
     }
-    if x.rows() != h.rows() {
-        fail bml.core.Error.ShapeMismatch { rows: x.rows(), cols: x.cols(), len: h.len() }
+    if x_rows != h_rows {
+        fail bml.core.Error.ShapeMismatch { rows: x_rows, cols: x_cols, len: h_rows * h_cols }
     }
     let a = matmul(mut s, x_id, cell.weight_input)?
     let b = matmul(mut s, h_id, cell.weight_hidden)?
@@ -161,9 +161,9 @@ pub fn Rnn.forward(rnn: Rnn, mut s: Session, x_id: u64, h0_id: Option<u64>) -> (
     }
     let h_cur = match h0_id {
         .Some(hid) => {
-            let hv = s.tensor(hid)?
-            if hv.rows() != batch || hv.cols() != rnn.cell.hidden_features {
-                fail bml.core.Error.ShapeMismatch { rows: batch, cols: rnn.cell.hidden_features, len: hv.len() }
+            let (hr, hc) = s.value_shape(hid)?
+            if hr != batch || hc != rnn.cell.hidden_features {
+                fail bml.core.Error.ShapeMismatch { rows: batch, cols: rnn.cell.hidden_features, len: hr * hc }
             }
             hid
         }
@@ -224,17 +224,17 @@ pub fn GruCell.parameters(cell: GruCell) -> Vec<u64> {
 
 /// One GRU step from `x_id` `(batch x input)` and `h_id` `(batch x hidden)`.
 pub fn GruCell.forward(cell: GruCell, mut s: Session, x_id: u64, h_id: u64) -> u64 fails { bml.core.Error } {
-    let x = s.tensor(x_id)?
-    let h = s.tensor(h_id)?
+    let (x_rows, x_cols) = s.value_shape(x_id)?
+    let (h_rows, h_cols) = s.value_shape(h_id)?
     let hid = cell.hidden_features
-    if x.cols() != cell.input_features {
-        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: cell.input_features }
+    if x_cols != cell.input_features {
+        fail bml.core.Error.DimensionMismatch { lhs: x_cols, rhs: cell.input_features }
     }
-    if h.cols() != hid {
-        fail bml.core.Error.DimensionMismatch { lhs: h.cols(), rhs: hid }
+    if h_cols != hid {
+        fail bml.core.Error.DimensionMismatch { lhs: h_cols, rhs: hid }
     }
-    if x.rows() != h.rows() {
-        fail bml.core.Error.ShapeMismatch { rows: x.rows(), cols: x.cols(), len: h.len() }
+    if x_rows != h_rows {
+        fail bml.core.Error.ShapeMismatch { rows: x_rows, cols: x_cols, len: h_rows * h_cols }
     }
     let xw = matmul(mut s, x_id, cell.weight_ih)?
     let gi = add(mut s, xw, cell.bias_ih)?
@@ -287,9 +287,9 @@ pub fn Gru.forward(gru: Gru, mut s: Session, x_id: u64, h0_id: Option<u64>) -> (
     }
     let h_cur = match h0_id {
         .Some(hid) => {
-            let hv = s.tensor(hid)?
-            if hv.rows() != batch || hv.cols() != gru.cell.hidden_features {
-                fail bml.core.Error.ShapeMismatch { rows: batch, cols: gru.cell.hidden_features, len: hv.len() }
+            let (hr, hc) = s.value_shape(hid)?
+            if hr != batch || hc != gru.cell.hidden_features {
+                fail bml.core.Error.ShapeMismatch { rows: batch, cols: gru.cell.hidden_features, len: hr * hc }
             }
             hid
         }
@@ -350,21 +350,21 @@ pub fn LstmCell.parameters(cell: LstmCell) -> Vec<u64> {
 /// One LSTM step from `x_id` `(batch x input)`, `h_id` `(batch x hidden)`, and
 /// `c_id` `(batch x hidden)`. Returns `(h_next_id, c_next_id)`.
 pub fn LstmCell.forward(cell: LstmCell, mut s: Session, x_id: u64, h_id: u64, c_id: u64) -> (u64, u64) fails { bml.core.Error } {
-    let x = s.tensor(x_id)?
-    let h = s.tensor(h_id)?
-    let c = s.tensor(c_id)?
+    let (x_rows, x_cols) = s.value_shape(x_id)?
+    let (h_rows, h_cols) = s.value_shape(h_id)?
+    let (c_rows, c_cols) = s.value_shape(c_id)?
     let hid = cell.hidden_features
-    if x.cols() != cell.input_features {
-        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: cell.input_features }
+    if x_cols != cell.input_features {
+        fail bml.core.Error.DimensionMismatch { lhs: x_cols, rhs: cell.input_features }
     }
-    if h.cols() != hid {
-        fail bml.core.Error.DimensionMismatch { lhs: h.cols(), rhs: hid }
+    if h_cols != hid {
+        fail bml.core.Error.DimensionMismatch { lhs: h_cols, rhs: hid }
     }
-    if c.cols() != hid {
-        fail bml.core.Error.DimensionMismatch { lhs: c.cols(), rhs: hid }
+    if c_cols != hid {
+        fail bml.core.Error.DimensionMismatch { lhs: c_cols, rhs: hid }
     }
-    if x.rows() != h.rows() || x.rows() != c.rows() {
-        fail bml.core.Error.ShapeMismatch { rows: x.rows(), cols: hid, len: c.len() }
+    if x_rows != h_rows || x_rows != c_rows {
+        fail bml.core.Error.ShapeMismatch { rows: x_rows, cols: hid, len: c_rows * c_cols }
     }
     let xw = matmul(mut s, x_id, cell.weight_ih)?
     let gi = add(mut s, xw, cell.bias_ih)?
@@ -423,13 +423,13 @@ pub fn Lstm.forward(
     }
     let init_pair = match state0 {
         .Some(pair) => {
-            let hv = s.tensor(pair.0)?
-            let cv = s.tensor(pair.1)?
-            if hv.rows() != batch || hv.cols() != hid {
-                fail bml.core.Error.ShapeMismatch { rows: batch, cols: hid, len: hv.len() }
+            let (hr, hc) = s.value_shape(pair.0)?
+            let (cr, cc) = s.value_shape(pair.1)?
+            if hr != batch || hc != hid {
+                fail bml.core.Error.ShapeMismatch { rows: batch, cols: hid, len: hr * hc }
             }
-            if cv.rows() != batch || cv.cols() != hid {
-                fail bml.core.Error.ShapeMismatch { rows: batch, cols: hid, len: cv.len() }
+            if cr != batch || cc != hid {
+                fail bml.core.Error.ShapeMismatch { rows: batch, cols: hid, len: cr * cc }
             }
             pair
         }

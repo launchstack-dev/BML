@@ -107,26 +107,25 @@ pub fn ImageDataset.batch_from_indices(ds: ImageDataset, indices: [u64]) -> Imag
     }
     let bsz = indices.len()
     let chw = ds.channels * ds.height * ds.width
-    let nchw: Vec<f64> = []
-    let batch_labels: Vec<u64> = []
-    let one_hot: Vec<f64> = []
-    let copied_indices: Vec<u64> = []
+    let nchw = std.Vec.with_capacity<f64>(bsz * chw)
+    let batch_labels = std.Vec.with_capacity<u64>(bsz)
+    let one_hot = std.Vec.filled<f64>(bsz * ds.num_classes, 0.0)
+    let copied_indices = std.Vec.with_capacity<u64>(bsz)
     for k in 0..bsz {
         let idx = indices[k]
         if idx >= ds.images.len() {
             fail bml.core.Error.IndexOutOfBounds { index: idx, len: ds.images.len() }
         }
         copied_indices.push(idx)
+        let img_data = ds.images[idx].data.view_of()
         for p in 0..chw {
-            nchw.push(ds.images[idx].data[p])
+            nchw.push(img_data[p])
         }
         let lbl = ds.labels[idx]
         batch_labels.push(lbl)
-        for cls in 0..ds.num_classes {
-            one_hot.push(if cls == lbl { 1.0 } else { 0.0 })
-        }
+        one_hot[k * ds.num_classes + lbl] = 1.0
     }
-    let target_arr = bml.array.Array.from_f64(bsz, ds.num_classes, one_hot)?
+    let target_arr = bml.array.Array.from_vec_f64(bsz, ds.num_classes, move one_hot)?
     ImageBatch {
         batch_size: bsz,
         channels: ds.channels,
@@ -302,28 +301,56 @@ pub fn SmallConvNet.forward(net: SmallConvNet, mut s: bml.torch.Session, x_id: u
         fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
     }
     let c_id = bml.torch.Conv2d.forward(net.conv, mut s, x_id)?
-    let r_id = bml.torch.relu(mut s, c_id)?
+    let r_id = bml.torch.relu_inplace_no_grad(mut s, c_id)?
     let p_id = bml.torch.MaxPool2d.forward(net.pool, mut s, r_id)?
-    let f_id = bml.torch.Flatten.forward(net.flat, mut s, p_id)?
+    let f_id = bml.torch.flatten_inplace_no_grad(mut s, p_id)?
     bml.torch.Linear.forward(net.head, mut s, f_id)?
 }
 
 /// Predict argmax class labels for a 4D input node without recording autograd edges.
+@overflow(wrap)
 pub fn SmallConvNet.predict_classes(
     net: SmallConvNet,
     mut s: bml.torch.Session,
     x_id: u64,
 ) -> Vec<u64> fails { bml.core.Error } {
+    let mark = bml.torch.Session.node_count(s)
     let guard = bml.torch.no_grad_enter(mut s)
     let logits_res = try SmallConvNet.forward(net, mut s, x_id)
     bml.torch.no_grad_exit(mut s, guard)
-    let logits_id = logits_res?
-    let logits = bml.torch.Session.tensor(s, logits_id)?
-    let preds: Vec<u64> = []
-    for r in 0..logits.rows() {
-        let row = logits.row(r)?
-        preds.push(row.argmax()?)
+    let logits_id = match logits_res {
+        .Ok(id) => id
+        .Err(e) => {
+            let _ = try { bml.torch.Session.truncate(mut s, mark)?; () } catch { _ => () }
+            fail e
+        }
     }
+    let (rows, cols) = bml.torch.Session.value_shape(s, logits_id)?
+    let preds = std.Vec.with_capacity<u64>(rows)
+    match bml.torch.Session.value_f64_slice(s, logits_id)? {
+        .Some(xs) => {
+            for r in 0..rows {
+                let base = r * cols
+                let best: u64 = 0
+                let best_val = xs[base]
+                for c in 1..cols {
+                    let v = xs[base + c]
+                    if v > best_val {
+                        best = c
+                        best_val = v
+                    }
+                }
+                preds.push(best)
+            }
+        }
+        .None => {
+            let logits = bml.torch.Session.tensor(s, logits_id)?
+            for r in 0..rows {
+                preds.push(logits.row(r)?.argmax()?)
+            }
+        }
+    }
+    bml.torch.Session.truncate(mut s, mark)?
     preds
 }
 

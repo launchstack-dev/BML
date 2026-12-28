@@ -13,77 +13,95 @@ priv fn norm_eps_ok(eps: f64) -> () fails { bml.core.Error } {
     }
 }
 
-priv fn affine_shape_ok(w: bml.array.Array, cols: u64) -> () fails { bml.core.Error } {
-    if w.rows() != 1 || w.cols() != cols {
+priv fn affine_id_shape_ok(s: Session, w_id: u64, cols: u64) -> () fails { bml.core.Error } {
+    let (r, c) = s.value_shape(w_id)?
+    if r != 1 || c != cols {
         fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
     }
 }
 
-// Row-normalized values xhat for a 2-D array (LayerNorm forward core).
-priv fn layer_norm_values(x: bml.array.Array, eps: f64) -> bml.array.Array fails { bml.core.Error } {
-    let rows = x.rows()
-    let cols = x.cols()
-    let xv = x.to_f64_vec()
-    let ys: Vec<f64> = []
+@overflow(wrap)
+priv fn layer_norm_slices_into(
+    xv: [f64],
+    rows: u64,
+    cols: u64,
+    eps: f64,
+    has_affine: bool,
+    gamma: [f64],
+    beta: [f64],
+    mut dst: [f64],
+) {
+    let inv_c = 1.0 / cols.to_f64()
     for i in 0..rows {
         let base = i * cols
-        let mean: f64 = 0.0
-        for j in 0..cols {
-            mean += xv[base + j]
-        }
-        let mu = mean / cols.to_f64()
+        let mu = bml.array.sum_f64_slice(xv[base..(base + cols)]) * inv_c
         let var: f64 = 0.0
         for j in 0..cols {
             let d = xv[base + j] - mu
             var += d * d
         }
-        let std = (var / cols.to_f64() + eps).sqrt()
-        for j in 0..cols {
-            ys.push((xv[base + j] - mu) / std)
+        let inv_std = 1.0 / (var * inv_c + eps).sqrt()
+        if has_affine {
+            for j in 0..cols {
+                dst[base + j] = ((xv[base + j] - mu) * inv_std) * gamma[j] + beta[j]
+            }
+        } else {
+            for j in 0..cols {
+                dst[base + j] = (xv[base + j] - mu) * inv_std
+            }
         }
     }
-    bml.array.Array.from_f64(rows, cols, ys)?
 }
 
-// Column-normalized values xhat for a 2-D array (BatchNorm forward core).
-priv fn batch_norm_values(x: bml.array.Array, eps: f64) -> bml.array.Array fails { bml.core.Error } {
-    let rows = x.rows()
-    let cols = x.cols()
-    let xv = x.to_f64_vec()
-    let means: Vec<f64> = []
-    let stds: Vec<f64> = []
+@overflow(wrap)
+priv fn batch_norm_slices_into(
+    xv: [f64],
+    rows: u64,
+    cols: u64,
+    eps: f64,
+    gamma: [f64],
+    beta: [f64],
+    mut dst: [f64],
+) {
+    let inv_r = 1.0 / rows.to_f64()
+    let means = std.Vec.with_capacity<f64>(cols)
+    let scales = std.Vec.with_capacity<f64>(cols)
     for j in 0..cols {
         let mean: f64 = 0.0
         for i in 0..rows {
             mean += xv[i * cols + j]
         }
-        let mu = mean / rows.to_f64()
+        let mu = mean * inv_r
         means.push(mu)
         let var: f64 = 0.0
         for i in 0..rows {
             let d = xv[i * cols + j] - mu
             var += d * d
         }
-        stds.push((var / rows.to_f64() + eps).sqrt())
+        scales.push(gamma[j] / (var * inv_r + eps).sqrt())
     }
-    let ys: Vec<f64> = []
     for i in 0..rows {
+        let base = i * cols
         for j in 0..cols {
-            ys.push((xv[i * cols + j] - means[j]) / stds[j])
+            dst[base + j] = (xv[base + j] - means[j]) * scales[j] + beta[j]
         }
     }
-    bml.array.Array.from_f64(rows, cols, ys)?
 }
 
 /// LayerNorm over each row (last dimension) with no affine parameters:
 /// y = (x - row_mean) / sqrt(row_var + eps), biased variance.
 pub fn layer_norm(mut s: Session, a_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
     norm_eps_ok(eps)?
-    let x = s.tensor(a_id)?
-    if x.rows() == 0 || x.cols() == 0 {
+    let (rows, cols) = s.value_shape(a_id)?
+    if rows == 0 || cols == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let out = layer_norm_values(x, eps)?
+    let ys = alloc_f64_vec(mut s, rows * cols, false)
+    {
+        let xv = node_f64_slice(s, a_id)?
+        layer_norm_slices_into(xv, rows, cols, eps, false, [], [], mut ys.view_of_mut())
+    }
+    let out = bml.array.Array.from_vec_f64(rows, cols, move ys)?
     out.require_finite()?
     push_node(mut s, move out, Op.LayerNorm(a_id, std.f64.to_bits(eps)))
 }
@@ -92,16 +110,20 @@ pub fn layer_norm(mut s: Session, a_id: u64, eps: f64) -> u64 fails { bml.core.E
 /// and beta are (1 x cols) nodes (typically parameter leaves).
 pub fn layer_norm_affine(mut s: Session, a_id: u64, gamma_id: u64, beta_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
     norm_eps_ok(eps)?
-    let x = s.tensor(a_id)?
-    if x.rows() == 0 || x.cols() == 0 {
+    let (rows, cols) = s.value_shape(a_id)?
+    if rows == 0 || cols == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let gamma = s.tensor(gamma_id)?
-    let beta = s.tensor(beta_id)?
-    affine_shape_ok(gamma, x.cols())?
-    affine_shape_ok(beta, x.cols())?
-    let xhat = layer_norm_values(x, eps)?
-    let out = xhat.mul(gamma)?.add(beta)?
+    affine_id_shape_ok(s, gamma_id, cols)?
+    affine_id_shape_ok(s, beta_id, cols)?
+    let ys = alloc_f64_vec(mut s, rows * cols, false)
+    {
+        let xv = node_f64_slice(s, a_id)?
+        let gv = node_f64_slice(s, gamma_id)?
+        let bv = node_f64_slice(s, beta_id)?
+        layer_norm_slices_into(xv, rows, cols, eps, true, gv, bv, mut ys.view_of_mut())
+    }
+    let out = bml.array.Array.from_vec_f64(rows, cols, move ys)?
     out.require_finite()?
     push_node(mut s, move out, Op.LayerNormAffine(a_id, gamma_id, beta_id, std.f64.to_bits(eps)))
 }
@@ -111,82 +133,91 @@ pub fn layer_norm_affine(mut s: Session, a_id: u64, gamma_id: u64, beta_id: u64,
 /// are not updated by this op; use BatchNorm.forward_train for that.
 pub fn batch_norm_train(mut s: Session, a_id: u64, gamma_id: u64, beta_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
     norm_eps_ok(eps)?
-    let x = s.tensor(a_id)?
-    if x.rows() == 0 || x.cols() == 0 {
+    let (rows, cols) = s.value_shape(a_id)?
+    if rows == 0 || cols == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let gamma = s.tensor(gamma_id)?
-    let beta = s.tensor(beta_id)?
-    affine_shape_ok(gamma, x.cols())?
-    affine_shape_ok(beta, x.cols())?
-    let xhat = batch_norm_values(x, eps)?
-    let out = xhat.mul(gamma)?.add(beta)?
+    affine_id_shape_ok(s, gamma_id, cols)?
+    affine_id_shape_ok(s, beta_id, cols)?
+    let ys = alloc_f64_vec(mut s, rows * cols, false)
+    {
+        let xv = node_f64_slice(s, a_id)?
+        let gv = node_f64_slice(s, gamma_id)?
+        let bv = node_f64_slice(s, beta_id)?
+        batch_norm_slices_into(xv, rows, cols, eps, gv, bv, mut ys.view_of_mut())
+    }
+    let out = bml.array.Array.from_vec_f64(rows, cols, move ys)?
     out.require_finite()?
     push_node(mut s, move out, Op.BatchNormTrain(a_id, gamma_id, beta_id, std.f64.to_bits(eps)))
 }
 
 /// BatchNorm in inference mode: normalize with fixed per-feature mean/var
 /// nodes (each 1 x cols), then apply gamma/beta.
+@overflow(wrap)
 pub fn batch_norm_infer(mut s: Session, a_id: u64, gamma_id: u64, beta_id: u64, mean_id: u64, var_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
     norm_eps_ok(eps)?
-    let x = s.tensor(a_id)?
-    if x.rows() == 0 || x.cols() == 0 {
+    let (rows, cols) = s.value_shape(a_id)?
+    if rows == 0 || cols == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let gamma = s.tensor(gamma_id)?
-    let beta = s.tensor(beta_id)?
-    let mean = s.tensor(mean_id)?
-    let var = s.tensor(var_id)?
-    affine_shape_ok(gamma, x.cols())?
-    affine_shape_ok(beta, x.cols())?
-    affine_shape_ok(mean, x.cols())?
-    affine_shape_ok(var, x.cols())?
-    let mv = mean.to_f64_vec()
-    let vv = var.to_f64_vec()
-    for v in vv {
-        if v < 0.0 {
-            fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
-        }
-    }
-    let rows = x.rows()
-    let cols = x.cols()
-    let xv = x.to_f64_vec()
-    let ys: Vec<f64> = []
-    for i in 0..rows {
+    affine_id_shape_ok(s, gamma_id, cols)?
+    affine_id_shape_ok(s, beta_id, cols)?
+    affine_id_shape_ok(s, mean_id, cols)?
+    affine_id_shape_ok(s, var_id, cols)?
+    {
+        let vv = node_f64_slice(s, var_id)?
         for j in 0..cols {
-            let std = (vv[j] + eps).sqrt()
-            ys.push((xv[i * cols + j] - mv[j]) / std)
+            if vv[j] < 0.0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
+            }
         }
     }
-    let xhat = bml.array.Array.from_f64(rows, cols, ys)?
-    let out = xhat.mul(gamma)?.add(beta)?
+    let ys = alloc_f64_vec(mut s, rows * cols, false)
+    {
+        let xv = node_f64_slice(s, a_id)?
+        let gv = node_f64_slice(s, gamma_id)?
+        let bv = node_f64_slice(s, beta_id)?
+        let mv = node_f64_slice(s, mean_id)?
+        let vv = node_f64_slice(s, var_id)?
+        let scales = std.Vec.with_capacity<f64>(cols)
+        for j in 0..cols {
+            scales.push(gv[j] / (vv[j] + eps).sqrt())
+        }
+        let dst = ys.view_of_mut()
+        for i in 0..rows {
+            let base = i * cols
+            for j in 0..cols {
+                dst[base + j] = (xv[base + j] - mv[j]) * scales[j] + bv[j]
+            }
+        }
+    }
+    let out = bml.array.Array.from_vec_f64(rows, cols, move ys)?
     out.require_finite()?
     push_node(mut s, move out, Op.BatchNormInfer(a_id, gamma_id, beta_id, mean_id, var_id, std.f64.to_bits(eps)))
 }
 
-// Per-feature batch mean and biased variance of an array, as (1 x cols) arrays.
-priv fn batch_stats(x: bml.array.Array) -> (bml.array.Array, bml.array.Array) fails { bml.core.Error } {
-    let rows = x.rows()
-    let cols = x.cols()
-    let xv = x.to_f64_vec()
-    let means: Vec<f64> = []
-    let vars: Vec<f64> = []
+// Per-feature batch mean and biased variance of an f64 slice, as (1 x cols) arrays.
+@overflow(wrap)
+priv fn batch_stats_slices(xv: [f64], rows: u64, cols: u64) -> (bml.array.Array, bml.array.Array) fails { bml.core.Error } {
+    let means = std.Vec.with_capacity<f64>(cols)
+    let vars = std.Vec.with_capacity<f64>(cols)
+    let inv_r = 1.0 / rows.to_f64()
     for j in 0..cols {
         let mean: f64 = 0.0
         for i in 0..rows {
             mean += xv[i * cols + j]
         }
-        let mu = mean / rows.to_f64()
+        let mu = mean * inv_r
         means.push(mu)
         let var: f64 = 0.0
         for i in 0..rows {
             let d = xv[i * cols + j] - mu
             var += d * d
         }
-        vars.push(var / rows.to_f64())
+        vars.push(var * inv_r)
     }
-    let mean_arr = bml.array.Array.from_f64(1, cols, means)?
-    let var_arr = bml.array.Array.from_f64(1, cols, vars)?
+    let mean_arr = bml.array.Array.from_vec_f64(1, cols, move means)?
+    let var_arr = bml.array.Array.from_vec_f64(1, cols, move vars)?
     (mean_arr, var_arr)
 }
 
@@ -210,11 +241,7 @@ pub fn BatchNorm.new(mut s: Session, features: u64) -> BatchNorm fails { bml.cor
     if features == 0 {
         fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
     }
-    let ones: Vec<f64> = []
-    for _ in 0..features {
-        ones.push(1.0)
-    }
-    let gamma_id = Session.param(mut s, bml.array.Array.from_f64(1, features, ones)?)?
+    let gamma_id = Session.param(mut s, bml.array.Array.filled(.F64, 1, features, 1.0)?)?
     let beta_id = Session.param(mut s, bml.array.Array.zeros(.F64, 1, features)?)?
     BatchNorm {
         gamma: gamma_id,
@@ -239,9 +266,7 @@ pub fn BatchNorm.running_var(bn: BatchNorm) -> bml.array.Array {
 
 /// Parameter IDs [gamma, beta].
 pub fn BatchNorm.parameters(bn: BatchNorm) -> Vec<u64> {
-    let out: Vec<u64> = []
-    out.push(bn.gamma)
-    out.push(bn.beta)
+    let out: Vec<u64> = [bn.gamma, bn.beta]
     out
 }
 
@@ -253,16 +278,17 @@ pub fn BatchNorm.forward_train(mut bn: BatchNorm, mut s: Session, x_id: u64) -> 
         fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
     }
     norm_eps_ok(bn.eps)?
-    let x = s.tensor(x_id)?
-    if x.cols() != bn.features || x.rows() == 0 {
-        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: bn.features }
+    let (rows, cols) = s.value_shape(x_id)?
+    if cols != bn.features || rows == 0 {
+        fail bml.core.Error.DimensionMismatch { lhs: cols, rhs: bn.features }
     }
-    let stats = batch_stats(x)?
-    let batch_mean = stats.0
-    let batch_var = stats.1
+    let stats = {
+        let xv = node_f64_slice(s, x_id)?
+        batch_stats_slices(xv, rows, cols)?
+    }
     let keep = 1.0 - bn.momentum
-    bn.running_mean = bn.running_mean.scale(keep).add(batch_mean.scale(bn.momentum))?
-    bn.running_var = bn.running_var.scale(keep).add(batch_var.scale(bn.momentum))?
+    bn.running_mean = bn.running_mean.scale(keep).add(stats.0.scale(bn.momentum))?
+    bn.running_var = bn.running_var.scale(keep).add(stats.1.scale(bn.momentum))?
     batch_norm_train(mut s, x_id, bn.gamma, bn.beta, bn.eps)?
 }
 
@@ -270,11 +296,11 @@ pub fn BatchNorm.forward_train(mut bn: BatchNorm, mut s: Session, x_id: u64) -> 
 /// BatchNormInfer tape op. Running statistics are unchanged.
 pub fn BatchNorm.forward_infer(bn: BatchNorm, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
     norm_eps_ok(bn.eps)?
-    let x = s.tensor(x_id)?
-    if x.cols() != bn.features || x.rows() == 0 {
-        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: bn.features }
+    let (rows, cols) = s.value_shape(x_id)?
+    if cols != bn.features || rows == 0 {
+        fail bml.core.Error.DimensionMismatch { lhs: cols, rhs: bn.features }
     }
-    let mean_id = Session.leaf(mut s, bn.running_mean.clone())?
-    let var_id = Session.leaf(mut s, bn.running_var.clone())?
+    let mean_id = Session.leaf(mut s, bn.running_mean)?
+    let var_id = Session.leaf(mut s, bn.running_var)?
     batch_norm_infer(mut s, x_id, bn.gamma, bn.beta, mean_id, var_id, bn.eps)?
 }
