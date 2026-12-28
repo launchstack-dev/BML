@@ -1,0 +1,98 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/count_vectorizer_bigrams_min_df",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.feature_extraction.text.CountVectorizer"
+  },
+  "operation": "count_vectorizer",
+  "inputs": {
+    "corpus": "The cat sat on the mat\nthe dog sat on the log\ncat dog bird bird\nthe cat and the dog"
+  },
+  "options": {
+    "ngram_min": 1,
+    "ngram_max": 2,
+    "min_df": 2.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "features": "cat|dog|on|on the|sat|sat on|the|the cat|the dog",
+      "counts": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          9
+        ],
+        "data": [
+          [
+            1.0,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            2.0,
+            1.0,
+            0.0
+          ],
+          [
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            2.0,
+            0.0,
+            1.0
+          ],
+          [
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            2.0,
+            1.0,
+            1.0
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "features": {
+      "kind": "exact"
+    },
+    "counts": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "CountVectorizer(ngram_range=(1,2), min_df=2) on the same corpus; bigrams with df=1 dropped.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

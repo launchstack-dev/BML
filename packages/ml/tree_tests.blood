@@ -214,6 +214,33 @@ test "tree: regressor limits, constant targets and per-feature importance" {
 
     let min_split = (DecisionTreeRegressor { min_samples_split: 5 }).fit(x, y)?
     assert min_split.depth() == 0 && min_split.n_leaves() == 1
+
+    // Large target offset (+1e9 and +1e10) shift-equivariance check:
+    // split selection, predictions - shift, and feature_importances must not cancel.
+    let xt = bml.array.Array.from_f64(6, 2, [
+        1.0, 0.0,
+        2.0, 0.0,
+        3.0, 0.0,
+        4.0, 1.0,
+        5.0, 1.0,
+        6.0, 1.0,
+    ])?
+    let y0 = bml.array.Vector.from_f64([0.0, 0.1, -0.1, 1.0, 1.1, 0.9])
+    let shift: f64 = 1.0e9
+    let y_shifted = bml.array.Vector.from_f64([
+        shift + 0.0, shift + 0.1, shift - 0.1,
+        shift + 1.0, shift + 1.1, shift + 0.9,
+    ])
+    let dt0 = (DecisionTreeRegressor { max_depth: 2 }).fit(xt.clone(), y0.clone())?
+    let dt_s = (DecisionTreeRegressor { max_depth: 2 }).fit(xt.clone(), y_shifted)?
+    for j in 0..2 {
+        assert (dt0.feature_importances().get(j)? - dt_s.feature_importances().get(j)?).abs() < 1e-6
+    }
+    let p0 = dt0.predict(xt.clone())?
+    let ps = dt_s.predict(xt)?
+    for i in 0..6 {
+        assert ((ps.get(i)? - shift) - p0.get(i)?).abs() < 1e-5
+    }
 }
 
 test "tree: f32 inputs and validation errors" {

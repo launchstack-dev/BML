@@ -23,6 +23,51 @@ pub struct FittedPCA {
     priv total_variance: f64
 }
 
+@overflow(wrap)
+priv fn pca_center_rows(xs: [f64], rows: u64, cols: u64, mean: [f64]) -> Vec<f64> {
+    let xc = std.Vec.filled<f64>(rows * cols, 0.0)
+    let dst = xc.view_of_mut()
+    let i: u64 = 0
+    while i < rows {
+        let base = i * cols
+        let j: u64 = 0
+        while j + 4 <= cols {
+            std.simd.f64x4.store_slice(
+                std.simd.f64x4.sub(std.simd.f64x4.load_slice(xs, base + j), std.simd.f64x4.load_slice(mean, j)),
+                mut dst,
+                base + j,
+            )
+            j += 4
+        }
+        while j < cols {
+            dst[base + j] = xs[base + j] - mean[j]
+            j += 1
+        }
+        i += 1
+    }
+    xc
+}
+
+@overflow(wrap)
+priv fn pca_compute_mean_and_centered(xs: [f64], n: u64, p: u64) -> (Vec<f64>, Vec<f64>) {
+    let mean = std.Vec.filled<f64>(p, 0.0)
+    let ms = mean.view_of_mut()
+    let i: u64 = 0
+    while i < n {
+        bml.array.axpy_f64_offset(mut ms, 0, xs, i * p, 1.0, p)
+        i += 1
+    }
+    let inv_n = 1.0 / n.to_f64()
+    let j: u64 = 0
+    while j < p {
+        ms[j] *= inv_n
+        j += 1
+    }
+    let xc = pca_center_rows(xs, n, p, mean.view_of())
+    (mean, xc)
+}
+
+@overflow(wrap)
 pub fn PCA.fit(model: PCA, x: bml.array.Array) -> FittedPCA fails { bml.core.Error } {
     validate_design_matrix(x)?
     let n = x.rows()
@@ -35,30 +80,23 @@ pub fn PCA.fit(model: PCA, x: bml.array.Array) -> FittedPCA fails { bml.core.Err
     if k == 0 || k > max_k {
         fail bml.core.Error.InvalidConfig { code: 2 }
     }
-    let nf = n.to_f64()
-    let mean: Vec<f64> = []
-    for j in 0..p {
-        let sum: f64 = 0.0
-        for i in 0..n {
-            sum += x.get(i, j)?
-        }
-        mean.push(sum / nf)
-    }
-    let cov: Vec<f64> = []
-    for _ in 0..(p * p) {
-        cov.push(0.0)
-    }
-    for i in 0..n {
-        for j in 0..p {
-            let dj = x.get(i, j)? - mean[j]
-            for l in 0..p {
-                cov[j * p + l] += dj * (x.get(i, l)? - mean[l])
-            }
+    let (mean, xc) = match x.as_f64_slice() {
+        .Some(xs) => pca_compute_mean_and_centered(xs, n, p),
+        .None => {
+            let tmp = x.to_f64_vec()
+            pca_compute_mean_and_centered(tmp.view_of(), n, p)
         }
     }
+
+    let cov = std.Vec.filled<f64>(p * p, 0.0)
+    bml.array.gemm_f64_tn_into(xc.view_of(), xc.view_of(), mut cov.view_of_mut(), p, n, p, false)
     let denom = (n - 1).to_f64()
-    for idx in 0..(p * p) {
-        cov[idx] /= denom
+    let cov_s = cov.view_of_mut()
+    let total_elems = p * p
+    let idx: u64 = 0
+    while idx < total_elems {
+        cov_s[idx] /= denom
+        idx += 1
     }
     let total_variance: f64 = 0.0
     for j in 0..p {
@@ -67,13 +105,13 @@ pub fn PCA.fit(model: PCA, x: bml.array.Array) -> FittedPCA fails { bml.core.Err
     if total_variance < 0.0 {
         total_variance = 0.0
     }
-    let cov_arr = bml.array.Array.from_f64(p, p, cov)?
+    let cov_arr = bml.array.Array.from_vec_f64(p, p, move cov)?
     let eig = bml.linalg.eigh(cov_arr)?
-    let eigvals = eig.values.to_f64_vec()
-    let eigvecs = eig.vectors.to_f64_vec()
+    let eigvals = eig.values.as_f64_slice() ?? []
+    let eigvecs = eig.vectors.as_f64_slice() ?? []
 
-    let components: Vec<f64> = []
-    let explained_variance: Vec<f64> = []
+    let components = std.Vec.with_capacity<f64>(k * p)
+    let explained_variance = std.Vec.with_capacity<f64>(k)
     for comp in 0..k {
         let col = p - 1 - comp
         let start = components.len()
@@ -102,7 +140,7 @@ pub fn PCA.fit(model: PCA, x: bml.array.Array) -> FittedPCA fails { bml.core.Err
             explained_variance.push(0.0)
         }
     }
-    let explained_variance_ratio: Vec<f64> = []
+    let explained_variance_ratio = std.Vec.with_capacity<f64>(k)
     for j in 0..k {
         if total_variance > 0.0 {
             explained_variance_ratio.push(explained_variance[j] / total_variance)
@@ -124,33 +162,43 @@ pub fn PCA.fit(model: PCA, x: bml.array.Array) -> FittedPCA fails { bml.core.Err
 pub fn FittedPCA.transform(f: FittedPCA, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
     s4_check_predict_x(x, f.n_features)?
     let rows = x.rows()
-    let out: Vec<f64> = []
-    for i in 0..rows {
-        for c in 0..f.n_components {
-            let acc: f64 = 0.0
-            for j in 0..f.n_features {
-                acc += (x.get(i, j)? - f.mean[j]) * f.components[c * f.n_features + j]
-            }
-            out.push(acc)
+    let p = f.n_features
+    let k = f.n_components
+    let xc = match x.as_f64_slice() {
+        .Some(xs) => pca_center_rows(xs, rows, p, f.mean.view_of()),
+        .None => {
+            let tmp = x.to_f64_vec()
+            pca_center_rows(tmp.view_of(), rows, p, f.mean.view_of())
         }
     }
-    bml.array.Array.from_f64(rows, f.n_components, out)?
+    let out = std.Vec.filled<f64>(rows * k, 0.0)
+    bml.array.gemm_f64_nt_into(xc.view_of(), f.components.view_of(), mut out.view_of_mut(), rows, p, k, false)
+    bml.array.Array.from_vec_f64(rows, k, move out)?
 }
 
+@overflow(wrap)
 pub fn FittedPCA.inverse_transform(f: FittedPCA, z: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
     s4_check_predict_x(z, f.n_components)?
     let rows = z.rows()
-    let out: Vec<f64> = []
-    for i in 0..rows {
-        for j in 0..f.n_features {
-            let acc = f.mean[j]
-            for c in 0..f.n_components {
-                acc += z.get(i, c)? * f.components[c * f.n_features + j]
-            }
-            out.push(acc)
+    let p = f.n_features
+    let k = f.n_components
+    let out = std.Vec.filled<f64>(rows * p, 0.0)
+    let out_s = out.view_of_mut()
+    let ms = f.mean.view_of()
+    let i: u64 = 0
+    while i < rows {
+        let base = i * p
+        let _ = std.slice.copy_from<f64>(mut out_s[base..(base + p)], ms)
+        i += 1
+    }
+    match z.as_f64_slice() {
+        .Some(zs) => bml.array.gemm_f64_acc_into(zs, f.components.view_of(), mut out_s, rows, k, p, true),
+        .None => {
+            let zv = z.to_f64_vec()
+            bml.array.gemm_f64_acc_into(zv.view_of(), f.components.view_of(), mut out_s, rows, k, p, true)
         }
     }
-    bml.array.Array.from_f64(rows, f.n_features, out)?
+    bml.array.Array.from_vec_f64(rows, p, move out)?
 }
 
 /// Fit a PCA model and return the transformed training matrix.
@@ -161,18 +209,34 @@ pub fn PCA.fit_transform(model: PCA, x: bml.array.Array) -> bml.array.Array fail
 
 /// Reconstruction R^2: 1 - SSE / SST against the training feature mean,
 /// with 1.0 for zero SST and zero error and 0.0 for zero SST with error.
+@overflow(wrap)
 pub fn FittedPCA.score(f: FittedPCA, x: bml.array.Array) -> f64 fails { bml.core.Error } {
     let z = f.transform(x)?
     let recon = f.inverse_transform(z)?
+    let rows = x.rows()
+    let p = f.n_features
+    let rs = recon.as_f64_slice() ?? []
+    let ms = f.mean.view_of()
     let sse: f64 = 0.0
     let sst: f64 = 0.0
-    for i in 0..x.rows() {
-        for j in 0..f.n_features {
-            let v = x.get(i, j)?
-            let d = v - recon.get(i, j)?
-            sse += d * d
-            let dc = v - f.mean[j]
-            sst += dc * dc
+    match x.as_f64_slice() {
+        .Some(xs) => {
+            sse = bml.array.sq_dist_f64_offset(xs, 0, rs, 0, rows * p)
+            let i: u64 = 0
+            while i < rows {
+                sst += bml.array.sq_dist_f64_offset(xs, i * p, ms, 0, p)
+                i += 1
+            }
+        }
+        .None => {
+            let xv = x.to_f64_vec()
+            let xs = xv.view_of()
+            sse = bml.array.sq_dist_f64_offset(xs, 0, rs, 0, rows * p)
+            let i: u64 = 0
+            while i < rows {
+                sst += bml.array.sq_dist_f64_offset(xs, i * p, ms, 0, p)
+                i += 1
+            }
         }
     }
     if sst == 0.0 {

@@ -1,8 +1,6 @@
 namespace bml.ml
 
 /// Kernel specification for `SvmClassifier` (closed enum).
-/// `Polynomial.degree` is a non-negative integer exponent; `gamma` and
-/// `coef0` follow the usual scikit-learn conventions.
 @derive(Copy)
 pub enum Kernel {
     Linear
@@ -11,14 +9,8 @@ pub enum Kernel {
     Sigmoid { gamma: f64, coef0: f64 }
 }
 
-/// Binary SVM classifier trained with a deterministic SMO solver for the
-/// dual problem. Samples are scanned in fixed index order, the second
-/// variable is the one maximizing |E_i - E_j| (lowest index on ties), and
-/// no randomness is used. Training stops when one full pass changes no
-/// alpha by more than the internal step epsilon, or after `max_iter`
-/// passes (best-effort dual returned in the latter case). The sigmoid
-/// kernel is not positive semidefinite in general, so SMO may stop early
-/// with a poor separator on some data; this is documented, not hidden.
+/// Binary SVM classifier trained with a deterministic LIBSVM WSS3 second-order
+/// SMO solver and BLIS-style GEMM kernel matrix construction.
 @derive(Copy)
 pub struct SvmClassifier {
     pub C: f64 = 1.0
@@ -27,15 +19,9 @@ pub struct SvmClassifier {
     pub tol: f64 = 1e-3
 }
 
-/// Linear epsilon-SVR trained by deterministic full-batch subgradient
-/// descent on the Vapnik primal objective
-/// `0.5 * ||w||^2 + C * sum(epsilon-insensitive loss)` (normalized by `1/n`
-/// for step sizing). Only the linear kernel is supported for the regressor
-/// (the primal weights are explicit); other kernels fail with `InvalidConfig`.
-/// The step at epoch `t` is `eta0 / (1 + t / 100)`; the intercept is
-/// initialized to the training target mean. Training runs for at most
-/// `max_iter` epochs and stops early when the largest parameter change in
-/// an epoch is at most `tol` (best-effort otherwise).
+/// Linear epsilon-SVR minimizing `(0.5 / n) * ||w||_2^2 + (C / n) * sum_i max(0, |y_i - (w . x_i + b)| - epsilon)`
+/// via deterministic Robbins-Monro diminishing subgradient steps `eta0 / (1 + t / 100)`,
+/// tracking the best primal-objective iterate to avoid non-smooth kink oscillation.
 @derive(Copy)
 pub struct SvmRegressor {
     pub C: f64 = 1.0
@@ -46,8 +32,7 @@ pub struct SvmRegressor {
     pub tol: f64 = 1e-9
 }
 
-/// Fitted binary SVM classifier. Only support vectors (dual alpha above
-/// 1e-8) are retained.
+/// Fitted binary SVM classifier. Only support vectors (dual alpha above 1e-8) are retained.
 pub struct FittedSvmClassifier {
     priv sv_x: Vec<f64>
     priv sv_alphas: Vec<f64>
@@ -97,6 +82,7 @@ priv fn svm_check_kernel(kernel: Kernel) -> () fails { bml.core.Error } {
     }
 }
 
+@inline(always)
 priv fn svm_pow_int(base: f64, degree: u64) -> f64 {
     let acc: f64 = 1.0
     for _ in 0..degree {
@@ -105,39 +91,15 @@ priv fn svm_pow_int(base: f64, degree: u64) -> f64 {
     acc
 }
 
-priv fn svm_kernel_value(dot: f64, dist2: f64, kernel: Kernel) -> f64 {
+@inline(always)
+@overflow(wrap)
+priv fn svm_kernel_flat(a: [f64], a_off: u64, b: [f64], b_off: u64, kernel: Kernel, p: u64) -> f64 {
     match kernel {
-        .Linear => dot,
-        .Rbf { gamma } => (-gamma * dist2).exp(),
-        .Polynomial { degree, coef0, gamma } => svm_pow_int(gamma * dot + coef0, degree),
-        .Sigmoid { gamma, coef0 } => (gamma * dot + coef0).tanh(),
+        .Linear => bml.array.dot_f64_offset(a, a_off, b, b_off, p),
+        .Rbf { gamma } => (-gamma * bml.array.sq_dist_f64_offset(a, a_off, b, b_off, p)).exp(),
+        .Polynomial { degree, coef0, gamma } => svm_pow_int(gamma * bml.array.dot_f64_offset(a, a_off, b, b_off, p) + coef0, degree),
+        .Sigmoid { gamma, coef0 } => (gamma * bml.array.dot_f64_offset(a, a_off, b, b_off, p) + coef0).tanh(),
     }
-}
-
-priv fn svm_kernel_arrays(a: bml.array.Array, ai: u64, b: bml.array.Array, bi: u64, kernel: Kernel, p: u64) -> f64 fails { bml.core.Error } {
-    let dot: f64 = 0.0
-    let dist2: f64 = 0.0
-    for j in 0..p {
-        let va = a.get(ai, j)?
-        let vb = b.get(bi, j)?
-        dot += va * vb
-        let d = va - vb
-        dist2 += d * d
-    }
-    svm_kernel_value(dot, dist2, kernel)
-}
-
-priv fn svm_kernel_query_sv(query: bml.array.Array, qi: u64, sv: [f64], si: u64, kernel: Kernel, p: u64) -> f64 fails { bml.core.Error } {
-    let dot: f64 = 0.0
-    let dist2: f64 = 0.0
-    for j in 0..p {
-        let va = query.get(qi, j)?
-        let vb = sv[si * p + j]
-        dot += va * vb
-        let d = va - vb
-        dist2 += d * d
-    }
-    svm_kernel_value(dot, dist2, kernel)
 }
 
 /// Sorted classes and +/-1 signs (positive sign = larger sorted label).
@@ -151,79 +113,104 @@ priv fn svm_binary_signs(y: bml.array.Vector) -> (Vec<f64>, Vec<f64>) fails { bm
         fail bml.core.Error.UnsupportedMulticlass
     }
     let positive = classes[1]
-    let z: Vec<f64> = []
+    let z = std.Vec.with_capacity<f64>(yv.len())
     for i in 0..yv.len() {
-        if yv[i] == positive {
-            z.push(1.0)
-        } else {
-            z.push(-1.0)
-        }
+        z.push(if yv[i] == positive { 1.0 } else { -1.0 })
     }
     (classes, z)
 }
 
-priv fn svm_train_decision(alphas: [f64], z: [f64], kmat: [f64], n: u64, b: f64, i: u64) -> f64 {
-    let acc: f64 = b
-    for k in 0..n {
-        acc += alphas[k] * z[k] * kmat[k * n + i]
+@overflow(wrap)
+priv fn svm_update_f_val(mut f_val: [f64], kmat: [f64], n: u64, i: u64, j: u64, wi: f64, wj: f64) {
+    let ki_off = i * n
+    let kj_off = j * n
+    assert f_val.len() >= n && ki_off + n <= kmat.len() && kj_off + n <= kmat.len()
+    let wi_v = std.simd.f64x4.splat(wi)
+    let wj_v = std.simd.f64x4.splat(wj)
+    let k: u64 = 0
+    while k + 4 <= n {
+        let fv = std.simd.f64x4.load_slice(f_val, k)
+        fv = std.simd.f64x4.fma(wi_v, std.simd.f64x4.load_slice(kmat, ki_off + k), fv)
+        fv = std.simd.f64x4.fma(wj_v, std.simd.f64x4.load_slice(kmat, kj_off + k), fv)
+        std.simd.f64x4.store_slice(fv, mut f_val, k)
+        k += 4
     }
-    acc
+    while k < n {
+        f_val[k] = f_val[k] + wi * kmat[ki_off + k] + wj * kmat[kj_off + k]
+        k += 1
+    }
 }
 
-priv fn svm_try_step(i: u64, j: u64, ei: f64, mut alphas: Vec<f64>, z: [f64], kmat: [f64], n: u64, b: f64, cval: f64) -> (bool, f64) {
-    if i == j {
-        return (false, b)
+@overflow(wrap)
+priv fn svm_build_kernel_matrix(xv: [f64], n: u64, p: u64, kernel: Kernel) -> Vec<f64> {
+    let kmat = std.Vec.filled<f64>(n * n, 0.0)
+    let km = kmat.view_of_mut()
+    bml.array.gemm_f64_nt_into(xv, xv, mut km, n, p, n, false)
+    match kernel {
+        .Linear => {}
+        .Rbf { gamma } => {
+            let norms = std.Vec.with_capacity<f64>(n)
+            let i0: u64 = 0
+            while i0 < n {
+                norms.push(bml.array.dot_f64_offset(xv, i0 * p, xv, i0 * p, p))
+                i0 += 1
+            }
+            let ns = norms.view_of()
+            let i: u64 = 0
+            while i < n {
+                let row = i * n
+                km[row + i] = 1.0
+                let ni = ns[i]
+                let j = i + 1
+                while j < n {
+                    let norm_sum = ni + ns[j]
+                    let d2_est = norm_sum - 2.0 * km[row + j]
+                    let d2 = if d2_est <= 1e-3 * norm_sum {
+                        bml.array.sq_dist_f64_offset(xv, i * p, xv, j * p, p)
+                    } else {
+                        d2_est
+                    }
+                    let kv = (-gamma * d2).exp()
+                    km[row + j] = kv
+                    km[j * n + i] = kv
+                    j += 1
+                }
+                i += 1
+            }
+        }
+        .Polynomial { degree, coef0, gamma } => {
+            let i: u64 = 0
+            while i < n {
+                let row = i * n
+                let j = i
+                while j < n {
+                    let kv = svm_pow_int(gamma * km[row + j] + coef0, degree)
+                    km[row + j] = kv
+                    km[j * n + i] = kv
+                    j += 1
+                }
+                i += 1
+            }
+        }
+        .Sigmoid { gamma, coef0 } => {
+            let i: u64 = 0
+            while i < n {
+                let row = i * n
+                let j = i
+                while j < n {
+                    let kv = (gamma * km[row + j] + coef0).tanh()
+                    km[row + j] = kv
+                    km[j * n + i] = kv
+                    j += 1
+                }
+                i += 1
+            }
+        }
     }
-    let ej = svm_train_decision(alphas, z, kmat, n, b, j) - z[j]
-    let ai_old = alphas[i]
-    let aj_old = alphas[j]
-    let lo: f64 = if z[i] != z[j] {
-        let v = aj_old - ai_old
-        if v > 0.0 { v } else { 0.0 }
-    } else {
-        let v = ai_old + aj_old - cval
-        if v > 0.0 { v } else { 0.0 }
-    }
-    let hi: f64 = if z[i] != z[j] {
-        let v = cval + aj_old - ai_old
-        if v < cval { v } else { cval }
-    } else {
-        let v = ai_old + aj_old
-        if v < cval { v } else { cval }
-    }
-    if lo >= hi {
-        return (false, b)
-    }
-    let eta = 2.0 * kmat[i * n + j] - kmat[i * n + i] - kmat[j * n + j]
-    if eta >= 0.0 {
-        return (false, b)
-    }
-    let raw_aj = aj_old - z[j] * (ei - ej) / eta
-    let aj_new = if raw_aj < lo {
-        lo
-    } else if raw_aj > hi {
-        hi
-    } else {
-        raw_aj
-    }
-    if (aj_new - aj_old).abs() < 1e-6 {
-        return (false, b)
-    }
-    let ai_new = ai_old + z[i] * z[j] * (aj_old - aj_new)
-    let b1 = b - ei - z[i] * (ai_new - ai_old) * kmat[i * n + i] - z[j] * (aj_new - aj_old) * kmat[i * n + j]
-    let b2 = b - ej - z[i] * (ai_new - ai_old) * kmat[i * n + j] - z[j] * (aj_new - aj_old) * kmat[j * n + j]
-    let next_b = if ai_new > 0.0 && ai_new < cval {
-        b1
-    } else if aj_new > 0.0 && aj_new < cval {
-        b2
-    } else {
-        (b1 + b2) / 2.0
-    }
-    alphas[i] = ai_new
-    alphas[j] = aj_new
-    (true, next_b)
+    kmat
 }
 
+@overflow(wrap)
 pub fn SvmClassifier.fit(model: SvmClassifier, x: bml.array.Array, y: bml.array.Vector) -> FittedSvmClassifier fails { bml.core.Error } {
     if !model.C.is_finite() || model.C <= 0.0 {
         fail bml.core.Error.InvalidConfig { code: 24 }
@@ -239,88 +226,156 @@ pub fn SvmClassifier.fit(model: SvmClassifier, x: bml.array.Array, y: bml.array.
     let n = x.rows()
     let p = x.cols()
     let (classes, z) = svm_binary_signs(y)?
-    let kmat: Vec<f64> = []
-    for i in 0..n {
-        for j in 0..n {
-            kmat.push(svm_kernel_arrays(x, i, x, j, model.kernel, p)?)
-        }
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
     }
-    let alphas: Vec<f64> = []
-    for _ in 0..n {
-        alphas.push(0.0)
-    }
-    let b: f64 = 0.0
+
+    let kmat = svm_build_kernel_matrix(xv, n, p, model.kernel)
+    let km = kmat.view_of()
+
+    let alphas = std.Vec.filled<f64>(n, 0.0)
+    let f_val = std.Vec.filled<f64>(n, 0.0)
+    let zs = z.view_of()
+    let am = alphas.view_of_mut()
+    let fm = f_val.view_of_mut()
     let cval = model.C
-    for _pass in 0..model.max_iter {
-        let changed = false
-        for i in 0..n {
-            let ei = svm_train_decision(alphas, z, kmat, n, b, i) - z[i]
-            let violates = (z[i] * ei < -model.tol && alphas[i] < cval) || (z[i] * ei > model.tol && alphas[i] > 0.0)
-            if violates {
-                let j_best: u64 = 0
-                let d_best: f64 = -1.0
-                let have_j = false
-                for j in 0..n {
-                    if j != i {
-                        let ej = svm_train_decision(alphas, z, kmat, n, b, j) - z[j]
-                        let d = (ei - ej).abs()
-                        if !have_j || d > d_best {
-                            have_j = true
-                            d_best = d
-                            j_best = j
-                        }
-                    }
-                }
-                let stepped = false
-                if have_j {
-                    let (ok, nb) = svm_try_step(i, j_best, ei, mut alphas, z, kmat, n, b, cval)
-                    if ok {
-                        b = nb
-                        stepped = true
-                    }
-                }
-                if !stepped {
-                    for j in 0..n {
-                        if !stepped && j != i && alphas[j] > 0.0 && alphas[j] < cval {
-                            let (ok, nb) = svm_try_step(i, j, ei, mut alphas, z, kmat, n, b, cval)
-                            if ok {
-                                b = nb
-                                stepped = true
-                            }
-                        }
-                    }
-                }
-                if !stepped {
-                    for j in 0..n {
-                        if !stepped && j != i {
-                            let (ok, nb) = svm_try_step(i, j, ei, mut alphas, z, kmat, n, b, cval)
-                            if ok {
-                                b = nb
-                                stepped = true
-                            }
-                        }
-                    }
-                }
-                if stepped {
-                    changed = true
+    let tol = model.tol
+    let n_scale: u64 = if n > 100 { n } else { 100 }
+    let raw_steps = model.max_iter.saturating_mul(n_scale)
+    let max_steps: u64 = if raw_steps > 1000 { raw_steps } else { 1000 }
+
+    let step: u64 = 0
+    while step < max_steps {
+        // Select i in I_up maximizing u_t = z_t - f_val[t].
+        let i_best: u64 = 0
+        let have_i = false
+        let g_max: f64 = 0.0
+        let t: u64 = 0
+        while t < n {
+            let zt = zs[t]
+            let at = am[t]
+            if (zt > 0.0 && at < cval) || (zt < 0.0 && at > 0.0) {
+                let ut = zt - fm[t]
+                if !have_i || ut > g_max {
+                    have_i = true
+                    g_max = ut
+                    i_best = t
                 }
             }
+            t += 1
         }
-        if !changed {
+        if !have_i { break }
+
+        // Select j in I_low minimizing -(g_max - u_t)^2 / max(K_ii + K_tt - 2 K_it, 1e-12),
+        // while tracking g_min = min_{t in I_low} u_t for KKT convergence.
+        let i_row = i_best * n
+        let kii = km[i_row + i_best]
+        let g_min: f64 = 0.0
+        let have_low = false
+        let j_best: u64 = 0
+        let have_j = false
+        let obj_best: f64 = 0.0
+        let t2: u64 = 0
+        while t2 < n {
+            let zt = zs[t2]
+            let at = am[t2]
+            if (zt < 0.0 && at < cval) || (zt > 0.0 && at > 0.0) {
+                let ut = zt - fm[t2]
+                if !have_low || ut < g_min {
+                    have_low = true
+                    g_min = ut
+                }
+                let gap = g_max - ut
+                if gap > 0.0 {
+                    let quad = kii + km[t2 * n + t2] - 2.0 * km[i_row + t2]
+                    let denom = if quad > 1e-12 { quad } else { 1e-12 }
+                    let obj = -(gap * gap) / denom
+                    if !have_j || obj < obj_best {
+                        have_j = true
+                        obj_best = obj
+                        j_best = t2
+                    }
+                }
+            }
+            t2 += 1
+        }
+        if !have_low || (g_max - g_min) < tol || !have_j {
             break
         }
+
+        let zi = zs[i_best]
+        let zj = zs[j_best]
+        let ai_old = am[i_best]
+        let aj_old = am[j_best]
+        let quad = kii + km[j_best * n + j_best] - 2.0 * km[i_row + j_best]
+        let denom = if quad > 1e-12 { quad } else { 1e-12 }
+        let delta_raw = (g_max - (zj - fm[j_best])) / denom
+        let cap_i = if zi > 0.0 { cval - ai_old } else { ai_old }
+        let cap_j = if zj > 0.0 { aj_old } else { cval - aj_old }
+        let cap_min = if cap_i < cap_j { cap_i } else { cap_j }
+        let delta = if delta_raw < cap_min { delta_raw } else { cap_min }
+        if delta <= 0.0 { break }
+
+        let ai_raw = ai_old + zi * delta
+        let aj_raw = aj_old - zj * delta
+        let ai_new = if ai_raw < 0.0 { 0.0 } else if ai_raw > cval { cval } else { ai_raw }
+        let aj_new = if aj_raw < 0.0 { 0.0 } else if aj_raw > cval { cval } else { aj_raw }
+        let wi = zi * (ai_new - ai_old)
+        let wj = zj * (aj_new - aj_old)
+        if wi == 0.0 && wj == 0.0 { break }
+        am[i_best] = ai_new
+        am[j_best] = aj_new
+        svm_update_f_val(mut fm, km, n, i_best, j_best, wi, wj)
+        step += 1
     }
+
+    // LIBSVM calculate_rho: average over free support vectors, else midpoint of KKT bounds.
+    let free_sum: f64 = 0.0
+    let n_free: u64 = 0
+    let lb: f64 = 0.0
+    let ub: f64 = 0.0
+    let have_lb = false
+    let have_ub = false
+    let r: u64 = 0
+    while r < n {
+        let ar = am[r]
+        let zr = zs[r]
+        let ur = zr - fm[r]
+        if ar > 1e-8 && ar < cval - 1e-8 {
+            free_sum += ur
+            n_free += 1
+        } else {
+            if (zr > 0.0 && ar < cval) || (zr < 0.0 && ar > 0.0) {
+                if !have_lb || ur > lb { have_lb = true; lb = ur }
+            }
+            if (zr < 0.0 && ar < cval) || (zr > 0.0 && ar > 0.0) {
+                if !have_ub || ur < ub { have_ub = true; ub = ur }
+            }
+        }
+        r += 1
+    }
+    let b: f64 = if n_free > 0 {
+        free_sum / n_free.to_f64()
+    } else if have_lb && have_ub {
+        0.5 * (lb + ub)
+    } else {
+        0.0
+    }
+
     let sv_x: Vec<f64> = []
     let sv_alphas: Vec<f64> = []
     let sv_signs: Vec<f64> = []
     let sv_indices: Vec<u64> = []
     for i in 0..n {
-        if alphas[i] > 1e-8 {
+        if am[i] > 1e-8 {
             sv_indices.push(i)
-            sv_alphas.push(alphas[i])
-            sv_signs.push(z[i])
+            sv_alphas.push(am[i])
+            sv_signs.push(zs[i])
+            let base = i * p
             for j in 0..p {
-                sv_x.push(x.get(i, j)?)
+                sv_x.push(xv[base + j])
             }
         }
     }
@@ -339,31 +394,123 @@ pub fn SvmClassifier.fit(model: SvmClassifier, x: bml.array.Array, y: bml.array.
     }
 }
 
+@overflow(wrap)
 pub fn FittedSvmClassifier.decision_function(f: FittedSvmClassifier, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
     s4_check_predict_x(x, f.n_features)?
-    let out: Vec<f64> = []
-    for i in 0..x.rows() {
-        let acc: f64 = f.intercept_b
-        for s in 0..f.sv_alphas.len() {
-            let kv = svm_kernel_query_sv(x, i, f.sv_x, s, f.kernel, f.n_features)?
-            acc += f.sv_alphas[s] * f.sv_signs[s] * kv
-        }
-        out.push(acc)
+    let rows = x.rows()
+    let p = f.n_features
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
     }
-    bml.array.Vector.from_f64(out)
+    let svx = f.sv_x.view_of()
+    let sva = f.sv_alphas.view_of()
+    let svs = f.sv_signs.view_of()
+    let n_sv = sva.len()
+    let out = std.Vec.with_capacity<f64>(rows)
+    if rows >= 8 && n_sv >= 8 {
+        let dual = std.Vec.with_capacity<f64>(n_sv)
+        let s0: u64 = 0
+        while s0 < n_sv { dual.push(sva[s0] * svs[s0]); s0 += 1 }
+        let ds = dual.view_of()
+        let dots = std.Vec.filled<f64>(rows * n_sv, 0.0)
+        let dm = dots.view_of_mut()
+        bml.array.gemm_f64_nt_into(xv, svx, mut dm, rows, p, n_sv, false)
+        match f.kernel {
+            .Linear => {
+                let i: u64 = 0
+                while i < rows {
+                    out.push(f.intercept_b + bml.array.dot_f64_offset(dm, i * n_sv, ds, 0, n_sv))
+                    i += 1
+                }
+            }
+            .Rbf { gamma } => {
+                let sv_norms = std.Vec.with_capacity<f64>(n_sv)
+                let sn: u64 = 0
+                while sn < n_sv {
+                    sv_norms.push(bml.array.dot_f64_offset(svx, sn * p, svx, sn * p, p))
+                    sn += 1
+                }
+                let sns = sv_norms.view_of()
+                let i: u64 = 0
+                while i < rows {
+                    let qn = bml.array.dot_f64_offset(xv, i * p, xv, i * p, p)
+                    let row = i * n_sv
+                    let acc = f.intercept_b
+                    let s: u64 = 0
+                    while s < n_sv {
+                        let norm_sum = qn + sns[s]
+                        let d2_est = norm_sum - 2.0 * dm[row + s]
+                        let d2 = if d2_est <= 1e-3 * norm_sum {
+                            bml.array.sq_dist_f64_offset(xv, i * p, svx, s * p, p)
+                        } else {
+                            d2_est
+                        }
+                        let kv = (-gamma * d2).exp()
+                        acc += ds[s] * kv
+                        s += 1
+                    }
+                    out.push(acc)
+                    i += 1
+                }
+            }
+            .Polynomial { degree, coef0, gamma } => {
+                let i: u64 = 0
+                while i < rows {
+                    let row = i * n_sv
+                    let acc = f.intercept_b
+                    let s: u64 = 0
+                    while s < n_sv {
+                        acc += ds[s] * svm_pow_int(gamma * dm[row + s] + coef0, degree)
+                        s += 1
+                    }
+                    out.push(acc)
+                    i += 1
+                }
+            }
+            .Sigmoid { gamma, coef0 } => {
+                let i: u64 = 0
+                while i < rows {
+                    let row = i * n_sv
+                    let acc = f.intercept_b
+                    let s: u64 = 0
+                    while s < n_sv {
+                        acc += ds[s] * (gamma * dm[row + s] + coef0).tanh()
+                        s += 1
+                    }
+                    out.push(acc)
+                    i += 1
+                }
+            }
+        }
+    } else {
+        let i: u64 = 0
+        while i < rows {
+            let q_off = i * p
+            let acc: f64 = f.intercept_b
+            let s: u64 = 0
+            while s < n_sv {
+                let kv = svm_kernel_flat(xv, q_off, svx, s * p, f.kernel, p)
+                acc += sva[s] * svs[s] * kv
+                s += 1
+            }
+            out.push(acc)
+            i += 1
+        }
+    }
+    bml.array.Vector.from_vec_f64(move out)
 }
 
 pub fn FittedSvmClassifier.predict(f: FittedSvmClassifier, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
     let decisions = f.decision_function(x)?
-    let out: Vec<f64> = []
-    for i in 0..decisions.len() {
-        if (decisions.get(i)?) > 0.0 {
-            out.push(f.classes[1])
-        } else {
-            out.push(f.classes[0])
-        }
+    let n = decisions.len()
+    let out = std.Vec.with_capacity<f64>(n)
+    let ds = decisions.as_f64_slice() ?? []
+    for i in 0..n {
+        out.push(if ds[i] > 0.0 { f.classes[1] } else { f.classes[0] })
     }
-    bml.array.Vector.from_f64(out)
+    bml.array.Vector.from_vec_f64(move out)
 }
 
 pub fn FittedSvmClassifier.score(f: FittedSvmClassifier, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
@@ -375,43 +522,39 @@ pub fn FittedSvmClassifier.classes(f: FittedSvmClassifier) -> bml.array.Vector {
     bml.array.Vector.from_f64(f.classes.clone())
 }
 
-/// Intercept (bias) of the decision function.
 pub fn FittedSvmClassifier.intercept(f: FittedSvmClassifier) -> f64 {
     f.intercept_b
 }
 
-/// Support vector rows retained from training, as an (n_sv, p) array.
 pub fn FittedSvmClassifier.support_vectors(f: FittedSvmClassifier) -> bml.array.Array fails { bml.core.Error } {
     bml.array.Array.from_f64(f.sv_alphas.len(), f.n_features, f.sv_x.clone())?
 }
 
-/// Training row indices of the retained support vectors (f64-encoded).
 pub fn FittedSvmClassifier.support_vector_indices(f: FittedSvmClassifier) -> bml.array.Vector {
-    let out: Vec<f64> = []
+    let out = std.Vec.with_capacity<f64>(f.sv_indices.len())
     for i in 0..f.sv_indices.len() {
         out.push(f.sv_indices[i].to_f64())
     }
-    bml.array.Vector.from_f64(out)
+    bml.array.Vector.from_vec_f64(move out)
 }
 
-/// Positive dual coefficients alpha for each retained support vector.
 pub fn FittedSvmClassifier.alphas(f: FittedSvmClassifier) -> bml.array.Vector {
     bml.array.Vector.from_f64(f.sv_alphas.clone())
 }
 
-/// Signed dual coefficients alpha * z for each support vector (z = +/-1).
 pub fn FittedSvmClassifier.dual_coef(f: FittedSvmClassifier) -> bml.array.Vector {
-    let out: Vec<f64> = []
+    let out = std.Vec.with_capacity<f64>(f.sv_alphas.len())
     for i in 0..f.sv_alphas.len() {
         out.push(f.sv_alphas[i] * f.sv_signs[i])
     }
-    bml.array.Vector.from_f64(out)
+    bml.array.Vector.from_vec_f64(move out)
 }
 
 pub fn FittedSvmClassifier.n_support_vectors(f: FittedSvmClassifier) -> u64 {
     f.sv_alphas.len()
 }
 
+@overflow(wrap)
 pub fn SvmRegressor.fit(model: SvmRegressor, x: bml.array.Array, y: bml.array.Vector) -> FittedSvmRegressor fails { bml.core.Error } {
     if !model.C.is_finite() || model.C <= 0.0 {
         fail bml.core.Error.InvalidConfig { code: 24 }
@@ -436,61 +579,98 @@ pub fn SvmRegressor.fit(model: SvmRegressor, x: bml.array.Array, y: bml.array.Ve
     let n = x.rows()
     let p = x.cols()
     let nf = n.to_f64()
+    let inv_nf = 1.0 / nf
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
     let yv = s4_vector_values(y)
-    let w: Vec<f64> = []
-    for _ in 0..p {
-        w.push(0.0)
-    }
-    let b: f64 = yv[0]
+    let w = std.Vec.filled<f64>(p, 0.0)
+    let grad_w = std.Vec.filled<f64>(p, 0.0)
     let y_sum: f64 = 0.0
-    for i in 0..n {
-        y_sum += yv[i]
-    }
-    b = y_sum / nf
+    for i in 0..n { y_sum += yv[i] }
+    let b = y_sum * inv_nf
+    let best_w = w.clone()
+    let best_b = b
+    let best_obj = std.f64.INFINITY
     let epochs_run: u64 = 0
     for t in 0..model.max_iter {
         epochs_run = t + 1
-        let grad_w: Vec<f64> = []
+        let ws = w.view_of()
+        let gm = grad_w.view_of_mut()
+        let w_sq: f64 = 0.0
         for j in 0..p {
-            grad_w.push(w[j] / nf)
+            let wj = ws[j]
+            w_sq += wj * wj
+            gm[j] = wj * inv_nf
         }
         let grad_b: f64 = 0.0
+        let loss_sum: f64 = 0.0
         for i in 0..n {
-            let pred: f64 = b
-            for j in 0..p {
-                pred += w[j] * x.get(i, j)?
-            }
+            let row_off = i * p
+            let pred = b + bml.array.dot_f64_offset(xv, row_off, ws, 0, p)
             let r = yv[i] - pred
-            if r.abs() > model.epsilon {
+            let ar = r.abs()
+            if ar > model.epsilon {
+                loss_sum += ar - model.epsilon
                 let s = if r > 0.0 { 1.0 } else { -1.0 }
-                let coef = -model.C * s / nf
-                for j in 0..p {
-                    grad_w[j] += coef * x.get(i, j)?
-                }
+                let coef = -model.C * s * inv_nf
+                bml.array.axpy_f64_offset(mut gm, 0, xv, row_off, coef, p)
                 grad_b += coef
             }
         }
+        let obj = 0.5 * inv_nf * w_sq + model.C * inv_nf * loss_sum
+        if obj < best_obj {
+            best_obj = obj
+            let _ = std.slice.copy_from<f64>(mut best_w.view_of_mut(), ws)
+            best_b = b
+        }
         let step = model.eta0 / (1.0 + t.to_f64() / 100.0)
         let max_change: f64 = 0.0
+        let max_grad: f64 = grad_b.abs()
+        let wm = w.view_of_mut()
+        let gsr = grad_w.view_of()
         for j in 0..p {
-            let change = step * grad_w[j]
-            w[j] -= change
-            if change.abs() > max_change {
-                max_change = change.abs()
+            let gj = gsr[j]
+            if gj.abs() > max_grad { max_grad = gj.abs() }
+            let change = step * gj
+            wm[j] -= change
+            if !wm[j].is_finite() {
+                fail bml.core.Error.NonFinite { index: j }
             }
+            let ac = change.abs()
+            if ac > max_change { max_change = ac }
         }
         let change_b = step * grad_b
         b -= change_b
-        if change_b.abs() > max_change {
-            max_change = change_b.abs()
+        if !b.is_finite() {
+            fail bml.core.Error.NonFinite { index: p }
         }
-        if max_change <= model.tol {
-            break
+        if change_b.abs() > max_change { max_change = change_b.abs() }
+        if max_grad <= model.tol || max_change <= model.tol { break }
+    }
+    // Evaluate final iterate against best seen primal objective.
+    {
+        let ws = w.view_of()
+        let w_sq = bml.array.dot_f64_offset(ws, 0, ws, 0, p)
+        let loss_sum: f64 = 0.0
+        for i in 0..n {
+            let pred = b + bml.array.dot_f64_offset(xv, i * p, ws, 0, p)
+            let ar = (yv[i] - pred).abs()
+            if ar > model.epsilon {
+                loss_sum += ar - model.epsilon
+            }
+        }
+        let final_obj = 0.5 * inv_nf * w_sq + model.C * inv_nf * loss_sum
+        if final_obj < best_obj {
+            let _ = std.slice.copy_from<f64>(mut best_w.view_of_mut(), ws)
+            best_b = b
         }
     }
     FittedSvmRegressor {
-        coefficients: bml.array.Vector.from_f64(w)
-        intercept_v: b
+        coefficients: bml.array.Vector.from_vec_f64(move best_w)
+        intercept_v: best_b
         n_iter_v: epochs_run
         n_features: p
     }
@@ -508,17 +688,22 @@ pub fn FittedSvmRegressor.n_iter(f: FittedSvmRegressor) -> u64 {
     f.n_iter_v
 }
 
+@overflow(wrap)
 pub fn FittedSvmRegressor.predict(f: FittedSvmRegressor, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
     s4_check_predict_x(x, f.n_features)?
-    let out: Vec<f64> = []
-    for i in 0..x.rows() {
-        let acc: f64 = f.intercept_v
-        for j in 0..f.n_features {
-            acc += x.get(i, j)? * f.coefficients.get(j)?
-        }
-        out.push(acc)
+    let p = f.n_features
+    let rows = x.rows()
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
     }
-    bml.array.Vector.from_f64(out)
+    let cs = f.coefficients.as_f64_slice() ?? []
+    let out = std.Vec.with_capacity<f64>(rows)
+    for i in 0..rows {
+        out.push(f.intercept_v + bml.array.dot_f64_offset(xv, i * p, cs, 0, p))
+    }
+    bml.array.Vector.from_vec_f64(move out)
 }
 
 pub fn FittedSvmRegressor.score(f: FittedSvmRegressor, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {

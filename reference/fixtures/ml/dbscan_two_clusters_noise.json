@@ -1,0 +1,126 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/dbscan_two_clusters_noise",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.cluster.DBSCAN"
+  },
+  "operation": "dbscan",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        9,
+        2
+      ],
+      "data": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          0.1,
+          0.0
+        ],
+        [
+          0.0,
+          0.1
+        ],
+        [
+          0.1,
+          0.1
+        ],
+        [
+          5.0,
+          5.0
+        ],
+        [
+          5.1,
+          5.0
+        ],
+        [
+          5.0,
+          5.1
+        ],
+        [
+          5.1,
+          5.1
+        ],
+        [
+          10.0,
+          -3.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "eps": 0.6,
+    "min_samples": 3
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "labels": {
+        "dtype": "i64",
+        "shape": [
+          9
+        ],
+        "data": [
+          0,
+          0,
+          0,
+          0,
+          1,
+          1,
+          1,
+          1,
+          -1
+        ]
+      },
+      "core_sample_indices": {
+        "dtype": "i64",
+        "shape": [
+          8
+        ],
+        "data": [
+          0,
+          1,
+          2,
+          3,
+          4,
+          5,
+          6,
+          7
+        ]
+      },
+      "n_clusters": 2,
+      "noise_count": 1
+    }
+  },
+  "comparators": {
+    "labels": {
+      "kind": "int_exact"
+    },
+    "core_sample_indices": {
+      "kind": "int_exact"
+    },
+    "n_clusters": {
+      "kind": "int_exact"
+    },
+    "noise_count": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "DBSCAN(eps=0.6, min_samples=3) on 9x2 two tight clusters plus one outlier; labels/core_sample_indices_ from sklearn.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

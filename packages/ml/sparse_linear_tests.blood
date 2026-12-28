@@ -145,4 +145,33 @@ test "SGDRegressor squared and absolute losses and HuberRegressor outlier robust
         _ => false,
     }
     assert bad_delta
+
+    // Unregularized HuberRegressor (alpha == 0.0) handles collinear columns via weighted QR/SVD
+    // without failing or squaring condition numbers, and SGD handles large eta0 * alpha cleanly.
+    let x_col = bml.array.Array.from_f64(7, 2, [
+        -3.0, -3.0,
+        -2.0, -2.0,
+        -1.0, -1.0,
+         0.0,  0.0,
+         1.0,  1.0,
+         2.0,  2.0,
+         3.0,  3.0,
+    ])?
+    let huber0 = (HuberRegressor { alpha: 0.0, delta: 1.35, max_iter: 100, tol: 1e-7 }).fit(x_col.clone(), y_outlier)?
+    let huber0_mse = mean_squared_error(y_clean.clone(), huber0.predict(x_col)?)?
+    assert huber0_mse < 0.5
+
+    let y_bin = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    let sgd_large_pen = (SGDClassifier { alpha: 100.0, eta0: 0.5, max_iter: 30 }).fit(x.clone(), y_bin)?
+    assert sgd_large_pen.coefficients().get(0)?.is_finite()
+    assert sgd_large_pen.intercept().is_finite()
+
+    let sgd_div = try {
+        let _ = (SGDRegressor { loss: .Squared, alpha: 0.0, eta0: 1.0e8, max_iter: 50 }).fit(x, y_clean)?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: _ } => true,
+        _ => false,
+    }
+    assert sgd_div
 }

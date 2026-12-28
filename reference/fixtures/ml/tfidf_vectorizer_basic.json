@@ -1,0 +1,116 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/tfidf_vectorizer_basic",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.feature_extraction.text.TfidfVectorizer"
+  },
+  "operation": "tfidf_vectorizer",
+  "inputs": {
+    "corpus": "The cat sat on the mat\nthe dog sat on the log\ncat dog bird bird\nthe cat and the dog"
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "features": "and|bird|cat|dog|log|mat|on|sat|the",
+      "idf": {
+        "dtype": "f64",
+        "shape": [
+          9
+        ],
+        "data": [
+          1.916290731874155,
+          1.916290731874155,
+          1.2231435513142097,
+          1.2231435513142097,
+          1.916290731874155,
+          1.916290731874155,
+          1.5108256237659907,
+          1.5108256237659907,
+          1.2231435513142097
+        ]
+      },
+      "tfidf": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          9
+        ],
+        "data": [
+          [
+            0.0,
+            0.0,
+            0.3085191433000145,
+            0.0,
+            0.0,
+            0.4833548558354761,
+            0.3810825202153673,
+            0.3810825202153673,
+            0.617038286600029
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            0.3085191433000145,
+            0.4833548558354761,
+            0.0,
+            0.3810825202153673,
+            0.3810825202153673,
+            0.617038286600029
+          ],
+          [
+            0.0,
+            0.9114648726454823,
+            0.29088811073448395,
+            0.29088811073448395,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            0.5388145234551656,
+            0.0,
+            0.34391833073996475,
+            0.34391833073996475,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.6878366614799295
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "features": {
+      "kind": "exact"
+    },
+    "idf": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "tfidf": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "TfidfVectorizer() default (smooth_idf, l2 norm) on the 4-doc corpus; idf_ and tfidf matrix.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

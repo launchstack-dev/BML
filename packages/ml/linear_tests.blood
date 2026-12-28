@@ -83,29 +83,40 @@ test "Ridge regularizes a constant column" {
     assert fit.coefficients().get(0)?.abs() < 1e-12
 }
 
-test "LinearRegression singular design fails" {
+test "LinearRegression handles rank-deficient and nearly-collinear 1e-8 designs" {
+    // Collinear duplicate columns return minimum-norm least squares [0.5, 0.5] via SVD fallback.
     let x = bml.array.Array.from_f64(3, 2, [1.0, 1.0, 2.0, 2.0, 3.0, 3.0])?
     let y = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
-    let singular = try {
-        let fit = (LinearRegression {}).fit(x, y)?
-        let _ = fit.intercept()
-        false
-    } catch {
-        bml.core.Error.Singular { pivot: _ } => true,
-        _ => false,
-    }
-    assert singular
+    let fit_dup = (LinearRegression {}).fit(x.clone(), y.clone())?
+    assert (fit_dup.coefficients().get(0)? - 0.5).abs() < 1e-11
+    assert (fit_dup.coefficients().get(1)? - 0.5).abs() < 1e-11
+    assert fit_dup.intercept().abs() < 1e-11
+    assert (fit_dup.score(x, y.clone())? - 1.0).abs() < 1e-12
 
+    // Constant column zeroes out the uninformative slope cleanly.
     let constant = bml.array.Array.from_f64(3, 2, [1.0, 2.0, 1.0, 3.0, 1.0, 4.0])?
-    let singular_constant = try {
-        let fit = (LinearRegression {}).fit(constant, y)?
-        let _ = fit.intercept()
-        false
-    } catch {
-        bml.core.Error.Singular { pivot: 0 } => true,
-        _ => false,
-    }
-    assert singular_constant
+    let fit_const = (LinearRegression {}).fit(constant.clone(), y.clone())?
+    assert fit_const.coefficients().get(0)?.abs() < 1e-12
+    assert (fit_const.coefficients().get(1)? - 1.0).abs() < 1e-11
+    assert (fit_const.intercept() + 1.0).abs() < 1e-11
+    assert (fit_const.score(constant, y)? - 1.0).abs() < 1e-12
+
+    // Full-rank nearly-collinear 1e-8 perturbation (kappa ~ 1e8, where normal-equation Cholesky fails)
+    // solves directly via centered Householder QR without squaring the condition number.
+    let x_ill = bml.array.Array.from_f64(6, 2, [
+        1.0, 1.0,
+        2.0, 2.0 + 1.0e-8,
+        3.0, 3.0,
+        4.0, 4.0 - 1.0e-8,
+        5.0, 5.0 + 1.0e-8,
+        6.0, 6.0 - 1.0e-8,
+    ])?
+    let y_ill = bml.array.Vector.from_f64([3.0, 5.0 + 2.0e-8, 7.0, 9.0 - 2.0e-8, 11.0 + 2.0e-8, 13.0 - 2.0e-8])
+    let fit_ill = (LinearRegression {}).fit(x_ill.clone(), y_ill.clone())?
+    assert (fit_ill.coefficients().get(0)? + fit_ill.coefficients().get(1)? - 2.0).abs() < 1e-7
+    assert (fit_ill.coefficients().get(1)? - 2.0).abs() < 1e-5
+    assert (fit_ill.intercept() - 1.0).abs() < 1e-7
+    assert (fit_ill.score(x_ill, y_ill)? - 1.0).abs() < 1e-14
 }
 
 test "Linear and Ridge validation errors" {

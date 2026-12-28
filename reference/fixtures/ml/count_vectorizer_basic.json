@@ -1,0 +1,94 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/count_vectorizer_basic",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.feature_extraction.text.CountVectorizer"
+  },
+  "operation": "count_vectorizer",
+  "inputs": {
+    "corpus": "The cat sat on the mat\nthe dog sat on the log\ncat dog bird bird\nthe cat and the dog"
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "features": "and|bird|cat|dog|log|mat|on|sat|the",
+      "counts": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          9
+        ],
+        "data": [
+          [
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            2.0
+          ],
+          [
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            1.0,
+            1.0,
+            2.0
+          ],
+          [
+            0.0,
+            2.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          [
+            1.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            2.0
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "features": {
+      "kind": "exact"
+    },
+    "counts": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "CountVectorizer() default (lowercase, token_pattern >=2 word chars) fit_transform on 4-doc corpus; features sorted lexicographically.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

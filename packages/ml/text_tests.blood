@@ -1,0 +1,96 @@
+namespace bml.ml
+
+test "CountVectorizer tokenization vocabulary and counts" {
+    let tokens = tokenize_text("Hello, WORLD! a bb c3po_x", true)
+    assert tokens == ["hello", "world", "bb", "c3po_x"]
+    let tokens_keep_case = tokenize_text("Hello WORLD", false)
+    assert tokens_keep_case == ["Hello", "WORLD"]
+    let docs: Vec<str> = []
+    docs.push("the cat sat")
+    docs.push("the dog sat")
+    docs.push("cat dog bird!")
+    let fitted = (CountVectorizer {}).fit(docs.clone())?
+    assert fitted.get_feature_names() == ["bird", "cat", "dog", "sat", "the"]
+    assert fitted.vocabulary_size() == 5
+    let counts = fitted.transform(docs.clone())?
+    assert counts.shape() == (3, 5)
+    assert counts.get(0, 4)? == 1.0 && counts.get(0, 1)? == 1.0 && counts.get(2, 0)? == 1.0
+    assert counts.get(1, 0)? == 0.0
+    // Bigrams and min_df=2 drop bird (df=1).
+    let bigram = (CountVectorizer { ngram_min: 1, ngram_max: 2, min_df: 2.0 }).fit(docs.clone())?
+    // Bigrams "the cat"/"the dog" have df=1 and are dropped by min_df=2.
+    assert bigram.get_feature_names() == ["cat", "dog", "sat", "the"]
+    // Binary counts.
+    let binary_docs: Vec<str> = []
+    binary_docs.push("cat cat cat dog")
+    let bf = (CountVectorizer { binary: true }).fit(binary_docs.clone())?
+    let bc = bf.transform(binary_docs)?
+    assert bc.get(0, 0)? == 1.0 && bc.get(0, 1)? == 1.0
+    // Unseen tokens are ignored at transform time.
+    let unseen: Vec<str> = []
+    unseen.push("zebra cat")
+    let uc = fitted.transform(unseen)?
+    assert uc.get(0, 1)? == 1.0 && uc.sum() == 1.0
+    // Validation.
+    let bad_ngram = try { (CountVectorizer { ngram_min: 0 }).fit(docs.clone())?; false } catch { bml.core.Error.InvalidConfig { code: 70 } => true, _ => false }
+    assert bad_ngram
+    let empty_vocab = try { (CountVectorizer { min_df: 99.0 }).fit(docs.clone())?; false } catch { bml.core.Error.InvalidConfig { code: 74 } => true, _ => false }
+    assert empty_vocab
+}
+
+test "TfidfTransformer smooth idf sublinear and norms" {
+    let counts = bml.array.Array.from_f64(3, 3, [
+        1.0, 1.0, 0.0,
+        1.0, 0.0, 1.0,
+        2.0, 1.0, 0.0,
+    ])?
+    let model = TfidfTransformer {}
+    let fitted = model.fit(counts.clone())?
+    // df = [3, 2, 1], n = 3, smooth idf = ln((1+3)/(1+df)) + 1.
+    let idf = fitted.idf()
+    assert (idf.get(0)? - 1.0).abs() < 1.0e-15
+    assert (idf.get(1)? - (4.0f64.ln() - 3.0f64.ln() + 1.0)).abs() < 1.0e-15
+    assert (idf.get(2)? - (4.0f64.ln() - 2.0f64.ln() + 1.0)).abs() < 1.0e-15
+    let out = fitted.transform(counts.clone())?
+    for i in 0..3 {
+        let norm = (out.get(i, 0)?.pow(2.0) + out.get(i, 1)?.pow(2.0) + out.get(i, 2)?.pow(2.0)).sqrt()
+        assert (norm - 1.0).abs() < 1.0e-12
+    }
+    let sub = (TfidfTransformer { sublinear_tf: true, norm: .None }).fit(counts.clone())?
+    let sub_out = sub.transform(counts.clone())?
+    // sublinear tf for count 2 is 1 + ln(2), times idf[0]=1, no norm.
+    assert (sub_out.get(2, 0)? - (1.0 + 2.0f64.ln())).abs() < 1.0e-15
+    let wrong_cols = try { fitted.transform(bml.array.Array.from_f64(1, 2, [1.0, 1.0])?)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true, _ => false }
+    assert wrong_cols
+}
+
+test "TfidfVectorizer end to end matches manual count then tfidf" {
+    let docs: Vec<str> = []
+    docs.push("the cat sat on the mat")
+    docs.push("the dog sat on the log")
+    docs.push("cat dog bird bird")
+    let (fitted, out) = (TfidfVectorizer {}).fit_transform(docs.clone())?
+    assert fitted.get_feature_names().len() == 8
+    assert out.shape() == (3, 8)
+    for i in 0..3 {
+        let sq: f64 = 0.0
+        for j in 0..8 {
+            let v = out.get(i, j)?
+            sq += v * v
+        }
+        assert (sq.sqrt() - 1.0).abs() < 1.0e-12
+    }
+    // idf of "the" (df=2 of 3, smooth) and of "bird" (df=1).
+    let names = fitted.get_feature_names()
+    let idf = fitted.idf()
+    for j in 0..names.len() {
+        if names[j] == "the" { assert (idf.get(j)? - (4.0f64.ln() - 3.0f64.ln() + 1.0)).abs() < 1.0e-15 }
+        if names[j] == "bird" { assert (idf.get(j)? - (4.0f64.ln() - 2.0f64.ln() + 1.0)).abs() < 1.0e-15 }
+    }
+    let again = fitted.transform(docs.clone())?
+    for i in 0..24 {
+        assert std.f64.to_bits(out.get_linear(i)?) == std.f64.to_bits(again.get_linear(i)?)
+    }
+    let bad_max = try { (TfidfVectorizer { max_df: 0.0 }).fit(docs.clone())?; false } catch { bml.core.Error.InvalidConfig { code: 71 } => true, _ => false }
+    assert bad_max
+}

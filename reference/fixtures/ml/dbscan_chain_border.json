@@ -1,0 +1,96 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/dbscan_chain_border",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.cluster.DBSCAN"
+  },
+  "operation": "dbscan",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        5,
+        1
+      ],
+      "data": [
+        [
+          0.0
+        ],
+        [
+          0.45
+        ],
+        [
+          0.9
+        ],
+        [
+          1.35
+        ],
+        [
+          1.8
+        ]
+      ]
+    }
+  },
+  "options": {
+    "eps": 0.5,
+    "min_samples": 3
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "labels": {
+        "dtype": "i64",
+        "shape": [
+          5
+        ],
+        "data": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "core_sample_indices": {
+        "dtype": "i64",
+        "shape": [
+          3
+        ],
+        "data": [
+          1,
+          2,
+          3
+        ]
+      },
+      "n_clusters": 1,
+      "noise_count": 0
+    }
+  },
+  "comparators": {
+    "labels": {
+      "kind": "int_exact"
+    },
+    "core_sample_indices": {
+      "kind": "int_exact"
+    },
+    "n_clusters": {
+      "kind": "int_exact"
+    },
+    "noise_count": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "DBSCAN(eps=0.5, min_samples=3) on a 5x1 chain; endpoint 1.8 is a border point of cluster 0.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}

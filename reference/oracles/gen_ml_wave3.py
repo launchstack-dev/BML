@@ -8,12 +8,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from sklearn.feature_extraction.text import CountVectorizer, TfidfTransformer, TfidfVectorizer
 from sklearn.feature_selection import RFE, SelectKBest, VarianceThreshold, chi2, f_classif
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF
 from sklearn.impute import SimpleImputer
 from sklearn.isotonic import IsotonicRegression
-from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, Ridge
+from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, LogisticRegression, Ridge
+from sklearn.multiclass import OneVsRestClassifier
 from sklearn.metrics import (
     confusion_matrix,
     f1_score,
@@ -26,6 +28,7 @@ from sklearn.metrics import (
 from sklearn.model_selection import GridSearchCV, KFold, cross_val_score
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import MinMaxScaler, OneHotEncoder, PolynomialFeatures, RobustScaler, StandardScaler
+from sklearn.cluster import DBSCAN
 from sklearn.svm import SVC
 
 ORACLES_DIR = Path(__file__).resolve().parent
@@ -624,6 +627,208 @@ def build() -> list[dict[str, Any]]:
             options={"n_splits": 3, "pipe_alpha": 0.5, "alphas": alphas},
             int_keys={"best_index"},
             tol=TOL_FEAT,
+        )
+    )
+
+    # 21. DBSCAN: two tight clusters plus one noise point (eps=0.6, min_samples=3).
+    X_db = np.array(
+        [
+            [0.0, 0.0],
+            [0.1, 0.0],
+            [0.0, 0.1],
+            [0.1, 0.1],
+            [5.0, 5.0],
+            [5.1, 5.0],
+            [5.0, 5.1],
+            [5.1, 5.1],
+            [10.0, -3.0],
+        ],
+        dtype=np.float64,
+    )
+    db = DBSCAN(eps=0.6, min_samples=3).fit(X_db)
+    out.append(
+        fx(
+            "dbscan_two_clusters_noise",
+            "sklearn.cluster.DBSCAN",
+            "dbscan",
+            {"X": arr(X_db, "f64")},
+            {
+                "labels": arr(db.labels_, "i64"),
+                "core_sample_indices": arr(db.core_sample_indices_, "i64"),
+                "n_clusters": int(len(set(db.labels_) - {-1})),
+                "noise_count": int(np.sum(db.labels_ == -1)),
+            },
+            "DBSCAN(eps=0.6, min_samples=3) on 9x2 two tight clusters plus one outlier; labels/core_sample_indices_ from sklearn.",
+            options={"eps": 0.6, "min_samples": 3},
+            int_keys={"labels", "core_sample_indices", "n_clusters", "noise_count"},
+        )
+    )
+
+    # 22. DBSCAN chain expansion with a border endpoint (core indices 1,2,3).
+    X_chain = np.array([[0.0], [0.45], [0.9], [1.35], [1.8]], dtype=np.float64)
+    dbc = DBSCAN(eps=0.5, min_samples=3).fit(X_chain)
+    out.append(
+        fx(
+            "dbscan_chain_border",
+            "sklearn.cluster.DBSCAN",
+            "dbscan",
+            {"X": arr(X_chain, "f64")},
+            {
+                "labels": arr(dbc.labels_, "i64"),
+                "core_sample_indices": arr(dbc.core_sample_indices_, "i64"),
+                "n_clusters": int(len(set(dbc.labels_) - {-1})),
+                "noise_count": int(np.sum(dbc.labels_ == -1)),
+            },
+            "DBSCAN(eps=0.5, min_samples=3) on a 5x1 chain; endpoint 1.8 is a border point of cluster 0.",
+            options={"eps": 0.5, "min_samples": 3},
+            int_keys={"labels", "core_sample_indices", "n_clusters", "noise_count"},
+        )
+    )
+
+    # 23-24. One-vs-rest wrappers on a 3-class problem (labels 2, 5, 9).
+    X_ovr = np.array(
+        [
+            [0.0, 0.0],
+            [0.2, 0.1],
+            [0.1, 0.3],
+            [4.0, 0.0],
+            [4.2, 0.2],
+            [3.9, 0.1],
+            [0.0, 4.0],
+            [0.2, 4.1],
+            [0.1, 3.9],
+        ],
+        dtype=np.float64,
+    )
+    y_ovr = np.array([2, 2, 2, 5, 5, 5, 9, 9, 9], dtype=np.int64)
+    ovr_classes = np.array([2, 5, 9], dtype=np.int64)
+    # Manual OvR logistic: one binary LogisticRegression per class (alpha = 1/C).
+    ovr_dec_log = np.zeros((9, 3), dtype=np.float64)
+    ovr_proba_log = np.zeros((9, 3), dtype=np.float64)
+    for j, c in enumerate(ovr_classes):
+        yb = (y_ovr == c).astype(np.int64)
+        model = LogisticRegression(alpha=1.0, l1_ratio=0.0, solver="lbfgs", tol=1e-10, max_iter=1000).fit(X_ovr, yb)
+        ovr_dec_log[:, j] = model.decision_function(X_ovr)
+        ovr_proba_log[:, j] = model.predict_proba(X_ovr)[:, 1]
+    ovr_proba_log = ovr_proba_log / ovr_proba_log.sum(axis=1, keepdims=True)
+    ovr_pred_log = ovr_classes[np.argmax(ovr_dec_log, axis=1)]
+    out.append(
+        fx(
+            "ovr_logistic",
+            "sklearn.linear_model.LogisticRegression",
+            "ovr_logistic",
+            {"X": arr(X_ovr, "f64"), "y": arr(y_ovr, "i64")},
+            {
+                "classes": arr(ovr_classes, "i64"),
+                "decision_function": arr(ovr_dec_log, "f64"),
+                "predict_proba": arr(ovr_proba_log, "f64"),
+                "predict": arr(ovr_pred_log, "i64"),
+                "score": scalar(float(np.mean(ovr_pred_log == y_ovr)), "f64"),
+            },
+            "Manual OneVsRest LogisticRegression(alpha=1.0=C=1, lbfgs, tol=1e-10) per class [2,5,9]; decision columns, row-normalized sigmoid proba, argmax predict.",
+            options={"C": 1.0, "tol": 1e-9, "max_iter": 100},
+            int_keys={"classes", "predict"},
+            tol={"rtol": 1e-6, "atol": 1e-7},
+        )
+    )
+    ovr_svm = OneVsRestClassifier(SVC(C=1.0, kernel="rbf", gamma=0.5)).fit(X_ovr, y_ovr)
+    out.append(
+        fx(
+            "ovr_svm_rbf",
+            "sklearn.multiclass.OneVsRestClassifier",
+            "ovr_svm",
+            {"X": arr(X_ovr, "f64"), "y": arr(y_ovr, "i64")},
+            {
+                "classes": arr(ovr_svm.classes_.astype(np.int64), "i64"),
+                "decision_function": arr(np.asarray(ovr_svm.decision_function(X_ovr), dtype=np.float64), "f64"),
+                "predict": arr(ovr_svm.predict(X_ovr), "i64"),
+                "score": scalar(float(ovr_svm.score(X_ovr, y_ovr)), "f64"),
+            },
+            "OneVsRestClassifier(SVC(C=1.0, kernel='rbf', gamma=0.5)) on 9x2 3-class data; decision_function columns follow classes [2,5,9].",
+            options={"C": 1.0, "gamma": 0.5},
+            int_keys={"classes", "predict"},
+            tol=TOL_SVM,
+        )
+    )
+
+    # 25-27. Text vectorizers on a 4-document corpus.
+    corpus = [
+        "The cat sat on the mat",
+        "the dog sat on the log",
+        "cat dog bird bird",
+        "the cat and the dog",
+    ]
+    corpus_text = "\n".join(corpus)
+    cv = CountVectorizer()
+    counts_cv = cv.fit_transform(corpus)
+    out.append(
+        fx(
+            "count_vectorizer_basic",
+            "sklearn.feature_extraction.text.CountVectorizer",
+            "count_vectorizer",
+            {"corpus": corpus_text},
+            {
+                "features": "|".join(cv.get_feature_names_out()),
+                "counts": arr(counts_cv.toarray(), "f64"),
+            },
+            "CountVectorizer() default (lowercase, token_pattern >=2 word chars) fit_transform on 4-doc corpus; features sorted lexicographically.",
+            options={},
+        )
+    )
+    # comps for features string must be exact; patch comparator.
+    out[-1]["comparators"]["features"] = {"kind": "exact"}
+    cv2 = CountVectorizer(ngram_range=(1, 2), min_df=2)
+    counts_cv2 = cv2.fit_transform(corpus)
+    out.append(
+        fx(
+            "count_vectorizer_bigrams_min_df",
+            "sklearn.feature_extraction.text.CountVectorizer",
+            "count_vectorizer",
+            {"corpus": corpus_text},
+            {
+                "features": "|".join(cv2.get_feature_names_out()),
+                "counts": arr(counts_cv2.toarray(), "f64"),
+            },
+            "CountVectorizer(ngram_range=(1,2), min_df=2) on the same corpus; bigrams with df=1 dropped.",
+            options={"ngram_min": 1, "ngram_max": 2, "min_df": 2.0},
+        )
+    )
+    out[-1]["comparators"]["features"] = {"kind": "exact"}
+
+    tv = TfidfVectorizer()
+    tfidf_out = tv.fit_transform(corpus)
+    out.append(
+        fx(
+            "tfidf_vectorizer_basic",
+            "sklearn.feature_extraction.text.TfidfVectorizer",
+            "tfidf_vectorizer",
+            {"corpus": corpus_text},
+            {
+                "features": "|".join(tv.get_feature_names_out()),
+                "idf": arr(tv.idf_, "f64"),
+                "tfidf": arr(tfidf_out.toarray(), "f64"),
+            },
+            "TfidfVectorizer() default (smooth_idf, l2 norm) on the 4-doc corpus; idf_ and tfidf matrix.",
+            options={},
+        )
+    )
+    out[-1]["comparators"]["features"] = {"kind": "exact"}
+
+    counts_in = np.array([[1.0, 1.0, 0.0], [1.0, 0.0, 1.0], [2.0, 1.0, 0.0]])
+    tftr = TfidfTransformer()
+    tftr_out = tftr.fit_transform(counts_in)
+    out.append(
+        fx(
+            "tfidf_transformer_counts",
+            "sklearn.feature_extraction.text.TfidfTransformer",
+            "tfidf_transformer",
+            {"counts": arr(counts_in, "f64")},
+            {
+                "idf": arr(tftr.idf_, "f64"),
+                "transformed": arr(tftr_out.toarray(), "f64"),
+            },
+            "TfidfTransformer() default on fixed 3x3 counts; smooth idf and L2-normalized output.",
+            options={},
         )
     )
 

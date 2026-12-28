@@ -1,0 +1,359 @@
+namespace bml.ml
+
+// Text vectorization (CountVectorizer / TfidfTransformer / TfidfVectorizer)
+// mirroring scikit-learn defaults: lowercase first, tokens are runs of at
+// least two word characters ([A-Za-z0-9_], plus any non-ASCII code point),
+// word n-grams joined with single spaces, vocabulary sorted
+// lexicographically, `min_df`/`max_df` as counts when > 1 and as document
+// fractions when <= 1, smoothed idf = ln((1 + n) / (1 + df)) + 1 by default.
+
+/// Row norm applied by `TfidfTransformer`.
+@derive(Copy, Eq)
+pub enum TfidfNorm { L2, L1, None }
+
+/// Bag-of-words count vectorizer configuration.
+pub struct CountVectorizer {
+    pub lowercase: bool = true
+    pub ngram_min: u64 = 1
+    pub ngram_max: u64 = 1
+    pub min_df: f64 = 1.0
+    pub max_df: f64 = 1.0
+    pub max_features: u64 = 0
+    pub binary: bool = false
+    pub vocabulary: Option<Vec<str>> = .None
+}
+
+/// Fitted count vectorizer with lexicographically sorted vocabulary.
+pub struct FittedCountVectorizer {
+    priv vocab: Vec<str>
+    priv index_of: Map<str, u64>
+    priv lowercase: bool
+    priv ngram_min: u64
+    priv ngram_max: u64
+    pub binary: bool
+}
+
+/// TF-IDF reweighting of a count matrix.
+@derive(Copy, Eq)
+pub struct TfidfTransformer {
+    pub use_idf: bool = true
+    pub smooth_idf: bool = true
+    pub sublinear_tf: bool = false
+    pub norm: TfidfNorm = .L2
+}
+
+/// Fitted TF-IDF transformer (idf vector aligned with count columns).
+pub struct FittedTfidfTransformer {
+    priv idf: Vec<f64>
+    priv use_idf: bool
+    priv sublinear_tf: bool
+    priv norm: TfidfNorm
+}
+
+/// TF-IDF vectorizer configuration (count vocabulary + TF-IDF reweighting).
+pub struct TfidfVectorizer {
+    pub lowercase: bool = true
+    pub ngram_min: u64 = 1
+    pub ngram_max: u64 = 1
+    pub min_df: f64 = 1.0
+    pub max_df: f64 = 1.0
+    pub max_features: u64 = 0
+    pub binary: bool = false
+    pub vocabulary: Option<Vec<str>> = .None
+    pub use_idf: bool = true
+    pub smooth_idf: bool = true
+    pub sublinear_tf: bool = false
+    pub norm: TfidfNorm = .L2
+}
+
+/// Fitted TF-IDF vectorizer.
+pub struct FittedTfidfVectorizer {
+    priv counter: FittedCountVectorizer
+    priv transformer: FittedTfidfTransformer
+}
+
+priv fn text_is_word_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+priv fn text_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+priv fn text_flush_token(mut tokens: Vec<str>, mut current: Vec<u8>) {
+    if current.len() >= 2 {
+        tokens.push(std.text.from_utf8(current.clone()) ?? "")
+    }
+    current.clear()
+}
+
+/// Tokenize one document like sklearn's default `(?u)\b\w\w+\b` after optional lowercasing.
+/// Works on UTF-8 bytes: non-ASCII bytes count as word characters, so multi-byte
+/// characters are never split (token boundaries only occur at ASCII delimiters).
+pub fn tokenize_text(doc: str, lowercase: bool) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let current: Vec<u8> = []
+    let bytes = std.bytes.of_str(doc)
+    for b in bytes {
+        let ch = if lowercase { text_lower_byte(b) } else { b }
+        if text_is_word_byte(ch) {
+            current.push(ch)
+        } else {
+            text_flush_token(mut tokens, mut current)
+        }
+    }
+    text_flush_token(mut tokens, mut current)
+    tokens
+}
+
+priv fn text_ngrams(tokens: Vec<str>, min_n: u64, max_n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let total = tokens.len()
+    let n = min_n
+    while n <= max_n {
+        if n >= 1 && total >= n {
+            for i in 0..(total - n + 1) {
+                let gram: str = tokens[i].clone()
+                for j in 1..n {
+                    gram.push(" ")
+                    gram.push(tokens[i + j])
+                }
+                out.push(gram)
+            }
+        }
+        n += 1
+    }
+    out
+}
+
+priv fn text_check_config(lowercase: bool, min_n: u64, max_n: u64, min_df: f64, max_df: f64) -> () fails { bml.core.Error } {
+    let _ = lowercase
+    if min_n == 0 || max_n < min_n {
+        fail bml.core.Error.InvalidConfig { code: 70 }
+    }
+    // Note: min_df and max_df use different scales at the boundary value 1
+    // (see the threshold helpers), so they are not compared against each
+    // other here; an impossible combination yields an empty vocabulary,
+    // which fails in fit with code 74.
+    if !min_df.is_finite() || min_df < 0.0 || !max_df.is_finite() || max_df <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 71 }
+    }
+}
+
+priv fn text_min_df_threshold(value: f64, n_docs: u64) -> f64 {
+    // min_df: values >= 1 are absolute document counts (default 1.0 = at
+    // least one document); values in [0, 1) are fractions of the corpus.
+    if value >= 1.0 { value } else { value * n_docs.to_f64() }
+}
+
+priv fn text_max_df_threshold(value: f64, n_docs: u64) -> f64 {
+    // max_df: values in (0, 1] are fractions of the corpus (default 1.0 =
+    // all documents); values > 1 are absolute document counts.
+    if value > 1.0 { value } else { value * n_docs.to_f64() }
+}
+
+pub fn CountVectorizer.fit(model: CountVectorizer, docs: Vec<str>) -> FittedCountVectorizer fails { bml.core.Error } {
+    text_check_config(model.lowercase, model.ngram_min, model.ngram_max, model.min_df, model.max_df)?
+    if docs.is_empty() { fail bml.core.Error.EmptyInput }
+    let n_docs = docs.len()
+    let vocab: Vec<str> = []
+    match model.vocabulary {
+        .Some(given) => {
+            if given.is_empty() { fail bml.core.Error.InvalidConfig { code: 72 } }
+            for term in given { vocab.push(term.clone()) }
+            vocab.sort_by { a, b => std.text.cmp(a, b) }
+            for i in 1..vocab.len() {
+                if vocab[i] == vocab[i - 1] { fail bml.core.Error.InvalidConfig { code: 73 } }
+            }
+        }
+        .None => {
+            let doc_freq: Map<str, u64> = Map.new()
+            let term_freq: Map<str, u64> = Map.new()
+            for doc in docs {
+                let tokens = tokenize_text(doc, model.lowercase)
+                let grams = text_ngrams(tokens, model.ngram_min, model.ngram_max)
+                let seen: Map<str, bool> = Map.new()
+                for gram in grams {
+                    let total = (term_freq.lookup(gram.clone()) ?? 0) + 1
+                    term_freq.insert(gram.clone(), total)
+                    if !seen.contains(gram.clone()) {
+                        seen.insert(gram.clone(), true)
+                        let df = (doc_freq.lookup(gram.clone()) ?? 0) + 1
+                        doc_freq.insert(gram.clone(), df)
+                    }
+                }
+            }
+            let min_thr = text_min_df_threshold(model.min_df, n_docs)
+            let max_thr = text_max_df_threshold(model.max_df, n_docs)
+            let kept: Vec<str> = []
+            for term in doc_freq.keys_view() {
+                let df = (doc_freq.lookup(term) ?? 0).to_f64()
+                if df >= min_thr && df <= max_thr {
+                    kept.push(term.clone())
+                }
+            }
+            if model.max_features > 0 && kept.len() > model.max_features {
+                let ranked: Vec<str> = []
+                for term in kept { ranked.push(term.clone()) }
+                // Rank by total term frequency descending (ties: term ascending), keep top-K.
+                ranked.sort_by { a, b =>
+                    let ca = term_freq.lookup(a) ?? 0
+                    let cb = term_freq.lookup(b) ?? 0
+                    if ca > cb { .Less } else if ca < cb { .Greater } else { std.text.cmp(a, b) }
+                }
+                let trimmed: Vec<str> = []
+                for i in 0..model.max_features { trimmed.push(ranked[i].clone()) }
+                kept.clear()
+                for term in trimmed { kept.push(term.clone()) }
+            }
+            vocab.clear()
+            for term in kept { vocab.push(term.clone()) }
+            vocab.sort_by { a, b => std.text.cmp(a, b) }
+            if vocab.is_empty() { fail bml.core.Error.InvalidConfig { code: 74 } }
+        }
+    }
+    let index_of: Map<str, u64> = Map.new()
+    for i in 0..vocab.len() {
+        index_of.insert(vocab[i].clone(), i)
+    }
+    FittedCountVectorizer {
+        vocab: move vocab
+        index_of: move index_of
+        lowercase: model.lowercase
+        ngram_min: model.ngram_min
+        ngram_max: model.ngram_max
+        binary: model.binary
+    }
+}
+
+pub fn FittedCountVectorizer.transform(f: FittedCountVectorizer, docs: Vec<str>) -> bml.array.Array fails { bml.core.Error } {
+    let rows = docs.len()
+    let cols = f.vocab.len()
+    let vals: Vec<f64> = []
+    for _ in 0..(rows * cols) { vals.push(0.0) }
+    for i in 0..rows {
+        let tokens = tokenize_text(docs[i], f.lowercase)
+        let grams = text_ngrams(tokens, f.ngram_min, f.ngram_max)
+        for gram in grams {
+            match f.index_of.lookup(gram.clone()) {
+                .Some(col) => {
+                    let idx = i * cols + col
+                    vals[idx] = if f.binary { 1.0 } else { vals[idx] + 1.0 }
+                }
+                .None => {}
+            }
+        }
+    }
+    bml.array.Array.from_f64(rows, cols, vals)?
+}
+
+pub fn CountVectorizer.fit_transform(model: CountVectorizer, docs: Vec<str>) -> (FittedCountVectorizer, bml.array.Array) fails { bml.core.Error } {
+    let fitted = model.fit(docs.clone())?
+    let counts = fitted.transform(docs)?
+    (fitted, counts)
+}
+
+/// Feature names in column order (lexicographic vocabulary order).
+pub fn FittedCountVectorizer.get_feature_names(f: FittedCountVectorizer) -> Vec<str> { f.vocab.clone() }
+
+pub fn FittedCountVectorizer.vocabulary_size(f: FittedCountVectorizer) -> u64 { f.vocab.len() }
+
+pub fn TfidfTransformer.fit(model: TfidfTransformer, counts: bml.array.Array) -> FittedTfidfTransformer fails { bml.core.Error } {
+    validate_design_matrix(counts)?
+    let n = counts.rows()
+    let p = counts.cols()
+    let idf: Vec<f64> = []
+    for j in 0..p {
+        let df: u64 = 0
+        for i in 0..n {
+            if counts.get(i, j)? > 0.0 { df += 1 }
+        }
+        let df_f = df.to_f64()
+        let nf = n.to_f64()
+        let value = if model.smooth_idf {
+            (1.0 + nf).ln() - (1.0 + df_f).ln() + 1.0
+        } else {
+            nf.ln() - df_f.ln() + 1.0
+        }
+        idf.push(if model.use_idf { value } else { 1.0 })
+    }
+    FittedTfidfTransformer { idf: move idf, use_idf: model.use_idf, sublinear_tf: model.sublinear_tf, norm: model.norm }
+}
+
+pub fn FittedTfidfTransformer.transform(f: FittedTfidfTransformer, counts: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    validate_design_matrix(counts)?
+    if counts.cols() != f.idf.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: counts.cols(), rhs: f.idf.len() }
+    }
+    let rows = counts.rows()
+    let cols = counts.cols()
+    let vals: Vec<f64> = []
+    for _ in 0..(rows * cols) { vals.push(0.0) }
+    for i in 0..rows {
+        let l1_sum: f64 = 0.0
+        let l2_sq: f64 = 0.0
+        for j in 0..cols {
+            let count = counts.get(i, j)?
+            if count < 0.0 { fail bml.core.Error.InvalidConfig { code: 75 } }
+            let tf = if f.sublinear_tf && count > 0.0 { 1.0 + count.ln() } else { count }
+            let v = tf * f.idf[j]
+            vals[i * cols + j] = v
+            l1_sum += v.abs()
+            l2_sq += v * v
+        }
+        if f.norm == .L2 {
+            let denom = l2_sq.sqrt()
+            if denom > 0.0 {
+                for j in 0..cols {
+                    let idx = i * cols + j
+                    vals[idx] /= denom
+                }
+            }
+        } else if f.norm == .L1 {
+            if l1_sum > 0.0 {
+                for j in 0..cols {
+                    let idx = i * cols + j
+                    vals[idx] /= l1_sum
+                }
+            }
+        }
+    }
+    bml.array.Array.from_f64(rows, cols, vals)?
+}
+
+pub fn FittedTfidfTransformer.idf(f: FittedTfidfTransformer) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.idf.clone())
+}
+
+pub fn TfidfVectorizer.fit(model: TfidfVectorizer, docs: Vec<str>) -> FittedTfidfVectorizer fails { bml.core.Error } {
+    let counter_model = CountVectorizer {
+        lowercase: model.lowercase
+        ngram_min: model.ngram_min
+        ngram_max: model.ngram_max
+        min_df: model.min_df
+        max_df: model.max_df
+        max_features: model.max_features
+        binary: model.binary
+        vocabulary: model.vocabulary.clone()
+    }
+    let counter = counter_model.fit(docs.clone())?
+    let counts = counter.transform(docs)?
+    let tfidf_model = TfidfTransformer { use_idf: model.use_idf, smooth_idf: model.smooth_idf, sublinear_tf: model.sublinear_tf, norm: model.norm }
+    let transformer = tfidf_model.fit(counts)?
+    FittedTfidfVectorizer { counter, transformer }
+}
+
+pub fn FittedTfidfVectorizer.transform(f: FittedTfidfVectorizer, docs: Vec<str>) -> bml.array.Array fails { bml.core.Error } {
+    let counts = f.counter.transform(docs)?
+    f.transformer.transform(counts)?
+}
+
+pub fn TfidfVectorizer.fit_transform(model: TfidfVectorizer, docs: Vec<str>) -> (FittedTfidfVectorizer, bml.array.Array) fails { bml.core.Error } {
+    let fitted = model.fit(docs.clone())?
+    let out = fitted.transform(docs)?
+    (fitted, out)
+}
+
+pub fn FittedTfidfVectorizer.get_feature_names(f: FittedTfidfVectorizer) -> Vec<str> { f.counter.get_feature_names() }
+pub fn FittedTfidfVectorizer.idf(f: FittedTfidfVectorizer) -> bml.array.Vector { f.transformer.idf() }
+pub fn FittedTfidfVectorizer.vocabulary_size(f: FittedTfidfVectorizer) -> u64 { f.counter.vocabulary_size() }

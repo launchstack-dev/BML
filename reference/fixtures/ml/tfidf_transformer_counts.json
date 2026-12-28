@@ -1,0 +1,100 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "ml/tfidf_transformer_counts",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.feature_extraction.text.TfidfTransformer"
+  },
+  "operation": "tfidf_transformer",
+  "inputs": {
+    "counts": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          1.0,
+          0.0
+        ],
+        [
+          1.0,
+          0.0,
+          1.0
+        ],
+        [
+          2.0,
+          1.0,
+          0.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "idf": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          1.0,
+          1.2876820724517808,
+          1.6931471805599454
+        ]
+      },
+      "transformed": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          3
+        ],
+        "data": [
+          [
+            0.6133555370249717,
+            0.7898069290660905,
+            0.0
+          ],
+          [
+            0.5085423203783267,
+            0.0,
+            0.8610369959439764
+          ],
+          [
+            0.8408019731721111,
+            0.5413428136679054,
+            0.0
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "idf": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "transformed": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_ml_wave3.py",
+    "recipe": "TfidfTransformer() default on fixed 3x3 counts; smooth idf and L2-normalized output.",
+    "notes": "Wave 3 deterministic scikit-learn 1.10.0 oracle for bml.ml.",
+    "generated_on": "2026-12-23"
+  }
+}
