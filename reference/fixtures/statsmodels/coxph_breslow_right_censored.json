@@ -1,0 +1,363 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "statsmodels/coxph_breslow_right_censored",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.duration.hazard_regression.PHReg"
+  },
+  "operation": "coxph_breslow",
+  "inputs": {
+    "durations": {
+      "dtype": "f64",
+      "shape": [
+        12
+      ],
+      "data": [
+        1.0,
+        2.0,
+        2.0,
+        3.0,
+        4.0,
+        5.0,
+        5.0,
+        6.0,
+        7.0,
+        8.0,
+        9.0,
+        10.0
+      ]
+    },
+    "events": {
+      "dtype": "f64",
+      "shape": [
+        12
+      ],
+      "data": [
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0,
+        1.0,
+        0.0,
+        1.0,
+        1.0,
+        0.0
+      ]
+    },
+    "exog": {
+      "dtype": "f64",
+      "shape": [
+        12,
+        2
+      ],
+      "data": [
+        [
+          1.2,
+          0.5
+        ],
+        [
+          0.8,
+          -0.3
+        ],
+        [
+          1.5,
+          0.2
+        ],
+        [
+          -0.2,
+          1.1
+        ],
+        [
+          0.4,
+          -0.7
+        ],
+        [
+          -0.6,
+          0.4
+        ],
+        [
+          0.1,
+          -0.9
+        ],
+        [
+          -1.1,
+          0.8
+        ],
+        [
+          -0.8,
+          -0.2
+        ],
+        [
+          -1.4,
+          0.3
+        ],
+        [
+          -1.7,
+          -0.6
+        ],
+        [
+          -2.0,
+          1.0
+        ]
+      ]
+    },
+    "exog_new": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          0.0,
+          0.0
+        ],
+        [
+          1.0,
+          -0.5
+        ]
+      ]
+    }
+  },
+  "options": {
+    "alpha": 0.05
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "params": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          2.4585464449826553,
+          0.6801430179480664
+        ]
+      },
+      "bse": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.9833118485407555,
+          0.7721802209512394
+        ]
+      },
+      "zvalues": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          2.5002713519939403,
+          0.8808086499680172
+        ]
+      },
+      "pvalues": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.01240982119896619,
+          0.37842139714723055
+        ]
+      },
+      "hazard_ratios": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          11.68781031154367,
+          1.974160052361387
+        ]
+      },
+      "conf_lower": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.5312906362712699,
+          -0.8333024046905441
+        ]
+      },
+      "conf_upper": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          4.385802253694041,
+          2.193588440586677
+        ]
+      },
+      "loglik": -7.9532133115797405,
+      "null_loglik": -14.707246267782045,
+      "lr_stat": 13.508065912404609,
+      "lr_pvalue": 0.0011661670237984156,
+      "baseline_times": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          1.0,
+          2.0,
+          4.0,
+          5.0,
+          6.0,
+          8.0,
+          9.0
+        ]
+      },
+      "baseline_cum_hazard": {
+        "dtype": "f64",
+        "shape": [
+          7
+        ],
+        "data": [
+          0.012090668391488072,
+          0.04789653771810085,
+          0.3862273218082633,
+          1.1585141762977793,
+          4.4777724088937365,
+          20.133578678737223,
+          60.7366015581869
+        ]
+      },
+      "relative_risk": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          1.0,
+          8.31844165333859
+        ]
+      },
+      "survival": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          7
+        ],
+        "data": [
+          [
+            0.9879821300502766,
+            0.9532324055756304,
+            0.679616016577529,
+            0.31395231228927006,
+            0.011358687505022088,
+            1.803424140700336e-09,
+            4.1920754802955615e-27
+          ],
+          [
+            0.9043168162218599,
+            0.6713769311133063,
+            0.040243392849994966,
+            6.52664406118646e-05,
+            6.658259143950699e-17,
+            1.8380629574569592e-73,
+            3.799403857570046e-220
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "params": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "bse": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "zvalues": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "pvalues": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "hazard_ratios": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "conf_lower": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "conf_upper": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "loglik": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "null_loglik": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "lr_stat": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "lr_pvalue": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "baseline_times": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "baseline_cum_hazard": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "relative_risk": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    },
+    "survival": {
+      "kind": "close",
+      "rtol": 1e-07,
+      "atol": 1e-08
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-07,
+    "atol": 1e-08
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_statsmodels.py",
+    "recipe": "PHReg(durations, exog, status=events, ties='breslow').fit() on 12-subject right-censored dataset with tied events/censorings.",
+    "notes": "Wave 2 statsmodels 0.15.0 parity oracle for bml.statsmodels.",
+    "generated_on": "2026-12-23"
+  }
+}

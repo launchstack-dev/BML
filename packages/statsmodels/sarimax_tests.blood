@@ -1,0 +1,222 @@
+namespace bml.statsmodels
+
+test "KalmanFilter local-level steady-state filtering, log-likelihood, and multi-step forecast" {
+    // 1D local-level model: x_{t+1} = x_t + eta_t (Q=1.0), y_t = x_t + eps_t (H=1.0),
+    // initialized at a_0 = 0.0, P_0 = 1.0.
+    // Hand-calculated steps for y = [1.0, 2.0, 3.0]:
+    // t=0: v_0 = 1.0, F_0 = 1 + 1 = 2.0, K_0 = 0.5, a_{0|0} = 0.5, P_{0|0} = 0.5
+    //      a_{1|0} = 0.5, P_{1|0} = 1.5
+    // t=1: v_1 = 1.5, F_1 = 2.5, K_1 = 0.6, a_{1|1} = 0.5 + 0.9 = 1.4, P_{1|1} = 1.5 - 0.9 = 0.6
+    //      a_{2|1} = 1.4, P_{2|1} = 1.6
+    // t=2: v_2 = 1.6, F_2 = 2.6, K_2 = 1.6/2.6, a_{2|2} = 1.4 + 2.56/2.6 = 6.2/2.6, P_{2|2} = 1.6/2.6
+    //      a_{3|2} = 6.2/2.6, P_{3|2} = 4.2/2.6
+    let kf = KalmanFilter {
+        transition: bml.array.Array.from_f64(1, 1, [1.0])?
+        design: bml.array.Vector.from_f64([1.0])
+        selection: bml.array.Array.from_f64(1, 1, [1.0])?
+        state_cov: bml.array.Array.from_f64(1, 1, [1.0])?
+        obs_cov: 1.0
+        initial_state: bml.array.Vector.from_f64([0.0])
+        initial_cov: bml.array.Array.from_f64(1, 1, [1.0])?
+    }
+    let y = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
+    let res = kf.filter(y)?
+
+    assert res.nobs() == 3 && res.state_dim() == 1
+    assert (res.innovations().get(0)? - 1.0).abs() < 1.0e-14
+    assert (res.innovations().get(1)? - 1.5).abs() < 1.0e-14
+    assert (res.innovations().get(2)? - 1.6).abs() < 1.0e-14
+    assert (res.innovation_variances().get(0)? - 2.0).abs() < 1.0e-14
+    assert (res.innovation_variances().get(1)? - 2.5).abs() < 1.0e-14
+    assert (res.innovation_variances().get(2)? - 2.6).abs() < 1.0e-14
+
+    let fs = res.filtered_states()
+    assert (fs.get(0, 0)? - 0.5).abs() < 1.0e-14
+    assert (fs.get(1, 0)? - 1.4).abs() < 1.0e-14
+    assert (fs.get(2, 0)? - (6.2 / 2.6)).abs() < 1.0e-13
+    assert (res.filtered_cov(0)?.get(0, 0)? - 0.5).abs() < 1.0e-14
+    assert (res.filtered_cov(1)?.get(0, 0)? - 0.6).abs() < 1.0e-14
+    assert (res.filtered_cov(2)?.get(0, 0)? - (1.6 / 2.6)).abs() < 1.0e-13
+
+    let expected_ll = -0.5 * (
+        (LOG_2PI + 2.0f64.ln() + 1.0 / 2.0)
+        + (LOG_2PI + 2.5f64.ln() + 2.25 / 2.5)
+        + (LOG_2PI + 2.6f64.ln() + 2.56 / 2.6)
+    )
+    assert (res.loglik() - expected_ll).abs() < 1.0e-13
+
+    // Forecast 3 steps ahead: constant mean 6.2/2.6, variance grows by Q=1.0 per step.
+    let fc = res.forecast(3)?
+    let p_base = 4.2 / 2.6
+    for h in 0..3 {
+        assert (fc.mean().get(h)? - (6.2 / 2.6)).abs() < 1.0e-13
+        let expected_se = (p_base + h.to_f64() + 1.0).sqrt()
+        assert (fc.se().get(h)? - expected_se).abs() < 1.0e-13
+        assert fc.lower().get(h)? < fc.mean().get(h)?
+        assert fc.upper().get(h)? > fc.mean().get(h)?
+    }
+}
+
+test "solve_discrete_lyapunov satisfies P = T P T^T + Q_full" {
+    let t = bml.array.Array.from_f64(2, 2, [0.6, 1.0, 0.0, 0.0])?
+    let q = bml.array.Array.from_f64(2, 2, [1.0, 0.35, 0.35, 0.1225])?
+    let p = solve_discrete_lyapunov(t, q)?
+    let tpt = t.matmul(p)?.matmul(t.transpose())?.add(q)?
+    for i in 0..2 {
+        for j in 0..2 {
+            assert (p.get(i, j)? - tpt.get(i, j)?).abs() < 1.0e-13
+        }
+    }
+}
+
+test "Sarimax ARMA(1,1) MLE, AIC/BIC, and multi-step forecast" {
+    // Deterministic 36-point ARMA(1,1) series generated from phi=0.65, theta=0.35, sigma=0.8.
+    let y = bml.array.Vector.from_f64([
+        0.52, 0.89, 1.14, 0.41, -0.35, -0.78, -0.22, 0.63, 0.91, 0.48,
+        -0.19, -0.64, -0.85, -0.31, 0.44, 1.02, 0.77, 0.15, -0.49, -0.72,
+        -0.14, 0.58, 0.84, 0.39, -0.26, -0.68, -0.41, 0.27, 0.79, 0.93,
+        0.34, -0.29, -0.74, -0.38, 0.21, 0.66,
+    ])
+    let res = Sarimax { p: 1, d: 0, q: 1, include_constant: false }.fit(y)?
+    assert res.converged()
+    assert res.nobs() == 36 && res.nobs_orig() == 36
+    assert res.params().len() == 3
+    assert res.ar_params().len() == 1 && res.ma_params().len() == 1
+    assert res.ar_params().get(0)?.abs() < 1.0
+    assert res.ma_params().get(0)?.abs() < 1.0
+    assert res.sigma2() > 0.0
+    assert (res.aic() - (-2.0 * res.loglik() + 6.0)).abs() < 1.0e-12
+    assert (res.bic() - (-2.0 * res.loglik() + 3.0 * 36.0f64.ln())).abs() < 1.0e-12
+
+    // Verify exact parity against statsmodels 0.15.0 SARIMAX(y, order=(1, 0, 1), trend='n').
+    assert (res.params().get(0)? - 0.5180870201748753).abs() < 1.0e-5
+    assert (res.params().get(1)? - 0.9035097558616085).abs() < 1.0e-5
+    assert (res.sigma2() - 0.10238437162472094).abs() < 1.0e-6
+    assert (res.loglik() - (-11.446634731218985)).abs() < 1.0e-6
+    assert (res.aic() - 28.89326946243797).abs() < 1.0e-5
+    assert (res.bic() - 33.6438262778063).abs() < 1.0e-5
+    assert (res.innovations().get(0)? - 0.52).abs() < 1.0e-12
+    assert (res.innovations().get(1)? - 0.49572119118443403).abs() < 1.0e-5
+    assert (res.innovation_variances().get(0)? - 0.3852116134346894).abs() < 1.0e-5
+    assert (res.innovation_variances().get(35)? - 0.10239889107470618).abs() < 1.0e-5
+
+    // Forecast mean, SE, and 95% prediction intervals match statsmodels 0.15.0.
+    let fc = res.forecast(4)?
+    assert fc.mean().len() == 4
+    assert (fc.mean().get(0)? - 0.7915210092748503).abs() < 1.0e-5
+    assert (fc.mean().get(1)? - 0.410076761101017).abs() < 1.0e-5
+    assert (fc.mean().get(2)? - 0.2124554472017901).abs() < 1.0e-5
+    assert (fc.mean().get(3)? - 0.11007040956069598).abs() < 1.0e-5
+    assert (fc.se().get(0)? - 0.31999409776579446).abs() < 1.0e-5
+    assert (fc.se().get(1)? - 0.5561474244623338).abs() < 1.0e-5
+    assert (fc.se().get(2)? - 0.6040164319786192).abs() < 1.0e-5
+    assert (fc.se().get(3)? - 0.6162324805016749).abs() < 1.0e-5
+    assert (fc.lower().get(0)? - 0.16434410238850417).abs() < 1.0e-5
+    assert (fc.upper().get(0)? - 1.4186979161611963).abs() < 1.0e-5
+    for h in 0..4 {
+        assert fc.se().get(h)? > 0.0
+        assert fc.lower().get(h)? < fc.mean().get(h)? && fc.mean().get(h)? < fc.upper().get(h)?
+        if h > 0 {
+            assert fc.se().get(h)? >= fc.se().get(h - 1)? - 1.0e-12
+        }
+    }
+}
+
+test "Sarimax ARIMA(1,1,1), constant trend, seasonal SARIMA, and error validation" {
+    // Integrated series with non-seasonal differencing d = 1.
+    let y_i1 = bml.array.Vector.from_f64([
+        10.0, 10.5, 11.4, 12.1, 12.4, 12.2, 12.0, 12.5, 13.3, 13.9,
+        14.1, 13.8, 13.7, 14.3, 15.1, 15.6, 15.8, 15.5, 15.4, 16.0,
+        16.8, 17.3, 17.4, 17.1, 17.0, 17.6, 18.4, 18.9,
+    ])
+    let r_i1 = Sarimax { p: 1, d: 1, q: 1, include_constant: false }.fit(y_i1)?
+    assert r_i1.nobs() == 27 && r_i1.nobs_orig() == 28
+    assert r_i1.sigma2() > 0.0
+    let fc_i1 = r_i1.forecast(3)?
+    // Integrated forecast stays on the original ~19 level scale (not ~0 differenced scale).
+    assert fc_i1.mean().get(0)? > 15.0 && fc_i1.mean().get(0)? < 23.0
+    assert fc_i1.se().get(2)? > fc_i1.se().get(1)? && fc_i1.se().get(1)? > fc_i1.se().get(0)?
+
+    // AR(1) with constant trend: mean shift captured in intercept.
+    let y_const = bml.array.Vector.from_f64([
+        5.2, 5.6, 5.9, 5.4, 4.8, 4.5, 4.9, 5.5, 5.8, 5.3,
+        4.7, 4.6, 5.1, 5.7, 5.9, 5.2, 4.6, 4.8, 5.3, 5.6,
+    ])
+    let r_c = Sarimax { p: 1, d: 0, q: 0, include_constant: true }.fit(y_const)?
+    assert r_c.params().len() == 3
+    let implied_mean = r_c.intercept() / (1.0 - r_c.ar_params().get(0)?)
+    assert (implied_mean - 5.2).abs() < 0.3
+
+    // Seasonal SARIMA(1,0,0)(1,0,0,4).
+    let y_seas = bml.array.Vector.from_f64([
+        2.0, -1.0, -2.1, 1.1, 2.2, -0.9, -2.0, 1.0,
+        1.9, -1.1, -1.9, 1.2, 2.1, -1.0, -2.2, 0.9,
+        2.0, -0.8, -2.1, 1.1, 2.3, -1.0, -1.8, 1.0,
+    ])
+    let r_s = Sarimax { p: 1, d: 0, q: 0, sp: 1, sd: 0, sq: 0, s: 4 }.fit(y_seas)?
+    assert r_s.params().len() == 3
+    assert r_s.seasonal_ar_params().get(0)? > 0.5
+
+    // Validation errors.
+    let bad_s = try {
+        Sarimax { p: 1, sp: 1, s: 1 }.fit(y_seas)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_ORDER } => true, err => fail err }
+    assert bad_s
+
+    let bad_obs = try {
+        let bad_kf = KalmanFilter {
+            transition: bml.array.Array.from_f64(1, 1, [1.0])?
+            design: bml.array.Vector.from_f64([1.0])
+            selection: bml.array.Array.from_f64(1, 1, [1.0])?
+            state_cov: bml.array.Array.from_f64(1, 1, [1.0])?
+            obs_cov: -0.1
+            initial_state: bml.array.Vector.from_f64([0.0])
+            initial_cov: bml.array.Array.from_f64(1, 1, [1.0])?
+        }
+        bad_kf.filter(bml.array.Vector.from_f64([1.0, 2.0]))?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_OBS_COV } => true, err => fail err }
+    assert bad_obs
+}
+
+test "KalmanFilter directly reproduces Sarimax ARMA(1,1) log-likelihood and forecast" {
+    let y = bml.array.Vector.from_f64([
+        0.52, 0.89, 1.14, 0.41, -0.35, -0.78, -0.22, 0.63, 0.91, 0.48,
+        -0.19, -0.64, -0.85, -0.31, 0.44, 1.02, 0.77, 0.15, -0.49, -0.72,
+        -0.14, 0.58, 0.84, 0.39, -0.26, -0.68, -0.41, 0.27, 0.79, 0.93,
+        0.34, -0.29, -0.74, -0.38, 0.21, 0.66,
+    ])
+    let sx = Sarimax { p: 1, d: 0, q: 1, include_constant: false }.fit(y)?
+    let phi = sx.ar_params().get(0)?
+    let theta = sx.ma_params().get(0)?
+    let s2 = sx.sigma2()
+
+    let t_mat = bml.array.Array.from_f64(2, 2, [phi, 1.0, 0.0, 0.0])?
+    let r_mat = bml.array.Array.from_f64(2, 1, [1.0, theta])?
+    let q_mat = bml.array.Array.from_f64(1, 1, [s2])?
+    let q_full = bml.array.Array.from_f64(2, 2, [s2, s2 * theta, s2 * theta, s2 * theta * theta])?
+    let p0 = solve_discrete_lyapunov(t_mat, q_full)?
+
+    let kf = KalmanFilter {
+        transition: t_mat
+        design: bml.array.Vector.from_f64([1.0, 0.0])
+        selection: r_mat
+        state_cov: q_mat
+        obs_cov: 0.0
+        initial_state: bml.array.Vector.from_f64([0.0, 0.0])
+        initial_cov: p0
+    }
+    let kr = kf.filter(y)?
+    assert (kr.loglik() - sx.loglik()).abs() < 1.0e-12
+    for t in 0..36 {
+        assert (kr.innovations().get(t)? - sx.innovations().get(t)?).abs() < 1.0e-12
+        assert (kr.innovation_variances().get(t)? - sx.innovation_variances().get(t)?).abs() < 1.0e-12
+    }
+    let kfc = kr.forecast(4)?
+    let sfc = sx.forecast(4)?
+    for h in 0..4 {
+        assert (kfc.mean().get(h)? - sfc.mean().get(h)?).abs() < 1.0e-12
+        assert (kfc.se().get(h)? - sfc.se().get(h)?).abs() < 1.0e-12
+    }
+}

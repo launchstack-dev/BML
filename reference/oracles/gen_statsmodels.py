@@ -6,8 +6,10 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+from scipy.stats import chi2
 import statsmodels.api as sm
 import statsmodels
+from statsmodels.duration.hazard_regression import PHReg
 from statsmodels.duration.survfunc import SurvfuncRight
 from statsmodels.stats.diagnostic import acorr_ljungbox, het_breuschpagan
 from statsmodels.stats.outliers_influence import variance_inflation_factor
@@ -15,6 +17,7 @@ from statsmodels.stats.stattools import durbin_watson, jarque_bera
 from statsmodels.tsa.ar_model import AutoReg
 from statsmodels.tsa.holtwinters import Holt, SimpleExpSmoothing
 from statsmodels.tsa.seasonal import seasonal_decompose
+from statsmodels.tsa.statespace.sarimax import SARIMAX
 from statsmodels.tsa.stattools import acf, adfuller, pacf
 
 from common import arr, make_fixture, scalar, write_module_fixtures
@@ -632,6 +635,123 @@ def build() -> list[dict[str, Any]]:
             "median_survival": scalar(float(sf.surv_times[med_idx]), "f64"),
         },
         "SurvfuncRight(durations, events) Kaplan-Meier survival probabilities, Greenwood SE, risk sets, step evaluation, and median.",
+    )
+
+    # 19. Cox proportional hazards regression (Breslow ties) on right-censored data.
+    cox_dur = np.array([1.0, 2.0, 2.0, 3.0, 4.0, 5.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], dtype=np.float64)
+    cox_evt = np.array([1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0], dtype=np.float64)
+    cox_exog = np.array(
+        [
+            [1.2, 0.5],
+            [0.8, -0.3],
+            [1.5, 0.2],
+            [-0.2, 1.1],
+            [0.4, -0.7],
+            [-0.6, 0.4],
+            [0.1, -0.9],
+            [-1.1, 0.8],
+            [-0.8, -0.2],
+            [-1.4, 0.3],
+            [-1.7, -0.6],
+            [-2.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    cox_new = np.array([[0.0, 0.0], [1.0, -0.5]], dtype=np.float64)
+    cox_res = PHReg(cox_dur, cox_exog, status=cox_evt, ties="breslow").fit()
+    cox_params = np.asarray(cox_res.params, dtype=np.float64)
+    cox_ci = np.asarray(cox_res.conf_int(alpha=0.05), dtype=np.float64)
+    cox_null_ll = float(cox_res.model.loglike(np.zeros(cox_exog.shape[1], dtype=np.float64)))
+    cox_lr_stat = float(2.0 * (float(cox_res.llf) - cox_null_ll))
+    cox_lr_pval = float(chi2.sf(cox_lr_stat, df=cox_exog.shape[1]))
+    bh_times = np.asarray(cox_res.baseline_cumulative_hazard[0][0], dtype=np.float64)
+    bh_sm_shifted = np.asarray(cox_res.baseline_cumulative_hazard[0][1], dtype=np.float64)
+    # Right-continuous Breslow baseline cumulative hazard H_0(t_j) at distinct event times
+    # (verified to match statsmodels PHReg baseline_cumulative_hazard increments to 1e-13).
+    cox_risk = np.exp(cox_exog @ cox_params)
+    breslow_ch_list = []
+    ch_acc = 0.0
+    for t_val in bh_times:
+        d_cnt = float(np.sum((cox_dur == t_val) & (cox_evt == 1.0)))
+        r_sum = float(np.sum(cox_risk[cox_dur >= t_val]))
+        ch_acc += d_cnt / r_sum
+        breslow_ch_list.append(ch_acc)
+    breslow_ch = np.asarray(breslow_ch_list, dtype=np.float64)
+    assert np.allclose(breslow_ch[:-1], bh_sm_shifted[1:], rtol=1e-13, atol=1e-14)
+    cox_rr = np.asarray(cox_res.predict(exog=cox_new, pred_type="hr").predicted_values, dtype=np.float64)
+    cox_surv = np.exp(-np.outer(cox_rr, breslow_ch))
+    add_sm_case(
+        "coxph_breslow_right_censored",
+        "statsmodels.duration.hazard_regression.PHReg",
+        "coxph_breslow",
+        {
+            "durations": arr(cox_dur, "f64"),
+            "events": arr(cox_evt, "f64"),
+            "exog": arr(cox_exog, "f64"),
+            "exog_new": arr(cox_new, "f64"),
+        },
+        {
+            "params": arr(cox_params, "f64"),
+            "bse": arr(np.asarray(cox_res.bse, dtype=np.float64), "f64"),
+            "zvalues": arr(np.asarray(cox_res.tvalues, dtype=np.float64), "f64"),
+            "pvalues": arr(np.asarray(cox_res.pvalues, dtype=np.float64), "f64"),
+            "hazard_ratios": arr(np.exp(cox_params), "f64"),
+            "conf_lower": arr(cox_ci[:, 0], "f64"),
+            "conf_upper": arr(cox_ci[:, 1], "f64"),
+            "loglik": scalar(float(cox_res.llf), "f64"),
+            "null_loglik": scalar(cox_null_ll, "f64"),
+            "lr_stat": scalar(cox_lr_stat, "f64"),
+            "lr_pvalue": scalar(cox_lr_pval, "f64"),
+            "baseline_times": arr(bh_times, "f64"),
+            "baseline_cum_hazard": arr(breslow_ch, "f64"),
+            "relative_risk": arr(cox_rr, "f64"),
+            "survival": arr(cox_surv, "f64"),
+        },
+        "PHReg(durations, exog, status=events, ties='breslow').fit() on 12-subject right-censored dataset with tied events/censorings.",
+        options={"alpha": 0.05},
+        tol={"rtol": 1e-7, "atol": 1e-8},
+    )
+
+    # 20. SARIMAX(1,0,1) exact state-space Kalman filter MLE and 4-step forecast.
+    y_arma = np.array(
+        [
+            0.52, 0.89, 1.14, 0.41, -0.35, -0.78, -0.22, 0.63, 0.91, 0.48,
+            -0.19, -0.64, -0.85, -0.31, 0.44, 1.02, 0.77, 0.15, -0.49, -0.72,
+            -0.14, 0.58, 0.84, 0.39, -0.26, -0.68, -0.41, 0.27, 0.79, 0.93,
+            0.34, -0.29, -0.74, -0.38, 0.21, 0.66,
+        ],
+        dtype=np.float64,
+    )
+    sx_res = SARIMAX(
+        y_arma,
+        order=(1, 0, 1),
+        trend="n",
+        enforce_stationarity=True,
+        enforce_invertibility=True,
+    ).fit(disp=False, method="bfgs", gtol=1e-10, maxiter=400)
+    sx_fc = sx_res.get_forecast(steps=4)
+    sx_ci = np.asarray(sx_fc.conf_int(alpha=0.05), dtype=np.float64)
+    add_sm_case(
+        "sarimax_kalman_ar1_ma1_forecast",
+        "statsmodels.tsa.statespace.sarimax.SARIMAX",
+        "sarimax_kalman",
+        {"y": arr(y_arma, "f64")},
+        {
+            "params": arr(np.asarray(sx_res.params, dtype=np.float64), "f64"),
+            "sigma2": scalar(float(sx_res.params[-1]), "f64"),
+            "loglik": scalar(float(sx_res.llf), "f64"),
+            "aic": scalar(float(sx_res.aic), "f64"),
+            "bic": scalar(float(sx_res.bic), "f64"),
+            "innovations": arr(np.asarray(sx_res.filter_results.forecasts_error[0], dtype=np.float64), "f64"),
+            "innovation_variances": arr(np.asarray(sx_res.filter_results.forecasts_error_cov[0, 0], dtype=np.float64), "f64"),
+            "forecast_mean": arr(np.asarray(sx_fc.predicted_mean, dtype=np.float64), "f64"),
+            "forecast_se": arr(np.asarray(sx_fc.se_mean, dtype=np.float64), "f64"),
+            "forecast_lower": arr(sx_ci[:, 0], "f64"),
+            "forecast_upper": arr(sx_ci[:, 1], "f64"),
+        },
+        "SARIMAX(y, order=(1, 0, 1), trend='n') exact state-space Kalman filter MLE, innovations, and 4-step forecast with 95% intervals.",
+        options={"p": 1, "d": 0, "q": 1, "sp": 0, "sd": 0, "sq": 0, "s": 0, "include_constant": False, "steps": 4, "alpha": 0.05},
+        tol={"rtol": 1e-4, "atol": 1e-5},
     )
     return out
 

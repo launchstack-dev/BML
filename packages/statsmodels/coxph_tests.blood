@@ -1,0 +1,152 @@
+namespace bml.statsmodels
+
+test "CoxPH Breslow fit matches exact closed-form two-subject and tied examples" {
+    // 12-subject right-censored dataset with tied event times (t=2.0) and tied event/censor (t=5.0).
+    let durations = bml.array.Vector.from_f64([
+        1.0, 2.0, 2.0, 3.0, 4.0, 5.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0,
+    ])
+    let events = bml.array.Vector.from_f64([
+        1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0,
+    ])
+    let exog = bml.array.Array.from_f64(12, 2, [
+        1.2, 0.5,
+        0.8, -0.3,
+        1.5, 0.2,
+        -0.2, 1.1,
+        0.4, -0.7,
+        -0.6, 0.4,
+        0.1, -0.9,
+        -1.1, 0.8,
+        -0.8, -0.2,
+        -1.4, 0.3,
+        -1.7, -0.6,
+        -2.0, 1.0,
+    ])?
+
+    let res = CoxPH.fit(CoxPH {}, durations, events, exog)?
+    assert res.converged()
+    assert res.nobs() == 12
+    assert res.total_events() == 8
+    assert res.params().len() == 2
+
+    // Verified against statsmodels 0.15.0 PHReg(..., ties="breslow").fit().
+    assert (res.params().get(0)? - 2.45854644).abs() < 1.0e-7
+    assert (res.params().get(1)? - 0.68014302).abs() < 1.0e-7
+    assert (res.bse().get(0)? - 0.98331185).abs() < 1.0e-7
+    assert (res.bse().get(1)? - 0.77218022).abs() < 1.0e-7
+    assert (res.zvalues().get(0)? - 2.50027135).abs() < 1.0e-7
+    assert (res.zvalues().get(1)? - 0.88080865).abs() < 1.0e-7
+    assert (res.pvalues().get(0)? - 0.01240982).abs() < 1.0e-7
+    assert (res.pvalues().get(1)? - 0.37842140).abs() < 1.0e-7
+    assert (res.loglik() - (-7.9532133115797405)).abs() < 1.0e-10
+    assert (res.null_loglik() - (-14.707246267782045)).abs() < 1.0e-10
+    assert (res.lr_stat() - (2.0 * (res.loglik() - res.null_loglik()))).abs() < 1.0e-12
+    assert res.lr_pvalue() > 0.0 && res.lr_pvalue() < 0.05
+
+    // Hazard ratios equal exp(params).
+    for j in 0..2 {
+        assert (res.hazard_ratios().get(j)? - res.params().get(j)?.exp()).abs() < 1.0e-12
+    }
+
+    // 95% confidence intervals match params +/- z_{0.975} * bse.
+    let (lo, hi) = res.conf_int(0.05)?
+    assert (lo.get(0)? - 0.53129064).abs() < 1.0e-7
+    assert (hi.get(0)? - 4.38580225).abs() < 1.0e-7
+    assert (lo.get(1)? - (-0.83330240)).abs() < 1.0e-7
+    assert (hi.get(1)? - 2.19358844).abs() < 1.0e-7
+
+    // Distinct event times and monotone Breslow baseline cumulative hazard.
+    let bt = res.baseline_times()
+    let bh = res.baseline_cum_hazard()
+    assert bt.len() == 7 && bh.len() == 7
+    assert (bt.get(0)? - 1.0).abs() < 1.0e-15
+    assert (bt.get(6)? - 9.0).abs() < 1.0e-15
+    assert (bh.get(0)? - 0.0120906684).abs() < 1.0e-8
+    for j in 1..7 {
+        assert bh.get(j)? > bh.get(j - 1)?
+    }
+
+    // Relative risk and survival curve predictions.
+    let x_new = bml.array.Array.from_f64(2, 2, [0.0, 0.0, 1.0, 0.0])?
+    let rr = res.predict_relative_risk(x_new)?
+    assert (rr.get(0)? - 1.0).abs() < 1.0e-14
+    assert (rr.get(1)? - res.hazard_ratios().get(0)?).abs() < 1.0e-12
+
+    let surv = res.predict_survival(x_new)?
+    assert surv.shape() == (2, 7)
+    for j in 0..7 {
+        let s0 = surv.get(0, j)?
+        let s1 = surv.get(1, j)?
+        assert s0 > 0.0 && s0 <= 1.0
+        assert s1 > 0.0 && s1 <= s0
+        if j > 0 {
+            assert surv.get(0, j)? <= surv.get(0, j - 1)?
+            assert surv.get(1, j)? <= surv.get(1, j - 1)?
+        }
+    }
+}
+
+test "CoxPH invariance to covariate translation and input ordering" {
+    // Non-separable 8-subject dataset with a well-defined finite MLE.
+    let dur1 = bml.array.Vector.from_f64([2.0, 5.0, 1.0, 8.0, 4.0, 6.0, 3.0, 7.0])
+    let ev1 = bml.array.Vector.from_f64([1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0])
+    let x1 = bml.array.Array.from_f64(8, 1, [0.5, -0.3, 0.4, -1.2, 0.9, -0.7, -0.1, 0.2])?
+
+    // Shift covariates by +1000.0: beta, bse, loglik must be invariant.
+    let x_shift = bml.array.Array.from_f64(8, 1, [1000.5, 999.7, 1000.4, 998.8, 1000.9, 999.3, 999.9, 1000.2])?
+    let r1 = CoxPH.fit(CoxPH {}, dur1, ev1, x1)?
+    let r2 = CoxPH.fit(CoxPH {}, dur1, ev1, x_shift)?
+    assert (r1.params().get(0)? - r2.params().get(0)?).abs() < 1.0e-10
+    assert (r1.bse().get(0)? - r2.bse().get(0)?).abs() < 1.0e-10
+    assert (r1.loglik() - r2.loglik()).abs() < 1.0e-11
+    assert (r1.null_loglik() - r2.null_loglik()).abs() < 1.0e-12
+
+    // Permute input row order: results must be identical.
+    let dur_p = bml.array.Vector.from_f64([7.0, 3.0, 6.0, 4.0, 8.0, 1.0, 5.0, 2.0])
+    let ev_p = bml.array.Vector.from_f64([0.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0])
+    let x_p = bml.array.Array.from_f64(8, 1, [0.2, -0.1, -0.7, 0.9, -1.2, 0.4, -0.3, 0.5])?
+    let r3 = CoxPH.fit(CoxPH {}, dur_p, ev_p, x_p)?
+    assert (r1.params().get(0)? - r3.params().get(0)?).abs() < 1.0e-12
+    assert (r1.bse().get(0)? - r3.bse().get(0)?).abs() < 1.0e-12
+    assert (r1.loglik() - r3.loglik()).abs() < 1.0e-12
+}
+
+test "CoxPH input validation and typed errors" {
+    let dur = bml.array.Vector.from_f64([1.0, 2.0, 3.0, 4.0])
+    let ev = bml.array.Vector.from_f64([1.0, 1.0, 0.0, 1.0])
+    let x = bml.array.Array.from_f64(4, 1, [0.5, -0.5, 0.2, -0.8])?
+
+    let empty_e = try {
+        CoxPH.fit(CoxPH {}, bml.array.Vector.from_f64([]), bml.array.Vector.from_f64([]), x)?
+        false
+    } catch { bml.core.Error.EmptyInput {} => true, err => fail err }
+    assert empty_e
+
+    let dim_e = try {
+        CoxPH.fit(CoxPH {}, dur, bml.array.Vector.from_f64([1.0, 1.0]), x)?
+        false
+    } catch { bml.core.Error.DimensionMismatch { lhs: 4, rhs: 2 } => true, err => fail err }
+    assert dim_e
+
+    let neg_d = try {
+        CoxPH.fit(CoxPH {}, bml.array.Vector.from_f64([-1.0, 2.0, 3.0, 4.0]), ev, x)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DURATION } => true, err => fail err }
+    assert neg_d
+
+    let bad_ev = try {
+        CoxPH.fit(CoxPH {}, dur, bml.array.Vector.from_f64([1.0, 2.0, 0.0, 1.0]), x)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_EVENT } => true, err => fail err }
+    assert bad_ev
+
+    let no_ev = try {
+        CoxPH.fit(CoxPH {}, dur, bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0]), x)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_NO_EVENTS } => true, err => fail err }
+    assert no_ev
+
+    let r = CoxPH.fit(CoxPH {}, dur, ev, x)?
+    let bad_alpha = try { r.conf_int(1.2)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA } => true, err => fail err }
+    assert bad_alpha
+}

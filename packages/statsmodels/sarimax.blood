@@ -1,0 +1,1300 @@
+namespace bml.statsmodels
+
+// Linear Gaussian univariate state-space Kalman filter and SARIMAX(p,d,q)(P,D,Q,s)
+// maximum-likelihood estimation via exact Harvey / Durbin-Koopman companion
+// state-space representation, Smith Lyapunov doubling, PACF/Jones stationarity
+// transform, and concentrated BFGS + Nelder-Mead optimization.
+
+/// Invalid state-space matrix dimensions or covariance configuration.
+pub const ERR_BAD_STATES: u64 = 60
+/// Invalid SARIMAX order, seasonal period, or insufficient sample size.
+pub const ERR_BAD_ORDER: u64 = 61
+/// Observation noise variance H must be finite and non-negative.
+pub const ERR_BAD_OBS_COV: u64 = 62
+
+priv const LOG_2PI: f64 = 1.8378770664093453
+
+// ---------------------------------------------------------------------------
+// Internal dense matrix helpers (flat row-major f64 slices/vecs)
+
+priv fn mat_mul_flat(a: [f64], b: [f64], m: u64, k: u64, n: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..m {
+        let a_off = i * k
+        for j in 0..n {
+            let acc: f64 = 0.0
+            for l in 0..k {
+                acc += a[a_off + l] * b[l * n + j]
+            }
+            out.push(acc)
+        }
+    }
+    out
+}
+
+priv fn mat_mul_nt_flat(a: [f64], b: [f64], m: u64, k: u64, n: u64) -> Vec<f64> {
+    // Computes A * B^T where A is (m x k) and B is (n x k).
+    let out: Vec<f64> = []
+    for i in 0..m {
+        let a_off = i * k
+        for j in 0..n {
+            let b_off = j * k
+            let acc: f64 = 0.0
+            for l in 0..k {
+                acc += a[a_off + l] * b[b_off + l]
+            }
+            out.push(acc)
+        }
+    }
+    out
+}
+
+priv fn mat_symmetrize_flat(mut a: Vec<f64>, m: u64) {
+    for i in 0..m {
+        for j in (i + 1)..m {
+            let v = 0.5 * (a[i * m + j] + a[j * m + i])
+            a[i * m + j] = v
+            a[j * m + i] = v
+        }
+    }
+}
+
+priv fn mat_vec_flat(a: [f64], x: [f64], m: u64, k: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..m {
+        let acc: f64 = 0.0
+        let off = i * k
+        for j in 0..k {
+            acc += a[off + j] * x[j]
+        }
+        out.push(acc)
+    }
+    out
+}
+
+/// Solve the discrete-time Lyapunov equation `P = T P T^T + Q_full` for a stable
+/// transition matrix `T` (`m x m`) and symmetric PSD `Q_full` (`m x m`) using
+/// Smith's quadratically convergent doubling algorithm. Falls back to diffuse
+/// diagonal covariance (`1e6 * I`) if the transition matrix is near-unit-root.
+priv fn lyapunov_doubling_flat(t_mat: [f64], q_full: [f64], m: u64) -> Vec<f64> {
+    let a: Vec<f64> = []
+    let x: Vec<f64> = []
+    for i in 0..(m * m) {
+        a.push(t_mat[i])
+        x.push(q_full[i])
+    }
+    let converged: bool = false
+    for _ in 0..45 {
+        let ax = mat_mul_flat(a, x, m, m, m)
+        let axat = mat_mul_nt_flat(ax, a, m, m, m)
+        let x_next: Vec<f64> = []
+        let max_diff: f64 = 0.0
+        let max_x: f64 = 0.0
+        let finite_ok: bool = true
+        for i in 0..(m * m) {
+            let v = x[i] + axat[i]
+            if !std.f64.is_finite(v) {
+                finite_ok = false
+            }
+            let d = axat[i].abs()
+            if d > max_diff { max_diff = d }
+            let av = v.abs()
+            if av > max_x { max_x = av }
+            x_next.push(v)
+        }
+        if !finite_ok {
+            break
+        }
+        mat_symmetrize_flat(mut x_next, m)
+        let a_next = mat_mul_flat(a, a, m, m, m)
+        let max_a: f64 = 0.0
+        for i in 0..(m * m) {
+            let v = a_next[i].abs()
+            if v > max_a { max_a = v }
+        }
+        x = x_next
+        a = a_next
+        if max_a < 1.0e-15 || max_diff <= 1.0e-15 * (1.0 + max_x) {
+            converged = true
+            break
+        }
+    }
+    if !converged {
+        let diffuse: Vec<f64> = []
+        for i in 0..m {
+            for j in 0..m {
+                diffuse.push(if i == j { 1.0e6 } else { 0.0 })
+            }
+        }
+        return diffuse
+    }
+    x
+}
+
+/// Solve the discrete Lyapunov equation `P = T P T^T + Q_full` for an `m x m`
+/// state transition matrix `transition` and `m x m` state shock covariance `q_full`.
+pub fn solve_discrete_lyapunov(
+    transition: bml.array.Array,
+    q_full: bml.array.Array,
+) -> bml.array.Array fails { bml.core.Error } {
+    let m = transition.rows()
+    if m == 0 || transition.cols() != m {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_STATES }
+    }
+    if q_full.shape() != (m, m) {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_STATES }
+    }
+    transition.require_finite()?
+    q_full.require_finite()?
+    let tv = transition.to_f64_vec()
+    let qv = q_full.to_f64_vec()
+    let pv = lyapunov_doubling_flat(tv, qv, m)
+    bml.array.Array.from_f64(m, m, pv)?
+}
+
+// ---------------------------------------------------------------------------
+// 1. Linear Gaussian univariate KalmanFilter
+
+/// Multi-step state-space / SARIMAX forecast with standard errors and
+/// `(1 - alpha)` Gaussian prediction intervals.
+pub struct KalmanForecast {
+    priv mean: bml.array.Vector
+    priv se: bml.array.Vector
+    priv lower: bml.array.Vector
+    priv upper: bml.array.Vector
+}
+
+pub fn KalmanForecast.mean(f: KalmanForecast) -> bml.array.Vector { f.mean.clone() }
+pub fn KalmanForecast.se(f: KalmanForecast) -> bml.array.Vector { f.se.clone() }
+pub fn KalmanForecast.lower(f: KalmanForecast) -> bml.array.Vector { f.lower.clone() }
+pub fn KalmanForecast.upper(f: KalmanForecast) -> bml.array.Vector { f.upper.clone() }
+
+/// Linear Gaussian univariate state-space model:
+///   `x_{t+1} = T x_t + R eta_t`,  `eta_t ~ N(0, Q)`
+///   `y_t     = Z x_t + eps_t`,    `eps_t ~ N(0, H)`
+/// initialized at `x_0 ~ N(initial_state, initial_cov)`.
+pub struct KalmanFilter {
+    pub transition: bml.array.Array
+    pub design: bml.array.Vector
+    pub selection: bml.array.Array
+    pub state_cov: bml.array.Array
+    pub obs_cov: f64
+    pub initial_state: bml.array.Vector
+    pub initial_cov: bml.array.Array
+}
+
+/// Fitted Kalman filter output with exact innovations, innovation variances,
+/// filtered states/covariances, exact Gaussian log-likelihood, and multi-step
+/// forecasting.
+pub struct KalmanFilterResults {
+    priv innovations: bml.array.Vector
+    priv innovation_variances: bml.array.Vector
+    priv filtered_states: bml.array.Array
+    priv filtered_covs: Vec<f64>
+    priv predicted_state: bml.array.Vector
+    priv predicted_cov: bml.array.Array
+    priv transition: Vec<f64>
+    priv design: Vec<f64>
+    priv q_full: Vec<f64>
+    priv obs_cov: f64
+    priv state_intercept: Vec<f64>
+    priv obs_intercept: f64
+    priv loglik: f64
+    priv nobs: u64
+    priv state_dim: u64
+}
+
+pub fn KalmanFilterResults.innovations(r: KalmanFilterResults) -> bml.array.Vector { r.innovations.clone() }
+pub fn KalmanFilterResults.innovation_variances(r: KalmanFilterResults) -> bml.array.Vector { r.innovation_variances.clone() }
+pub fn KalmanFilterResults.filtered_states(r: KalmanFilterResults) -> bml.array.Array { r.filtered_states.clone() }
+pub fn KalmanFilterResults.predicted_state(r: KalmanFilterResults) -> bml.array.Vector { r.predicted_state.clone() }
+pub fn KalmanFilterResults.predicted_cov(r: KalmanFilterResults) -> bml.array.Array { r.predicted_cov.clone() }
+pub fn KalmanFilterResults.loglik(r: KalmanFilterResults) -> f64 { r.loglik }
+pub fn KalmanFilterResults.nobs(r: KalmanFilterResults) -> u64 { r.nobs }
+pub fn KalmanFilterResults.state_dim(r: KalmanFilterResults) -> u64 { r.state_dim }
+
+/// Filtered state covariance matrix `P_{t|t}` (`state_dim x state_dim`) at time index `t`.
+pub fn KalmanFilterResults.filtered_cov(r: KalmanFilterResults, t: u64) -> bml.array.Array fails { bml.core.Error } {
+    if t >= r.nobs {
+        fail bml.core.Error.IndexOutOfBounds { index: t, len: r.nobs }
+    }
+    let m = r.state_dim
+    let stride = m * m
+    let off = t * stride
+    let out: Vec<f64> = []
+    for i in 0..stride {
+        out.push(r.filtered_covs[off + i])
+    }
+    bml.array.Array.from_f64(m, m, out)?
+}
+
+/// Multi-step forecast (`steps >= 1`) with `(1 - alpha)` Gaussian prediction intervals.
+pub fn KalmanFilterResults.forecast_with_alpha(
+    r: KalmanFilterResults,
+    steps: u64,
+    alpha: f64,
+) -> KalmanForecast fails { bml.core.Error } {
+    if steps == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA }
+    }
+    let zcrit = bml.sci.normal_ppf(1.0 - 0.5 * alpha)?
+    let m = r.state_dim
+    let a = r.predicted_state.to_f64_vec()
+    let p_cov = r.predicted_cov.to_f64_vec()
+
+    let means: Vec<f64> = []
+    let ses: Vec<f64> = []
+    let lowers: Vec<f64> = []
+    let uppers: Vec<f64> = []
+
+    for _ in 0..steps {
+        let yhat: f64 = r.obs_intercept
+        for j in 0..m {
+            yhat += r.design[j] * a[j]
+        }
+        let pz = mat_vec_flat(p_cov, r.design, m, m)
+        let f_var: f64 = r.obs_cov
+        for j in 0..m {
+            f_var += r.design[j] * pz[j]
+        }
+        let se = if f_var > 0.0 { f_var.sqrt() } else { 0.0 }
+        means.push(yhat)
+        ses.push(se)
+        lowers.push(yhat - zcrit * se)
+        uppers.push(yhat + zcrit * se)
+
+        // Propagate state mean and covariance one step forward.
+        let a_next = mat_vec_flat(r.transition, a, m, m)
+        for j in 0..m {
+            a_next[j] += r.state_intercept[j]
+        }
+        let tp = mat_mul_flat(r.transition, p_cov, m, m, m)
+        let tpt = mat_mul_nt_flat(tp, r.transition, m, m, m)
+        let p_next: Vec<f64> = []
+        for idx in 0..(m * m) {
+            p_next.push(tpt[idx] + r.q_full[idx])
+        }
+        mat_symmetrize_flat(mut p_next, m)
+        a = a_next
+        p_cov = p_next
+    }
+
+    KalmanForecast {
+        mean: bml.array.Vector.from_f64(means)
+        se: bml.array.Vector.from_f64(ses)
+        lower: bml.array.Vector.from_f64(lowers)
+        upper: bml.array.Vector.from_f64(uppers)
+    }
+}
+
+/// Multi-step forecast (`steps >= 1`) with default 95% (`alpha = 0.05`) prediction intervals.
+pub fn KalmanFilterResults.forecast(r: KalmanFilterResults, steps: u64) -> KalmanForecast fails { bml.core.Error } {
+    r.forecast_with_alpha(steps, DEFAULT_ALPHA)?
+}
+
+priv fn kalman_filter_core(
+    y: [f64],
+    t_mat: [f64],
+    z_vec: [f64],
+    q_full: [f64],
+    h_var: f64,
+    a0: [f64],
+    p0: [f64],
+    c_state: [f64],
+    d_obs: f64,
+    m: u64,
+) -> KalmanFilterResults fails { bml.core.Error } {
+    let n = y.len()
+    let a: Vec<f64> = []
+    for j in 0..m { a.push(a0[j]) }
+    let p_cov: Vec<f64> = []
+    for idx in 0..(m * m) { p_cov.push(p0[idx]) }
+
+    let innovs: Vec<f64> = []
+    let f_vars: Vec<f64> = []
+    let filt_states: Vec<f64> = []
+    let filt_covs: Vec<f64> = []
+    let ll: f64 = 0.0
+
+    for t in 0..n {
+        let yhat: f64 = d_obs
+        for j in 0..m {
+            yhat += z_vec[j] * a[j]
+        }
+        let vt = y[t] - yhat
+        let pz = mat_vec_flat(p_cov, z_vec, m, m)
+        let ft: f64 = h_var
+        for j in 0..m {
+            ft += z_vec[j] * pz[j]
+        }
+        if !std.f64.is_finite(ft) || ft <= 1.0e-300 {
+            fail bml.core.Error.Singular { pivot: t }
+        }
+
+        // Kalman gain K = P Z / F and filtered state a_{t|t}.
+        let k_gain: Vec<f64> = []
+        let a_filt: Vec<f64> = []
+        for j in 0..m {
+            let kj = pz[j] / ft
+            k_gain.push(kj)
+            let aj = a[j] + kj * vt
+            a_filt.push(aj)
+            filt_states.push(aj)
+        }
+
+        // Joseph stabilized covariance update:
+        //   P_{t|t} = (I - K Z^T) P_{t|t-1} (I - K Z^T)^T + H K K^T
+        let ikz: Vec<f64> = []
+        for i in 0..m {
+            for j in 0..m {
+                let diag = if i == j { 1.0 } else { 0.0 }
+                ikz.push(diag - k_gain[i] * z_vec[j])
+            }
+        }
+        let tmp = mat_mul_flat(ikz, p_cov, m, m, m)
+        let p_filt = mat_mul_nt_flat(tmp, ikz, m, m, m)
+        if h_var > 0.0 {
+            for i in 0..m {
+                for j in 0..m {
+                    p_filt[i * m + j] += h_var * k_gain[i] * k_gain[j]
+                }
+            }
+        }
+        mat_symmetrize_flat(mut p_filt, m)
+
+        for idx in 0..(m * m) {
+            filt_covs.push(p_filt[idx])
+        }
+        innovs.push(vt)
+        f_vars.push(ft)
+        ll += -0.5 * (LOG_2PI + ft.ln() + (vt * vt) / ft)
+
+        // One-step-ahead prediction for t + 1.
+        let a_next = mat_vec_flat(t_mat, a_filt, m, m)
+        for j in 0..m {
+            a_next[j] += c_state[j]
+        }
+        let tp = mat_mul_flat(t_mat, p_filt, m, m, m)
+        let tpt = mat_mul_nt_flat(tp, t_mat, m, m, m)
+        let p_next: Vec<f64> = []
+        for idx in 0..(m * m) {
+            p_next.push(tpt[idx] + q_full[idx])
+        }
+        mat_symmetrize_flat(mut p_next, m)
+        a = a_next
+        p_cov = p_next
+    }
+
+    let t_store: Vec<f64> = []
+    for idx in 0..(m * m) { t_store.push(t_mat[idx]) }
+    let z_store: Vec<f64> = []
+    for j in 0..m { z_store.push(z_vec[j]) }
+    let q_store: Vec<f64> = []
+    for idx in 0..(m * m) { q_store.push(q_full[idx]) }
+    let c_store: Vec<f64> = []
+    for j in 0..m { c_store.push(c_state[j]) }
+
+    KalmanFilterResults {
+        innovations: bml.array.Vector.from_f64(innovs)
+        innovation_variances: bml.array.Vector.from_f64(f_vars)
+        filtered_states: bml.array.Array.from_f64(n, m, filt_states)?
+        filtered_covs: filt_covs
+        predicted_state: bml.array.Vector.from_f64(a)
+        predicted_cov: bml.array.Array.from_f64(m, m, p_cov)?
+        transition: t_store
+        design: z_store
+        q_full: q_store
+        obs_cov: h_var
+        state_intercept: c_store
+        obs_intercept: d_obs
+        loglik: ll
+        nobs: n
+        state_dim: m
+    }
+}
+
+/// Run the linear Gaussian Kalman filter with explicit state and observation intercepts.
+pub fn KalmanFilter.filter_with_intercepts(
+    kf: KalmanFilter,
+    y: bml.array.Vector,
+    state_intercept: bml.array.Vector,
+    obs_intercept: f64,
+) -> KalmanFilterResults fails { bml.core.Error } {
+    if y.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    y.require_finite()?
+    let m = kf.transition.rows()
+    if m == 0 || kf.transition.cols() != m {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_STATES }
+    }
+    if kf.design.len() != m {
+        fail bml.core.Error.DimensionMismatch { lhs: m, rhs: kf.design.len() }
+    }
+    if kf.initial_state.len() != m {
+        fail bml.core.Error.DimensionMismatch { lhs: m, rhs: kf.initial_state.len() }
+    }
+    if state_intercept.len() != m {
+        fail bml.core.Error.DimensionMismatch { lhs: m, rhs: state_intercept.len() }
+    }
+    if kf.initial_cov.shape() != (m, m) {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_STATES }
+    }
+    let r_dim = kf.selection.cols()
+    if kf.selection.rows() != m || r_dim == 0 || kf.state_cov.shape() != (r_dim, r_dim) {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_STATES }
+    }
+    if !std.f64.is_finite(kf.obs_cov) || kf.obs_cov < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_OBS_COV }
+    }
+    if !std.f64.is_finite(obs_intercept) {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    kf.transition.require_finite()?
+    kf.design.require_finite()?
+    kf.selection.require_finite()?
+    kf.state_cov.require_finite()?
+    kf.initial_state.require_finite()?
+    kf.initial_cov.require_finite()?
+    state_intercept.require_finite()?
+
+    let yv = y.to_f64_vec()
+    let tv = kf.transition.to_f64_vec()
+    let zv = kf.design.to_f64_vec()
+    let rv = kf.selection.to_f64_vec()
+    let qv = kf.state_cov.to_f64_vec()
+    let a0 = kf.initial_state.to_f64_vec()
+    let p0 = kf.initial_cov.to_f64_vec()
+    let cv = state_intercept.to_f64_vec()
+
+    let rq = mat_mul_flat(rv, qv, m, r_dim, r_dim)
+    let q_full = mat_mul_nt_flat(rq, rv, m, r_dim, m)
+    mat_symmetrize_flat(mut q_full, m)
+
+    kalman_filter_core(yv, tv, zv, q_full, kf.obs_cov, a0, p0, cv, obs_intercept, m)?
+}
+
+/// Run the linear Gaussian Kalman filter (`x_{t+1} = T x_t + R eta_t`, `y_t = Z x_t + eps_t`).
+pub fn KalmanFilter.filter(kf: KalmanFilter, y: bml.array.Vector) -> KalmanFilterResults fails { bml.core.Error } {
+    let m = kf.transition.rows()
+    let zero_c = bml.array.Vector.zeros(.F64, m)
+    kf.filter_with_intercepts(y, zero_c, 0.0)?
+}
+
+// ---------------------------------------------------------------------------
+// 2. SARIMAX(p, d, q)(P, D, Q, s) state-space MLE
+
+/// SARIMAX(p, d, q)(P, D, Q, s) specification with optional constant trend.
+///
+/// Parameter ordering in `SarimaxResults.params()`:
+/// `[intercept (if include_constant), ar_1..ar_p, ma_1..ma_q, sar_1..sar_sp, sma_1..sma_sq, sigma2]`,
+/// matching `statsmodels.tsa.statespace.sarimax.SARIMAX`.
+pub struct Sarimax {
+    pub p: u64 = 1
+    pub d: u64 = 0
+    pub q: u64 = 0
+    pub sp: u64 = 0
+    pub sd: u64 = 0
+    pub sq: u64 = 0
+    pub s: u64 = 0
+    pub include_constant: bool = false
+    pub max_iter: u64 = 200
+    pub tol: f64 = 1.0e-9
+}
+
+/// Fitted SARIMAX state-space MLE results.
+pub struct SarimaxResults {
+    priv params: bml.array.Vector
+    priv intercept: f64
+    priv ar_params: bml.array.Vector
+    priv ma_params: bml.array.Vector
+    priv seasonal_ar_params: bml.array.Vector
+    priv seasonal_ma_params: bml.array.Vector
+    priv sigma2: f64
+    priv loglik: f64
+    priv aic: f64
+    priv bic: f64
+    priv nobs: u64
+    priv nobs_orig: u64
+    priv innovations: bml.array.Vector
+    priv innovation_variances: bml.array.Vector
+    priv converged: bool
+    priv transition: Vec<f64>
+    priv q_full: Vec<f64>
+    priv state_dim: u64
+    priv predicted_state: Vec<f64>
+    priv predicted_cov: Vec<f64>
+    priv mu: f64
+    priv diff_delta: Vec<f64>
+    priv y_tail: Vec<f64>
+}
+
+pub fn SarimaxResults.params(r: SarimaxResults) -> bml.array.Vector { r.params.clone() }
+pub fn SarimaxResults.intercept(r: SarimaxResults) -> f64 { r.intercept }
+pub fn SarimaxResults.ar_params(r: SarimaxResults) -> bml.array.Vector { r.ar_params.clone() }
+pub fn SarimaxResults.ma_params(r: SarimaxResults) -> bml.array.Vector { r.ma_params.clone() }
+pub fn SarimaxResults.seasonal_ar_params(r: SarimaxResults) -> bml.array.Vector { r.seasonal_ar_params.clone() }
+pub fn SarimaxResults.seasonal_ma_params(r: SarimaxResults) -> bml.array.Vector { r.seasonal_ma_params.clone() }
+pub fn SarimaxResults.sigma2(r: SarimaxResults) -> f64 { r.sigma2 }
+pub fn SarimaxResults.loglik(r: SarimaxResults) -> f64 { r.loglik }
+pub fn SarimaxResults.aic(r: SarimaxResults) -> f64 { r.aic }
+pub fn SarimaxResults.bic(r: SarimaxResults) -> f64 { r.bic }
+pub fn SarimaxResults.nobs(r: SarimaxResults) -> u64 { r.nobs }
+pub fn SarimaxResults.nobs_orig(r: SarimaxResults) -> u64 { r.nobs_orig }
+pub fn SarimaxResults.innovations(r: SarimaxResults) -> bml.array.Vector { r.innovations.clone() }
+pub fn SarimaxResults.innovation_variances(r: SarimaxResults) -> bml.array.Vector { r.innovation_variances.clone() }
+pub fn SarimaxResults.converged(r: SarimaxResults) -> bool { r.converged }
+
+/// Multi-step SARIMAX forecast on the original (undifferenced) level scale
+/// with exact integrated forecast standard errors and `(1 - alpha)` intervals.
+pub fn SarimaxResults.forecast_with_alpha(
+    r: SarimaxResults,
+    steps: u64,
+    alpha: f64,
+) -> KalmanForecast fails { bml.core.Error } {
+    if steps == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA }
+    }
+    let zcrit = bml.sci.normal_ppf(1.0 - 0.5 * alpha)?
+    let m = r.state_dim
+    let a: Vec<f64> = r.predicted_state.clone()
+    let p_cov: Vec<f64> = r.predicted_cov.clone()
+
+    // 1. Forecast stationary differenced series w and collect Sigma_h = P_{n+h|n-1}.
+    let w_fc: Vec<f64> = []
+    let sigmas: Vec<Vec<f64>> = []
+    for _ in 0..steps {
+        w_fc.push(a[0] + r.mu)
+        sigmas.push(p_cov.clone())
+        let a_next = mat_vec_flat(r.transition, a, m, m)
+        let tp = mat_mul_flat(r.transition, p_cov, m, m, m)
+        let tpt = mat_mul_nt_flat(tp, r.transition, m, m, m)
+        let p_next: Vec<f64> = []
+        for idx in 0..(m * m) {
+            p_next.push(tpt[idx] + r.q_full[idx])
+        }
+        mat_symmetrize_flat(mut p_next, m)
+        a = a_next
+        p_cov = p_next
+    }
+
+    let d_tot = r.diff_delta.len()
+    if d_tot == 0 {
+        let ses: Vec<f64> = []
+        let lowers: Vec<f64> = []
+        let uppers: Vec<f64> = []
+        for h in 0..steps {
+            let v = sigmas[h][0]
+            let se = if v > 0.0 { v.sqrt() } else { 0.0 }
+            ses.push(se)
+            lowers.push(w_fc[h] - zcrit * se)
+            uppers.push(w_fc[h] + zcrit * se)
+        }
+        return KalmanForecast {
+            mean: bml.array.Vector.from_f64(w_fc)
+            se: bml.array.Vector.from_f64(ses)
+            lower: bml.array.Vector.from_f64(lowers)
+            upper: bml.array.Vector.from_f64(uppers)
+        }
+    }
+
+    // 2. Integrate point forecasts back to original level scale:
+    //    y_{n+h} = w_{n+h} + sum_{k=1..d_tot} delta_k * y_{n+h-k}.
+    let hist: Vec<f64> = r.y_tail.clone()
+    let y_fc: Vec<f64> = []
+    for h in 0..steps {
+        let cur = hist.len()
+        let acc: f64 = w_fc[h]
+        for k in 0..d_tot {
+            acc += r.diff_delta[k] * hist[cur - 1 - k]
+        }
+        hist.push(acc)
+        y_fc.push(acc)
+    }
+
+    // 3. Exact cross-horizon covariance C_w(j, i) = (T^{j-i} Sigma_i)_{0, 0}.
+    let cw: Vec<f64> = []
+    for _ in 0..(steps * steps) { cw.push(0.0) }
+    for i in 0..steps {
+        let tp: Vec<f64> = []
+        for r0 in 0..m {
+            for c0 in 0..m {
+                tp.push(if r0 == c0 { 1.0 } else { 0.0 })
+            }
+        }
+        for j in i..steps {
+            let prod = mat_mul_flat(tp, sigmas[i], m, m, m)
+            let val = prod[0]
+            cw[j * steps + i] = val
+            cw[i * steps + j] = val
+            tp = mat_mul_flat(r.transition, tp, m, m, m)
+        }
+    }
+
+    // 4. Lower-triangular integration matrix L_int satisfying e_y = L_int * e_w.
+    let l_int: Vec<f64> = []
+    for _ in 0..(steps * steps) { l_int.push(0.0) }
+    for h in 0..steps {
+        l_int[h * steps + h] = 1.0
+        for j in 0..h {
+            let acc: f64 = 0.0
+            let lim = if d_tot < h { d_tot } else { h }
+            for k in 1..=lim {
+                acc += r.diff_delta[k - 1] * l_int[(h - k) * steps + j]
+            }
+            l_int[h * steps + j] = acc
+        }
+    }
+
+    let lcw = mat_mul_flat(l_int, cw, steps, steps, steps)
+    let cy = mat_mul_nt_flat(lcw, l_int, steps, steps, steps)
+    let ses: Vec<f64> = []
+    let lowers: Vec<f64> = []
+    let uppers: Vec<f64> = []
+    for h in 0..steps {
+        let v = cy[h * steps + h]
+        let se = if v > 0.0 { v.sqrt() } else { 0.0 }
+        ses.push(se)
+        lowers.push(y_fc[h] - zcrit * se)
+        uppers.push(y_fc[h] + zcrit * se)
+    }
+
+    KalmanForecast {
+        mean: bml.array.Vector.from_f64(y_fc)
+        se: bml.array.Vector.from_f64(ses)
+        lower: bml.array.Vector.from_f64(lowers)
+        upper: bml.array.Vector.from_f64(uppers)
+    }
+}
+
+/// Multi-step SARIMAX forecast (`steps >= 1`) with default 95% (`alpha = 0.05`) intervals.
+pub fn SarimaxResults.forecast(r: SarimaxResults, steps: u64) -> KalmanForecast fails { bml.core.Error } {
+    r.forecast_with_alpha(steps, DEFAULT_ALPHA)?
+}
+
+// ---------------------------------------------------------------------------
+// SARIMAX transforms, differencing, companion state-space, and MLE optimization
+
+/// Unconstrained-to-stationary PACF/Jones (1980) / Monahan (1984) transform.
+/// Maps `u` in `R^k` to strictly stationary AR coefficients `phi_1..phi_k`
+/// (`1 - phi_1 L - ... - phi_k L^k` has all roots strictly outside the unit circle).
+priv fn jones_unconstrained_to_ar(u: [f64]) -> Vec<f64> {
+    let k = u.len()
+    if k == 0 {
+        return []
+    }
+    let pacf: Vec<f64> = []
+    for j in 0..k {
+        let uj = u[j]
+        let rj = uj / (1.0 + uj * uj).sqrt()
+        let clamped = if rj > 0.9995 { 0.9995 } else if rj < -0.9995 { -0.9995 } else { rj }
+        pacf.push(clamped)
+    }
+    let prev: Vec<f64> = []
+    for m in 0..k {
+        let rm = pacf[m]
+        let cur: Vec<f64> = []
+        for j in 0..m {
+            cur.push(prev[j] - rm * prev[m - 1 - j])
+        }
+        cur.push(rm)
+        prev = cur
+    }
+    prev
+}
+
+/// Unconstrained-to-invertible MA transform (`1 + theta_1 L + ... + theta_q L^q`
+/// has all roots strictly outside the unit circle).
+priv fn jones_unconstrained_to_ma(u: [f64]) -> Vec<f64> {
+    let alpha = jones_unconstrained_to_ar(u)
+    let out: Vec<f64> = []
+    for a in alpha {
+        out.push(-a)
+    }
+    out
+}
+
+/// Multiply non-seasonal AR `1 - sum phi_i L^i` and seasonal AR `1 - sum Phi_j L^{j*s}`
+/// into reduced AR coefficients `phi_red[0..p_star]` (`1 - sum phi_red[k-1] L^k`).
+priv fn sarimax_reduce_ar(ar: [f64], sar: [f64], s: u64) -> Vec<f64> {
+    let p = ar.len()
+    let sp = sar.len()
+    let p_star = p + sp * s
+    if p_star == 0 {
+        return []
+    }
+    let poly_a: Vec<f64> = [1.0f64]
+    for i in 0..p { poly_a.push(-ar[i]) }
+    let poly_b: Vec<f64> = []
+    for _ in 0..(sp * s + 1) { poly_b.push(0.0) }
+    poly_b[0] = 1.0
+    for j in 0..sp {
+        poly_b[(j + 1) * s] = -sar[j]
+    }
+    let prod: Vec<f64> = []
+    for _ in 0..(p_star + 1) { prod.push(0.0) }
+    for i in 0..poly_a.len() {
+        for j in 0..poly_b.len() {
+            prod[i + j] += poly_a[i] * poly_b[j]
+        }
+    }
+    let out: Vec<f64> = []
+    for k in 1..=p_star {
+        out.push(-prod[k])
+    }
+    out
+}
+
+/// Multiply non-seasonal MA `1 + sum theta_i L^i` and seasonal MA `1 + sum Theta_j L^{j*s}`
+/// into reduced MA coefficients `theta_red[0..q_star]` (`1 + sum theta_red[k-1] L^k`).
+priv fn sarimax_reduce_ma(ma: [f64], sma: [f64], s: u64) -> Vec<f64> {
+    let q = ma.len()
+    let sq = sma.len()
+    let q_star = q + sq * s
+    if q_star == 0 {
+        return []
+    }
+    let poly_a: Vec<f64> = [1.0f64]
+    for i in 0..q { poly_a.push(ma[i]) }
+    let poly_b: Vec<f64> = []
+    for _ in 0..(sq * s + 1) { poly_b.push(0.0) }
+    poly_b[0] = 1.0
+    for j in 0..sq {
+        poly_b[(j + 1) * s] = sma[j]
+    }
+    let prod: Vec<f64> = []
+    for _ in 0..(q_star + 1) { prod.push(0.0) }
+    for i in 0..poly_a.len() {
+        for j in 0..poly_b.len() {
+            prod[i + j] += poly_a[i] * poly_b[j]
+        }
+    }
+    let out: Vec<f64> = []
+    for k in 1..=q_star {
+        out.push(prod[k])
+    }
+    out
+}
+
+/// Apply non-seasonal (`d`) and seasonal (`sd`, lag `s`) differencing to `y`,
+/// returning `(differenced_series, diff_delta)` where `y_t = w_t + sum_k diff_delta[k-1] y_{t-k}`.
+priv fn sarimax_difference(y: [f64], d: u64, sd: u64, s: u64) -> (Vec<f64>, Vec<f64>) {
+    let w: Vec<f64> = []
+    for v in y { w.push(v) }
+    let poly: Vec<f64> = [1.0f64]
+
+    for _ in 0..d {
+        let nw: Vec<f64> = []
+        for t in 1..w.len() {
+            nw.push(w[t] - w[t - 1])
+        }
+        w = nw
+        let npoly: Vec<f64> = []
+        for _ in 0..(poly.len() + 1) { npoly.push(0.0) }
+        for i in 0..poly.len() {
+            npoly[i] += poly[i]
+            npoly[i + 1] -= poly[i]
+        }
+        poly = npoly
+    }
+
+    for _ in 0..sd {
+        let nw: Vec<f64> = []
+        for t in s..w.len() {
+            nw.push(w[t] - w[t - s])
+        }
+        w = nw
+        let npoly: Vec<f64> = []
+        for _ in 0..(poly.len() + s) { npoly.push(0.0) }
+        for i in 0..poly.len() {
+            npoly[i] += poly[i]
+            npoly[i + s] -= poly[i]
+        }
+        poly = npoly
+    }
+
+    let delta: Vec<f64> = []
+    for k in 1..poly.len() {
+        delta.push(-poly[k])
+    }
+    (w, delta)
+}
+
+/// Build Harvey / Durbin-Koopman companion state-space matrices `(T, R, r)`
+/// from reduced AR/MA polynomials.
+priv fn sarimax_companion_mats(phi_red: [f64], theta_red: [f64]) -> (Vec<f64>, Vec<f64>, u64) {
+    let p_star = phi_red.len()
+    let q_star = theta_red.len()
+    let r = if p_star > q_star + 1 { p_star } else { q_star + 1 }
+    let t_mat: Vec<f64> = []
+    for _ in 0..(r * r) { t_mat.push(0.0) }
+    for i in 0..p_star {
+        t_mat[i * r] = phi_red[i]
+    }
+    for i in 0..(r - 1) {
+        t_mat[i * r + (i + 1)] = 1.0
+    }
+    let r_vec: Vec<f64> = []
+    r_vec.push(1.0)
+    for j in 1..r {
+        if j <= q_star {
+            r_vec.push(theta_red[j - 1])
+        } else {
+            r_vec.push(0.0)
+        }
+    }
+    (t_mat, r_vec, r)
+}
+
+/// Evaluate exact concentrated negative Gaussian log-likelihood (with `sigma2`
+/// and optional constant mean `mu` profiled out analytically) for unconstrained
+/// PACF parameter vector `u`. Returns `(neg_ll, mu, sigma2)`.
+priv fn sarimax_eval_concentrated(
+    w: [f64],
+    model: Sarimax,
+    u: [f64],
+) -> (f64, f64, f64) {
+    let n = w.len()
+    let off: u64 = 0
+    let u_ar: Vec<f64> = []
+    for i in 0..model.p { u_ar.push(u[off + i]) }
+    off += model.p
+    let u_ma: Vec<f64> = []
+    for i in 0..model.q { u_ma.push(u[off + i]) }
+    off += model.q
+    let u_sar: Vec<f64> = []
+    for i in 0..model.sp { u_sar.push(u[off + i]) }
+    off += model.sp
+    let u_sma: Vec<f64> = []
+    for i in 0..model.sq { u_sma.push(u[off + i]) }
+
+    let ar = jones_unconstrained_to_ar(u_ar)
+    let ma = jones_unconstrained_to_ma(u_ma)
+    let sar = jones_unconstrained_to_ar(u_sar)
+    let sma = jones_unconstrained_to_ma(u_sma)
+    let phi_red = sarimax_reduce_ar(ar, sar, model.s)
+    let theta_red = sarimax_reduce_ma(ma, sma, model.s)
+    let (t_mat, r_vec, r) = sarimax_companion_mats(phi_red, theta_red)
+
+    let q_unit: Vec<f64> = []
+    for i in 0..r {
+        for j in 0..r {
+            q_unit.push(r_vec[i] * r_vec[j])
+        }
+    }
+    let p_cov = lyapunov_doubling_flat(t_mat, q_unit, r)
+    let a_w: Vec<f64> = []
+    let a_one: Vec<f64> = []
+    for _ in 0..r {
+        a_w.push(0.0)
+        a_one.push(0.0)
+    }
+
+    let vw_list: Vec<f64> = []
+    let v1_list: Vec<f64> = []
+    let f1_list: Vec<f64> = []
+    let sum_log_f: f64 = 0.0
+    let sum_w1: f64 = 0.0
+    let sum_11: f64 = 0.0
+
+    for t in 0..n {
+        let ft = p_cov[0]
+        if !std.f64.is_finite(ft) || ft <= 1.0e-18 {
+            return (1.0e30, 0.0, 1.0)
+        }
+        let inv_f = 1.0 / ft
+        let vw = w[t] - a_w[0]
+        vw_list.push(vw)
+        f1_list.push(ft)
+        sum_log_f += ft.ln()
+
+        let k_gain: Vec<f64> = []
+        let a_w_filt: Vec<f64> = []
+        for i in 0..r {
+            let ki = p_cov[i * r] * inv_f
+            k_gain.push(ki)
+            a_w_filt.push(a_w[i] + ki * vw)
+        }
+
+        if model.include_constant {
+            let v1 = 1.0 - a_one[0]
+            v1_list.push(v1)
+            sum_w1 += vw * v1 * inv_f
+            sum_11 += v1 * v1 * inv_f
+            let a_1_filt: Vec<f64> = []
+            for i in 0..r {
+                a_1_filt.push(a_one[i] + k_gain[i] * v1)
+            }
+            a_one = mat_vec_flat(t_mat, a_1_filt, r, r)
+        }
+
+        // Covariance update P_{t|t} = P - K P[0, :] and predict P_{t+1|t} = T P_{t|t} T^T + Q_unit.
+        let p_filt: Vec<f64> = []
+        for i in 0..r {
+            let ki = k_gain[i]
+            for j in 0..r {
+                p_filt.push(p_cov[i * r + j] - ki * p_cov[j])
+            }
+        }
+        mat_symmetrize_flat(mut p_filt, r)
+        a_w = mat_vec_flat(t_mat, a_w_filt, r, r)
+        let tp = mat_mul_flat(t_mat, p_filt, r, r, r)
+        let tpt = mat_mul_nt_flat(tp, t_mat, r, r, r)
+        let p_next: Vec<f64> = []
+        for idx in 0..(r * r) {
+            p_next.push(tpt[idx] + q_unit[idx])
+        }
+        mat_symmetrize_flat(mut p_next, r)
+        p_cov = p_next
+    }
+
+    let mu: f64 = if model.include_constant && sum_11 > 1.0e-30 {
+        sum_w1 / sum_11
+    } else {
+        0.0
+    }
+    let quad: f64 = 0.0
+    for t in 0..n {
+        let vz = if model.include_constant { vw_list[t] - mu * v1_list[t] } else { vw_list[t] }
+        quad += (vz * vz) / f1_list[t]
+    }
+    let nf = n.to_f64()
+    let raw_s2 = quad / nf
+    let sigma2 = if raw_s2 > 1.0e-18 { raw_s2 } else { 1.0e-18 }
+    let ll = -0.5 * nf * (LOG_2PI + 1.0 + sigma2.ln()) - 0.5 * sum_log_f
+    if !std.f64.is_finite(ll) {
+        return (1.0e30, mu, sigma2)
+    }
+    (-ll, mu, sigma2)
+}
+
+/// Central finite-difference gradient of the concentrated negative log-likelihood.
+priv fn sarimax_grad(w: [f64], model: Sarimax, u: [f64]) -> Vec<f64> {
+    let k = u.len()
+    let h: f64 = 1.0e-6
+    let g: Vec<f64> = []
+    for j in 0..k {
+        let up: Vec<f64> = []
+        let um: Vec<f64> = []
+        for i in 0..k {
+            up.push(if i == j { u[i] + h } else { u[i] })
+            um.push(if i == j { u[i] - h } else { u[i] })
+        }
+        let (fp, _, _) = sarimax_eval_concentrated(w, model, up)
+        let (fm, _, _) = sarimax_eval_concentrated(w, model, um)
+        g.push((fp - fm) / (2.0 * h))
+    }
+    g
+}
+
+/// BFGS minimization of the concentrated negative log-likelihood with
+/// backtracking Armijo line search and curvature-guarded inverse-Hessian update.
+priv fn sarimax_bfgs(
+    w: [f64],
+    model: Sarimax,
+    u0: [f64],
+    max_iter: u64,
+    tol: f64,
+) -> (Vec<f64>, f64, bool) {
+    let k = u0.len()
+    let x: Vec<f64> = []
+    for v in u0 { x.push(v) }
+    let (fx_init, _, _) = sarimax_eval_concentrated(w, model, x)
+    let fx: f64 = fx_init
+    let grad = sarimax_grad(w, model, x)
+
+    let h_inv: Vec<f64> = []
+    for i in 0..k {
+        for j in 0..k {
+            h_inv.push(if i == j { 1.0 } else { 0.0 })
+        }
+    }
+
+    let converged: bool = false
+    for _ in 0..max_iter {
+        let gnorm: f64 = 0.0
+        for j in 0..k {
+            let ag = grad[j].abs()
+            if ag > gnorm { gnorm = ag }
+        }
+        if gnorm <= tol {
+            converged = true
+            break
+        }
+
+        // Search direction d = -H_inv * grad.
+        let dir: Vec<f64> = []
+        let slope: f64 = 0.0
+        for i in 0..k {
+            let acc: f64 = 0.0
+            for j in 0..k {
+                acc -= h_inv[i * k + j] * grad[j]
+            }
+            dir.push(acc)
+            slope += grad[i] * acc
+        }
+        // Reset to steepest descent if direction is not a descent direction.
+        if slope >= 0.0 || !std.f64.is_finite(slope) {
+            dir = []
+            slope = 0.0
+            for i in 0..k {
+                dir.push(-grad[i])
+                slope -= grad[i] * grad[i]
+                for j in 0..k {
+                    h_inv[i * k + j] = if i == j { 1.0 } else { 0.0 }
+                }
+            }
+        }
+
+        // Limit extreme step sizes in unconstrained PACF coordinates.
+        let dmax: f64 = 0.0
+        for j in 0..k {
+            let ad = dir[j].abs()
+            if ad > dmax { dmax = ad }
+        }
+        let step: f64 = if dmax > 3.0 { 3.0 / dmax } else { 1.0 }
+        let accepted: bool = false
+        let x_next: Vec<f64> = x.clone()
+        let f_next: f64 = fx
+
+        for _ in 0..35 {
+            let cand: Vec<f64> = []
+            for j in 0..k {
+                cand.push(x[j] + step * dir[j])
+            }
+            let (fc, _, _) = sarimax_eval_concentrated(w, model, cand)
+            if std.f64.is_finite(fc) && fc <= fx + 1.0e-4 * step * slope {
+                x_next = cand
+                f_next = fc
+                accepted = true
+                break
+            }
+            step *= 0.5
+        }
+        if !accepted {
+            if gnorm <= 1.0e-5 {
+                converged = true
+            }
+            break
+        }
+
+        let s_vec: Vec<f64> = []
+        let step_norm: f64 = 0.0
+        for j in 0..k {
+            let sj = x_next[j] - x[j]
+            s_vec.push(sj)
+            if sj.abs() > step_norm { step_norm = sj.abs() }
+        }
+        let g_next = sarimax_grad(w, model, x_next)
+        let y_vec: Vec<f64> = []
+        let sy: f64 = 0.0
+        let sn2: f64 = 0.0
+        let yn2: f64 = 0.0
+        for j in 0..k {
+            let yj = g_next[j] - grad[j]
+            y_vec.push(yj)
+            sy += s_vec[j] * yj
+            sn2 += s_vec[j] * s_vec[j]
+            yn2 += yj * yj
+        }
+
+        let f_imp = (fx - f_next).abs()
+        x = x_next
+        fx = f_next
+        grad = g_next
+
+        if step_norm <= tol && f_imp <= tol * (1.0 + fx.abs()) {
+            converged = true
+            break
+        }
+
+        // Standard BFGS inverse-Hessian update when curvature condition holds.
+        if sy > 1.0e-12 * (sn2 * yn2).sqrt() {
+            let rho = 1.0 / sy
+            let hy = mat_vec_flat(h_inv, y_vec, k, k)
+            let yhy: f64 = 0.0
+            for j in 0..k { yhy += y_vec[j] * hy[j] }
+            let coeff = (1.0 + rho * yhy) * rho
+            for i in 0..k {
+                for j in 0..k {
+                    h_inv[i * k + j] += coeff * s_vec[i] * s_vec[j] - rho * (hy[i] * s_vec[j] + s_vec[i] * hy[j])
+                }
+            }
+            mat_symmetrize_flat(mut h_inv, k)
+        }
+    }
+    (x, fx, converged)
+}
+
+/// Fit a SARIMAX(p, d, q)(P, D, Q, s) state-space model by exact Gaussian MLE.
+pub fn Sarimax.fit(model: Sarimax, y: bml.array.Vector) -> SarimaxResults fails { bml.core.Error } {
+    if y.len() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    y.require_finite()?
+    if model.max_iter == 0 || !std.f64.is_finite(model.tol) || model.tol <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_CONFIG }
+    }
+    let has_seasonal = model.sp > 0 || model.sd > 0 || model.sq > 0
+    if has_seasonal && model.s < 2 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ORDER }
+    }
+    let d_total = model.d + model.sd * model.s
+    let k_opt = model.p + model.q + model.sp + model.sq
+    let k_params = (if model.include_constant { 1u64 } else { 0u64 }) + k_opt + 1
+    if y.len() <= d_total || (y.len() - d_total) <= k_params {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ORDER }
+    }
+
+    let yv = y.to_f64_vec()
+    let (w, diff_delta) = sarimax_difference(yv, model.d, model.sd, model.s)
+    let n_eff = w.len()
+
+    let best_u: Vec<f64> = []
+    for _ in 0..k_opt { best_u.push(0.0) }
+    let converged: bool = true
+
+    if k_opt > 0 {
+        // Multi-start BFGS + Nelder-Mead polish for global reliability and tight MLE accuracy.
+        let (u_zero_opt, f_zero, c_zero) = sarimax_bfgs(w, model, best_u, model.max_iter, model.tol)
+        best_u = u_zero_opt
+        let best_f: f64 = f_zero
+        converged = c_zero
+
+        // Second start using mild positive autocorrelation initialization.
+        let u_pos: Vec<f64> = []
+        for _ in 0..k_opt { u_pos.push(0.35) }
+        let (u_pos_opt, f_pos, c_pos) = sarimax_bfgs(w, model, u_pos, model.max_iter, model.tol)
+        if f_pos < best_f {
+            best_u = u_pos_opt
+            best_f = f_pos
+            converged = c_pos
+        }
+
+        // Nelder-Mead refinement + final BFGS polish to ensure tight optimum.
+        let nm_x0 = bml.array.Vector.from_f64(best_u.clone())
+        let (nm_x, nm_f, _, _) = bml.sci.nelder_mead(
+            { v =>
+                let (val, _, _) = sarimax_eval_concentrated(w, model, v.to_f64_vec())
+                val
+            },
+            nm_x0,
+            0.05,
+            model.tol,
+            model.max_iter * 4,
+        )?
+        if nm_f < best_f {
+            let (u_pol, f_pol, c_pol) = sarimax_bfgs(w, model, nm_x.to_f64_vec(), model.max_iter, model.tol)
+            if f_pol <= nm_f {
+                best_u = u_pol
+                converged = c_pol || converged
+            } else {
+                best_u = nm_x.to_f64_vec()
+                converged = true
+            }
+        }
+    }
+
+    // Final exact Kalman filter pass at the MLE parameters.
+    let (_, mu, sigma2) = sarimax_eval_concentrated(w, model, best_u)
+    let off: u64 = 0
+    let u_ar: Vec<f64> = []
+    for i in 0..model.p { u_ar.push(best_u[off + i]) }
+    off += model.p
+    let u_ma: Vec<f64> = []
+    for i in 0..model.q { u_ma.push(best_u[off + i]) }
+    off += model.q
+    let u_sar: Vec<f64> = []
+    for i in 0..model.sp { u_sar.push(best_u[off + i]) }
+    off += model.sp
+    let u_sma: Vec<f64> = []
+    for i in 0..model.sq { u_sma.push(best_u[off + i]) }
+
+    let ar = jones_unconstrained_to_ar(u_ar)
+    let ma = jones_unconstrained_to_ma(u_ma)
+    let sar = jones_unconstrained_to_ar(u_sar)
+    let sma = jones_unconstrained_to_ma(u_sma)
+    let phi_red = sarimax_reduce_ar(ar, sar, model.s)
+    let theta_red = sarimax_reduce_ma(ma, sma, model.s)
+    let (t_mat, r_vec, r) = sarimax_companion_mats(phi_red, theta_red)
+
+    let sum_phi: f64 = 0.0
+    for v in phi_red { sum_phi += v }
+    let intercept = if model.include_constant { mu * (1.0 - sum_phi) } else { 0.0 }
+
+    let z_series: Vec<f64> = []
+    for t in 0..n_eff {
+        z_series.push(w[t] - mu)
+    }
+
+    let q_full: Vec<f64> = []
+    for i in 0..r {
+        for j in 0..r {
+            q_full.push(sigma2 * r_vec[i] * r_vec[j])
+        }
+    }
+    let p0 = lyapunov_doubling_flat(t_mat, q_full, r)
+    let a0: Vec<f64> = []
+    let z_des: Vec<f64> = []
+    let zero_c: Vec<f64> = []
+    for i in 0..r {
+        a0.push(0.0)
+        z_des.push(if i == 0 { 1.0 } else { 0.0 })
+        zero_c.push(0.0)
+    }
+
+    let kf_res = kalman_filter_core(z_series, t_mat, z_des, q_full, 0.0, a0, p0, zero_c, 0.0, r)?
+    let loglik = kf_res.loglik()
+    let kf_f = k_params.to_f64()
+    let nf = n_eff.to_f64()
+    let aic = -2.0 * loglik + 2.0 * kf_f
+    let bic = -2.0 * loglik + kf_f * nf.ln()
+
+    let params_all: Vec<f64> = []
+    if model.include_constant { params_all.push(intercept) }
+    for v in ar { params_all.push(v) }
+    for v in ma { params_all.push(v) }
+    for v in sar { params_all.push(v) }
+    for v in sma { params_all.push(v) }
+    params_all.push(sigma2)
+
+    let y_tail: Vec<f64> = []
+    if d_total > 0 {
+        let start = yv.len() - d_total
+        for i in start..yv.len() {
+            y_tail.push(yv[i])
+        }
+    }
+
+    SarimaxResults {
+        params: bml.array.Vector.from_f64(params_all)
+        intercept
+        ar_params: bml.array.Vector.from_f64(ar)
+        ma_params: bml.array.Vector.from_f64(ma)
+        seasonal_ar_params: bml.array.Vector.from_f64(sar)
+        seasonal_ma_params: bml.array.Vector.from_f64(sma)
+        sigma2
+        loglik
+        aic
+        bic
+        nobs: n_eff
+        nobs_orig: y.len()
+        innovations: kf_res.innovations()
+        innovation_variances: kf_res.innovation_variances()
+        converged
+        transition: t_mat
+        q_full
+        state_dim: r
+        predicted_state: kf_res.predicted_state().to_f64_vec()
+        predicted_cov: kf_res.predicted_cov().to_f64_vec()
+        mu
+        diff_delta
+        y_tail
+    }
+}

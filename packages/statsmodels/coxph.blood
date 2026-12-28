@@ -1,0 +1,560 @@
+namespace bml.statsmodels
+
+// Cox proportional hazards regression with Breslow tie handling.
+//
+// Fits the partial log-likelihood
+//   ll(beta) = sum_{k: d_k > 0} [ sum_{i in D_k} x_i^T beta - d_k * ln(sum_{j in R_k} exp(x_j^T beta)) ]
+// using damped Newton-Raphson with backtracking line search on internally
+// centered covariates for numerical stability. Matches
+// `statsmodels.duration.hazard_regression.PHReg(..., ties="breslow").fit()`.
+
+/// At least one observed event (`event_observed == 1.0`) is required to fit CoxPH.
+pub const ERR_NO_EVENTS: u64 = 52
+
+/// Cox proportional hazards regression model (Breslow tie handling).
+@derive(Copy)
+pub struct CoxPH {
+    pub max_iter: u64 = 100
+    pub tol: f64 = 1.0e-10
+}
+
+/// Fitted Cox proportional hazards regression results.
+///
+/// Conventions:
+/// - `params`, `bse`, `zvalues`, `pvalues` (two-sided normal), `hazard_ratios`
+///   (`exp(params)`), `loglik`, `null_loglik`, `lr_stat = 2 * (loglik - null_loglik)`,
+///   and `lr_pvalue` (`chi2_sf(lr_stat, p)`) follow Breslow partial likelihood
+///   estimation (`PHReg(..., ties="breslow")`).
+/// - `baseline_times` holds the distinct sorted observed event times `t_0 < ... < t_{m-1}`.
+/// - `baseline_cum_hazard` holds the right-continuous Breslow baseline cumulative
+///   hazard `H_0(t_j) = sum_{l <= j} d_l / sum_{i in R(t_l)} exp(x_i^T beta)` at `x = 0`.
+/// - `predict_relative_risk(exog_new)` returns `exp(exog_new @ params)`.
+/// - `predict_survival(exog_new)` returns an `(n_new, m)` matrix with entry `(i, j)`
+///   equal to `exp(-H_0(t_j) * exp(exog_new[i]^T params))`.
+pub struct CoxPHResults {
+    priv params: bml.array.Vector
+    priv bse: bml.array.Vector
+    priv zvalues: bml.array.Vector
+    priv pvalues: bml.array.Vector
+    priv hazard_ratios: bml.array.Vector
+    priv loglik: f64
+    priv null_loglik: f64
+    priv lr_stat: f64
+    priv lr_pvalue: f64
+    priv baseline_times: bml.array.Vector
+    priv baseline_cum_hazard: bml.array.Vector
+    priv nobs: u64
+    priv total_events: u64
+    priv converged: bool
+    priv iterations: u64
+}
+
+pub fn CoxPHResults.params(r: CoxPHResults) -> bml.array.Vector { r.params.clone() }
+pub fn CoxPHResults.bse(r: CoxPHResults) -> bml.array.Vector { r.bse.clone() }
+pub fn CoxPHResults.zvalues(r: CoxPHResults) -> bml.array.Vector { r.zvalues.clone() }
+pub fn CoxPHResults.pvalues(r: CoxPHResults) -> bml.array.Vector { r.pvalues.clone() }
+pub fn CoxPHResults.hazard_ratios(r: CoxPHResults) -> bml.array.Vector { r.hazard_ratios.clone() }
+pub fn CoxPHResults.loglik(r: CoxPHResults) -> f64 { r.loglik }
+pub fn CoxPHResults.null_loglik(r: CoxPHResults) -> f64 { r.null_loglik }
+pub fn CoxPHResults.lr_stat(r: CoxPHResults) -> f64 { r.lr_stat }
+pub fn CoxPHResults.lr_pvalue(r: CoxPHResults) -> f64 { r.lr_pvalue }
+pub fn CoxPHResults.baseline_times(r: CoxPHResults) -> bml.array.Vector { r.baseline_times.clone() }
+pub fn CoxPHResults.baseline_cum_hazard(r: CoxPHResults) -> bml.array.Vector { r.baseline_cum_hazard.clone() }
+pub fn CoxPHResults.nobs(r: CoxPHResults) -> u64 { r.nobs }
+pub fn CoxPHResults.total_events(r: CoxPHResults) -> u64 { r.total_events }
+pub fn CoxPHResults.converged(r: CoxPHResults) -> bool { r.converged }
+pub fn CoxPHResults.iterations(r: CoxPHResults) -> u64 { r.iterations }
+
+/// Two-sided Wald confidence intervals `(lower, upper)` for `params` at level `1 - alpha`.
+/// Fails `InvalidConfig { code: ERR_BAD_ALPHA }` when `alpha` is outside `(0, 1)`.
+pub fn CoxPHResults.conf_int(r: CoxPHResults, alpha: f64) -> (bml.array.Vector, bml.array.Vector) fails { bml.core.Error } {
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA }
+    }
+    let zcrit = bml.sci.normal_ppf(1.0 - 0.5 * alpha)?
+    let p = r.params.len()
+    let lo: Vec<f64> = []
+    let hi: Vec<f64> = []
+    for j in 0..p {
+        let bj = r.params.get(j)?
+        let sej = r.bse.get(j)?
+        lo.push(bj - zcrit * sej)
+        hi.push(bj + zcrit * sej)
+    }
+    (bml.array.Vector.from_f64(lo), bml.array.Vector.from_f64(hi))
+}
+
+/// Predict relative hazard `exp(exog_new @ params)` for each row of `exog_new`.
+pub fn CoxPHResults.predict_relative_risk(r: CoxPHResults, exog_new: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    if exog_new.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let p = r.params.len()
+    if exog_new.cols() != p {
+        fail bml.core.Error.DimensionMismatch { lhs: p, rhs: exog_new.cols() }
+    }
+    exog_new.require_finite()?
+    let m = exog_new.rows()
+    let xv = exog_new.to_f64_vec()
+    let bv = r.params.to_f64_vec()
+    let out: Vec<f64> = []
+    for i in 0..m {
+        let eta: f64 = 0.0
+        let row_off = i * p
+        for j in 0..p {
+            eta += xv[row_off + j] * bv[j]
+        }
+        let rr = eta.exp()
+        if !std.f64.is_finite(rr) {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        out.push(rr)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Predict survival curves `S(t_j | x_i) = exp(-H_0(t_j) * exp(x_i^T params))`
+/// evaluated across `baseline_times`. Returns an `(exog_new.rows(), baseline_times.len())`
+/// matrix.
+pub fn CoxPHResults.predict_survival(r: CoxPHResults, exog_new: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let rr = r.predict_relative_risk(exog_new)?
+    let n_new = rr.len()
+    let m = r.baseline_cum_hazard.len()
+    let rrv = rr.to_f64_vec()
+    let h0 = r.baseline_cum_hazard.to_f64_vec()
+    let out: Vec<f64> = []
+    for i in 0..n_new {
+        let ri = rrv[i]
+        for j in 0..m {
+            let s = (-h0[j] * ri).exp()
+            out.push(s)
+        }
+    }
+    bml.array.Array.from_f64(n_new, m, out)?
+}
+
+/// Evaluate Breslow partial log-likelihood, analytical score vector, and observed
+/// Fisher information matrix (`-Hessian`) on centered covariates `z` in one
+/// backward risk-set pass.
+priv fn cox_eval_breslow(
+    z: [f64],
+    ev: [f64],
+    order: [u64],
+    block_start: [u64],
+    block_end: [u64],
+    block_events: [u64],
+    n: u64,
+    p: u64,
+    beta: [f64],
+    want_derivatives: bool,
+) -> (f64, Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    let eta: Vec<f64> = []
+    let eta_max: f64 = std.f64.NEG_INFINITY
+    for i in 0..n {
+        let e: f64 = 0.0
+        let row_off = i * p
+        for j in 0..p {
+            e += z[row_off + j] * beta[j]
+        }
+        if !std.f64.is_finite(e) {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        if e > eta_max { eta_max = e }
+        eta.push(e)
+    }
+
+    let w: Vec<f64> = []
+    for i in 0..n {
+        w.push((eta[i] - eta_max).exp())
+    }
+
+    let s0: f64 = 0.0
+    let s1: Vec<f64> = []
+    let score: Vec<f64> = []
+    let s2: Vec<f64> = []
+    let info: Vec<f64> = []
+    if want_derivatives {
+        for _ in 0..p {
+            s1.push(0.0)
+            score.push(0.0)
+        }
+        for _ in 0..(p * p) {
+            s2.push(0.0)
+            info.push(0.0)
+        }
+    }
+
+    let ll: f64 = 0.0
+    let num_blocks = block_start.len()
+    for rev in 0..num_blocks {
+        let b = num_blocks - 1 - rev
+        let bs = block_start[b]
+        let be = block_end[b]
+        for idx in bs..be {
+            let i = order[idx]
+            let wi = w[i]
+            s0 += wi
+            if want_derivatives {
+                let row_off = i * p
+                for a in 0..p {
+                    let zia = z[row_off + a]
+                    let wz = wi * zia
+                    s1[a] += wz
+                    for c in a..p {
+                        s2[a * p + c] += wz * z[row_off + c]
+                    }
+                }
+            }
+        }
+        let d_u = block_events[b]
+        if d_u > 0 {
+            if s0 <= 0.0 || !std.f64.is_finite(s0) {
+                fail bml.core.Error.NonFinite { index: b }
+            }
+            let dk = d_u.to_f64()
+            let eta_ev: f64 = 0.0
+            for idx in bs..be {
+                let i = order[idx]
+                if ev[i] == 1.0 {
+                    eta_ev += eta[i] - eta_max
+                    if want_derivatives {
+                        let row_off = i * p
+                        for a in 0..p {
+                            score[a] += z[row_off + a]
+                        }
+                    }
+                }
+            }
+            ll += eta_ev - dk * s0.ln()
+            if want_derivatives {
+                for a in 0..p {
+                    let mua = s1[a] / s0
+                    score[a] -= dk * mua
+                    for c in a..p {
+                        let muc = s1[c] / s0
+                        info[a * p + c] += dk * (s2[a * p + c] / s0 - mua * muc)
+                    }
+                }
+            }
+        }
+    }
+
+    if want_derivatives {
+        for a in 0..p {
+            for c in (a + 1)..p {
+                info[c * p + a] = info[a * p + c]
+            }
+        }
+    }
+    (ll, score, info)
+}
+
+/// Compute right-continuous Breslow baseline cumulative hazard `H_0(t_j)` at the
+/// distinct observed event times `t_0 < ... < t_{m-1}` on the uncentered covariate scale.
+priv fn cox_baseline_breslow(
+    z: [f64],
+    x_means: [f64],
+    order: [u64],
+    block_times: [f64],
+    block_start: [u64],
+    block_end: [u64],
+    block_events: [u64],
+    n: u64,
+    p: u64,
+    beta: [f64],
+) -> (Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    let eta_bar: f64 = 0.0
+    for j in 0..p {
+        eta_bar += x_means[j] * beta[j]
+    }
+    let eta: Vec<f64> = []
+    let eta_max: f64 = std.f64.NEG_INFINITY
+    for i in 0..n {
+        let e: f64 = 0.0
+        let row_off = i * p
+        for j in 0..p {
+            e += z[row_off + j] * beta[j]
+        }
+        if e > eta_max { eta_max = e }
+        eta.push(e)
+    }
+
+    let num_blocks = block_start.len()
+    let rev_times: Vec<f64> = []
+    let rev_dh: Vec<f64> = []
+    let s0: f64 = 0.0
+    for rev in 0..num_blocks {
+        let b = num_blocks - 1 - rev
+        let bs = block_start[b]
+        let be = block_end[b]
+        for idx in bs..be {
+            let i = order[idx]
+            s0 += (eta[i] - eta_max).exp()
+        }
+        let d_u = block_events[b]
+        if d_u > 0 {
+            let log_dh = d_u.to_f64().ln() - s0.ln() - eta_bar - eta_max
+            let dh = log_dh.exp()
+            if !std.f64.is_finite(dh) {
+                fail bml.core.Error.NonFinite { index: b }
+            }
+            rev_times.push(block_times[b])
+            rev_dh.push(dh)
+        }
+    }
+
+    let m = rev_times.len()
+    let times: Vec<f64> = []
+    let cum_h: Vec<f64> = []
+    let acc: f64 = 0.0
+    for j in 0..m {
+        let rj = m - 1 - j
+        acc += rev_dh[rj]
+        times.push(rev_times[rj])
+        cum_h.push(acc)
+    }
+    (times, cum_h)
+}
+
+/// Fit a Cox proportional hazards model with Breslow tie handling.
+///
+/// Validates:
+/// - `durations` finite and non-negative (`ERR_BAD_DURATION`),
+/// - `event_observed` finite and in `{0.0, 1.0}` (`ERR_BAD_EVENT`),
+/// - matching lengths across `durations`, `event_observed`, and `exog.rows()`,
+/// - at least one observed event (`ERR_NO_EVENTS`),
+/// - `exog.cols() >= 1` (`EmptyInput`) and finite entries.
+pub fn CoxPH.fit(
+    model: CoxPH,
+    durations: bml.array.Vector,
+    event_observed: bml.array.Vector,
+    exog: bml.array.Array,
+) -> CoxPHResults fails { bml.core.Error } {
+    if model.max_iter == 0 || !std.f64.is_finite(model.tol) || model.tol <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_CONFIG }
+    }
+    let n = durations.len()
+    if n == 0 || exog.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if event_observed.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: event_observed.len() }
+    }
+    if exog.rows() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: exog.rows() }
+    }
+    let p = exog.cols()
+    durations.require_finite()?
+    event_observed.require_finite()?
+    exog.require_finite()?
+
+    let tv = durations.to_f64_vec()
+    let ev = event_observed.to_f64_vec()
+    let total_events: u64 = 0
+    for i in 0..n {
+        if tv[i] < 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_BAD_DURATION }
+        }
+        if ev[i] != 0.0 && ev[i] != 1.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_BAD_EVENT }
+        }
+        if ev[i] == 1.0 {
+            total_events += 1
+        }
+    }
+    if total_events == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_NO_EVENTS }
+    }
+
+    // Center covariates internally for numerical stability during optimization.
+    let xv = exog.to_f64_vec()
+    let x_means: Vec<f64> = []
+    let nf = n.to_f64()
+    for j in 0..p {
+        let sum: f64 = 0.0
+        for i in 0..n {
+            sum += xv[i * p + j]
+        }
+        x_means.push(sum / nf)
+    }
+    let z: Vec<f64> = []
+    for i in 0..n {
+        let row_off = i * p
+        for j in 0..p {
+            z.push(xv[row_off + j] - x_means[j])
+        }
+    }
+
+    // Sort observation indices by ascending duration (stable tie break on index).
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    order.sort_by { a, b =>
+        let ta = tv[a]
+        let tb = tv[b]
+        if ta < tb { .Less } else if ta > tb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+
+    let block_times: Vec<f64> = []
+    let block_start: Vec<u64> = []
+    let block_end: Vec<u64> = []
+    let block_events: Vec<u64> = []
+    let idx: u64 = 0
+    while idx < n {
+        let start = idx
+        let cur_t = tv[order[idx]]
+        let d_j: u64 = 0
+        while idx < n && tv[order[idx]] == cur_t {
+            if ev[order[idx]] == 1.0 {
+                d_j += 1
+            }
+            idx += 1
+        }
+        block_times.push(cur_t)
+        block_start.push(start)
+        block_end.push(idx)
+        block_events.push(d_j)
+    }
+
+    // Evaluate null partial log-likelihood at beta = 0.
+    let beta: Vec<f64> = []
+    for _ in 0..p { beta.push(0.0) }
+    let (null_ll, init_score, init_info) = cox_eval_breslow(
+        z, ev, order, block_start, block_end, block_events, n, p, beta, true,
+    )?
+
+    let cur_ll: f64 = null_ll
+    let cur_score: Vec<f64> = init_score
+    let cur_info: Vec<f64> = init_info
+    let converged: bool = false
+    let iterations: u64 = 0
+
+    for iter in 1..=model.max_iter {
+        let max_grad: f64 = 0.0
+        for j in 0..p {
+            let g = cur_score[j].abs()
+            if g > max_grad { max_grad = g }
+        }
+        if max_grad <= model.tol {
+            converged = true
+            iterations = iter - 1
+            break
+        }
+
+        let info_arr = bml.array.Array.from_f64(p, p, cur_info.clone())?
+        let score_vec = bml.array.Vector.from_f64(cur_score.clone())
+        let delta_vec = bml.linalg.solve(info_arr, score_vec)?
+        let delta = delta_vec.to_f64_vec()
+
+        // Cap extreme Newton step length before backtracking line search.
+        let max_delta: f64 = 0.0
+        let dir_deriv: f64 = 0.0
+        for j in 0..p {
+            let ad = delta[j].abs()
+            if ad > max_delta { max_delta = ad }
+            dir_deriv += cur_score[j] * delta[j]
+        }
+        if max_delta <= model.tol {
+            converged = true
+            iterations = iter
+            break
+        }
+
+        let scale: f64 = if max_delta > 5.0 { 5.0 / max_delta } else { 1.0 }
+        let step: f64 = scale
+        let accepted: bool = false
+        let next_beta: Vec<f64> = beta.clone()
+        let next_ll: f64 = cur_ll
+
+        for _ in 0..40 {
+            let cand: Vec<f64> = []
+            for j in 0..p {
+                cand.push(beta[j] + step * delta[j])
+            }
+            let (cand_ll, _, _) = cox_eval_breslow(
+                z, ev, order, block_start, block_end, block_events, n, p, cand, false,
+            )?
+            let armijo = if dir_deriv > 0.0 { 1.0e-4 * step * dir_deriv } else { 0.0 }
+            if std.f64.is_finite(cand_ll) && (cand_ll >= cur_ll + armijo || cand_ll >= cur_ll - 1.0e-12) {
+                next_beta = cand
+                next_ll = cand_ll
+                accepted = true
+                break
+            }
+            step *= 0.5
+        }
+        if !accepted {
+            fail bml.core.Error.NoConvergence { iterations: iter }
+        }
+
+        let actual_step: f64 = 0.0
+        for j in 0..p {
+            let d = (next_beta[j] - beta[j]).abs()
+            if d > actual_step { actual_step = d }
+        }
+        beta = next_beta
+        let (ll_f, sc_f, in_f) = cox_eval_breslow(
+            z, ev, order, block_start, block_end, block_events, n, p, beta, true,
+        )?
+        cur_ll = ll_f
+        cur_score = sc_f
+        cur_info = in_f
+        iterations = iter
+
+        let post_grad: f64 = 0.0
+        for j in 0..p {
+            let g = cur_score[j].abs()
+            if g > post_grad { post_grad = g }
+        }
+        if actual_step <= model.tol && post_grad <= 1.0e-6 * (1.0 + cur_ll.abs()) {
+            converged = true
+            break
+        }
+        let _ = next_ll
+    }
+
+    if !converged {
+        fail bml.core.Error.NoConvergence { iterations }
+    }
+
+    let final_info = bml.array.Array.from_f64(p, p, cur_info)?
+    let cov = bml.linalg.inv(final_info)?
+    let bse_v: Vec<f64> = []
+    let z_v: Vec<f64> = []
+    let p_v: Vec<f64> = []
+    let hr_v: Vec<f64> = []
+    for j in 0..p {
+        let v = cov.get(j, j)?
+        let se = if v > 0.0 { v.sqrt() } else { 0.0 }
+        bse_v.push(se)
+        let zv = safe_ratio(beta[j], se)
+        z_v.push(zv)
+        p_v.push(normal_two_sided_pvalue(zv))
+        hr_v.push(beta[j].exp())
+    }
+
+    let raw_lr = 2.0 * (cur_ll - null_ll)
+    let lr_stat = if raw_lr < 0.0 && raw_lr > -1.0e-12 { 0.0 } else { raw_lr }
+    let lr_pvalue = chi2_sf(lr_stat, p.to_f64())
+
+    let (base_t, base_h) = cox_baseline_breslow(
+        z, x_means, order, block_times, block_start, block_end, block_events, n, p, beta,
+    )?
+
+    CoxPHResults {
+        params: bml.array.Vector.from_f64(beta)
+        bse: bml.array.Vector.from_f64(bse_v)
+        zvalues: bml.array.Vector.from_f64(z_v)
+        pvalues: bml.array.Vector.from_f64(p_v)
+        hazard_ratios: bml.array.Vector.from_f64(hr_v)
+        loglik: cur_ll
+        null_loglik: null_ll
+        lr_stat
+        lr_pvalue
+        baseline_times: bml.array.Vector.from_f64(base_t)
+        baseline_cum_hazard: bml.array.Vector.from_f64(base_h)
+        nobs: n
+        total_events
+        converged
+        iterations
+    }
+}
