@@ -126,6 +126,8 @@ STATSMODELS_IDS = {
     "statsmodels/tsa_acf_pacf_ljung_box",
     "statsmodels/tsa_adfuller_const",
     "statsmodels/kaplan_meier_right_censored",
+    "statsmodels/coxph_breslow_right_censored",
+    "statsmodels/sarimax_kalman_ar1_ma1_forecast",
 }
 ML_WAVE2_IDS = {
     "ml/knn_classifier",
@@ -165,6 +167,10 @@ ML_WAVE2_IDS = {
     "ml/count_vectorizer_bigrams_min_df",
     "ml/tfidf_vectorizer_basic",
     "ml/tfidf_transformer_counts",
+    "ml/decision_tree_predict_proba",
+    "ml/adaboost_samme_stumps",
+    "ml/huber_regressor_mad",
+    "ml/spectral_clustering_two_clusters",
 }
 FRAME_IDS = {
     "frame/csv_infer",
@@ -248,6 +254,9 @@ TORCH_IDS = {
     "torch/conv1d_forward",
     "torch/conv1d_backward",
     "torch/adamw_two_steps",
+    "torch/conv_transpose1d_backward",
+    "torch/conv_transpose2d_backward",
+    "torch/conv3d_backward",
 }
 NUMERIC_CORE_IDS = {
     "linalg/solve_3x3",
@@ -293,11 +302,14 @@ NUMERIC_CORE_IDS = {
     "array/ndarray_views_slice_permute_transpose",
     "array/ndarray_axis_reductions_3d",
     "array/ndarray_nonfinite_masks",
+    "array/ndarray_boolean_mask_and_where",
+    "array/ndarray_integer_take_and_argsort",
     "linalg/lstsq_overdetermined_and_matrix",
     "linalg/lstsq_rank_deficient_pinv_rank",
     "linalg/lu_square_and_rectangular",
     "linalg/eig_real_nonsymmetric_4x4",
     "linalg/eig_complex_conjugate_4x4",
+    "linalg/eigh_generalized_spd_4x4",
     "linalg/expm_small_and_scaled",
     "sci/interp1d_linear_boundaries",
     "sci/cubic_spline_natural_and_not_a_knot",

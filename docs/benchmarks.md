@@ -1,6 +1,6 @@
 # Benchmarks
 
-All timings in this document are verified engineering baselines measured in strict compliance with [benchmark-policy.md](benchmark-policy.md). Correctness was verified first via `bash tools/stage1-e2e.sh` (**410/410 workspace unit tests** = `395` pure-Blood incl. `127` `bml.ml`, `4` `bml.ptx` + `15` opt-in `bml.gpu`, **299/299 oracle conformance cassettes**, all standalone examples and sealed binary reloads passed) and `blood lint packages/examples packages/ptx packages/gpu` (**0 lint findings**). Pure-Blood CPU results and optional `bml.gpu` CUDA PTX results are reported separately; default `bml.*` builds and `bml.ptx` never link or require CUDA or native libraries (`DT_NEEDED = [libc.so.6]`). See [gpu-architecture.md](gpu-architecture.md) for the Anomaly `pkg/gpu`, pure-Blood `bml.ptx`, zero-fork Blood-to-NVPTX64 pipeline, and `sm_89` Tensor Core architecture summary.
+All timings in this document are verified engineering baselines measured in strict compliance with [benchmark-policy.md](benchmark-policy.md). Correctness was verified first via `bash tools/stage1-e2e.sh` (**442/442 workspace unit tests** = `423` pure-Blood incl. `135` `bml.ml`, `4` `bml.ptx` + `19` opt-in `bml.gpu`, **311/311 oracle conformance cassettes**, all standalone examples and sealed binary reloads passed) and the 11-package CI `blood lint` gate (**0 lint findings** across `core`, `array`, `linalg`, `sci`, `statsmodels`, `ml`, `vision`, `audio`, `ptx`, `gpu`, `examples`). Pure-Blood CPU results and optional `bml.gpu` CUDA PTX results are reported separately; default `bml.*` builds and `bml.ptx` never link or require CUDA or native libraries (`DT_NEEDED = [libc.so.6]`). See [gpu-architecture.md](gpu-architecture.md) for the Anomaly `pkg/gpu`, pure-Blood `bml.ptx`, zero-fork Blood-to-NVPTX64 pipeline, `GpuAutograd`, and `sm_89` Tensor Core architecture summary, and [upstream-anomaly-watch.md](upstream-anomaly-watch.md) for the upstream compiler and `pkg/*` watch report.
 
 ## Visual summary
 
@@ -48,7 +48,7 @@ Regenerate all nine vector SVG plots directly from `artifacts/benchmarks-raw.jso
   - `artifacts/benchmarks-raw.json`: `e42dac2d395d4d717d6c6b80c04b84af2db2ccf61eed6826b38abb49f9e7a291`
   - `artifacts/gpu-benchmarks-raw.json`: `79915c1139de57ec576dbdf67baf601b532bddb3778825b06bec809ac00bde8b`
   - `artifacts/kaggle-benchmarks-raw.json`: `9d2f80c769b8d577ba7bcaee008e3e2d56672f2a808f9003af7cb8812221c089`
-  - `artifacts/stage1-judge-report.json`: `dfa4d3bb7725f3f0fe6bb2d582f5374625546df5b209e22bad372932835b5cb1`
+  - `artifacts/stage1-judge-report.json` (311 cassettes, refreshed 2026-12-28): `1eb1f34dfeef9f7f908686b674e0b0249412baece18663bf77c777c7c3705e99`
 - **Timestamps and provenance** (Observed in JSON `environment` objects):
   - `benchmarks-raw.json`: `2026-12-27T21:44:25.154001+00:00`
   - `gpu-benchmarks-raw.json`: `2026-12-27T21:45:17.697956+00:00` (`full_matrix_verified: true`, `fp8_scaling: "static_disjoint_calibration_1.05x"`)
