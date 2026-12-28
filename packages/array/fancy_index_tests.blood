@@ -1,0 +1,157 @@
+namespace bml.array
+
+test "BoolNdArray and I64NdArray construction, indexing, reshape, and logic" {
+    let b = BoolNdArray.from_bool([2, 3], [true, false, true, false, true, false])?
+    assert b.ndim() == 2
+    assert b.len() == 6
+    assert b.shape() == [2u64, 3]
+    assert b.get([0, 0])?
+    assert !b.get([0, 1])?
+    assert b.get([1, 1])?
+    assert b.to_vec() == [true, false, true, false, true, false]
+
+    let br = b.reshape([3, 2])?
+    assert br.shape() == [3u64, 2]
+    assert br.get([1, 0])?
+    assert !br.get([1, 1])?
+
+    let row_mask = BoolNdArray.from_bool([1, 3], [true, true, false])?
+    let band = b.and(row_mask)?
+    assert band.shape() == [2u64, 3]
+    assert band.to_vec() == [true, false, false, false, true, false]
+
+    let bor = b.or(row_mask)?
+    assert bor.to_vec() == [true, true, true, true, true, false]
+
+    let bnot = b.not()
+    assert bnot.to_vec() == [false, true, false, true, false, true]
+
+    let ia = I64NdArray.from_i64([2, 3], [10, -20, 30, -40, 50, -60])?
+    assert ia.ndim() == 2
+    assert ia.len() == 6
+    assert ia.shape() == [2u64, 3]
+    assert ia.get([0, 1])? == -20
+    assert ia.get([1, 2])? == -60
+    assert ia.to_vec() == [10i64, -20, 30, -40, 50, -60]
+
+    let ir = ia.reshape([3, 2])?
+    assert ir.shape() == [3u64, 2]
+    assert ir.get([1, 0])? == 30
+    assert ir.get([2, 1])? == -60
+
+    let bad_b = try { BoolNdArray.from_bool([2, 2], [true, false])?; false } catch { bml.core.Error.ShapeMismatch { rows: _, cols: _, len: _ } => true, err => fail err }
+    assert bad_b
+    let bad_i = try { ia.reshape([4, 2])?; false } catch { bml.core.Error.ShapeMismatch { rows: _, cols: _, len: _ } => true, err => fail err }
+    assert bad_i
+    let bad_oob = try { ia.get([2, 0])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 2, len: 2 } => true, err => fail err }
+    assert bad_oob
+}
+
+test "NdArray comparisons, mask_select, and broadcasted where_mask" {
+    let a = NdArray.from_f64([2, 3], [-2.5, 0.0, 3.5, 1.5, -0.5, 4.0])?
+    let b = NdArray.from_f64([1, 3], [-1.0, 0.0, 2.0])?
+
+    assert a.gt_scalar(0.0).to_vec() == [false, false, true, true, false, true]
+    assert a.ge_scalar(0.0).to_vec() == [false, true, true, true, false, true]
+    assert a.lt_scalar(0.0).to_vec() == [true, false, false, false, true, false]
+    assert a.le_scalar(0.0).to_vec() == [true, true, false, false, true, false]
+    assert a.eq_scalar(0.0).to_vec() == [false, true, false, false, false, false]
+
+    let m_gt = a.gt(b)?
+    let m_lt = a.lt(b)?
+    let m_eq = a.eq(b)?
+    assert m_gt.shape() == [2u64, 3]
+    assert m_gt.to_vec() == [false, false, true, true, false, true]
+    assert m_lt.to_vec() == [true, false, false, false, true, false]
+    assert m_eq.to_vec() == [false, true, false, false, false, false]
+
+    // NaN comparisons are always false per IEEE-754
+    let with_nan = NdArray.from_f64([3], [std.f64.NAN, 1.0, -1.0])?
+    assert !with_nan.gt_scalar(0.0).get([0])?
+    assert !with_nan.lt_scalar(0.0).get([0])?
+    assert !with_nan.eq_scalar(std.f64.NAN).get([0])?
+
+    let sel = a.mask_select(m_gt)?
+    assert sel.to_f64_vec() == [3.5, 1.5, 4.0]
+
+    // mask_select on a strided transposed view respects logical row-major order
+    let at = a.transpose() // shape [3, 2]: [[-2.5, 1.5], [0.0, -0.5], [3.5, 4.0]]
+    let sel_t = at.mask_select(at.ge_scalar(0.0))?
+    assert sel_t.to_f64_vec() == [1.5, 0.0, 3.5, 4.0]
+
+    // 3-way broadcasted where_mask: cond [2, 3], x [2, 3], y [2, 1]
+    let x = NdArray.from_f64([2, 3], [10.0, 20.0, 30.0, 40.0, 50.0, 60.0])?
+    let y = NdArray.from_f64([2, 1], [-10.0, -20.0])?
+    let w = NdArray.where_mask(m_gt, x, y)?
+    assert w.shape() == [2u64, 3]
+    assert w.to_f64_vec() == [-10.0, -10.0, 30.0, 40.0, -20.0, 60.0]
+
+    // Mismatched mask shape fails
+    let bad_mask_dim = try { a.mask_select(BoolNdArray.from_bool([6], [true, false, true, false, true, false])?)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true, err => fail err }
+    assert bad_mask_dim
+    let bad_mask_shape = try { a.mask_select(BoolNdArray.from_bool([3, 2], [true, false, true, false, true, false])?)?; false } catch { bml.core.Error.ShapeMismatch { rows: 2, cols: 3, len: 0 } => true, err => fail err }
+    assert bad_mask_shape
+}
+
+test "NdArray integer fancy indexing take_flat and take_axis with negative wrap-around" {
+    let vals: Vec<f64> = []
+    for i in 1..13 {
+        vals.push(i.to_f64())
+    }
+    let a = NdArray.from_f64([2, 3, 2], vals)?
+
+    let tf = a.take_flat([0, -1, 5, -12, 3, -2])?
+    assert tf.to_f64_vec() == [1.0, 12.0, 6.0, 1.0, 4.0, 11.0]
+
+    // Empty index list yields empty result
+    let tf_empty = a.take_flat([])?
+    assert tf_empty.len() == 0
+
+    // take_axis along axis 1 (dim = 3) with negative and repeated indices
+    let ta1 = a.take_axis([-1, 0, -3, 1], 1)?
+    assert ta1.shape() == [2u64, 4, 2]
+    // [0, 0, :] -> a[0, 2, :] = [5, 6]
+    assert ta1.get([0, 0, 0])? == 5.0
+    assert ta1.get([0, 0, 1])? == 6.0
+    // [1, 2, :] -> a[1, 0, :] = [7, 8]
+    assert ta1.get([1, 2, 0])? == 7.0
+    assert ta1.get([1, 2, 1])? == 8.0
+
+    // take_axis on a strided permuted view
+    let ap = a.permute([2, 0, 1])? // shape [2, 2, 3]
+    let tap = ap.take_axis([-1, 0], 2)? // shape [2, 2, 2]
+    assert tap.shape() == [2u64, 2, 2]
+    assert tap.get([0, 0, 0])? == 5.0
+    assert tap.get([0, 0, 1])? == 1.0
+    assert tap.get([1, 1, 0])? == 12.0
+
+    // Out-of-bounds positive and negative indices fail IndexOutOfBounds
+    let bad_pos = try { a.take_flat([12])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 12, len: 12 } => true, err => fail err }
+    assert bad_pos
+    let bad_neg = try { a.take_flat([-13])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 13, len: 12 } => true, err => fail err }
+    assert bad_neg
+    let bad_ax_pos = try { a.take_axis([3], 1)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 3, len: 3 } => true, err => fail err }
+    assert bad_ax_pos
+    let bad_ax_neg = try { a.take_axis([-4], 1)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 4, len: 3 } => true, err => fail err }
+    assert bad_ax_neg
+    let bad_ax = try { a.take_axis([0], 3)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 3, len: 3 } => true, err => fail err }
+    assert bad_ax
+}
+
+test "argsort_f64 is stable with ties and places NaN last" {
+    let empty = argsort_f64(Vector.from_f64([]))
+    assert empty.len() == 0
+
+    let one = argsort_f64(Vector.from_f64([42.0]))
+    assert one == [0i64]
+
+    let ties = Vector.from_f64([3.5, -1.0, 2.0, -1.0, 3.5, 0.0, 2.0])
+    assert argsort_f64(ties) == [1i64, 3, 5, 2, 6, 0, 4]
+
+    let with_nan = Vector.from_f64([std.f64.NAN, 2.0, -std.f64.INFINITY, std.f64.NAN, 2.0, std.f64.INFINITY, -3.0])
+    assert argsort_f64(with_nan) == [2i64, 6, 1, 4, 5, 0, 3]
+
+    // Signed zeros preserve input order
+    let zeros = Vector.from_f64([0.0, -0.0, 0.0])
+    assert argsort_f64(zeros) == [0i64, 1, 2]
+}

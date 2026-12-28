@@ -2,7 +2,7 @@
 
 - Upstream reference: NumPy `ndarray` semantics.
 - Pinned oracle version: NumPy `2.5.5` (`reference/.venv`).
-- Blood package state: built with **17 passing unit tests** and **58 passing NumPy 2.5.5 cassettes** (`array/*`), covering owned f32/f64 1D `Vector`, dense 2D `Array`, arbitrary-rank strided f64 `NdArray` views, broadcasting, axis reductions, non-finite masks, cache-packed BLIS `6x8` `f64x4` SIMD FMA GEMM, and the official `blas` (`anomalyco/blood@v0.0.19`) `blas.Blas` service bridge (`SimdBlas` and `blas.Ref`).
+- Blood package state: built with **21 passing unit tests** and **60 NumPy 2.5.5 cassettes** (`array/*`), covering owned f32/f64 1D `Vector`, dense 2D `Array`, arbitrary-rank strided f64 `NdArray` views, `BoolNdArray` and `I64NdArray`, boolean mask indexing (`mask_select`, broadcasted `where_mask`), negative-wrapping integer fancy indexing (`take_flat`, `take_axis`), stable NaN-last `argsort_f64`, broadcasting, axis reductions, non-finite masks, cache-packed BLIS `6x8` `f64x4` SIMD FMA GEMM, and the official `blas` (`anomalyco/blood@v0.0.19`) `blas.Blas` service bridge (`SimdBlas` and `blas.Ref`).
 - Comparator and cassettes: [parity README](README.md).
 
 ## Comparator notes
@@ -11,7 +11,7 @@ Shape and dtype are exact. Default numeric tolerances (`f64.default`: `atol=1e-1
 
 ## API families
 
-| API family | Status | Implementation | Oracle evidence (58 cassettes) |
+| API family | Status | Implementation | Oracle evidence (60 cassettes) |
 | --- | --- | --- | --- |
 | 1D f32/f64 `Vector` construction, arithmetic, reductions, finiteness | parity | built | unit tests + indirect coverage across linalg/sci/ml/statsmodels cassettes |
 | 2D dense f32/f64 `Array` construction, access, `transpose`, `reshape`, builders | parity | built | `transpose_f64`, `transpose_f32` pass + unit tests |
@@ -22,7 +22,8 @@ Shape and dtype are exact. Default numeric tolerances (`f64.default`: `atol=1e-1
 | General N-D `NdArray`: strided views, `slice`, `slice_axis`, `permute`, `transpose`, `reshape`, `to_contiguous` | adapted | built (f64 arbitrary rank with offset + strides) | `ndarray_views_slice_permute_transpose` passes + 6 `ndarray_tests.blood` suites |
 | N-D broadcasting arithmetic and arbitrary-axis reductions (`sum_axis`, `mean_axis`, `min_axis`, `max_axis`) | adapted | built (f64 `NdArray`) | `ndarray_broadcast_3d`, `ndarray_axis_reductions_3d` pass |
 | Non-finite masks (`is_nan_mask`, `is_pos_inf_mask`, `is_neg_inf_mask`, `require_finite`) | parity | built | `ndarray_nonfinite_masks` passes |
-| Integer/boolean/complex `NdArray` dtypes and fancy boolean/integer array indexing | pending | not started | none yet |
+| Boolean/integer N-D arrays (`BoolNdArray`, `I64NdArray`), comparisons, boolean mask indexing (`mask_select`, `where_mask`), integer fancy indexing (`take_flat`, `take_axis`), and stable `argsort_f64` | adapted | built (`fancy_index.blood`: logical `and`/`or`/`not`, scalar and broadcasted comparisons, negative wrap-around indexing, NaN-last stable merge argsort) | `ndarray_boolean_mask_and_where`, `ndarray_integer_take_and_argsort` cassettes + 4 `fancy_index_tests.blood` suites |
+| Complex `NdArray` dtypes | pending | not started | none yet |
 | Optional native GPU acceleration (`bml.gpu`) | adapted | built separately in `packages/gpu` (off by default, runtime `dlopen("libcuda.so.1")` PTX ISA 7.0 & 8.7 `sm_89` Tensor Cores via `bml.ptx`, zero-fork Blood->NVPTX64 kernels, linear `GpuSession`) | 15 `bml.gpu` tests verify `f64`/`f32`/`f16`/`bf16`/`fp8` kernels, `add`, `mul`, `relu`, `matmul`, multi-session isolation, lease fencing, and CPU fallback |
 
 ## Explicit exclusions

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import numpy as np
@@ -19,6 +20,7 @@ from scipy import special as sps
 from scipy import stats as spstats
 
 from common import (
+    FIXTURES_DIR,
     TOL_F64,
     arr,
     make_fixture,
@@ -291,6 +293,143 @@ def linalg_fixtures() -> list[dict[str, Any]]:
             generator=GENERATOR,
             recipe="scipy.linalg.expm on small-norm (||A||_1 < theta_13) and large-norm (||A||_1 > theta_13) 3x3 matrices.",
             notes="Higham [13/13] Pade scaling-and-squaring matrix exponential",
+        )
+    )
+
+    ge_a = np.array(
+        [
+            [4.0, 1.0, -0.5, 0.25],
+            [1.0, 3.0, 0.75, -0.5],
+            [-0.5, 0.75, 2.5, 1.0],
+            [0.25, -0.5, 1.0, 5.0],
+        ],
+        dtype=np.float64,
+    )
+    ge_b = np.array(
+        [
+            [3.0, 0.5, -0.25, 0.1],
+            [0.5, 2.5, 0.4, -0.2],
+            [-0.25, 0.4, 2.0, 0.3],
+            [0.1, -0.2, 0.3, 3.5],
+        ],
+        dtype=np.float64,
+    )
+    ge_vals, ge_vecs = splinalg.eigh(ge_a, ge_b)
+    ge_vecs = ge_vecs.copy()
+    for j in range(ge_vecs.shape[1]):
+        best_r = int(np.argmax(np.abs(ge_vecs[:, j])))
+        if ge_vecs[best_r, j] < 0.0:
+            ge_vecs[:, j] = -ge_vecs[:, j]
+    fx.append(
+        make_fixture(
+            id="linalg/eigh_generalized_spd_4x4",
+            upstream_package="scipy",
+            upstream_version=sp_ver,
+            upstream_function="scipy.linalg.eigh",
+            operation="eigh_generalized",
+            inputs={"a": arr(ge_a, "f64"), "b": arr(ge_b, "f64")},
+            options={},
+            outputs={
+                "values": arr(ge_vals, "f64"),
+                "vectors": arr(ge_vecs, "f64"),
+            },
+            comparators={
+                "values": {"kind": "close", **TOL_ALG},
+                "vectors": {"kind": "close", **TOL_ALG},
+            },
+            tolerance=TOL_ALG,
+            generator=GENERATOR,
+            recipe="scipy.linalg.eigh(A, B) on 4x4 symmetric A and SPD B with canonical eigenvector column signs (largest-magnitude entry positive).",
+            notes="generalized symmetric-definite eigensolver A V = B V diag(values), V^T B V = I",
+        )
+    )
+    return fx
+
+
+def array_fancy_fixtures() -> list[dict[str, Any]]:
+    version = package_version("numpy")
+    fx: list[dict[str, Any]] = []
+
+    a = np.array([[-2.5, 0.0, 3.5], [1.5, -0.5, 4.0]], dtype=np.float64)
+    b = np.array([[-1.0, 0.0, 2.0]], dtype=np.float64)
+    x = np.array([[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]], dtype=np.float64)
+    y = np.array([[-10.0], [-20.0]], dtype=np.float64)
+    threshold = 0.0
+    m_gt0 = a > threshold
+    m_ge0 = a >= threshold
+    m_gt_b = a > b
+    m_eq_b = a == b
+    m_and = np.logical_and(m_gt0, m_gt_b)
+    m_or_not = np.logical_or(m_eq_b, np.logical_not(m_ge0))
+    fx.append(
+        make_fixture(
+            id="array/ndarray_boolean_mask_and_where",
+            upstream_package="numpy",
+            upstream_version=version,
+            upstream_function="numpy.where",
+            operation="ndarray_boolean_mask_and_where",
+            inputs={
+                "a": arr(a, "f64"),
+                "b": arr(b, "f64"),
+                "x": arr(x, "f64"),
+                "y": arr(y, "f64"),
+            },
+            options={"threshold": threshold},
+            outputs={
+                "selected_gt0": arr(a[m_gt0], "f64"),
+                "selected_and": arr(a[m_and], "f64"),
+                "where_bcast": arr(np.where(m_or_not, x, y), "f64"),
+                "where_gt_b": arr(np.where(m_gt_b, a, y), "f64"),
+                "mask_and_flat": arr(m_and.ravel().astype(np.int64), "i64"),
+                "mask_or_not_flat": arr(m_or_not.ravel().astype(np.int64), "i64"),
+            },
+            comparators={
+                "selected_gt0": {"kind": "close", **TOL_F64},
+                "selected_and": {"kind": "close", **TOL_F64},
+                "where_bcast": {"kind": "close", **TOL_F64},
+                "where_gt_b": {"kind": "close", **TOL_F64},
+                "mask_and_flat": {"kind": "int_exact"},
+                "mask_or_not_flat": {"kind": "int_exact"},
+            },
+            tolerance=TOL_F64,
+            generator=GENERATOR,
+            recipe="NumPy scalar/broadcasted comparisons (> 0, >= 0, a > b, a == b), logical and/or/not, a[mask], and 3-way broadcasted np.where(cond, x, y).",
+            notes="BoolNdArray logical ops, mask_select, and broadcasted where_mask",
+        )
+    )
+
+    at = np.arange(1.0, 13.0, dtype=np.float64).reshape(2, 3, 2)
+    flat_idx = np.array([0, -1, 5, -12, 3, -2], dtype=np.int64)
+    axis1_idx = np.array([-1, 0, -3, 1, -2], dtype=np.int64)
+    sort_v = np.array([3.5, -1.0, 2.0, -1.0, 3.5, 0.0, 2.0], dtype=np.float64)
+    fx.append(
+        make_fixture(
+            id="array/ndarray_integer_take_and_argsort",
+            upstream_package="numpy",
+            upstream_version=version,
+            upstream_function="numpy.take",
+            operation="ndarray_integer_take_and_argsort",
+            inputs={
+                "a": arr(at, "f64"),
+                "flat_idx": arr(flat_idx, "i64"),
+                "axis1_idx": arr(axis1_idx, "i64"),
+                "sort_v": arr(sort_v, "f64"),
+            },
+            options={"axis": 1},
+            outputs={
+                "take_flat": arr(np.take(at, flat_idx), "f64"),
+                "take_axis1": arr(np.take(at, axis1_idx, axis=1), "f64"),
+                "argsort_stable": arr(np.argsort(sort_v, kind="stable").astype(np.int64), "i64"),
+            },
+            comparators={
+                "take_flat": {"kind": "close", **TOL_F64},
+                "take_axis1": {"kind": "close", **TOL_F64},
+                "argsort_stable": {"kind": "int_exact"},
+            },
+            tolerance=TOL_F64,
+            generator=GENERATOR,
+            recipe="np.take(a, flat_idx), np.take(a, axis1_idx, axis=1) with negative wrap-around indices, and np.argsort(sort_v, kind='stable') with ties.",
+            notes="integer fancy indexing and stable indirect sort",
         )
     )
     return fx
@@ -1235,8 +1374,24 @@ def sci_fixtures() -> list[dict[str, Any]]:
     return fx
 
 
+def write_array_fancy_fixtures(fixtures: list[dict[str, Any]]) -> int:
+    """Write additive array fancy-indexing fixtures without deleting gen_array.py outputs."""
+    module_dir = FIXTURES_DIR / "array"
+    module_dir.mkdir(parents=True, exist_ok=True)
+    count = 0
+    for fixture in fixtures:
+        fid = fixture["id"]
+        case = fid.split("/", 1)[1]
+        path = module_dir / f"{case}.json"
+        text = json.dumps(fixture, indent=2, ensure_ascii=True, allow_nan=False) + "\n"
+        path.write_text(text, encoding="utf-8", newline="\n")
+        count += 1
+    return count
+
+
 def main() -> int:
     counts = {
+        "array": write_array_fancy_fixtures(array_fancy_fixtures()),
         "linalg": write_module_fixtures("linalg", linalg_fixtures()),
         "sci": write_module_fixtures("sci", sci_fixtures()),
     }

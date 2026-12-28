@@ -1,0 +1,152 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "linalg/eigh_generalized_spd_4x4",
+  "module": "linalg",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.linalg.eigh"
+  },
+  "operation": "eigh_generalized",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        4
+      ],
+      "data": [
+        [
+          4.0,
+          1.0,
+          -0.5,
+          0.25
+        ],
+        [
+          1.0,
+          3.0,
+          0.75,
+          -0.5
+        ],
+        [
+          -0.5,
+          0.75,
+          2.5,
+          1.0
+        ],
+        [
+          0.25,
+          -0.5,
+          1.0,
+          5.0
+        ]
+      ]
+    },
+    "b": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        4
+      ],
+      "data": [
+        [
+          3.0,
+          0.5,
+          -0.25,
+          0.1
+        ],
+        [
+          0.5,
+          2.5,
+          0.4,
+          -0.2
+        ],
+        [
+          -0.25,
+          0.4,
+          2.0,
+          0.3
+        ],
+        [
+          0.1,
+          -0.2,
+          0.3,
+          3.5
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "values": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          0.7698685576158176,
+          1.263868136075122,
+          1.395010886702652,
+          1.5607989981262624
+        ]
+      },
+      "vectors": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          4
+        ],
+        "data": [
+          [
+            0.28679475415736894,
+            -0.21988501746700437,
+            0.47147641417109365,
+            -0.012559955575762208
+          ],
+          [
+            -0.4586405518107129,
+            0.3807245205421133,
+            0.28062408720180315,
+            -0.04216071729823055
+          ],
+          [
+            0.5121726728283329,
+            0.37936661978343816,
+            0.009996625079428362,
+            0.36089624469815024
+          ],
+          [
+            -0.26120683906556036,
+            -0.19813980707600698,
+            0.03496177960842784,
+            0.4292386473679656
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "values": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "vectors": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_numeric_core.py",
+    "recipe": "scipy.linalg.eigh(A, B) on 4x4 symmetric A and SPD B with canonical eigenvector column signs (largest-magnitude entry positive).",
+    "notes": "generalized symmetric-definite eigensolver A V = B V diag(values), V^T B V = I",
+    "generated_on": "2026-12-23"
+  }
+}

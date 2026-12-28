@@ -55,7 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     import gen_selection
 
     builders = {
-        "array": gen_array.build,
+        "array": lambda: gen_array.build() + gen_numeric_core.array_fancy_fixtures(),
         "preprocessing": gen_preprocessing.build,
         "linear": gen_linear.build,
         "logistic": gen_logistic.build,

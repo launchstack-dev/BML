@@ -141,3 +141,112 @@ pub fn eigh(a: bml.array.Array) -> Eigen fails { bml.core.Error } {
     let eigvecs = bml.array.Array.from_f64(n, n, v)?
     Eigen { values: eigvals, vectors: eigvecs }
 }
+
+/// Generalized symmetric-definite eigendecomposition A V = B V diag(values) with
+/// V^T B V = I, for symmetric A and symmetric positive-definite B.
+/// Reduces via lower Cholesky B = L L^T to the standard symmetric problem
+/// C = L^{-1} A L^{-T}, solves `eigh(C)`, back-solves L^T V = U, and canonicalizes
+/// each eigenvector column so its largest-magnitude entry is positive (lowest row
+/// index breaks ties). Eigenvalues are returned ascending; f32 inputs promote to f64.
+/// Fails InvalidShape for non-square A or B, DimensionMismatch if A and B shapes
+/// differ, EmptyInput for 0 x 0, NonFinite for non-finite entries,
+/// InvalidConfig { code: NOT_SYMMETRIC } if A or B is not symmetric, and
+/// Singular { pivot } if B is not symmetric positive-definite.
+pub fn eigh_generalized(a: bml.array.Array, b: bml.array.Array) -> Eigen fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    let brows = b.rows()
+    let bcols = b.cols()
+    if bcols != brows {
+        fail bml.core.Error.InvalidShape { rows: brows, cols: bcols }
+    }
+    if brows != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: brows }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    let amax = max_abs(av)
+    check_symmetric(av, n, amax)?
+    // Symmetrize A to remove tolerance-level asymmetry before reduction.
+    let asym: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..n {
+            asym.push(0.5 * (av[i * n + j] + av[j * n + i]))
+        }
+    }
+    // Lower Cholesky B = L L^T (validates finiteness, symmetry, and SPD of B).
+    let l_mat = cholesky(b)?
+    let lv = l_mat.to_f64_vec()
+    // Forward substitution: solve L Y = A_sym for Y = L^{-1} A_sym.
+    let y = std.Vec.filled<f64>(n * n, 0.0)
+    for j in 0..n {
+        for i in 0..n {
+            let sum = asym[i * n + j]
+            for k in 0..i {
+                sum -= lv[i * n + k] * y[k * n + j]
+            }
+            y[i * n + j] = sum / lv[i * n + i]
+        }
+    }
+    // Forward substitution on rows: solve C L^T = Y for C = L^{-1} A_sym L^{-T}.
+    let c_raw = std.Vec.filled<f64>(n * n, 0.0)
+    for r in 0..n {
+        for i in 0..n {
+            let sum = y[r * n + i]
+            for k in 0..i {
+                sum -= lv[i * n + k] * c_raw[r * n + k]
+            }
+            c_raw[r * n + i] = sum / lv[i * n + i]
+        }
+    }
+    // Enforce exact symmetry C = 0.5 * (C + C^T).
+    let c_sym: Vec<f64> = []
+    for i in 0..n {
+        for j in 0..n {
+            c_sym.push(0.5 * (c_raw[i * n + j] + c_raw[j * n + i]))
+        }
+    }
+    check_finite(c_sym)?
+    let c_arr = bml.array.Array.from_vec_f64(n, n, move c_sym)?
+    let eig_c = eigh(c_arr)?
+    let uv = eig_c.vectors.to_f64_vec()
+    // Back-substitution: solve L^T V = U.
+    let vv = std.Vec.filled<f64>(n * n, 0.0)
+    for j in 0..n {
+        for step in 0..n {
+            let i = n - 1 - step
+            let sum = uv[i * n + j]
+            for k in (i + 1)..n {
+                sum -= lv[k * n + i] * vv[k * n + j]
+            }
+            vv[i * n + j] = sum / lv[i * n + i]
+        }
+    }
+    // Canonicalize eigenvector column signs: largest magnitude entry positive,
+    // lowest row index breaks ties.
+    for j in 0..n {
+        let best_row: u64 = 0
+        let best_abs = vv[j].abs()
+        for r in 1..n {
+            let mag = vv[r * n + j].abs()
+            if mag > best_abs {
+                best_abs = mag
+                best_row = r
+            }
+        }
+        if vv[best_row * n + j] < 0.0 {
+            for r in 0..n {
+                vv[r * n + j] = -vv[r * n + j]
+            }
+        }
+    }
+    check_finite(vv)?
+    let eigvecs = bml.array.Array.from_vec_f64(n, n, move vv)?
+    Eigen { values: eig_c.values, vectors: eigvecs }
+}
