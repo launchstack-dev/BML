@@ -15,7 +15,7 @@ pub fn reg_inc_beta(a: f64, b: f64, x: f64) -> f64 {
     }
     if x <= 0.0 { return 0.0 }
     if x >= 1.0 { return 1.0 }
-    let log_bt = bml.sci.lgamma(a + b) - bml.sci.lgamma(a) - bml.sci.lgamma(b) + a * x.ln() + b * (1.0 - x).ln()
+    let log_bt = bml.sci.lgamma(a + b) - bml.sci.lgamma(a) - bml.sci.lgamma(b) + a * x.ln() + b * std.f64.log1p(-x)
     let bt = log_bt.exp()
     if x < (a + 1.0) / (a + b + 2.0) {
         let cf = betacf(a, b, x)

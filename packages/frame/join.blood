@@ -8,23 +8,9 @@ pub enum JoinKind {
     Left
 }
 
-/// Join two frames on one named I64 or Str key.
-///
-/// Output schema: every left column in left order, followed by every right
-/// non-key column in right order. The key column appears once (from the left).
-/// A right non-key column whose name appears anywhere in the left frame gets
-/// `_right` appended; if that suffixed name still collides with a left or an
-/// earlier right output name, the join fails ERR_DUPLICATE_COLUMN.
-///
-/// Row order is deterministic: left rows in input order, and for each left row
-/// its matching right rows in right input order. For Left joins an unmatched
-/// left row emits one row whose right columns are null (mask false); its left
-/// columns keep their values and nullability. Null keys never match (not even
-/// two null keys); in a Left join a null-key left row is unmatched.
-///
-/// Both key columns must exist and both must have the same dtype, I64 or Str;
-/// otherwise ERR_COLUMN_NOT_FOUND or ERR_KEY_TYPE fails. Other column dtypes
-/// may differ freely.
+/// Hash-join two frames on one named I64 or Str key in O(N + M), preserving
+/// deterministic row order (left input order, then right input order per match).
+@overflow(wrap)
 pub fn join(left: DataFrame, right: DataFrame, key: str, how: JoinKind) -> DataFrame fails { bml.core.Error } {
     let lk_idx = match df_find_col(left, key) {
         .Some(i) => i
@@ -42,7 +28,6 @@ pub fn join(left: DataFrame, right: DataFrame, key: str, how: JoinKind) -> DataF
         fail bml.core.Error.InvalidConfig { code: ERR_KEY_TYPE }
     }
 
-    // Choose output names for right non-key columns, suffixing collisions.
     let left_names = left.columns()
     let right_names: Vec<str> = []
     for j in 0..right.cols.len() {
@@ -59,7 +44,6 @@ pub fn join(left: DataFrame, right: DataFrame, key: str, how: JoinKind) -> DataF
         }
     }
 
-    // Build match index lists: left row, right row (0 placeholder when absent), present flag.
     let li: Vec<u64> = []
     let ri: Vec<u64> = []
     let rp: Vec<bool> = []
@@ -67,25 +51,38 @@ pub fn join(left: DataFrame, right: DataFrame, key: str, how: JoinKind) -> DataF
     let rvalid = rkey.valid_mask()
     let lrows = left.nrows
     let rrows = right.nrows
+
     if ld == .I64 {
-        let lvals: Vec<i64> = []
-        for i in 0..lrows {
-            if lvalid[i] { lvals.push(lkey.get_i64(i)?) } else { lvals.push(0) }
-        }
-        let rvals: Vec<i64> = []
+        let map = std.Map.new<i64, u64>()
+        let buckets: Vec<Vec<u64>> = []
         for j in 0..rrows {
-            if rvalid[j] { rvals.push(rkey.get_i64(j)?) } else { rvals.push(0) }
+            if !rvalid[j] { continue }
+            let rv = rkey.get_i64(j)?
+            let existing: Option<u64> = try { .Some(map.get(rv)?) } catch { std.NotFound {} => .None }
+            match existing {
+                .Some(bid) => {
+                    buckets[bid].push(j)
+                }
+                .None => {
+                    let bid = buckets.len()
+                    map.insert(rv, bid)
+                    buckets.push([j])
+                }
+            }
         }
         for i in 0..lrows {
             let matched = false
             if lvalid[i] {
-                for j in 0..rrows {
-                    if rvalid[j] && lvals[i] == rvals[j] {
+                let lv = lkey.get_i64(i)?
+                let hit: Option<u64> = try { .Some(map.get(lv)?) } catch { std.NotFound {} => .None }
+                if hit is .Some(bid) {
+                    let rows_b = buckets[bid].view_of()
+                    for k in 0..rows_b.len() {
                         li.push(i)
-                        ri.push(j)
+                        ri.push(rows_b[k])
                         rp.push(true)
-                        matched = true
                     }
+                    matched = true
                 }
             }
             if !matched && how == .Left {
@@ -95,24 +92,36 @@ pub fn join(left: DataFrame, right: DataFrame, key: str, how: JoinKind) -> DataF
             }
         }
     } else {
-        let lvals: Vec<str> = []
-        for i in 0..lrows {
-            if lvalid[i] { lvals.push(lkey.get_str(i)?) } else { lvals.push("") }
-        }
-        let rvals: Vec<str> = []
+        let map = std.Map.new<str, u64>()
+        let buckets: Vec<Vec<u64>> = []
         for j in 0..rrows {
-            if rvalid[j] { rvals.push(rkey.get_str(j)?) } else { rvals.push("") }
+            if !rvalid[j] { continue }
+            let rv = rkey.get_str(j)?
+            let existing: Option<u64> = try { .Some(map.get(rv)?) } catch { std.NotFound {} => .None }
+            match existing {
+                .Some(bid) => {
+                    buckets[bid].push(j)
+                }
+                .None => {
+                    let bid = buckets.len()
+                    map.insert(move rv, bid)
+                    buckets.push([j])
+                }
+            }
         }
         for i in 0..lrows {
             let matched = false
             if lvalid[i] {
-                for j in 0..rrows {
-                    if rvalid[j] && lvals[i] == rvals[j] {
+                let lv = lkey.get_str(i)?
+                let hit: Option<u64> = try { .Some(map.get(lv)?) } catch { std.NotFound {} => .None }
+                if hit is .Some(bid) {
+                    let rows_b = buckets[bid].view_of()
+                    for k in 0..rows_b.len() {
                         li.push(i)
-                        ri.push(j)
+                        ri.push(rows_b[k])
                         rp.push(true)
-                        matched = true
                     }
+                    matched = true
                 }
             }
             if !matched && how == .Left {
@@ -123,42 +132,40 @@ pub fn join(left: DataFrame, right: DataFrame, key: str, how: JoinKind) -> DataF
         }
     }
 
+    let lis = li.view_of()
+    let ris = ri.view_of()
+    let rps = rp.view_of()
     let out: Vec<Column> = []
     for i in 0..left.cols.len() {
-        out.push(left.cols[i].take(li)?)
+        out.push(left.cols[i].take(lis)?)
     }
     let k: u64 = 0
     for j in 0..right.cols.len() {
         if j != rk_idx {
             let out_name = right_names[k].clone()
-            out.push(col_gather_named(right.cols[j], out_name, ri, rp)?)
+            out.push(col_gather_named(right.cols[j], out_name, ris, rps)?)
             k += 1
         }
     }
-    df_raw(out, li.len())
+    df_raw(out, lis.len())
 }
 
-/// Inner join on one named I64 or Str key. Same rules as `join(..., .Inner)`.
 pub fn inner_join(left: DataFrame, right: DataFrame, key: str) -> DataFrame fails { bml.core.Error } {
     join(left, right, key, .Inner)?
 }
 
-/// Left join on one named I64 or Str key. Same rules as `join(..., .Left)`.
 pub fn left_join(left: DataFrame, right: DataFrame, key: str) -> DataFrame fails { bml.core.Error } {
     join(left, right, key, .Left)?
 }
 
-/// Method alias of `bml.frame.join`: `left.join(right, key, how)`.
 pub fn DataFrame.join(left: DataFrame, right: DataFrame, key: str, how: JoinKind) -> DataFrame fails { bml.core.Error } {
     bml.frame.join(left, right, key, how)?
 }
 
-/// Method alias of `bml.frame.inner_join`: `left.inner_join(right, key)`.
 pub fn DataFrame.inner_join(left: DataFrame, right: DataFrame, key: str) -> DataFrame fails { bml.core.Error } {
     bml.frame.inner_join(left, right, key)?
 }
 
-/// Method alias of `bml.frame.left_join`: `left.left_join(right, key)`.
 pub fn DataFrame.left_join(left: DataFrame, right: DataFrame, key: str) -> DataFrame fails { bml.core.Error } {
     bml.frame.left_join(left, right, key)?
 }

@@ -138,15 +138,47 @@ test "inv and det match known matrices" {
 }
 
 test "solve and det use the documented relative pivot threshold" {
-    let tiny = bml.array.Array.from_f64(2, 2, [1e-16, 0.0, 0.0, 1.0])?
+    let tiny = bml.array.Array.from_f64(2, 2, [1.0, 1.0, 1.0, 1.0 + 1.0e-16])?
     assert det(tiny)? == 0.0
-    let b = bml.array.Vector.from_f64([1.0, 1.0])
-    let flagged = try { solve(tiny, b)?; false } catch { bml.core.Error.Singular { pivot: 0 } => true, _ => false }
+    let (s_tiny, la_tiny) = slogdet(tiny)?
+    assert s_tiny == 0.0 && la_tiny == std.f64.NEG_INFINITY
+    let b = bml.array.Vector.from_f64([1.0, 2.0])
+    let flagged = try { solve(tiny, b)?; false } catch { bml.core.Error.Singular { pivot: 1 } => true, _ => false }
     assert flagged
-    let ok = bml.array.Array.from_f64(2, 2, [1e-10, 0.0, 0.0, 1.0])?
+    let ok = bml.array.Array.from_f64(2, 2, [1.0, 1.0, 1.0, 1.0 + 1.0e-10])?
     let x = solve(ok, b)?
     let res = ok.matvec(x)?.sub(b)?.norm()
-    assert res < 1e-9
+    assert res < 1e-5
+
+    // Row-equilibrated solve handles extreme diagonal and row-scaled systems accurately.
+    let diag_scaled = bml.array.Array.from_f64(2, 2, [1.0, 0.0, 0.0, 1.0e-15])?
+    let b_scaled = bml.array.Vector.from_f64([3.0, 2.0e-15])
+    let x_scaled = solve(diag_scaled.clone(), b_scaled)?
+    assert (x_scaled.get(0)? - 3.0).abs() < 1e-14
+    assert (x_scaled.get(1)? - 2.0).abs() < 1e-14
+    assert (det(diag_scaled)? - 1.0e-15).abs() < 1e-28
+
+    // Row-scaled pivoting test where unscaled pivoting picks a tiny relative pivot and loses precision.
+    let a_bad_scale = bml.array.Array.from_f64(2, 2, [1.0, 1.0e17, 1.0, 1.0])?
+    let b_bad_scale = bml.array.Vector.from_f64([1.0e17 + 1.0, 2.0])
+    let x_bad_scale = solve(a_bad_scale, b_bad_scale)?
+    assert (x_bad_scale.get(0)? - 1.0).abs() < 1e-12
+    assert (x_bad_scale.get(1)? - 1.0).abs() < 1e-12
+
+    // slogdet avoids overflow on 10 * I_400, and det avoids intermediate product overflow.
+    let big_id = bml.array.Array.identity(400).mul_scalar(10.0)
+    let (s_big, la_big) = slogdet(big_id)?
+    assert s_big == 1.0
+    assert (la_big - 400.0 * 10.0f64.ln()).abs() < 1e-10
+    let cancel_diag = bml.array.Array.from_f64(4, 4, [
+        1.0e200, 0.0, 0.0, 0.0,
+        0.0, -1.0e200, 0.0, 0.0,
+        0.0, 0.0, 2.0e-200, 0.0,
+        0.0, 0.0, 0.0, 1.0e-200,
+    ])?
+    let (s_can, la_can) = slogdet(cancel_diag.clone())?
+    assert s_can == -1.0 && (la_can - 2.0f64.ln()).abs() < 1e-11
+    assert (det(cancel_diag)? + 2.0).abs() < 1e-11
 }
 
 test "solve reports typed errors for bad shapes, singular, and non-finite inputs" {

@@ -37,84 +37,98 @@ pub fn perm_matrix(p_perm: [u64]) -> bml.array.Array fails { bml.core.Error } {
 /// - `l`: `m x k` unit lower triangular/trapezoidal matrix (`l[i, i] == 1.0` for `i < k`),
 /// - `u`: `k x n` upper triangular/trapezoidal matrix (`u[i, j] == 0.0` for `i > j`).
 /// Singular and rectangular inputs succeed with exact zero pivots in `u`.
+@overflow(wrap)
 pub fn lu(a: bml.array.Array) -> (Vec<u64>, bml.array.Array, bml.array.Array) fails { bml.core.Error } {
     let m = a.rows()
     let n = a.cols()
     if m == 0 || n == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let av = a.to_f64_vec()
+    let a_owned = if a.dtype() == .F64 { [] } else { a.to_f64_vec() }
+    let av = match a.as_f64_slice() { .Some(s) => s, .None => a_owned.view_of() }
     check_finite(av)?
     let k_min = if m < n { m } else { n }
 
-    let work: Vec<f64> = []
-    for i in 0..(m * n) {
-        work.push(av[i])
-    }
-    let perm: Vec<u64> = []
-    for i in 0..m {
-        perm.push(i)
-    }
+    let work = std.Vec.filled<f64>(m * n, 0.0)
+    let wm = work.view_of_mut()
+    let _ = std.slice.copy_from<f64>(mut wm, av)
+    let perm = std.Vec.with_capacity<u64>(m)
+    for i in 0..m { perm.push(i) }
+    let pm = perm.view_of_mut()
 
-    for k in 0..k_min {
+    let k: u64 = 0
+    while k < k_min {
         let piv = k
-        let best = work[k * n + k].abs()
-        for i in (k + 1)..m {
-            let cand = work[i * n + k].abs()
+        let k_row = k * n
+        let best = wm[k_row + k].abs()
+        let i = k + 1
+        while i < m {
+            let cand = wm[i * n + k].abs()
             if cand > best {
                 best = cand
                 piv = i
             }
+            i += 1
         }
         if piv != k {
-            let tmp_p = perm[k]
-            perm[k] = perm[piv]
-            perm[piv] = tmp_p
-            for j in 0..n {
-                let tmp = work[k * n + j]
-                work[k * n + j] = work[piv * n + j]
-                work[piv * n + j] = tmp
+            let tmp_p = pm[k]
+            pm[k] = pm[piv]
+            pm[piv] = tmp_p
+            let p_row = piv * n
+            let j: u64 = 0
+            while j < n {
+                let tmp = wm[k_row + j]
+                wm[k_row + j] = wm[p_row + j]
+                wm[p_row + j] = tmp
+                j += 1
             }
         }
-        let diag = work[k * n + k]
+        let diag = wm[k_row + k]
         if diag != 0.0 {
-            for i in (k + 1)..m {
-                let mult = work[i * n + k] / diag
-                work[i * n + k] = mult
+            let inv_d = 1.0 / diag
+            let tail_start = k + 1
+            let tail_len = n - tail_start
+            let i2 = k + 1
+            while i2 < m {
+                let i_row = i2 * n
+                let mult = wm[i_row + k] * inv_d
+                wm[i_row + k] = mult
                 if mult != 0.0 {
-                    for j in (k + 1)..n {
-                        work[i * n + j] = work[i * n + j] - mult * work[k * n + j]
-                    }
+                    elim_row_f64(mut wm, i_row + tail_start, k_row + tail_start, mult, tail_len)
                 }
+                i2 += 1
             }
         }
+        k += 1
     }
 
-    let l_vals: Vec<f64> = []
-    for i in 0..m {
-        for j in 0..k_min {
-            if j < i {
-                l_vals.push(work[i * n + j])
-            } else if j == i {
-                l_vals.push(1.0)
-            } else {
-                l_vals.push(0.0)
-            }
+    let l_vals = std.Vec.filled<f64>(m * k_min, 0.0)
+    let lm = l_vals.view_of_mut()
+    let li: u64 = 0
+    while li < m {
+        let j_lim = if li < k_min { li } else { k_min }
+        let j: u64 = 0
+        while j < j_lim {
+            lm[li * k_min + j] = wm[li * n + j]
+            j += 1
         }
-    }
-
-    let u_vals: Vec<f64> = []
-    for i in 0..k_min {
-        for j in 0..n {
-            if i <= j {
-                u_vals.push(work[i * n + j])
-            } else {
-                u_vals.push(0.0)
-            }
+        if li < k_min {
+            lm[li * k_min + li] = 1.0
         }
+        li += 1
     }
 
-    let l_mat = bml.array.Array.from_f64(m, k_min, l_vals)?
-    let u_mat = bml.array.Array.from_f64(k_min, n, u_vals)?
+    let u_vals = std.Vec.filled<f64>(k_min * n, 0.0)
+    let um = u_vals.view_of_mut()
+    let ui: u64 = 0
+    while ui < k_min {
+        let dst = ui * n + ui
+        let src = ui * n + ui
+        let _ = std.slice.copy_from<f64>(mut um[dst..(dst + (n - ui))], wm[src..(src + (n - ui))])
+        ui += 1
+    }
+
+    let l_mat = bml.array.Array.from_vec_f64(m, k_min, move l_vals)?
+    let u_mat = bml.array.Array.from_vec_f64(k_min, n, move u_vals)?
     (perm, l_mat, u_mat)
 }

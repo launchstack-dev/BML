@@ -1,0 +1,1366 @@
+namespace bml.array
+
+// General-purpose pure-Blood SIMD and cache-blocked numerical kernels.
+// Uses std.simd.f64x4 / std.simd.f64x2 / std.simd.f32x8 with @overflow(wrap)
+// and upfront bounds assertions so LLVM eliminates per-element traps inside
+// hot loops. Traversal order is strictly deterministic and thread-invariant,
+// and IEEE-754 0.0 * NaN / 0.0 * Inf propagation is uniform across all shapes.
+
+const GEMM_MC: u64 = 96
+const GEMM_KC: u64 = 256
+const GEMM_NC: u64 = 256
+const GEMM_MR_F64: u64 = 6
+const GEMM_NR_F64: u64 = 8
+const GEMM_MC_F32: u64 = 252
+const TRANSPOSE_TILE: u64 = 16
+
+/// Dot product of two equal-length f64 slices using 4-wide FMA.
+@overflow(wrap)
+pub fn dot_f64_slices(a: [f64], b: [f64]) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    assert n <= a.len() && n <= b.len()
+    let acc0 = std.simd.f64x4.splat(0.0)
+    let acc1 = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let va0 = std.simd.f64x4.load_slice(a, i)
+        let vb0 = std.simd.f64x4.load_slice(b, i)
+        acc0 = std.simd.f64x4.fma(va0, vb0, acc0)
+        let va1 = std.simd.f64x4.load_slice(a, i + 4)
+        let vb1 = std.simd.f64x4.load_slice(b, i + 4)
+        acc1 = std.simd.f64x4.fma(va1, vb1, acc1)
+        i += 8
+    }
+    let acc = std.simd.f64x4.add(acc0, acc1)
+    while i + 4 <= n {
+        let va = std.simd.f64x4.load_slice(a, i)
+        let vb = std.simd.f64x4.load_slice(b, i)
+        acc = std.simd.f64x4.fma(va, vb, acc)
+        i += 4
+    }
+    let total = std.simd.f64x4.reduce_add(acc)
+    while i < n {
+        total += a[i] * b[i]
+        i += 1
+    }
+    total
+}
+
+/// Dot product `sum(a[a_off + k] * b[b_off + k], k=0..len)`.
+@overflow(wrap)
+pub fn dot_f64_offset(a: [f64], a_off: u64, b: [f64], b_off: u64, len: u64) -> f64 {
+    if len == 0 { return 0.0 }
+    assert a_off <= a.len() && len <= a.len() - a_off
+    assert b_off <= b.len() && len <= b.len() - b_off
+    let acc = std.simd.f64x4.splat(0.0)
+    let k: u64 = 0
+    while k + 4 <= len {
+        let va = std.simd.f64x4.load_slice(a, a_off + k)
+        let vb = std.simd.f64x4.load_slice(b, b_off + k)
+        acc = std.simd.f64x4.fma(va, vb, acc)
+        k += 4
+    }
+    let total = std.simd.f64x4.reduce_add(acc)
+    while k < len {
+        total += a[a_off + k] * b[b_off + k]
+        k += 1
+    }
+    total
+}
+
+/// Squared Euclidean distance `sum((a[a_off + k] - b[b_off + k])^2, k=0..len)`.
+@overflow(wrap)
+pub fn sq_dist_f64_offset(a: [f64], a_off: u64, b: [f64], b_off: u64, len: u64) -> f64 {
+    if len == 0 { return 0.0 }
+    assert a_off <= a.len() && len <= a.len() - a_off
+    assert b_off <= b.len() && len <= b.len() - b_off
+    let acc = std.simd.f64x4.splat(0.0)
+    let k: u64 = 0
+    while k + 4 <= len {
+        let va = std.simd.f64x4.load_slice(a, a_off + k)
+        let vb = std.simd.f64x4.load_slice(b, b_off + k)
+        let d = std.simd.f64x4.sub(va, vb)
+        acc = std.simd.f64x4.fma(d, d, acc)
+        k += 4
+    }
+    let total = std.simd.f64x4.reduce_add(acc)
+    while k < len {
+        let d = a[a_off + k] - b[b_off + k]
+        total += d * d
+        k += 1
+    }
+    total
+}
+
+/// In-place `y[y_off + k] += alpha * x[x_off + k]` for `k in 0..len`.
+/// Multiplies unconditionally when `alpha == 0.0` so IEEE-754 `0.0 * NaN = NaN`
+/// and `0.0 * Inf = NaN` propagate uniformly regardless of slice length.
+@overflow(wrap)
+pub fn axpy_f64_offset(mut y: [f64], y_off: u64, x: [f64], x_off: u64, alpha: f64, len: u64) {
+    if len == 0 { return }
+    assert y_off <= y.len() && len <= y.len() - y_off
+    assert x_off <= x.len() && len <= x.len() - x_off
+    let av = std.simd.f64x4.splat(alpha)
+    let k: u64 = 0
+    while k + 4 <= len {
+        let xv = std.simd.f64x4.load_slice(x, x_off + k)
+        let yv = std.simd.f64x4.load_slice(y, y_off + k)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(av, xv, yv), mut y, y_off + k)
+        k += 4
+    }
+    while k < len {
+        y[y_off + k] += alpha * x[x_off + k]
+        k += 1
+    }
+}
+
+/// Dot product of two equal-length f32 slices accumulated in f64 for precision.
+@overflow(wrap)
+pub fn dot_f32_as_f64(a: [f32], b: [f32]) -> f64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    assert n <= a.len() && n <= b.len()
+    let total: f64 = 0.0
+    let i: u64 = 0
+    while i < n {
+        total += a[i].to_f64() * b[i].to_f64()
+        i += 1
+    }
+    total
+}
+
+/// Sum all elements of an f64 slice using 4-wide SIMD accumulators.
+@overflow(wrap)
+pub fn sum_f64_slice(xs: [f64]) -> f64 {
+    let n = xs.len()
+    let acc0 = std.simd.f64x4.splat(0.0)
+    let acc1 = std.simd.f64x4.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        acc0 = std.simd.f64x4.add(acc0, std.simd.f64x4.load_slice(xs, i))
+        acc1 = std.simd.f64x4.add(acc1, std.simd.f64x4.load_slice(xs, i + 4))
+        i += 8
+    }
+    let acc = std.simd.f64x4.add(acc0, acc1)
+    while i + 4 <= n {
+        acc = std.simd.f64x4.add(acc, std.simd.f64x4.load_slice(xs, i))
+        i += 4
+    }
+    let total = std.simd.f64x4.reduce_add(acc)
+    while i < n {
+        total += xs[i]
+        i += 1
+    }
+    total
+}
+
+/// Matrix-vector multiply `y = A @ x` (A row-major m x n, x len n, y len m).
+@overflow(wrap)
+pub fn matvec_f64_into(a: [f64], x: [f64], mut y: [f64], m: u64, n: u64) {
+    if m == 0 { return }
+    assert a.len() >= m * n && x.len() >= n && y.len() >= m
+    let i: u64 = 0
+    while i < m {
+        y[i] = dot_f64_offset(a, i * n, x, 0, n)
+        i += 1
+    }
+}
+
+/// Vector-matrix multiply `y = x @ A` (x len m, A row-major m x n, y len n).
+@overflow(wrap)
+pub fn vecmul_f64_into(x: [f64], a: [f64], mut y: [f64], m: u64, n: u64) {
+    if n == 0 { return }
+    assert x.len() >= m && a.len() >= m * n && y.len() >= n
+    let zv = std.simd.f64x4.splat(0.0)
+    let j: u64 = 0
+    while j + 4 <= n {
+        std.simd.f64x4.store_slice(zv, mut y, j)
+        j += 4
+    }
+    while j < n {
+        y[j] = 0.0
+        j += 1
+    }
+    let k: u64 = 0
+    while k < m {
+        axpy_f64_offset(mut y, 0, a, k * n, x[k], n)
+        k += 1
+    }
+}
+
+/// Cache-tiled transpose for f64 row-major matrices.
+@overflow(wrap)
+pub fn transpose_f64_into(a: [f64], mut out: [f64], rows: u64, cols: u64) {
+    if rows == 0 || cols == 0 { return }
+    let total = rows * cols
+    assert a.len() >= total && out.len() >= total
+    let ii: u64 = 0
+    while ii < rows {
+        let i_end = if ii + TRANSPOSE_TILE < rows { ii + TRANSPOSE_TILE } else { rows }
+        let jj: u64 = 0
+        while jj < cols {
+            let j_end = if jj + TRANSPOSE_TILE < cols { jj + TRANSPOSE_TILE } else { cols }
+            let i = ii
+            while i < i_end {
+                let row_off = i * cols
+                let j = jj
+                while j < j_end {
+                    out[j * rows + i] = a[row_off + j]
+                    j += 1
+                }
+                i += 1
+            }
+            jj += TRANSPOSE_TILE
+        }
+        ii += TRANSPOSE_TILE
+    }
+}
+
+/// Cache-tiled transpose for f32 row-major matrices.
+@overflow(wrap)
+pub fn transpose_f32_into(a: [f32], mut out: [f32], rows: u64, cols: u64) {
+    if rows == 0 || cols == 0 { return }
+    let total = rows * cols
+    assert a.len() >= total && out.len() >= total
+    let ii: u64 = 0
+    while ii < rows {
+        let i_end = if ii + TRANSPOSE_TILE < rows { ii + TRANSPOSE_TILE } else { rows }
+        let jj: u64 = 0
+        while jj < cols {
+            let j_end = if jj + TRANSPOSE_TILE < cols { jj + TRANSPOSE_TILE } else { cols }
+            let i = ii
+            while i < i_end {
+                let row_off = i * cols
+                let j = jj
+                while j < j_end {
+                    out[j * rows + i] = a[row_off + j]
+                    j += 1
+                }
+                i += 1
+            }
+            jj += TRANSPOSE_TILE
+        }
+        ii += TRANSPOSE_TILE
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn zero_f64_slice(mut c: [f64], total: u64) {
+    assert c.len() >= total
+    let zv = std.simd.f64x4.splat(0.0)
+    let idx: u64 = 0
+    while idx + 4 <= total {
+        std.simd.f64x4.store_slice(zv, mut c, idx)
+        idx += 4
+    }
+    while idx < total {
+        c[idx] = 0.0
+        idx += 1
+    }
+}
+
+// BLIS-style 6x8 f64x4 FMA register-blocked microkernel reading contiguous
+// 6-wide packed A panels and 8-wide packed B panels.
+// 12 accumulators + 2 B loads + 1 A splat = 15 YMM registers (zero spills on
+// x86-64-v3 AVX2, and SLP-fuses adjacent f64x4 pairs into zmm on BLOOD_CPU=native).
+@inline(always)
+@overflow(wrap)
+priv fn gemm_micro_6x8_packed_ab_f64(
+    ap: [f64],
+    ap_off: u64,
+    bp: [f64],
+    bp_off: u64,
+    kc: u64,
+    mut c: [f64],
+    ldc: u64,
+    c_row: u64,
+    c_col: u64,
+    accumulate: bool,
+) {
+    assert ap_off + kc * 6 <= ap.len()
+    assert bp_off + kc * 8 <= bp.len()
+    let c0 = c_row * ldc + c_col
+    let c1 = c0 + ldc
+    let c2 = c1 + ldc
+    let c3 = c2 + ldc
+    let c4 = c3 + ldc
+    let c5 = c4 + ldc
+    assert c5 + 8 <= c.len()
+
+    let zero = std.simd.f64x4.splat(0.0)
+    let c00 = zero; let c01 = zero
+    let c10 = zero; let c11 = zero
+    let c20 = zero; let c21 = zero
+    let c30 = zero; let c31 = zero
+    let c40 = zero; let c41 = zero
+    let c50 = zero; let c51 = zero
+
+    let p: u64 = 0
+    while p < kc {
+        let ao = ap_off + p * 6
+        let bo = bp_off + p * 8
+        let b0 = std.simd.f64x4.load_slice(bp, bo)
+        let b1 = std.simd.f64x4.load_slice(bp, bo + 4)
+
+        let a0 = std.simd.f64x4.splat(ap[ao])
+        c00 = std.simd.f64x4.fma(a0, b0, c00)
+        c01 = std.simd.f64x4.fma(a0, b1, c01)
+
+        let a1 = std.simd.f64x4.splat(ap[ao + 1])
+        c10 = std.simd.f64x4.fma(a1, b0, c10)
+        c11 = std.simd.f64x4.fma(a1, b1, c11)
+
+        let a2 = std.simd.f64x4.splat(ap[ao + 2])
+        c20 = std.simd.f64x4.fma(a2, b0, c20)
+        c21 = std.simd.f64x4.fma(a2, b1, c21)
+
+        let a3 = std.simd.f64x4.splat(ap[ao + 3])
+        c30 = std.simd.f64x4.fma(a3, b0, c30)
+        c31 = std.simd.f64x4.fma(a3, b1, c31)
+
+        let a4 = std.simd.f64x4.splat(ap[ao + 4])
+        c40 = std.simd.f64x4.fma(a4, b0, c40)
+        c41 = std.simd.f64x4.fma(a4, b1, c41)
+
+        let a5 = std.simd.f64x4.splat(ap[ao + 5])
+        c50 = std.simd.f64x4.fma(a5, b0, c50)
+        c51 = std.simd.f64x4.fma(a5, b1, c51)
+        p += 1
+    }
+
+    if accumulate {
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c0), c00), mut c, c0)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c0 + 4), c01), mut c, c0 + 4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c1), c10), mut c, c1)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c1 + 4), c11), mut c, c1 + 4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c2), c20), mut c, c2)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c2 + 4), c21), mut c, c2 + 4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c3), c30), mut c, c3)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c3 + 4), c31), mut c, c3 + 4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c4), c40), mut c, c4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c4 + 4), c41), mut c, c4 + 4)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c5), c50), mut c, c5)
+        std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c5 + 4), c51), mut c, c5 + 4)
+    } else {
+        std.simd.f64x4.store_slice(c00, mut c, c0)
+        std.simd.f64x4.store_slice(c01, mut c, c0 + 4)
+        std.simd.f64x4.store_slice(c10, mut c, c1)
+        std.simd.f64x4.store_slice(c11, mut c, c1 + 4)
+        std.simd.f64x4.store_slice(c20, mut c, c2)
+        std.simd.f64x4.store_slice(c21, mut c, c2 + 4)
+        std.simd.f64x4.store_slice(c30, mut c, c3)
+        std.simd.f64x4.store_slice(c31, mut c, c3 + 4)
+        std.simd.f64x4.store_slice(c40, mut c, c4)
+        std.simd.f64x4.store_slice(c41, mut c, c4 + 4)
+        std.simd.f64x4.store_slice(c50, mut c, c5)
+        std.simd.f64x4.store_slice(c51, mut c, c5 + 4)
+    }
+}
+
+// Register-accumulated row-tail (1..5 rows x 8 packed B cols) for row-major A.
+@inline(always)
+@overflow(wrap)
+priv fn gemm_row_tail_x8_f64(
+    a: [f64],
+    lda: u64,
+    i_start: u64,
+    i_end: u64,
+    k_start: u64,
+    kc: u64,
+    bp: [f64],
+    bp_off: u64,
+    mut c: [f64],
+    ldc: u64,
+    c_row_offset: u64,
+    c_col: u64,
+    accumulate: bool,
+) {
+    assert bp_off + kc * 8 <= bp.len()
+    let zero = std.simd.f64x4.splat(0.0)
+    let i = i_start
+    while i + 2 <= i_end {
+        let a0 = i * lda + k_start
+        let a1 = a0 + lda
+        assert a1 + kc <= a.len()
+        let r_out = i - c_row_offset
+        let c0 = r_out * ldc + c_col
+        let c1 = c0 + ldc
+        assert c1 + 8 <= c.len()
+        let c00 = zero; let c01 = zero
+        let c10 = zero; let c11 = zero
+        let p: u64 = 0
+        while p < kc {
+            let bo = bp_off + p * 8
+            let b0 = std.simd.f64x4.load_slice(bp, bo)
+            let b1 = std.simd.f64x4.load_slice(bp, bo + 4)
+            let av0 = std.simd.f64x4.splat(a[a0 + p])
+            c00 = std.simd.f64x4.fma(av0, b0, c00)
+            c01 = std.simd.f64x4.fma(av0, b1, c01)
+            let av1 = std.simd.f64x4.splat(a[a1 + p])
+            c10 = std.simd.f64x4.fma(av1, b0, c10)
+            c11 = std.simd.f64x4.fma(av1, b1, c11)
+            p += 1
+        }
+        if accumulate {
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c0), c00), mut c, c0)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c0 + 4), c01), mut c, c0 + 4)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c1), c10), mut c, c1)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c1 + 4), c11), mut c, c1 + 4)
+        } else {
+            std.simd.f64x4.store_slice(c00, mut c, c0)
+            std.simd.f64x4.store_slice(c01, mut c, c0 + 4)
+            std.simd.f64x4.store_slice(c10, mut c, c1)
+            std.simd.f64x4.store_slice(c11, mut c, c1 + 4)
+        }
+        i += 2
+    }
+    while i < i_end {
+        let a0 = i * lda + k_start
+        assert a0 + kc <= a.len()
+        let c0 = (i - c_row_offset) * ldc + c_col
+        assert c0 + 8 <= c.len()
+        let c00 = zero; let c01 = zero
+        let p: u64 = 0
+        while p < kc {
+            let bo = bp_off + p * 8
+            let av0 = std.simd.f64x4.splat(a[a0 + p])
+            c00 = std.simd.f64x4.fma(av0, std.simd.f64x4.load_slice(bp, bo), c00)
+            c01 = std.simd.f64x4.fma(av0, std.simd.f64x4.load_slice(bp, bo + 4), c01)
+            p += 1
+        }
+        if accumulate {
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c0), c00), mut c, c0)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c0 + 4), c01), mut c, c0 + 4)
+        } else {
+            std.simd.f64x4.store_slice(c00, mut c, c0)
+            std.simd.f64x4.store_slice(c01, mut c, c0 + 4)
+        }
+        i += 1
+    }
+}
+
+// Register-accumulated column-tail microkernels (4x4 f64x4, 4x2 f64x2, 4x1 f64)
+// handling arbitrary `1..7` column remainders (e.g., n = 10 logits -> 8 + 4x2)
+// without upfront C zeroing and with full IEEE-754 0.0 * NaN = NaN fidelity.
+@overflow(wrap)
+priv fn gemm_col_tail_f64(
+    a: [f64],
+    b: [f64],
+    mut c: [f64],
+    k_total: u64,
+    n_total: u64,
+    ldc: u64,
+    c_row_offset: u64,
+    c_col_offset: u64,
+    i_start: u64,
+    i_end: u64,
+    k_start: u64,
+    k_end: u64,
+    j_start: u64,
+    j_end: u64,
+    accumulate: bool,
+) {
+    let j = j_start
+    let zero4 = std.simd.f64x4.splat(0.0)
+    let zero2 = std.simd.f64x2.splat(0.0)
+
+    while j + 4 <= j_end {
+        let jc = j - c_col_offset
+        let i = i_start
+        while i + 4 <= i_end {
+            let a0 = i * k_total
+            let a1 = a0 + k_total
+            let a2 = a1 + k_total
+            let a3 = a2 + k_total
+            let r_out = i - c_row_offset
+            let c0 = r_out * ldc + jc
+            let c1 = c0 + ldc
+            let c2 = c1 + ldc
+            let c3 = c2 + ldc
+            let acc0 = zero4
+            let acc1 = zero4
+            let acc2 = zero4
+            let acc3 = zero4
+            let p = k_start
+            while p < k_end {
+                let bv = std.simd.f64x4.load_slice(b, p * n_total + j)
+                acc0 = std.simd.f64x4.fma(std.simd.f64x4.splat(a[a0 + p]), bv, acc0)
+                acc1 = std.simd.f64x4.fma(std.simd.f64x4.splat(a[a1 + p]), bv, acc1)
+                acc2 = std.simd.f64x4.fma(std.simd.f64x4.splat(a[a2 + p]), bv, acc2)
+                acc3 = std.simd.f64x4.fma(std.simd.f64x4.splat(a[a3 + p]), bv, acc3)
+                p += 1
+            }
+            if accumulate {
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c0), acc0), mut c, c0)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c1), acc1), mut c, c1)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c2), acc2), mut c, c2)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c3), acc3), mut c, c3)
+            } else {
+                std.simd.f64x4.store_slice(acc0, mut c, c0)
+                std.simd.f64x4.store_slice(acc1, mut c, c1)
+                std.simd.f64x4.store_slice(acc2, mut c, c2)
+                std.simd.f64x4.store_slice(acc3, mut c, c3)
+            }
+            i += 4
+        }
+        while i < i_end {
+            let a0 = i * k_total
+            let c0 = (i - c_row_offset) * ldc + jc
+            let acc0 = zero4
+            let p = k_start
+            while p < k_end {
+                let bv = std.simd.f64x4.load_slice(b, p * n_total + j)
+                acc0 = std.simd.f64x4.fma(std.simd.f64x4.splat(a[a0 + p]), bv, acc0)
+                p += 1
+            }
+            if accumulate {
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c0), acc0), mut c, c0)
+            } else {
+                std.simd.f64x4.store_slice(acc0, mut c, c0)
+            }
+            i += 1
+        }
+        j += 4
+    }
+
+    // 4x2 f64x2 register-blocked microkernel for 2-column tails (e.g. n = 10 -> 8 + 2).
+    while j + 2 <= j_end {
+        let jc = j - c_col_offset
+        let i = i_start
+        while i + 4 <= i_end {
+            let a0 = i * k_total
+            let a1 = a0 + k_total
+            let a2 = a1 + k_total
+            let a3 = a2 + k_total
+            let r_out = i - c_row_offset
+            let c0 = r_out * ldc + jc
+            let c1 = c0 + ldc
+            let c2 = c1 + ldc
+            let c3 = c2 + ldc
+            let acc0 = zero2
+            let acc1 = zero2
+            let acc2 = zero2
+            let acc3 = zero2
+            let p = k_start
+            while p < k_end {
+                let bv = std.simd.f64x2.load_slice(b, p * n_total + j)
+                acc0 = std.simd.f64x2.fma(std.simd.f64x2.splat(a[a0 + p]), bv, acc0)
+                acc1 = std.simd.f64x2.fma(std.simd.f64x2.splat(a[a1 + p]), bv, acc1)
+                acc2 = std.simd.f64x2.fma(std.simd.f64x2.splat(a[a2 + p]), bv, acc2)
+                acc3 = std.simd.f64x2.fma(std.simd.f64x2.splat(a[a3 + p]), bv, acc3)
+                p += 1
+            }
+            if accumulate {
+                std.simd.f64x2.store_slice(std.simd.f64x2.add(std.simd.f64x2.load_slice(c, c0), acc0), mut c, c0)
+                std.simd.f64x2.store_slice(std.simd.f64x2.add(std.simd.f64x2.load_slice(c, c1), acc1), mut c, c1)
+                std.simd.f64x2.store_slice(std.simd.f64x2.add(std.simd.f64x2.load_slice(c, c2), acc2), mut c, c2)
+                std.simd.f64x2.store_slice(std.simd.f64x2.add(std.simd.f64x2.load_slice(c, c3), acc3), mut c, c3)
+            } else {
+                std.simd.f64x2.store_slice(acc0, mut c, c0)
+                std.simd.f64x2.store_slice(acc1, mut c, c1)
+                std.simd.f64x2.store_slice(acc2, mut c, c2)
+                std.simd.f64x2.store_slice(acc3, mut c, c3)
+            }
+            i += 4
+        }
+        while i < i_end {
+            let a0 = i * k_total
+            let c0 = (i - c_row_offset) * ldc + jc
+            let acc0 = zero2
+            let p = k_start
+            while p < k_end {
+                let bv = std.simd.f64x2.load_slice(b, p * n_total + j)
+                acc0 = std.simd.f64x2.fma(std.simd.f64x2.splat(a[a0 + p]), bv, acc0)
+                p += 1
+            }
+            if accumulate {
+                std.simd.f64x2.store_slice(std.simd.f64x2.add(std.simd.f64x2.load_slice(c, c0), acc0), mut c, c0)
+            } else {
+                std.simd.f64x2.store_slice(acc0, mut c, c0)
+            }
+            i += 1
+        }
+        j += 2
+    }
+
+    while j < j_end {
+        let jc = j - c_col_offset
+        let i = i_start
+        while i + 4 <= i_end {
+            let a0 = i * k_total
+            let a1 = a0 + k_total
+            let a2 = a1 + k_total
+            let a3 = a2 + k_total
+            let r_out = i - c_row_offset
+            let c0 = r_out * ldc + jc
+            let c1 = c0 + ldc
+            let c2 = c1 + ldc
+            let c3 = c2 + ldc
+            let acc0: f64 = 0.0
+            let acc1: f64 = 0.0
+            let acc2: f64 = 0.0
+            let acc3: f64 = 0.0
+            let p = k_start
+            while p < k_end {
+                let bv = b[p * n_total + j]
+                acc0 += a[a0 + p] * bv
+                acc1 += a[a1 + p] * bv
+                acc2 += a[a2 + p] * bv
+                acc3 += a[a3 + p] * bv
+                p += 1
+            }
+            if accumulate {
+                c[c0] += acc0
+                c[c1] += acc1
+                c[c2] += acc2
+                c[c3] += acc3
+            } else {
+                c[c0] = acc0
+                c[c1] = acc1
+                c[c2] = acc2
+                c[c3] = acc3
+            }
+            i += 4
+        }
+        while i < i_end {
+            let a0 = i * k_total
+            let c0 = (i - c_row_offset) * ldc + jc
+            let acc0: f64 = 0.0
+            let p = k_start
+            while p < k_end {
+                acc0 += a[a0 + p] * b[p * n_total + j]
+                p += 1
+            }
+            if accumulate {
+                c[c0] += acc0
+            } else {
+                c[c0] = acc0
+            }
+            i += 1
+        }
+        j += 1
+    }
+}
+
+/// Maximum scratch buffer length (in `f64` elements) for `gemm_f64_acc_into_with_bp`
+/// across arbitrary matrix dimensions (`GEMM_MC * GEMM_KC + GEMM_KC * GEMM_NC`).
+pub fn gemm_f64_scratch_len() -> u64 {
+    GEMM_MC * GEMM_KC + GEMM_KC * GEMM_NC
+}
+
+/// Exact scratch buffer length (in `f64` elements) needed by `gemm_f64_acc_into_with_bp`
+/// for dimensions `(m, k, n)`. Never exceeds `gemm_f64_scratch_len()`.
+pub fn gemm_f64_scratch_len_for(m: u64, k: u64, n: u64) -> u64 {
+    if m == 0 || k == 0 || n < GEMM_NR_F64 || m * k * n <= 4096 {
+        return 0
+    }
+    let mc_cap = if m < GEMM_MC { (m / GEMM_MR_F64) * GEMM_MR_F64 } else { GEMM_MC }
+    let kc_cap = if k < GEMM_KC { k } else { GEMM_KC }
+    let nc_cap = if n < GEMM_NC { (n / GEMM_NR_F64) * GEMM_NR_F64 } else { GEMM_NC }
+    mc_cap * kc_cap + kc_cap * nc_cap
+}
+
+/// General pure-Blood matrix multiply `C (+)= A @ B` for row-major f64 slices,
+/// reusing caller-supplied A/B-panel packing scratch `bp`
+/// (`bp.len() >= gemm_f64_scratch_len_for(m, k, n)`).
+@overflow(wrap)
+pub fn gemm_f64_acc_into_with_bp(
+    a: [f64],
+    b: [f64],
+    mut c: [f64],
+    m: u64,
+    k: u64,
+    n: u64,
+    accumulate: bool,
+    mut bp: [f64],
+) {
+    if m == 0 || n == 0 { return }
+    assert a.len() >= m * k && b.len() >= k * n && c.len() >= m * n
+    if k == 0 {
+        if !accumulate {
+            zero_f64_slice(mut c, m * n)
+        }
+        return
+    }
+    if n == 1 && !accumulate {
+        matvec_f64_into(a, b, mut c, m, k)
+        return
+    }
+    if m == 1 && !accumulate {
+        vecmul_f64_into(a, b, mut c, k, n)
+        return
+    }
+    if n < GEMM_NR_F64 || m * k * n <= 4096 {
+        gemm_col_tail_f64(a, b, mut c, k, n, n, 0, 0, 0, m, 0, k, 0, n, accumulate)
+        return
+    }
+
+    let mc_cap = if m < GEMM_MC { (m / GEMM_MR_F64) * GEMM_MR_F64 } else { GEMM_MC }
+    let kc_cap = if k < GEMM_KC { k } else { GEMM_KC }
+    let nc_cap = if n < GEMM_NC { (n / GEMM_NR_F64) * GEMM_NR_F64 } else { GEMM_NC }
+    let ap_cap = mc_cap * kc_cap
+    let bp_cap = kc_cap * nc_cap
+    assert bp.len() >= ap_cap + bp_cap
+
+    let j_blk: u64 = 0
+    while j_blk < n {
+        let nc = if j_blk + GEMM_NC < n { GEMM_NC } else { n - j_blk }
+        let n_main = (nc / GEMM_NR_F64) * GEMM_NR_F64
+        let k_blk: u64 = 0
+        while k_blk < k {
+            let kc = if k_blk + GEMM_KC < k { GEMM_KC } else { k - k_blk }
+            let k_end = k_blk + kc
+            let acc_pass = accumulate || k_blk > 0
+
+            // Pack B_c (kc x n_main) into contiguous 8-wide L2-resident micro-panels.
+            let jr: u64 = 0
+            while jr < n_main {
+                let panel_off = ap_cap + (jr / GEMM_NR_F64) * (kc * GEMM_NR_F64)
+                let jc = j_blk + jr
+                let p: u64 = 0
+                while p < kc {
+                    let b_src = (k_blk + p) * n + jc
+                    let b_dst = panel_off + p * GEMM_NR_F64
+                    std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b, b_src), mut bp, b_dst)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b, b_src + 4), mut bp, b_dst + 4)
+                    p += 1
+                }
+                jr += GEMM_NR_F64
+            }
+
+            let i_blk: u64 = 0
+            while i_blk < m {
+                let mc = if i_blk + GEMM_MC < m { GEMM_MC } else { m - i_blk }
+                let m_main = (mc / GEMM_MR_F64) * GEMM_MR_F64
+
+                // Pack A_c (m_main x kc) into contiguous 6-wide L1-friendly micro-panels.
+                let ir: u64 = 0
+                while ir < m_main {
+                    let ap_off = (ir / GEMM_MR_F64) * (kc * GEMM_MR_F64)
+                    let r0 = (i_blk + ir) * k + k_blk
+                    let p: u64 = 0
+                    while p < kc {
+                        let dst = ap_off + p * GEMM_MR_F64
+                        bp[dst] = a[r0 + p]
+                        bp[dst + 1] = a[r0 + k + p]
+                        bp[dst + 2] = a[r0 + 2 * k + p]
+                        bp[dst + 3] = a[r0 + 3 * k + p]
+                        bp[dst + 4] = a[r0 + 4 * k + p]
+                        bp[dst + 5] = a[r0 + 5 * k + p]
+                        p += 1
+                    }
+                    ir += GEMM_MR_F64
+                }
+
+                let jr2: u64 = 0
+                while jr2 < n_main {
+                    let bp_off = ap_cap + (jr2 / GEMM_NR_F64) * (kc * GEMM_NR_F64)
+                    let jc = j_blk + jr2
+                    let ir2: u64 = 0
+                    while ir2 < m_main {
+                        let ap_off = (ir2 / GEMM_MR_F64) * (kc * GEMM_MR_F64)
+                        gemm_micro_6x8_packed_ab_f64(bp, ap_off, bp, bp_off, kc, mut c, n, i_blk + ir2, jc, acc_pass)
+                        ir2 += GEMM_MR_F64
+                    }
+                    if m_main < mc {
+                        gemm_row_tail_x8_f64(a, k, i_blk + m_main, i_blk + mc, k_blk, kc, bp, bp_off, mut c, n, 0, jc, acc_pass)
+                    }
+                    jr2 += GEMM_NR_F64
+                }
+
+                i_blk += GEMM_MC
+            }
+
+            if n_main < nc {
+                gemm_col_tail_f64(a, b, mut c, k, n, n, 0, 0, 0, m, k_blk, k_end, j_blk + n_main, j_blk + nc, acc_pass)
+            }
+            k_blk += GEMM_KC
+        }
+        j_blk += GEMM_NC
+    }
+}
+
+/// General pure-Blood matrix multiply `C (+)= A @ B` for row-major f64 slices.
+/// If `accumulate == false`, `C` is overwritten; otherwise `C` is updated in place.
+@overflow(wrap)
+pub fn gemm_f64_acc_into(a: [f64], b: [f64], mut c: [f64], m: u64, k: u64, n: u64, accumulate: bool) {
+    if m == 0 || n == 0 { return }
+    assert a.len() >= m * k && b.len() >= k * n && c.len() >= m * n
+    if k == 0 {
+        if !accumulate {
+            zero_f64_slice(mut c, m * n)
+        }
+        return
+    }
+    if n == 1 && !accumulate {
+        matvec_f64_into(a, b, mut c, m, k)
+        return
+    }
+    if m == 1 && !accumulate {
+        vecmul_f64_into(a, b, mut c, k, n)
+        return
+    }
+    let scratch_len = gemm_f64_scratch_len_for(m, k, n)
+    if scratch_len == 0 {
+        gemm_col_tail_f64(a, b, mut c, k, n, n, 0, 0, 0, m, 0, k, 0, n, accumulate)
+        return
+    }
+    let bp = std.Vec.filled<f64>(scratch_len, 0.0)
+    gemm_f64_acc_into_with_bp(a, b, mut c, m, k, n, accumulate, mut bp.view_of_mut())
+}
+
+/// General pure-Blood matrix multiply `C = A @ B` for row-major f64 slices.
+pub fn gemm_f64_into(a: [f64], b: [f64], mut c: [f64], m: u64, k: u64, n: u64) {
+    gemm_f64_acc_into(a, b, mut c, m, k, n, false)
+}
+
+/// General pure-Blood matrix multiply `C (+)= A @ B^T` without transposing B.
+/// `A` is `(m, k)` row-major, `B` is `(n, k)` row-major, `C` is `(m, n)` row-major.
+@overflow(wrap)
+pub fn gemm_f64_nt_into(a: [f64], b: [f64], mut c: [f64], m: u64, k: u64, n: u64, accumulate: bool) {
+    if m == 0 || n == 0 { return }
+    assert a.len() >= m * k && b.len() >= n * k && c.len() >= m * n
+    if k == 0 {
+        if !accumulate {
+            zero_f64_slice(mut c, m * n)
+        }
+        return
+    }
+    if n < GEMM_NR_F64 || m * k * n <= 4096 {
+        let i: u64 = 0
+        while i < m {
+            let a_off = i * k
+            let c_off = i * n
+            let j: u64 = 0
+            while j < n {
+                let prod = dot_f64_offset(a, a_off, b, j * k, k)
+                if accumulate {
+                    c[c_off + j] += prod
+                } else {
+                    c[c_off + j] = prod
+                }
+                j += 1
+            }
+            i += 1
+        }
+        return
+    }
+    let mc_cap = if m < GEMM_MC { (m / GEMM_MR_F64) * GEMM_MR_F64 } else { GEMM_MC }
+    let kc_cap = if k < GEMM_KC { k } else { GEMM_KC }
+    let nc_cap = if n < GEMM_NC { (n / GEMM_NR_F64) * GEMM_NR_F64 } else { GEMM_NC }
+    let ap_cap = mc_cap * kc_cap
+    let bp_cap = kc_cap * nc_cap
+    let scratch = std.Vec.filled<f64>(ap_cap + bp_cap, 0.0)
+    let sc = scratch.view_of_mut()
+
+    let j_blk: u64 = 0
+    while j_blk < n {
+        let nc = if j_blk + GEMM_NC < n { GEMM_NC } else { n - j_blk }
+        let n_main = (nc / GEMM_NR_F64) * GEMM_NR_F64
+        let k_blk: u64 = 0
+        while k_blk < k {
+            let kc = if k_blk + GEMM_KC < k { GEMM_KC } else { k - k_blk }
+            let acc_pass = accumulate || k_blk > 0
+
+            // Pack transposed 8 rows of B into contiguous (kc x 8) L2 panels.
+            let jr: u64 = 0
+            while jr < n_main {
+                let panel_off = ap_cap + (jr / GEMM_NR_F64) * (kc * GEMM_NR_F64)
+                let jc = j_blk + jr
+                let p: u64 = 0
+                while p < kc {
+                    let kp = k_blk + p
+                    let dst = panel_off + p * GEMM_NR_F64
+                    sc[dst] = b[jc * k + kp]
+                    sc[dst + 1] = b[(jc + 1) * k + kp]
+                    sc[dst + 2] = b[(jc + 2) * k + kp]
+                    sc[dst + 3] = b[(jc + 3) * k + kp]
+                    sc[dst + 4] = b[(jc + 4) * k + kp]
+                    sc[dst + 5] = b[(jc + 5) * k + kp]
+                    sc[dst + 6] = b[(jc + 6) * k + kp]
+                    sc[dst + 7] = b[(jc + 7) * k + kp]
+                    p += 1
+                }
+                jr += GEMM_NR_F64
+            }
+
+            let i_blk: u64 = 0
+            while i_blk < m {
+                let mc = if i_blk + GEMM_MC < m { GEMM_MC } else { m - i_blk }
+                let m_main = (mc / GEMM_MR_F64) * GEMM_MR_F64
+                let ir: u64 = 0
+                while ir < m_main {
+                    let ap_off = (ir / GEMM_MR_F64) * (kc * GEMM_MR_F64)
+                    let r0 = (i_blk + ir) * k + k_blk
+                    let p: u64 = 0
+                    while p < kc {
+                        let dst = ap_off + p * GEMM_MR_F64
+                        sc[dst] = a[r0 + p]
+                        sc[dst + 1] = a[r0 + k + p]
+                        sc[dst + 2] = a[r0 + 2 * k + p]
+                        sc[dst + 3] = a[r0 + 3 * k + p]
+                        sc[dst + 4] = a[r0 + 4 * k + p]
+                        sc[dst + 5] = a[r0 + 5 * k + p]
+                        p += 1
+                    }
+                    ir += GEMM_MR_F64
+                }
+
+                let jr2: u64 = 0
+                while jr2 < n_main {
+                    let bp_off = ap_cap + (jr2 / GEMM_NR_F64) * (kc * GEMM_NR_F64)
+                    let jc = j_blk + jr2
+                    let ir2: u64 = 0
+                    while ir2 < m_main {
+                        let ap_off = (ir2 / GEMM_MR_F64) * (kc * GEMM_MR_F64)
+                        gemm_micro_6x8_packed_ab_f64(sc, ap_off, sc, bp_off, kc, mut c, n, i_blk + ir2, jc, acc_pass)
+                        ir2 += GEMM_MR_F64
+                    }
+                    if m_main < mc {
+                        gemm_row_tail_x8_f64(a, k, i_blk + m_main, i_blk + mc, k_blk, kc, sc, bp_off, mut c, n, 0, jc, acc_pass)
+                    }
+                    jr2 += GEMM_NR_F64
+                }
+                i_blk += GEMM_MC
+            }
+
+            if n_main < nc {
+                let i: u64 = 0
+                while i < m {
+                    let a_off = i * k + k_blk
+                    let c_off = i * n
+                    let j = j_blk + n_main
+                    let j_end = j_blk + nc
+                    while j < j_end {
+                        let prod = dot_f64_offset(a, a_off, b, j * k + k_blk, kc)
+                        if acc_pass {
+                            c[c_off + j] += prod
+                        } else {
+                            c[c_off + j] = prod
+                        }
+                        j += 1
+                    }
+                    i += 1
+                }
+            }
+            k_blk += GEMM_KC
+        }
+        j_blk += GEMM_NC
+    }
+}
+
+// Register-accumulated row-tail (1..5 rows x 8 packed B cols) for A^T (A stored k_total x m_total).
+@inline(always)
+@overflow(wrap)
+priv fn gemm_tn_row_tail_x8_f64(
+    a: [f64],
+    m_total: u64,
+    i_start: u64,
+    i_end: u64,
+    k_start: u64,
+    kc: u64,
+    bp: [f64],
+    bp_off: u64,
+    mut c: [f64],
+    ldc: u64,
+    c_col: u64,
+    accumulate: bool,
+) {
+    assert bp_off + kc * 8 <= bp.len()
+    let zero = std.simd.f64x4.splat(0.0)
+    let i = i_start
+    while i + 2 <= i_end {
+        let c0 = i * ldc + c_col
+        let c1 = c0 + ldc
+        assert c1 + 8 <= c.len()
+        let c00 = zero; let c01 = zero
+        let c10 = zero; let c11 = zero
+        let p: u64 = 0
+        while p < kc {
+            let a_row = (k_start + p) * m_total + i
+            let bo = bp_off + p * 8
+            let b0 = std.simd.f64x4.load_slice(bp, bo)
+            let b1 = std.simd.f64x4.load_slice(bp, bo + 4)
+            let av0 = std.simd.f64x4.splat(a[a_row])
+            c00 = std.simd.f64x4.fma(av0, b0, c00)
+            c01 = std.simd.f64x4.fma(av0, b1, c01)
+            let av1 = std.simd.f64x4.splat(a[a_row + 1])
+            c10 = std.simd.f64x4.fma(av1, b0, c10)
+            c11 = std.simd.f64x4.fma(av1, b1, c11)
+            p += 1
+        }
+        if accumulate {
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c0), c00), mut c, c0)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c0 + 4), c01), mut c, c0 + 4)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c1), c10), mut c, c1)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c1 + 4), c11), mut c, c1 + 4)
+        } else {
+            std.simd.f64x4.store_slice(c00, mut c, c0)
+            std.simd.f64x4.store_slice(c01, mut c, c0 + 4)
+            std.simd.f64x4.store_slice(c10, mut c, c1)
+            std.simd.f64x4.store_slice(c11, mut c, c1 + 4)
+        }
+        i += 2
+    }
+    while i < i_end {
+        let c0 = i * ldc + c_col
+        assert c0 + 8 <= c.len()
+        let c00 = zero; let c01 = zero
+        let p: u64 = 0
+        while p < kc {
+            let av0 = std.simd.f64x4.splat(a[(k_start + p) * m_total + i])
+            let bo = bp_off + p * 8
+            c00 = std.simd.f64x4.fma(av0, std.simd.f64x4.load_slice(bp, bo), c00)
+            c01 = std.simd.f64x4.fma(av0, std.simd.f64x4.load_slice(bp, bo + 4), c01)
+            p += 1
+        }
+        if accumulate {
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c0), c00), mut c, c0)
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(c, c0 + 4), c01), mut c, c0 + 4)
+        } else {
+            std.simd.f64x4.store_slice(c00, mut c, c0)
+            std.simd.f64x4.store_slice(c01, mut c, c0 + 4)
+        }
+        i += 1
+    }
+}
+
+/// General pure-Blood matrix multiply `C (+)= A^T @ B` without transposing A.
+/// `A` is `(k, m)` row-major, `B` is `(k, n)` row-major, `C` is `(m, n)` row-major.
+@overflow(wrap)
+pub fn gemm_f64_tn_into(a: [f64], b: [f64], mut c: [f64], m: u64, k: u64, n: u64, accumulate: bool) {
+    if m == 0 || n == 0 { return }
+    assert a.len() >= k * m && b.len() >= k * n && c.len() >= m * n
+    if k == 0 {
+        if !accumulate {
+            zero_f64_slice(mut c, m * n)
+        }
+        return
+    }
+    if n < GEMM_NR_F64 || m * k * n <= 4096 {
+        if !accumulate {
+            zero_f64_slice(mut c, m * n)
+        }
+        let p: u64 = 0
+        while p < k {
+            let a_row = p * m
+            let b_row = p * n
+            let i: u64 = 0
+            while i < m {
+                axpy_f64_offset(mut c, i * n, b, b_row, a[a_row + i], n)
+                i += 1
+            }
+            p += 1
+        }
+        return
+    }
+    let mc_cap = if m < GEMM_MC { (m / GEMM_MR_F64) * GEMM_MR_F64 } else { GEMM_MC }
+    let kc_cap = if k < GEMM_KC { k } else { GEMM_KC }
+    let nc_cap = if n < GEMM_NC { (n / GEMM_NR_F64) * GEMM_NR_F64 } else { GEMM_NC }
+    let ap_cap = mc_cap * kc_cap
+    let bp_cap = kc_cap * nc_cap
+    let scratch = std.Vec.filled<f64>(ap_cap + bp_cap, 0.0)
+    let sc = scratch.view_of_mut()
+
+    let j_blk: u64 = 0
+    while j_blk < n {
+        let nc = if j_blk + GEMM_NC < n { GEMM_NC } else { n - j_blk }
+        let n_main = (nc / GEMM_NR_F64) * GEMM_NR_F64
+        let k_blk: u64 = 0
+        while k_blk < k {
+            let kc = if k_blk + GEMM_KC < k { GEMM_KC } else { k - k_blk }
+            let k_end = k_blk + kc
+            let acc_pass = accumulate || k_blk > 0
+
+            let jr: u64 = 0
+            while jr < n_main {
+                let panel_off = ap_cap + (jr / GEMM_NR_F64) * (kc * GEMM_NR_F64)
+                let jc = j_blk + jr
+                let p: u64 = 0
+                while p < kc {
+                    let b_src = (k_blk + p) * n + jc
+                    let b_dst = panel_off + p * GEMM_NR_F64
+                    std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b, b_src), mut sc, b_dst)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(b, b_src + 4), mut sc, b_dst + 4)
+                    p += 1
+                }
+                jr += GEMM_NR_F64
+            }
+
+            let i_blk: u64 = 0
+            while i_blk < m {
+                let mc = if i_blk + GEMM_MC < m { GEMM_MC } else { m - i_blk }
+                let m_main = (mc / GEMM_MR_F64) * GEMM_MR_F64
+                let ir: u64 = 0
+                while ir < m_main {
+                    let ap_off = (ir / GEMM_MR_F64) * (kc * GEMM_MR_F64)
+                    let col_i = i_blk + ir
+                    let p: u64 = 0
+                    while p < kc {
+                        let a_src = (k_blk + p) * m + col_i
+                        let a_dst = ap_off + p * GEMM_MR_F64
+                        std.simd.f64x4.store_slice(std.simd.f64x4.load_slice(a, a_src), mut sc, a_dst)
+                        std.simd.f64x2.store_slice(std.simd.f64x2.load_slice(a, a_src + 4), mut sc, a_dst + 4)
+                        p += 1
+                    }
+                    ir += GEMM_MR_F64
+                }
+
+                let jr2: u64 = 0
+                while jr2 < n_main {
+                    let bp_off = ap_cap + (jr2 / GEMM_NR_F64) * (kc * GEMM_NR_F64)
+                    let jc = j_blk + jr2
+                    let ir2: u64 = 0
+                    while ir2 < m_main {
+                        let ap_off = (ir2 / GEMM_MR_F64) * (kc * GEMM_MR_F64)
+                        gemm_micro_6x8_packed_ab_f64(sc, ap_off, sc, bp_off, kc, mut c, n, i_blk + ir2, jc, acc_pass)
+                        ir2 += GEMM_MR_F64
+                    }
+                    if m_main < mc {
+                        gemm_tn_row_tail_x8_f64(a, m, i_blk + m_main, i_blk + mc, k_blk, kc, sc, bp_off, mut c, n, jc, acc_pass)
+                    }
+                    jr2 += GEMM_NR_F64
+                }
+                i_blk += GEMM_MC
+            }
+
+            if n_main < nc {
+                let tail_j = j_blk + n_main
+                let tail_w = nc - n_main
+                if !acc_pass {
+                    let i0: u64 = 0
+                    while i0 < m {
+                        let row_base = i0 * n + tail_j
+                        let jj: u64 = 0
+                        while jj < tail_w {
+                            c[row_base + jj] = 0.0
+                            jj += 1
+                        }
+                        i0 += 1
+                    }
+                }
+                let pp = k_blk
+                while pp < k_end {
+                    let a_row = pp * m
+                    let b_off = pp * n + tail_j
+                    let i: u64 = 0
+                    while i < m {
+                        axpy_f64_offset(mut c, i * n + tail_j, b, b_off, a[a_row + i], tail_w)
+                        i += 1
+                    }
+                    pp += 1
+                }
+            }
+            k_blk += GEMM_KC
+        }
+        j_blk += GEMM_NC
+    }
+}
+
+/// General pure-Blood matrix multiply `C = A @ B` for row-major f32 slices.
+/// Streams `f32 -> f64` directly into bounded L2/L1 panels and accumulates in f64
+/// via the 6x8 f64x4 FMA microkernel (preserving BML's f64-accumulation accuracy
+/// contract with O(1) bounded panel workspace instead of O(N^2) f64 matrix copies).
+@overflow(wrap)
+pub fn gemm_f32_into(a: [f32], b: [f32], mut c: [f32], m: u64, k: u64, n: u64) {
+    if m == 0 || n == 0 { return }
+    let mn = m * n
+    let mk = m * k
+    let kn = k * n
+    assert a.len() >= mk && b.len() >= kn && c.len() >= mn
+    if k == 0 {
+        let idx: u64 = 0
+        let zv = std.simd.f32x8.splat(0.0f32)
+        while idx + 8 <= mn {
+            std.simd.f32x8.store_slice(zv, mut c, idx)
+            idx += 8
+        }
+        while idx < mn {
+            c[idx] = 0.0f32
+            idx += 1
+        }
+        return
+    }
+    if n < GEMM_NR_F64 || m * k * n <= 4096 {
+        let i: u64 = 0
+        while i < m {
+            let a_off = i * k
+            let c_off = i * n
+            let j: u64 = 0
+            while j < n {
+                let acc: f64 = 0.0
+                let p: u64 = 0
+                while p < k {
+                    acc += a[a_off + p].to_f64() * b[p * n + j].to_f64()
+                    p += 1
+                }
+                c[c_off + j] = acc.to_f32()
+                j += 1
+            }
+            i += 1
+        }
+        return
+    }
+
+    let mc_tile = if m < GEMM_MC_F32 { m } else { GEMM_MC_F32 }
+    let kc_tile = if k < GEMM_KC { k } else { GEMM_KC }
+    let nc_tile = if n < GEMM_NC { n } else { GEMM_NC }
+    let ap_cap = ((mc_tile + GEMM_MR_F64 - 1) / GEMM_MR_F64) * GEMM_MR_F64 * kc_tile
+    let bp_cap = ((nc_tile + GEMM_NR_F64 - 1) / GEMM_NR_F64) * GEMM_NR_F64 * kc_tile
+    let c_cap = mc_tile * nc_tile
+    let scratch = std.Vec.filled<f64>(ap_cap + bp_cap, 0.0)
+    let sc = scratch.view_of_mut()
+    let c_tile = std.Vec.filled<f64>(c_cap, 0.0)
+    let cb = c_tile.view_of_mut()
+
+    let j_blk: u64 = 0
+    while j_blk < n {
+        let nc = if j_blk + GEMM_NC < n { GEMM_NC } else { n - j_blk }
+        let n_main = (nc / GEMM_NR_F64) * GEMM_NR_F64
+
+        let i_blk: u64 = 0
+        while i_blk < m {
+            let mc = if i_blk + GEMM_MC_F32 < m { GEMM_MC_F32 } else { m - i_blk }
+            let m_main = (mc / GEMM_MR_F64) * GEMM_MR_F64
+
+            let k_blk: u64 = 0
+            while k_blk < k {
+                let kc = if k_blk + GEMM_KC < k { GEMM_KC } else { k - k_blk }
+                let k_end = k_blk + kc
+                let acc_pass = k_blk > 0
+
+                // Stream-widen B_c (kc x n_main) from f32 to f64 packed 8-wide panels.
+                let jr: u64 = 0
+                while jr < n_main {
+                    let panel_off = ap_cap + (jr / GEMM_NR_F64) * (kc * GEMM_NR_F64)
+                    let jc = j_blk + jr
+                    let p: u64 = 0
+                    while p < kc {
+                        let b_src = (k_blk + p) * n + jc
+                        let b_dst = panel_off + p * GEMM_NR_F64
+                        sc[b_dst] = b[b_src].to_f64()
+                        sc[b_dst + 1] = b[b_src + 1].to_f64()
+                        sc[b_dst + 2] = b[b_src + 2].to_f64()
+                        sc[b_dst + 3] = b[b_src + 3].to_f64()
+                        sc[b_dst + 4] = b[b_src + 4].to_f64()
+                        sc[b_dst + 5] = b[b_src + 5].to_f64()
+                        sc[b_dst + 6] = b[b_src + 6].to_f64()
+                        sc[b_dst + 7] = b[b_src + 7].to_f64()
+                        p += 1
+                    }
+                    jr += GEMM_NR_F64
+                }
+
+                // Stream-widen A_c (m_main x kc) from f32 to f64 packed 6-wide panels.
+                let ir: u64 = 0
+                while ir < m_main {
+                    let ap_off = (ir / GEMM_MR_F64) * (kc * GEMM_MR_F64)
+                    let r0 = (i_blk + ir) * k + k_blk
+                    let p: u64 = 0
+                    while p < kc {
+                        let dst = ap_off + p * GEMM_MR_F64
+                        sc[dst] = a[r0 + p].to_f64()
+                        sc[dst + 1] = a[r0 + k + p].to_f64()
+                        sc[dst + 2] = a[r0 + 2 * k + p].to_f64()
+                        sc[dst + 3] = a[r0 + 3 * k + p].to_f64()
+                        sc[dst + 4] = a[r0 + 4 * k + p].to_f64()
+                        sc[dst + 5] = a[r0 + 5 * k + p].to_f64()
+                        p += 1
+                    }
+                    ir += GEMM_MR_F64
+                }
+
+                let jr2: u64 = 0
+                while jr2 < n_main {
+                    let bp_off = ap_cap + (jr2 / GEMM_NR_F64) * (kc * GEMM_NR_F64)
+                    let ir2: u64 = 0
+                    while ir2 < m_main {
+                        let ap_off = (ir2 / GEMM_MR_F64) * (kc * GEMM_MR_F64)
+                        gemm_micro_6x8_packed_ab_f64(
+                            sc,
+                            ap_off,
+                            sc,
+                            bp_off,
+                            kc,
+                            mut cb[0..(mc * nc)],
+                            nc,
+                            ir2,
+                            jr2,
+                            acc_pass,
+                        )
+                        ir2 += GEMM_MR_F64
+                    }
+                    if m_main < mc {
+                        let r_rem = m_main
+                        while r_rem < mc {
+                            let a_row = (i_blk + r_rem) * k + k_blk
+                            let c_row = r_rem * nc + jr2
+                            let c00 = std.simd.f64x4.splat(0.0)
+                            let c01 = std.simd.f64x4.splat(0.0)
+                            let p2: u64 = 0
+                            while p2 < kc {
+                                let av0 = std.simd.f64x4.splat(a[a_row + p2].to_f64())
+                                let bo = bp_off + p2 * GEMM_NR_F64
+                                c00 = std.simd.f64x4.fma(av0, std.simd.f64x4.load_slice(sc, bo), c00)
+                                c01 = std.simd.f64x4.fma(av0, std.simd.f64x4.load_slice(sc, bo + 4), c01)
+                                p2 += 1
+                            }
+                            if acc_pass {
+                                std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(cb, c_row), c00), mut cb, c_row)
+                                std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(cb, c_row + 4), c01), mut cb, c_row + 4)
+                            } else {
+                                std.simd.f64x4.store_slice(c00, mut cb, c_row)
+                                std.simd.f64x4.store_slice(c01, mut cb, c_row + 4)
+                            }
+                            r_rem += 1
+                        }
+                    }
+                    jr2 += GEMM_NR_F64
+                }
+
+                if n_main < nc {
+                    let r_idx: u64 = 0
+                    while r_idx < mc {
+                        let a_row = (i_blk + r_idx) * k
+                        let c_row = r_idx * nc
+                        let jj = n_main
+                        while jj < nc {
+                            let b_col = j_blk + jj
+                            let acc: f64 = 0.0
+                            let p3 = k_blk
+                            while p3 < k_end {
+                                acc += a[a_row + p3].to_f64() * b[p3 * n + b_col].to_f64()
+                                p3 += 1
+                            }
+                            if acc_pass {
+                                cb[c_row + jj] += acc
+                            } else {
+                                cb[c_row + jj] = acc
+                            }
+                            jj += 1
+                        }
+                        r_idx += 1
+                    }
+                }
+
+                k_blk += GEMM_KC
+            }
+
+            // Narrow accumulated f64 C_blk tile (mc x nc) to f32 output C once.
+            let r_out: u64 = 0
+            while r_out < mc {
+                let src_row = r_out * nc
+                let dst_row = (i_blk + r_out) * n + j_blk
+                let c_idx: u64 = 0
+                while c_idx < nc {
+                    c[dst_row + c_idx] = cb[src_row + c_idx].to_f32()
+                    c_idx += 1
+                }
+                r_out += 1
+            }
+
+            i_blk += GEMM_MC_F32
+        }
+        j_blk += GEMM_NC
+    }
+}

@@ -275,3 +275,50 @@ test "HC0 to HC3 scaling identities, equal-leverage equivalence, and unit-levera
     let bad_hc3 = try { hc_bse(e_lev1, lev1_design, .Hc3)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG } => true, _ => false }
     assert bad_hc3
 }
+
+test "WLS and GLS diagnostics use whitened estimation leverage and residuals" {
+    let x = bml.array.Array.from_f64(5, 1, [1.0, 2.0, 3.0, 4.0, 5.0])?
+    let y = bml.array.Vector.from_f64([2.1, 3.9, 6.2, 7.8, 10.1])
+    let w = bml.array.Vector.from_f64([1.0, 1.0, 1.0, 1.0, 100.0])
+    let wls_fit = Wls.fit(Wls {}, x.clone(), y.clone(), w.clone())?
+    let wdiag = wls_fit.diagnostics(x.clone())?
+    // Exact weighted leverage h_4 = 150 / 151 ~= 0.9933774834437086 (within 1e-3 of 0.9926),
+    // and sum_i h_i == k == 2.
+    assert (wdiag.leverage().sum() - 2.0).abs() < 1.0e-12
+    assert (wdiag.leverage().get(4)? - (150.0 / 151.0)).abs() < 1.0e-12
+    assert (wdiag.leverage().get(4)? - 0.9926).abs() < 1.0e-3
+
+    // Weighted leave-one-out Cook's distance check on observation 0.
+    let x_loo = bml.array.Array.from_f64(4, 1, [2.0, 3.0, 4.0, 5.0])?
+    let y_loo = bml.array.Vector.from_f64([3.9, 6.2, 7.8, 10.1])
+    let w_loo = bml.array.Vector.from_f64([1.0, 1.0, 1.0, 100.0])
+    let wls_loo = Wls.fit(Wls {}, x_loo, y_loo, w_loo)?
+    let b_loo = wls_loo.params()
+    let wdiff_sq: f64 = 0.0
+    for i in 0..5 {
+        let pred_loo = b_loo.get(0)? + b_loo.get(1)? * x.get(i, 0)?
+        let d = wls_fit.fitted().get(i)? - pred_loo
+        wdiff_sq += w.get(i)? * d * d
+    }
+    let sigma2 = wls_fit.ssr() / 3.0
+    let expected_cook0 = wdiff_sq / (2.0 * sigma2)
+    assert (wdiag.cooks_distance().get(0)? - expected_cook0).abs() < 1.0e-9
+
+    // GLS with diagonal Sigma = diag(1 / w) matches WLS diagnostics identically.
+    let sig = bml.array.Array.from_f64(5, 5, [
+        1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 0.0, 0.01,
+    ])?
+    let gls_fit = Gls.fit(Gls {}, x.clone(), y, sig)?
+    let gdiag = gls_fit.diagnostics(x.clone())?
+    for i in 0..5 {
+        assert (gdiag.leverage().get(i)? - wdiag.leverage().get(i)?).abs() < 1.0e-12
+        assert (gdiag.cooks_distance().get(i)? - wdiag.cooks_distance().get(i)?).abs() < 1.0e-9
+    }
+    let bp_w = wls_fit.breusch_pagan(x.clone())?
+    let bp_g = gls_fit.breusch_pagan(x)?
+    assert (bp_w.lm() - bp_g.lm()).abs() < 1.0e-10
+}

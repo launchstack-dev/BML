@@ -28,14 +28,10 @@ pub fn Complex.scale(a: Complex, s: f64) -> Complex { Complex { re: a.re * s, im
 
 priv fn is_pow2(n: u64) -> bool {
     if n == 0 { return false }
-    let x = n
-    while x > 1 {
-        if x % 2 == 1 { return false }
-        x /= 2
-    }
-    true
+    (n & (n - 1)) == 0
 }
 
+@overflow(wrap)
 priv fn reverse_bits(i: u64, bits: u64) -> u64 {
     let r: u64 = 0
     let x = i
@@ -46,70 +42,297 @@ priv fn reverse_bits(i: u64, bits: u64) -> u64 {
     r
 }
 
-priv fn fft_radix2(values: Vec<Complex>, inverse: bool) -> Vec<Complex> {
-    let n = values.len()
-    let out: Vec<Complex> = []
+/// Reusable power-of-two radix-2 Cooley-Tukey FFT plan with precomputed
+/// bit-reversal permutation and per-stage SoA twiddle tables (zero trig per transform).
+pub struct FftPlan {
+    pub n: u64
+    pub inverse: bool
+    priv bit_rev: Vec<u64>
+    priv tw_re: Vec<f64>
+    priv tw_im: Vec<f64>
+    priv inv_n: f64
+}
+
+/// Build a reusable power-of-two FFT plan. Fails InvalidConfig if `n` is not a power of two.
+@overflow(wrap)
+pub fn FftPlan.new(n: u64, inverse: bool) -> FftPlan fails { bml.core.Error } {
+    if !is_pow2(n) {
+        fail bml.core.Error.InvalidConfig { code: 602 }
+    }
     let bits: u64 = 0
     let tmp = n
-    while tmp > 1 {
-        bits += 1
-        tmp /= 2
-    }
-    for i in 0..n { out.push(values[reverse_bits(i, bits)]) }
+    while tmp > 1 { bits += 1; tmp /= 2 }
+    let bit_rev = std.Vec.with_capacity<u64>(n)
+    for i in 0..n { bit_rev.push(reverse_bits(i, bits)) }
+    // Stage with half = 1, 2, 4, ... stores `half` twiddles starting at offset `half - 1` (total n - 1).
+    let tw_re = std.Vec.with_capacity<f64>(n)
+    let tw_im = std.Vec.with_capacity<f64>(n)
     let sign = if inverse { 1.0 } else { -1.0 }
     let len: u64 = 2
     while len <= n {
-        let angle = sign * TAU / len.to_f64()
-        let wlen = Complex.exp_imag(angle)
         let half = len / 2
-        let i: u64 = 0
-        while i < n {
-            let w = Complex.one()
-            for j in 0..half {
-                let u = out[i + j]
-                let v = out[i + j + half].mul(w)
-                out[i + j] = u.add(v)
-                out[i + j + half] = u.sub(v)
-                w = w.mul(wlen)
-            }
-            i += len
+        let base_angle = sign * TAU / len.to_f64()
+        for j in 0..half {
+            let angle = base_angle * j.to_f64()
+            tw_re.push(angle.cos())
+            tw_im.push(angle.sin())
         }
         len *= 2
     }
-    if inverse {
-        let scale = 1.0 / n.to_f64()
-        for z in mut out { z.re *= scale; z.im *= scale }
+    FftPlan { n, inverse, bit_rev, tw_re, tw_im, inv_n: 1.0 / n.to_f64() }
+}
+
+@overflow(wrap)
+priv fn fft_plan_execute_soa(plan: FftPlan, mut out_re: [f64], mut out_im: [f64]) {
+    let n = plan.n
+    let twr = plan.tw_re.view_of()
+    let twi = plan.tw_im.view_of()
+    assert out_re.len() >= n && out_im.len() >= n
+    let len: u64 = 2
+    let tw_off: u64 = 0
+    while len <= n {
+        let half = len / 2
+        let i: u64 = 0
+        if half >= 4 {
+            while i < n {
+                let j: u64 = 0
+                while j + 4 <= half {
+                    let a = i + j
+                    let b = a + half
+                    let ur = std.simd.f64x4.load_slice(out_re, a)
+                    let ui = std.simd.f64x4.load_slice(out_im, a)
+                    let xr = std.simd.f64x4.load_slice(out_re, b)
+                    let xi = std.simd.f64x4.load_slice(out_im, b)
+                    let wr = std.simd.f64x4.load_slice(twr, tw_off + j)
+                    let wi = std.simd.f64x4.load_slice(twi, tw_off + j)
+                    let vr = std.simd.f64x4.sub(std.simd.f64x4.mul(xr, wr), std.simd.f64x4.mul(xi, wi))
+                    let vi = std.simd.f64x4.fma(xr, wi, std.simd.f64x4.mul(xi, wr))
+                    std.simd.f64x4.store_slice(std.simd.f64x4.add(ur, vr), mut out_re, a)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.add(ui, vi), mut out_im, a)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.sub(ur, vr), mut out_re, b)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.sub(ui, vi), mut out_im, b)
+                    j += 4
+                }
+                i += len
+            }
+        } else {
+            while i < n {
+                let j: u64 = 0
+                while j < half {
+                    let a = i + j
+                    let b = a + half
+                    let ur = out_re[a]
+                    let ui = out_im[a]
+                    let xr = out_re[b]
+                    let xi = out_im[b]
+                    let wr = twr[tw_off + j]
+                    let wi = twi[tw_off + j]
+                    let vr = xr * wr - xi * wi
+                    let vi = xr * wi + xi * wr
+                    out_re[a] = ur + vr
+                    out_im[a] = ui + vi
+                    out_re[b] = ur - vr
+                    out_im[b] = ui - vi
+                    j += 1
+                }
+                i += len
+            }
+        }
+        tw_off += half
+        len *= 2
     }
+    if plan.inverse {
+        let s4 = std.simd.f64x4.splat(plan.inv_n)
+        let k: u64 = 0
+        while k + 4 <= n {
+            std.simd.f64x4.store_slice(std.simd.f64x4.mul(std.simd.f64x4.load_slice(out_re, k), s4), mut out_re, k)
+            std.simd.f64x4.store_slice(std.simd.f64x4.mul(std.simd.f64x4.load_slice(out_im, k), s4), mut out_im, k)
+            k += 4
+        }
+        while k < n {
+            out_re[k] *= plan.inv_n
+            out_im[k] *= plan.inv_n
+            k += 1
+        }
+    }
+}
+
+/// Transform a real input slice into preallocated `out_re`/`out_im` buffers of length `plan.n`.
+@overflow(wrap)
+pub fn FftPlan.transform_real_into(plan: FftPlan, input: [f64], mut out_re: [f64], mut out_im: [f64]) -> () fails { bml.core.Error } {
+    let n = plan.n
+    if input.len() != n || out_re.len() < n || out_im.len() < n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: input.len() }
+    }
+    let br = plan.bit_rev.view_of()
+    let i: u64 = 0
+    while i < n {
+        out_re[i] = input[br[i]]
+        out_im[i] = 0.0
+        i += 1
+    }
+    fft_plan_execute_soa(plan, mut out_re, mut out_im)
+}
+
+/// Transform a complex SoA input into preallocated `out_re`/`out_im` buffers of length `plan.n`.
+@overflow(wrap)
+pub fn FftPlan.transform_complex_into(
+    plan: FftPlan,
+    in_re: [f64],
+    in_im: [f64],
+    mut out_re: [f64],
+    mut out_im: [f64],
+) -> () fails { bml.core.Error } {
+    let n = plan.n
+    if in_re.len() != n || in_im.len() != n || out_re.len() < n || out_im.len() < n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: in_re.len() }
+    }
+    let br = plan.bit_rev.view_of()
+    let i: u64 = 0
+    while i < n {
+        let src = br[i]
+        out_re[i] = in_re[src]
+        out_im[i] = in_im[src]
+        i += 1
+    }
+    fft_plan_execute_soa(plan, mut out_re, mut out_im)
+}
+
+priv fn fft_radix2(values: [Complex], inverse: bool) -> Vec<Complex> fails { bml.core.Error } {
+    let n = values.len()
+    let plan = FftPlan.new(n, inverse)?
+    let out_re = std.Vec.filled<f64>(n, 0.0)
+    let out_im = std.Vec.filled<f64>(n, 0.0)
+    let br = plan.bit_rev.view_of()
+    let rm = out_re.view_of_mut()
+    let im = out_im.view_of_mut()
+    for i in 0..n {
+        let z = values[br[i]]
+        rm[i] = z.re
+        im[i] = z.im
+    }
+    fft_plan_execute_soa(plan, mut rm, mut im)
+    let out = std.Vec.with_capacity<Complex>(n)
+    for i in 0..n { out.push(Complex { re: rm[i], im: im[i] }) }
     out
 }
 
-priv fn dft_naive(values: Vec<Complex>, inverse: bool) -> Vec<Complex> {
+/// Bluestein chirp-z O(n log n) DFT for arbitrary lengths via power-of-two radix-2 convolution.
+/// Uses modular phase indices `(m % (2 * n))^2 % (2 * n)` so trigonometric arguments remain in
+/// `[-2*pi, +2*pi]` for all transform sizes without range-reduction precision loss.
+@overflow(wrap)
+priv fn fft_bluestein(values: [Complex], inverse: bool) -> Vec<Complex> fails { bml.core.Error } {
     let n = values.len()
+    if n == 1 {
+        return [values[0]]
+    }
     let sign = if inverse { 1.0 } else { -1.0 }
     let scale = if inverse { 1.0 / n.to_f64() } else { 1.0 }
-    let out: Vec<Complex> = []
-    for k in 0..n {
-        let sum = Complex.zero()
-        for j in 0..n {
-            let angle = sign * TAU * (k * j).to_f64() / n.to_f64()
-            sum = sum.add(values[j].mul(Complex.exp_imag(angle)))
-        }
-        out.push(sum.scale(scale))
+    let min_m = 2 * n - 1
+    let m_len: u64 = 1
+    while m_len < min_m {
+        m_len *= 2
+    }
+    let two_n = 2 * n
+    let pi_over_n = (0.5 * TAU) / n.to_f64()
+    let w_re = std.Vec.with_capacity<f64>(n)
+    let w_im = std.Vec.with_capacity<f64>(n)
+    let m: u64 = 0
+    while m < n {
+        let mr = m % two_n
+        let rem = (mr * mr) % two_n
+        let angle = sign * pi_over_n * rem.to_f64()
+        w_re.push(angle.cos())
+        w_im.push(angle.sin())
+        m += 1
+    }
+    let wr = w_re.view_of()
+    let wi = w_im.view_of()
+
+    let a_re = std.Vec.filled<f64>(m_len, 0.0)
+    let a_im = std.Vec.filled<f64>(m_len, 0.0)
+    let b_re = std.Vec.filled<f64>(m_len, 0.0)
+    let b_im = std.Vec.filled<f64>(m_len, 0.0)
+    let arm = a_re.view_of_mut()
+    let aim = a_im.view_of_mut()
+    let brm = b_re.view_of_mut()
+    let bim = b_im.view_of_mut()
+
+    let j: u64 = 0
+    while j < n {
+        let xj = values[j]
+        let cr = wr[j]
+        let ci = wi[j]
+        arm[j] = xj.re * cr - xj.im * ci
+        aim[j] = xj.re * ci + xj.im * cr
+        j += 1
+    }
+    brm[0] = wr[0]
+    bim[0] = -wi[0]
+    let d: u64 = 1
+    while d < n {
+        let cr = wr[d]
+        let ci = -wi[d]
+        brm[d] = cr
+        bim[d] = ci
+        brm[m_len - d] = cr
+        bim[m_len - d] = ci
+        d += 1
+    }
+
+    let fwd = FftPlan.new(m_len, false)?
+    let inv = FftPlan.new(m_len, true)?
+    let fa_re = std.Vec.filled<f64>(m_len, 0.0)
+    let fa_im = std.Vec.filled<f64>(m_len, 0.0)
+    let fb_re = std.Vec.filled<f64>(m_len, 0.0)
+    let fb_im = std.Vec.filled<f64>(m_len, 0.0)
+    fwd.transform_complex_into(a_re.view_of(), a_im.view_of(), mut fa_re.view_of_mut(), mut fa_im.view_of_mut())?
+    fwd.transform_complex_into(b_re.view_of(), b_im.view_of(), mut fb_re.view_of_mut(), mut fb_im.view_of_mut())?
+
+    let farm = fa_re.view_of_mut()
+    let faim = fa_im.view_of_mut()
+    let fbr = fb_re.view_of()
+    let fbi = fb_im.view_of()
+    let q: u64 = 0
+    while q < m_len {
+        let ar = farm[q]
+        let ai = faim[q]
+        let br = fbr[q]
+        let bi = fbi[q]
+        farm[q] = ar * br - ai * bi
+        faim[q] = ar * bi + ai * br
+        q += 1
+    }
+
+    inv.transform_complex_into(fa_re.view_of(), fa_im.view_of(), mut a_re.view_of_mut(), mut a_im.view_of_mut())?
+    let conv_re = a_re.view_of()
+    let conv_im = a_im.view_of()
+    let out = std.Vec.with_capacity<Complex>(n)
+    let k: u64 = 0
+    while k < n {
+        let cr = conv_re[k]
+        let ci = conv_im[k]
+        let wrk = wr[k]
+        let wik = wi[k]
+        out.push(Complex {
+            re: scale * (cr * wrk - ci * wik)
+            im: scale * (cr * wik + ci * wrk)
+        })
+        k += 1
     }
     out
 }
 
-/// Discrete Fourier transform. Uses radix-2 FFT for power-of-two lengths and direct DFT otherwise.
-/// Forward transform uses exp(-2*pi*i*j*k/n), matching NumPy/SciPy fft.
+/// Discrete Fourier transform. Uses SIMD radix-2 FFT for power-of-two lengths and Bluestein O(n log n) FFT otherwise.
 pub fn fft_complex(values: Vec<Complex>) -> Vec<Complex> fails { bml.core.Error } {
     if values.is_empty() { fail bml.core.Error.EmptyInput }
     for z in values {
         if !std.f64.is_finite(z.re) || !std.f64.is_finite(z.im) { fail bml.core.Error.NonFinite { index: 0 } }
     }
     if is_pow2(values.len()) {
-        fft_radix2(values.clone(), false)
+        fft_radix2(values.view_of(), false)?
     } else {
-        dft_naive(values.clone(), false)
+        fft_bluestein(values.view_of(), false)?
     }
 }
 
@@ -120,50 +343,66 @@ pub fn ifft_complex(values: Vec<Complex>) -> Vec<Complex> fails { bml.core.Error
         if !std.f64.is_finite(z.re) || !std.f64.is_finite(z.im) { fail bml.core.Error.NonFinite { index: 0 } }
     }
     if is_pow2(values.len()) {
-        fft_radix2(values.clone(), true)
+        fft_radix2(values.view_of(), true)?
     } else {
-        dft_naive(values.clone(), true)
+        fft_bluestein(values.view_of(), true)?
     }
 }
 
 /// Real-input FFT returning complex bins.
 pub fn fft(v: bml.array.Vector) -> Vec<Complex> fails { bml.core.Error } {
     v.require_finite()?
-    let values: Vec<Complex> = []
-    for i in 0..v.len() { values.push(Complex { re: v.get(i)?, im: 0.0 }) }
+    let n = v.len()
+    if is_pow2(n) {
+        let plan = FftPlan.new(n, false)?
+        let out_re = std.Vec.filled<f64>(n, 0.0)
+        let out_im = std.Vec.filled<f64>(n, 0.0)
+        let x_owned = if v.dtype() == .F64 { [] } else { v.to_f64_vec() }
+        let xv = match v.as_f64_slice() {
+            .Some(s) => s,
+            .None => x_owned.view_of(),
+        }
+        plan.transform_real_into(xv, mut out_re.view_of_mut(), mut out_im.view_of_mut())?
+        let out = std.Vec.with_capacity<Complex>(n)
+        for i in 0..n { out.push(Complex { re: out_re[i], im: out_im[i] }) }
+        return out
+    }
+    let values = std.Vec.with_capacity<Complex>(n)
+    for i in 0..n { values.push(Complex { re: v.get(i)?, im: 0.0 }) }
     fft_complex(values)?
 }
 
 /// Inverse FFT for real-valued results; imaginary parts should be near zero.
 pub fn ifft_real(values: Vec<Complex>) -> bml.array.Vector fails { bml.core.Error } {
-    let z = ifft_complex(values.clone())?
-    let out: Vec<f64> = []
+    let z = ifft_complex(values)?
+    let out = std.Vec.with_capacity<f64>(z.len())
     for c in z { out.push(c.re) }
-    bml.array.Vector.from_f64(out)
+    bml.array.Vector.from_vec_f64(move out)
 }
 
 /// Magnitude spectrum |FFT(x)|.
 pub fn fft_magnitudes(v: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
-    let z = fft(v.clone())?
-    let out: Vec<f64> = []
+    let z = fft(v)?
+    let out = std.Vec.with_capacity<f64>(z.len())
     for c in z { out.push(c.abs()) }
-    bml.array.Vector.from_f64(out)
+    bml.array.Vector.from_vec_f64(move out)
 }
 
-/// Full linear convolution by direct summation (exact for the sizes used in tests).
+/// Full linear convolution by direct summation.
 pub fn convolve(a: bml.array.Vector, b: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
     if a.is_empty() || b.is_empty() { fail bml.core.Error.EmptyInput }
     a.require_finite()?
     b.require_finite()?
     let out_len = a.len() + b.len() - 1
-    let out: Vec<f64> = []
-    for _ in 0..out_len { out.push(0.0) }
+    let out = std.Vec.filled<f64>(out_len, 0.0)
+    let om = out.view_of_mut()
     for i in 0..a.len() {
+        let ai = a.get(i)?
         for j in 0..b.len() {
-            out[i + j] += a.get(i)? * b.get(j)?
+            om[i + j] += ai * b.get(j)?
         }
     }
-    bml.array.Vector.from_f64(out)
+    bml.array.Vector.from_vec_f64(move out)
 }
 
 test "complex arithmetic" {
@@ -194,7 +433,66 @@ test "fft known transforms and roundtrip" {
     assert empty_bad
 }
 
+test "fft plan roundtrip on simd size" {
+    let n: u64 = 16
+    let fwd = FftPlan.new(n, false)?
+    let inv = FftPlan.new(n, true)?
+    let sig = std.Vec.with_capacity<f64>(n)
+    for i in 0..n { sig.push(((i * 3) % 7).to_f64() - 3.0) }
+    let re = std.Vec.filled<f64>(n, 0.0)
+    let im = std.Vec.filled<f64>(n, 0.0)
+    fwd.transform_real_into(sig.view_of(), mut re.view_of_mut(), mut im.view_of_mut())?
+    let rec_re = std.Vec.filled<f64>(n, 0.0)
+    let rec_im = std.Vec.filled<f64>(n, 0.0)
+    inv.transform_complex_into(re.view_of(), im.view_of(), mut rec_re.view_of_mut(), mut rec_im.view_of_mut())?
+    for i in 0..n {
+        assert (rec_re[i] - sig[i]).abs() < 1e-11
+        assert rec_im[i].abs() < 1e-11
+    }
+}
+
 test "convolution" {
     let c = convolve(bml.array.Vector.from_f64([1.0, 2.0]), bml.array.Vector.from_f64([3.0, 4.0]))?
     assert c.to_f64_vec() == [3.0, 10.0, 8.0]
+}
+
+priv fn fft_ref_mod(values: [Complex], inverse: bool) -> Vec<Complex> {
+    let n = values.len()
+    let sign = if inverse { 1.0 } else { -1.0 }
+    let scale = if inverse { 1.0 / n.to_f64() } else { 1.0 }
+    let out = std.Vec.with_capacity<Complex>(n)
+    for k in 0..n {
+        let sum = Complex.zero()
+        for j in 0..n {
+            let rem = ((k % n) * (j % n)) % n
+            let angle = sign * TAU * rem.to_f64() / n.to_f64()
+            sum = sum.add(values[j].mul(Complex.exp_imag(angle)))
+        }
+        out.push(sum.scale(scale))
+    }
+    out
+}
+
+test "Bluestein FFT matches modular-phase DFT and roundtrips on prime lengths 17, 97, 127, 509" {
+    let primes: [u64; 4] = [17, 97, 127, 509]
+    let rng = bml.core.SplitMix64.new(12345)
+    for pi in 0..4 {
+        let n = primes[pi]
+        let xs = std.Vec.with_capacity<Complex>(n)
+        for _ in 0..n {
+            xs.push(Complex.new(2.0 * rng.next_f64() - 1.0, 2.0 * rng.next_f64() - 1.0))
+        }
+        let spec = fft_complex(xs.clone())?
+        let ref_spec = fft_ref_mod(xs.view_of(), false)
+        assert spec.len() == n
+        for k in 0..n {
+            assert (spec[k].re - ref_spec[k].re).abs() < 1e-10
+            assert (spec[k].im - ref_spec[k].im).abs() < 1e-10
+        }
+        let rec = ifft_complex(spec)?
+        for k in 0..n {
+            assert (rec[k].re - xs[k].re).abs() < 1e-11
+            assert (rec[k].im - xs[k].im).abs() < 1e-11
+        }
+    }
 }

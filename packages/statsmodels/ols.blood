@@ -69,6 +69,8 @@ pub struct OlsResults {
     priv bic: f64
     priv alpha: f64
     priv name: str
+    priv whitened_design: Vec<f64> = []
+    priv whitened_resid: Vec<f64> = []
 }
 
 /// Shared input validation for linear and GLM models.
@@ -90,31 +92,36 @@ priv fn validate_design_inputs(x: bml.array.Array, y: bml.array.Vector, add_inte
 }
 
 /// Build the f64 design matrix, prepending a ones column when requested.
+@overflow(wrap)
 priv fn build_design(x: bml.array.Array, add_intercept: bool) -> bml.array.Array fails { bml.core.Error } {
     let n = x.rows()
     let p = x.cols()
     let k = if add_intercept { p + 1 } else { p }
-    let vals: Vec<f64> = []
-    for i in 0..n {
-        if add_intercept {
-            vals.push(1.0)
-        }
-        for j in 0..p {
-            vals.push(x.get(i, j)?)
-        }
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
     }
-    bml.array.Array.from_f64(n, k, vals)?
+    let vals = std.Vec.with_capacity<f64>(n * k)
+    for i in 0..n {
+        if add_intercept { vals.push(1.0) }
+        let off = i * p
+        for j in 0..p { vals.push(xv[off + j]) }
+    }
+    bml.array.Array.from_vec_f64(n, k, move vals)?
 }
 
 /// Linear predictor eta = design * beta.
+@overflow(wrap)
 priv fn linear_predict(design: bml.array.Array, beta: [f64], n: u64, k: u64) -> Vec<f64> fails { bml.core.Error } {
-    let out: Vec<f64> = []
+    let d_owned = if design.dtype() == .F64 { [] } else { design.to_f64_vec() }
+    let dv = match design.as_f64_slice() {
+        .Some(s) => s,
+        .None => d_owned.view_of(),
+    }
+    let out = std.Vec.with_capacity<f64>(n)
     for i in 0..n {
-        let acc: f64 = 0.0
-        for j in 0..k {
-            acc += design.get(i, j)? * beta[j]
-        }
-        out.push(acc)
+        out.push(bml.array.dot_f64_offset(dv, i * k, beta, 0, k))
     }
     out
 }
@@ -131,29 +138,43 @@ priv fn safe_ratio(num: f64, den: f64) -> f64 {
 
 /// Check that a QR factor R has no numerically zero diagonal entry relative to
 /// the norm of the corresponding design column. Fails Singular { pivot: j }.
+@overflow(wrap)
 priv fn check_qr_rank(design: bml.array.Array, r: bml.array.Array) -> () fails { bml.core.Error } {
     let n = design.rows()
     let k = design.cols()
-    for j in 0..k {
-        let acc: f64 = 0.0
-        for i in 0..n {
-            let v = design.get(i, j)?
-            acc += v * v
+    let d_owned = if design.dtype() == .F64 { [] } else { design.to_f64_vec() }
+    let dv = match design.as_f64_slice() {
+        .Some(s) => s,
+        .None => d_owned.view_of(),
+    }
+    let col_sq = std.Vec.filled<f64>(k, 0.0)
+    let csm = col_sq.view_of_mut()
+    for i in 0..n {
+        let off = i * k
+        let j: u64 = 0
+        while j + 4 <= k {
+            let v = std.simd.f64x4.load_slice(dv, off + j)
+            std.simd.f64x4.store_slice(std.simd.f64x4.fma(v, v, std.simd.f64x4.load_slice(csm, j)), mut csm, j)
+            j += 4
         }
-        let col_norm = acc.sqrt()
-        let rjj = r.get(j, j)?
+        while j < k {
+            let v = dv[off + j]
+            csm[j] += v * v
+            j += 1
+        }
+    }
+    let rs = r.as_f64_slice() ?? []
+    for j in 0..k {
+        let col_norm = col_sq[j].sqrt()
+        let rjj = rs[j * k + j]
         if !std.f64.is_finite(rjj) || rjj.abs() <= 1.0e-10 * col_norm {
             fail bml.core.Error.Singular { pivot: j }
         }
     }
 }
 
-/// Fit a linear model from whitened data using Householder QR.
-///
-/// `design_w` and `y_w` are the whitened design and outcome used to estimate
-/// beta and SSR; `design_orig` and `y_orig` are used for fitted values and
-/// residuals in the original outcome scale. `centered_tss` and
-/// `uncentered_tss` are computed by the caller in the appropriate metric.
+/// Fit a linear model from whitened data using Householder QR (without materializing Q).
+@overflow(wrap)
 priv fn fit_linear_core(
     design_w: bml.array.Array,
     y_w: bml.array.Vector,
@@ -170,55 +191,60 @@ priv fn fit_linear_core(
     let k = design_w.cols()
     let nf = n.to_f64()
     let kf = k.to_f64()
-    let qr_res = bml.linalg.qr(design_w)?
-    let q = qr_res.q
-    let r = qr_res.r
+    let (r, qty) = bml.linalg.qr_r_and_qty(design_w, y_w)?
     check_qr_rank(design_w, r)?
-    // beta = R^{-1} Q^T y_w.
-    let rhs: Vec<f64> = []
-    for j in 0..k {
-        let acc: f64 = 0.0
-        for i in 0..n {
-            acc += q.get(i, j)? * y_w.get(i)?
-        }
-        rhs.push(acc)
-    }
-    let beta: Vec<f64> = []
-    for _ in 0..k {
-        beta.push(0.0)
-    }
+    let rhs = qty.as_f64_slice() ?? []
+    let rs = r.as_f64_slice() ?? []
+    let beta = std.Vec.filled<f64>(k, 0.0)
+    let bm = beta.view_of_mut()
     for step in 0..k {
         let i = k - 1 - step
-        let acc: f64 = rhs[i]
-        for j in i + 1..k {
-            acc -= r.get(i, j)? * beta[j]
+        let acc = rhs[i]
+        let r_row = i * k
+        for j in (i + 1)..k {
+            acc -= rs[r_row + j] * bm[j]
         }
-        let val = acc / r.get(i, i)?
+        let val = acc / rs[r_row + i]
         if !std.f64.is_finite(val) {
             fail bml.core.Error.NonFinite { index: i }
         }
-        beta[i] = val
+        bm[i] = val
     }
-    // White-space residuals and SSR.
+    let dw_owned = if design_w.dtype() == .F64 { [] } else { design_w.to_f64_vec() }
+    let dwv = match design_w.as_f64_slice() {
+        .Some(s) => s,
+        .None => dw_owned.view_of(),
+    }
+    let yw_owned = if y_w.dtype() == .F64 { [] } else { y_w.to_f64_vec() }
+    let ywv = match y_w.as_f64_slice() {
+        .Some(s) => s,
+        .None => yw_owned.view_of(),
+    }
+    let bs = beta.view_of()
     let ssr: f64 = 0.0
+    let wresid_vals = std.Vec.with_capacity<f64>(n)
     for i in 0..n {
-        let pred: f64 = 0.0
-        for j in 0..k {
-            pred += design_w.get(i, j)? * beta[j]
-        }
-        let e = y_w.get(i)? - pred
+        let e = ywv[i] - bml.array.dot_f64_offset(dwv, i * k, bs, 0, k)
+        wresid_vals.push(e)
         ssr += e * e
     }
-    // Original-scale fitted values and residuals.
-    let fitted_vals: Vec<f64> = []
-    let resid_vals: Vec<f64> = []
+    let wdesign_vals = design_w.to_f64_vec()
+    let do_owned = if design_orig.dtype() == .F64 { [] } else { design_orig.to_f64_vec() }
+    let dov = match design_orig.as_f64_slice() {
+        .Some(s) => s,
+        .None => do_owned.view_of(),
+    }
+    let yo_owned = if y_orig.dtype() == .F64 { [] } else { y_orig.to_f64_vec() }
+    let yov = match y_orig.as_f64_slice() {
+        .Some(s) => s,
+        .None => yo_owned.view_of(),
+    }
+    let fitted_vals = std.Vec.with_capacity<f64>(n)
+    let resid_vals = std.Vec.with_capacity<f64>(n)
     for i in 0..n {
-        let pred: f64 = 0.0
-        for j in 0..k {
-            pred += design_orig.get(i, j)? * beta[j]
-        }
+        let pred = bml.array.dot_f64_offset(dov, i * k, bs, 0, k)
         fitted_vals.push(pred)
-        resid_vals.push(y_orig.get(i)? - pred)
+        resid_vals.push(yov[i] - pred)
     }
     let df_resid = n - k
     let df_resid_f = df_resid.to_f64()
@@ -331,6 +357,8 @@ priv fn fit_linear_core(
         bic
         alpha
         name: name.clone()
+        whitened_design: move wdesign_vals
+        whitened_resid: move wresid_vals
     }
 }
 

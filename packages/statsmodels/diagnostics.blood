@@ -169,11 +169,31 @@ priv fn diag_infer_intercept(r: OlsResults) -> bool {
     r.df_model() + 1 == r.params().len()
 }
 
-/// Diagnostics for an OLS/WLS/GLS result refit on regressor matrix `x`
-/// (an intercept column is added when the result has one).
+/// Diagnostics for an OLS, WLS, or GLS result evaluated on regressor matrix `x`
+/// (an intercept column is added when the result has one). For WLS and GLS fits,
+/// leverage, standardized/studentized residuals, and Cook's distances are computed
+/// in the whitened estimation space `(design_w, y_w - design_w * beta)`.
+/// Deserialized WLS/GLS results lacking stored whitened state fail ERR_BAD_DIAG.
 pub fn OlsResults.diagnostics(r: OlsResults, x: bml.array.Array) -> OlsDiagnostics fails { bml.core.Error } {
-    let design = build_design(x, diag_infer_intercept(r.clone()))?
-    ols_diagnostics(r.residuals(), design)?
+    let add_int = diag_infer_intercept(r.clone())
+    let design_unw = build_design(x, add_int)?
+    let k = r.params.len()
+    if design_unw.rows() != r.nobs {
+        fail bml.core.Error.DimensionMismatch { lhs: r.nobs, rhs: design_unw.rows() }
+    }
+    if design_unw.cols() != k {
+        fail bml.core.Error.DimensionMismatch { lhs: k, rhs: design_unw.cols() }
+    }
+    design_unw.require_finite()?
+    if r.whitened_design.len() == r.nobs * k && r.whitened_resid.len() == r.nobs {
+        let dw = bml.array.Array.from_f64(r.nobs, k, r.whitened_design.clone())?
+        let ew = bml.array.Vector.from_f64(r.whitened_resid.clone())
+        return ols_diagnostics(ew, dw)?
+    }
+    if r.name != "OLS" {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG }
+    }
+    ols_diagnostics(r.residuals(), design_unw)?
 }
 
 /// Durbin-Watson statistic sum (e_t - e_{t-1})^2 / sum e_t^2.
@@ -281,9 +301,19 @@ pub fn breusch_pagan(residuals: bml.array.Vector, x: bml.array.Array, add_interc
     breusch_pagan_core(residuals, x, add_intercept)?
 }
 
-/// Breusch-Pagan test for an OLS/WLS/GLS result on regressors `x`.
+/// Breusch-Pagan test for an OLS, WLS, or GLS result on regressors `x`.
+/// Regresses squared whitened estimation residuals on `x` so WLS and GLS test
+/// for remaining unmodeled heteroscedasticity. Deserialized WLS/GLS results
+/// without whitened residuals fail ERR_BAD_DIAG.
 pub fn OlsResults.breusch_pagan(r: OlsResults, x: bml.array.Array) -> BreuschPaganResult fails { bml.core.Error } {
-    breusch_pagan_core(r.residuals(), x, diag_infer_intercept(r.clone()))?
+    let add_int = diag_infer_intercept(r.clone())
+    if r.whitened_resid.len() == r.nobs {
+        return breusch_pagan_core(bml.array.Vector.from_f64(r.whitened_resid.clone()), x, add_int)?
+    }
+    if r.name != "OLS" {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG }
+    }
+    breusch_pagan_core(r.residuals(), x, add_int)?
 }
 
 /// Variance inflation factors for the columns of regressor matrix `x`

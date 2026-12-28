@@ -1,272 +1,474 @@
 namespace bml.frame
 
-/// One parsed CSV record: owned field texts and whether each field was quoted.
-priv struct CsvRecord {
-    fields: Vec<str>
-    quoted: Vec<bool>
-}
-
 priv fn csv_validate_delimiter(delimiter: u8) -> () fails { bml.core.Error } {
     if delimiter == '"' || delimiter == '\n' || delimiter == '\r' || delimiter.to_u64() >= 128 {
         fail bml.core.Error.InvalidConfig { code: ERR_CSV_DELIMITER }
     }
 }
 
-priv fn csv_utf8(bytes: [u8], start: u64, end: u64) -> str fails { bml.core.Error } {
-    let out = try { std.text.from_utf8_slice(bytes[start..end])? } catch { std.Malformed { .. } => fail bml.core.Error.InvalidFormat }
+priv fn csv_utf8_bytes(bytes: [u8]) -> str fails { bml.core.Error } {
+    try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => fail bml.core.Error.InvalidFormat }
+}
+
+priv fn csv_err_map(_e: csv.Error) -> bml.core.Error {
+    bml.core.Error.InvalidConfig { code: ERR_CSV_SYNTAX }
+}
+
+@inline(always)
+priv fn csv_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+@inline(always)
+priv fn csv_bool_bytes(b: [u8]) -> Option<bool> {
+    if b.len() == 4 {
+        if csv_ascii_lower_byte(b[0]) == 't'
+            && csv_ascii_lower_byte(b[1]) == 'r'
+            && csv_ascii_lower_byte(b[2]) == 'u'
+            && csv_ascii_lower_byte(b[3]) == 'e' {
+            return .Some(true)
+        }
+        return .None
+    }
+    if b.len() == 5 {
+        if csv_ascii_lower_byte(b[0]) == 'f'
+            && csv_ascii_lower_byte(b[1]) == 'a'
+            && csv_ascii_lower_byte(b[2]) == 'l'
+            && csv_ascii_lower_byte(b[3]) == 's'
+            && csv_ascii_lower_byte(b[4]) == 'e' {
+            return .Some(false)
+        }
+        return .None
+    }
+    .None
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn csv_parse_i64_fast(b: [u8]) -> Option<i64> {
+    let n = b.len()
+    if n == 0 { return .None }
+    let i: u64 = 0
+    let neg = false
+    let b0 = b[0]
+    if b0 == '-' {
+        neg = true
+        i = 1
+    } else if b0 == '+' {
+        i = 1
+    }
+    let digits = n - i
+    if digits == 0 { return .None }
+    if digits >= 19 {
+        return csv_parse_i64_bytes_opt(b)
+    }
+    let acc: i64 = 0
+    while i < n {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        acc = acc * 10 + (c - '0').to_i64()
+        i += 1
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+priv enum CsvColAcc {
+    Empty(u64)
+    Bool(Vec<bool>, Vec<bool>)
+    I64(Vec<i64>, Vec<bool>)
+    F64(Vec<f64>, Vec<bool>)
+    Str(Vec<str>, Vec<bool>)
+    DemotedStr
+}
+
+@inline(always)
+priv fn csv_parse_i64_bytes_opt(b: [u8]) -> Option<i64> {
+    let r: Option<i64> = try { .Some(std.num.parse_i64_bytes(b)?) } catch { std.Malformed { .. } => .None, std.Overflow {} => .None }
+    r
+}
+
+@inline(always)
+priv fn csv_parse_f64_bytes_opt(b: [u8]) -> Option<f64> {
+    let r: Option<f64> = try { .Some(std.num.parse_f64_bytes(b)?) } catch { std.Malformed { .. } => .None }
+    r
+}
+
+// Return true if `raw` contains an unquoted lone CR (`\r` not followed by `\n`).
+@overflow(wrap)
+priv fn csv_has_lone_cr(raw: [u8]) -> bool {
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw[i] == '\r' && (i + 1 >= n || raw[i + 1] != '\n') {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Replace unquoted lone CR with LF only when `csv_has_lone_cr` was true.
+@overflow(wrap)
+priv fn csv_normalize_lone_cr(raw: [u8]) -> Vec<u8> {
+    let n = raw.len()
+    let out = std.Vec.with_capacity<u8>(n)
+    let in_quote = false
+    let i: u64 = 0
+    while i < n {
+        let c = raw[i]
+        if c == '"' {
+            if in_quote && i + 1 < n && raw[i + 1] == '"' {
+                out.push('"')
+                out.push('"')
+                i += 2
+                continue
+            }
+            in_quote = !in_quote
+            out.push(c)
+        } else if !in_quote && c == '\r' && (i + 1 >= n || raw[i + 1] != '\n') {
+            out.push('\n')
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
     out
 }
 
-/// Parse CSV text into records. Empty lines are skipped; quoted fields may hold
-/// delimiters, doubled quotes, and newlines; quotes must start a field and the
-/// closing quote must be followed by a delimiter, newline, or end of input.
-priv fn csv_parse_records(bytes: [u8], delimiter: u8) -> Vec<CsvRecord> fails { bml.core.Error } {
+@inline(always)
+priv fn csv_span_is_missing(sp: csv.FieldSpan) -> bool {
+    sp.quoting == .Plain && sp.start == sp.end
+}
+
+// Decode a FieldSpan to borrowed bytes (using reusable `ubuf` only for `.Escaped` spans).
+priv fn csv_span_bytes(sp: csv.FieldSpan, raw: [u8], opts: csv.Options, mut ubuf: std.bytes.Bytes) -> [u8] from { raw, ubuf } {
+    if sp.quoting == .Escaped {
+        ubuf.clear()
+        csv.unescape_into(raw, opts, sp.start, sp.end, mut ubuf)
+        ubuf.view_of()
+    } else {
+        sp.slice(raw)
+    }
+}
+
+/// Parse CSV text into a DataFrame using Anomaly's SIMD-accelerated official `csv`
+/// tokenizer with single-pass row-major streaming column construction.
+@overflow(wrap)
+pub fn DataFrame.from_csv(text: str, header: bool = true, delimiter: u8 = ',') -> DataFrame fails { bml.core.Error } {
     csv_validate_delimiter(delimiter)?
-    let records: Vec<CsvRecord> = []
-    let n = bytes.len()
-    let i: u64 = 0
-    if n >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { i = 3 }
-    while i < n {
-        let c0 = bytes[i]
-        if c0 == '\n' {
-            i += 1
-        } else if c0 == '\r' {
-            i += 1
-            if i < n && bytes[i] == '\n' { i += 1 }
-        } else {
-            let fields: Vec<str> = []
-            let quoted: Vec<bool> = []
-            let done = false
-            while !done {
-                if i < n && bytes[i] == '"' {
-                    i += 1
-                    let buf = std.bytes.Bytes.new()
-                    let closed = false
-                    while i < n {
-                        let c = bytes[i]
-                        if c == '"' {
-                            if i + 1 < n && bytes[i + 1] == '"' {
-                                buf.push_byte('"')
-                                i += 2
-                            } else {
-                                i += 1
-                                closed = true
-                                break
+    let raw_in = std.bytes.of_str(text)
+    let norm_buf: Vec<u8> = if csv_has_lone_cr(raw_in) { csv_normalize_lone_cr(raw_in) } else { [] }
+    let raw: [u8] = if norm_buf.is_empty() { raw_in } else { norm_buf.view_of() }
+    let raw_len = raw.len()
+    let opts = csv.Options { delimiter, strict_quotes: true, track_lines: true }
+    let bom = csv.bom_len(raw)
+    let cur = csv.Cursor.new(bom, 1)
+    let row_buf: Vec<csv.FieldSpan> = []
+    let ubuf = std.bytes.Bytes.new()
+    let names: Vec<str> = []
+    let acc: Vec<CsvColAcc> = []
+    let width: u64 = 0
+    let have_width = false
+    let any_demoted = false
+    let nrows: u64 = 0
+
+    // Read header row if requested, otherwise read first data row directly.
+    if header {
+        loop {
+            while cur.at < raw_len {
+                let b = raw[cur.at]
+                if b == '\n' {
+                    cur.at += 1
+                } else if b == '\r' && cur.at + 1 < raw_len && raw[cur.at + 1] == '\n' {
+                    cur.at += 2
+                } else {
+                    break
+                }
+            }
+            if cur.at >= raw_len { break }
+            row_buf.clear()
+            let step = try { cur.next_row(raw, opts, mut row_buf)? } catch { e => fail csv_err_map(e) }
+            match step {
+                .None => break
+                .Some(_) => {
+                    width = row_buf.len()
+                    have_width = true
+                    for j in 0..width {
+                        let fb = csv_span_bytes(row_buf[j], raw, opts, mut ubuf)
+                        let nm = csv_utf8_bytes(fb)?
+                        if nm.is_empty() {
+                            fail bml.core.Error.InvalidConfig { code: ERR_CSV_HEADER }
+                        }
+                        for k in 0..names.len() {
+                            if names[k] == nm {
+                                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
                             }
-                        } else {
-                            buf.push_byte(c)
-                            i += 1
+                        }
+                        names.push(move nm)
+                        acc.push(CsvColAcc.Empty(0))
+                    }
+                    break
+                }
+            }
+        }
+        if !have_width {
+            fail bml.core.Error.EmptyInput
+        }
+    }
+
+    // Stream remaining rows directly into typed column accumulators.
+    loop {
+        while cur.at < raw_len {
+            let b = raw[cur.at]
+            if b == '\n' {
+                cur.at += 1
+            } else if b == '\r' && cur.at + 1 < raw_len && raw[cur.at + 1] == '\n' {
+                cur.at += 2
+            } else {
+                break
+            }
+        }
+        if cur.at >= raw_len { break }
+        row_buf.clear()
+        let step = try { cur.next_row(raw, opts, mut row_buf)? } catch { e => fail csv_err_map(e) }
+        match step {
+            .None => break
+            .Some(_) => {
+                let rw = row_buf.len()
+                if !have_width {
+                    width = rw
+                    have_width = true
+                    for j in 0..width {
+                        let nm = "c"
+                        std.text.push_u64(mut nm, j)
+                        names.push(move nm)
+                        acc.push(CsvColAcc.Empty(0))
+                    }
+                } else if rw != width {
+                    fail bml.core.Error.InvalidConfig { code: ERR_CSV_WIDTH }
+                }
+                let rbs = row_buf.view_of()
+                let j: u64 = 0
+                while j < width {
+                    let sp = rbs[j]
+                    let is_miss = csv_span_is_missing(sp)
+                    let prev = std.mem.replace(mut acc[j], CsvColAcc.DemotedStr)
+                    let next_acc = match move prev {
+                        .DemotedStr => CsvColAcc.DemotedStr
+                        .Empty(cnt) => {
+                            if is_miss {
+                                CsvColAcc.Empty(cnt + 1)
+                            } else {
+                                let fb = csv_span_bytes(sp, raw, opts, mut ubuf)
+                                match csv_bool_bytes(fb) {
+                                    .Some(bv) => {
+                                        let vals = std.Vec.filled<bool>(cnt + 1, false)
+                                        let valid = std.Vec.filled<bool>(cnt + 1, false)
+                                        vals[cnt] = bv
+                                        valid[cnt] = true
+                                        CsvColAcc.Bool(move vals, move valid)
+                                    }
+                                    .None => match csv_parse_i64_fast(fb) {
+                                        .Some(iv) => {
+                                            let vals = std.Vec.filled<i64>(cnt + 1, 0)
+                                            let valid = std.Vec.filled<bool>(cnt + 1, false)
+                                            vals[cnt] = iv
+                                            valid[cnt] = true
+                                            CsvColAcc.I64(move vals, move valid)
+                                        }
+                                        .None => match csv_parse_f64_bytes_opt(fb) {
+                                            .Some(fv) => {
+                                                let vals = std.Vec.filled<f64>(cnt + 1, 0.0)
+                                                let valid = std.Vec.filled<bool>(cnt + 1, false)
+                                                vals[cnt] = fv
+                                                valid[cnt] = true
+                                                CsvColAcc.F64(move vals, move valid)
+                                            }
+                                            .None => {
+                                                let vals = std.Vec.filled<str>(cnt, "")
+                                                let valid = std.Vec.filled<bool>(cnt, false)
+                                                vals.push(csv_utf8_bytes(fb)?)
+                                                valid.push(true)
+                                                CsvColAcc.Str(move vals, move valid)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .Bool(vals, valid) => {
+                            if is_miss {
+                                vals.push(false)
+                                valid.push(false)
+                                CsvColAcc.Bool(move vals, move valid)
+                            } else {
+                                let fb = csv_span_bytes(sp, raw, opts, mut ubuf)
+                                match csv_bool_bytes(fb) {
+                                    .Some(bv) => {
+                                        vals.push(bv)
+                                        valid.push(true)
+                                        CsvColAcc.Bool(move vals, move valid)
+                                    }
+                                    .None => {
+                                        any_demoted = true
+                                        CsvColAcc.DemotedStr
+                                    }
+                                }
+                            }
+                        }
+                        .I64(vals, valid) => {
+                            if is_miss {
+                                vals.push(0)
+                                valid.push(false)
+                                CsvColAcc.I64(move vals, move valid)
+                            } else {
+                                let fb = csv_span_bytes(sp, raw, opts, mut ubuf)
+                                match csv_parse_i64_fast(fb) {
+                                    .Some(iv) => {
+                                        vals.push(iv)
+                                        valid.push(true)
+                                        CsvColAcc.I64(move vals, move valid)
+                                    }
+                                    .None => match csv_parse_f64_bytes_opt(fb) {
+                                        .Some(fv) => {
+                                            let fvals = std.Vec.with_capacity<f64>(vals.len() + 1)
+                                            let vs = vals.view_of()
+                                            let k: u64 = 0
+                                            while k < vs.len() {
+                                                fvals.push(vs[k].to_f64())
+                                                k += 1
+                                            }
+                                            fvals.push(fv)
+                                            valid.push(true)
+                                            CsvColAcc.F64(move fvals, move valid)
+                                        }
+                                        .None => {
+                                            any_demoted = true
+                                            CsvColAcc.DemotedStr
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .F64(vals, valid) => {
+                            if is_miss {
+                                vals.push(0.0)
+                                valid.push(false)
+                                CsvColAcc.F64(move vals, move valid)
+                            } else {
+                                let fb = csv_span_bytes(sp, raw, opts, mut ubuf)
+                                match csv_parse_f64_bytes_opt(fb) {
+                                    .Some(fv) => {
+                                        vals.push(fv)
+                                        valid.push(true)
+                                        CsvColAcc.F64(move vals, move valid)
+                                    }
+                                    .None => {
+                                        any_demoted = true
+                                        CsvColAcc.DemotedStr
+                                    }
+                                }
+                            }
+                        }
+                        .Str(vals, valid) => {
+                            if is_miss {
+                                vals.push("")
+                                valid.push(false)
+                            } else {
+                                let fb = csv_span_bytes(sp, raw, opts, mut ubuf)
+                                vals.push(csv_utf8_bytes(fb)?)
+                                valid.push(true)
+                            }
+                            CsvColAcc.Str(move vals, move valid)
                         }
                     }
-                    if !closed {
-                        fail bml.core.Error.InvalidConfig { code: ERR_CSV_SYNTAX }
-                    }
-                    let decoded = try { buf.to_str()? } catch { std.Malformed { .. } => fail bml.core.Error.InvalidFormat }
-                    if i < n && bytes[i] != delimiter && bytes[i] != '\n' && bytes[i] != '\r' {
-                        fail bml.core.Error.InvalidConfig { code: ERR_CSV_SYNTAX }
-                    }
-                    fields.push(decoded)
-                    quoted.push(true)
-                } else {
-                    let start = i
-                    let bad = false
-                    while i < n && bytes[i] != delimiter && bytes[i] != '\n' && bytes[i] != '\r' {
-                        if bytes[i] == '"' { bad = true }
-                        i += 1
-                    }
-                    if bad {
-                        fail bml.core.Error.InvalidConfig { code: ERR_CSV_SYNTAX }
-                    }
-                    let text = csv_utf8(bytes, start, i)?
-                    fields.push(text)
-                    quoted.push(false)
+                    acc[j] = move next_acc
+                    j += 1
                 }
-                if i < n && bytes[i] == delimiter {
-                    i += 1
-                } else {
-                    if i < n && bytes[i] == '\r' {
-                        i += 1
-                        if i < n && bytes[i] == '\n' { i += 1 }
-                    } else if i < n && bytes[i] == '\n' {
-                        i += 1
-                    }
-                    done = true
-                }
+                nrows += 1
             }
-            records.push(CsvRecord { fields: move fields, quoted: move quoted })
         }
     }
-    records
-}
 
-priv fn csv_bool_of(v: str) -> Option<bool> {
-    let lower = std.text.ascii_lower_str(v)
-    if lower == "true" {
-        .Some(true)
-    } else if lower == "false" {
-        .Some(false)
-    } else {
-        .None
-    }
-}
-
-priv fn csv_parse_i64_opt(v: str) -> Option<i64> {
-    let r: Option<i64> = try { .Some(std.num.parse_i64(v)?) } catch { std.Malformed { .. } => .None, std.Overflow {} => .None }
-    r
-}
-
-priv fn csv_parse_f64_opt(v: str) -> Option<f64> {
-    let r: Option<f64> = try { .Some(std.num.parse_f64(v)?) } catch { std.Malformed { .. } => .None }
-    r
-}
-
-/// Parse CSV text into a DataFrame. Pure function over the text argument.
-///
-/// `header = true` reads the first record as column names (empty names fail
-/// ERR_CSV_HEADER, duplicate names ERR_DUPLICATE_COLUMN). `header = false`
-/// names columns `c0, c1, ...`. Every record must have the header/first-record
-/// width (ERR_CSV_WIDTH). Blank lines are skipped. CRLF, LF, and lone CR line
-/// endings are accepted; a leading UTF-8 BOM is ignored. Delimiters other than
-/// `,` may be passed as a single ASCII byte (tab, semicolon, pipe, ...);
-/// `"`, CR, LF, and non-ASCII delimiters fail ERR_CSV_DELIMITER.
-///
-/// Quoted fields may contain the delimiter, newlines, and doubled quotes
-/// (`""` decodes to `"`). Unquoted empty fields are missing; a quoted empty
-/// string (`""`) is a present empty string, never missing. Missing cells are
-/// skipped during type inference. Each column is inferred independently in the
-/// order Bool (case-insensitive true/false), I64, F64, Str. A column with no
-/// present cells becomes all-null F64. Numeric tokens include non-finite forms
-/// accepted by std.num.parse_f64 (NaN, inf) as valid F64 values; they are not
-/// missing. Malformed quoting fails ERR_CSV_SYNTAX. Empty input fails EmptyInput.
-pub fn DataFrame.from_csv(text: str, header: bool = true, delimiter: u8 = ',') -> DataFrame fails { bml.core.Error } {
-    let bytes = std.bytes.of_str(text)
-    let records = csv_parse_records(bytes, delimiter)?
-    if records.len() == 0 {
+    if !have_width {
         fail bml.core.Error.EmptyInput
     }
-    let names: Vec<str> = []
-    let width: u64 = 0
-    let first_row: u64 = 0
-    if header {
-        width = records[0].fields.len()
+
+    // Single rescan pass only if any typed column was demoted to verbatim strings.
+    let demoted_cols: Vec<u64> = []
+    let demoted_vals: Vec<Vec<str>> = []
+    let demoted_valid: Vec<Vec<bool>> = []
+    let demoted_slot = std.Vec.filled<u64>(width, width)
+    if any_demoted {
         for j in 0..width {
-            let nm = records[0].fields[j].clone()
-            if nm.is_empty() {
-                fail bml.core.Error.InvalidConfig { code: ERR_CSV_HEADER }
+            if acc[j] is CsvColAcc.DemotedStr {
+                demoted_slot[j] = demoted_cols.len()
+                demoted_cols.push(j)
+                demoted_vals.push(std.Vec.with_capacity<str>(nrows))
+                demoted_valid.push(std.Vec.with_capacity<bool>(nrows))
             }
-            for k in 0..names.len() {
-                if names[k] == nm {
-                    fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+        }
+        let dcs = demoted_cols.view_of()
+        let cur2 = csv.Cursor.new(bom, 1)
+        let skipped_header = !header
+        loop {
+            while cur2.at < raw_len {
+                let b = raw[cur2.at]
+                if b == '\n' {
+                    cur2.at += 1
+                } else if b == '\r' && cur2.at + 1 < raw_len && raw[cur2.at + 1] == '\n' {
+                    cur2.at += 2
+                } else {
+                    break
                 }
             }
-            names.push(nm)
-        }
-        first_row = 1
-    } else {
-        width = records[0].fields.len()
-        for j in 0..width {
-            let nm = "c"
-            std.text.push_u64(mut nm, j)
-            names.push(nm)
+            if cur2.at >= raw_len { break }
+            row_buf.clear()
+            let step = try { cur2.next_row(raw, opts, mut row_buf)? } catch { e => fail csv_err_map(e) }
+            match step {
+                .None => break
+                .Some(_) => {
+                    if !skipped_header {
+                        skipped_header = true
+                        continue
+                    }
+                    let rbs = row_buf.view_of()
+                    let d: u64 = 0
+                    while d < dcs.len() {
+                        let col_idx = dcs[d]
+                        let sp = rbs[col_idx]
+                        if csv_span_is_missing(sp) {
+                            demoted_vals[d].push("")
+                            demoted_valid[d].push(false)
+                        } else {
+                            let fb = csv_span_bytes(sp, raw, opts, mut ubuf)
+                            demoted_vals[d].push(csv_utf8_bytes(fb)?)
+                            demoted_valid[d].push(true)
+                        }
+                        d += 1
+                    }
+                }
+            }
         }
     }
-    for r in first_row..records.len() {
-        if records[r].fields.len() != width {
-            fail bml.core.Error.InvalidConfig { code: ERR_CSV_WIDTH }
-        }
-    }
-    let nrows = records.len() - first_row
-    let cols: Vec<Column> = []
+
+    let cols = std.Vec.with_capacity<Column>(width)
     for j in 0..width {
-        let all_missing = true
-        let all_bool = true
-        let all_i64 = true
-        let all_f64 = true
-        for r in first_row..records.len() {
-            let missing = !records[r].quoted[j] && records[r].fields[j].is_empty()
-            if !missing {
-                all_missing = false
-                let v = records[r].fields[j].clone()
-                if csv_bool_of(v) is .None { all_bool = false }
-                if csv_parse_i64_opt(v) is .None { all_i64 = false }
-                if csv_parse_f64_opt(v) is .None { all_f64 = false }
+        let prev = std.mem.replace(mut acc[j], CsvColAcc.DemotedStr)
+        let col = match move prev {
+            .Empty(cnt) => Column.nulls(names[j], .F64, cnt)
+            .Bool(vals, valid) => Column.from_bool_masked_vecs(names[j], move vals, move valid)?
+            .I64(vals, valid) => Column.from_i64_masked_vecs(names[j], move vals, move valid)?
+            .F64(vals, valid) => Column.from_f64_masked_vecs(names[j], move vals, move valid)?
+            .Str(vals, valid) => Column.from_str_masked_vecs(names[j], move vals, move valid)?
+            .DemotedStr => {
+                let slot = demoted_slot[j]
+                let dv = std.mem.take(mut demoted_vals[slot])
+                let dm = std.mem.take(mut demoted_valid[slot])
+                Column.from_str_masked_vecs(names[j], move dv, move dm)?
             }
         }
-        let col = if all_missing {
-            Column.nulls(names[j].clone(), .F64, nrows)
-        } else if all_bool {
-            let vals: Vec<bool> = []
-            let valid: Vec<bool> = []
-            for r in first_row..records.len() {
-                let missing = !records[r].quoted[j] && records[r].fields[j].is_empty()
-                if missing {
-                    vals.push(false)
-                    valid.push(false)
-                } else {
-                    let v = records[r].fields[j].clone()
-                    let b = match csv_bool_of(v) {
-                        .Some(x) => x
-                        .None => false
-                    }
-                    vals.push(b)
-                    valid.push(true)
-                }
-            }
-            Column.from_bool_masked(names[j].clone(), vals, valid)?
-        } else if all_i64 {
-            let vals: Vec<i64> = []
-            let valid: Vec<bool> = []
-            for r in first_row..records.len() {
-                let missing = !records[r].quoted[j] && records[r].fields[j].is_empty()
-                if missing {
-                    vals.push(0)
-                    valid.push(false)
-                } else {
-                    let v = records[r].fields[j].clone()
-                    let x = match csv_parse_i64_opt(v) {
-                        .Some(n) => n
-                        .None => 0
-                    }
-                    vals.push(x)
-                    valid.push(true)
-                }
-            }
-            Column.from_i64_masked(names[j].clone(), vals, valid)?
-        } else if all_f64 {
-            let vals: Vec<f64> = []
-            let valid: Vec<bool> = []
-            for r in first_row..records.len() {
-                let missing = !records[r].quoted[j] && records[r].fields[j].is_empty()
-                if missing {
-                    vals.push(0.0)
-                    valid.push(false)
-                } else {
-                    let v = records[r].fields[j].clone()
-                    let x = match csv_parse_f64_opt(v) {
-                        .Some(n) => n
-                        .None => 0.0
-                    }
-                    vals.push(x)
-                    valid.push(true)
-                }
-            }
-            Column.from_f64_masked(names[j].clone(), vals, valid)?
-        } else {
-            let vals: Vec<str> = []
-            let valid: Vec<bool> = []
-            for r in first_row..records.len() {
-                let missing = !records[r].quoted[j] && records[r].fields[j].is_empty()
-                if missing {
-                    vals.push("")
-                    valid.push(false)
-                } else {
-                    vals.push(records[r].fields[j].clone())
-                    valid.push(true)
-                }
-            }
-            Column.from_str_masked(names[j].clone(), vals, valid)?
-        }
-        cols.push(col)
+        cols.push(move col)
     }
     DataFrame.new(cols)?
 }
@@ -302,14 +504,7 @@ priv fn csv_append_field(mut o: str, text: str, quote_empty: bool, delimiter: u8
     o.push("\"")
 }
 
-/// Serialize the frame as delimited text (default comma CSV) with LF line
-/// endings, a header row, and no trailing newline. Fields containing
-/// `delimiter`, quote, CR, or LF are quoted and embedded quotes are doubled.
-/// Present empty Str cells are written as `""` so they read back as present,
-/// while null cells are written unquoted as `null_marker` (default empty, which
-/// reads back as missing). Non-ASCII or reserved delimiters (`"`, CR, LF) fall
-/// back to `,`. Dtypes are not stored in CSV/TSV; reading back infers
-/// Bool/I64/F64/Str per column. A frame with zero columns returns "".
+/// Serialize the frame as delimited text (default comma CSV) with LF line endings.
 pub fn DataFrame.to_csv(df: DataFrame, null_marker: str = "", delimiter: u8 = ',') -> str {
     let width = df.cols.len()
     if width == 0 { return "" }
@@ -341,32 +536,26 @@ pub fn DataFrame.to_csv(df: DataFrame, null_marker: str = "", delimiter: u8 = ',
     out
 }
 
-/// Free-function alias of `DataFrame.from_csv`.
 pub fn from_csv(text: str, header: bool = true, delimiter: u8 = ',') -> DataFrame fails { bml.core.Error } {
     DataFrame.from_csv(text, header, delimiter)?
 }
 
-/// Free-function alias of `DataFrame.to_csv`: `to_csv(df, null_marker, delimiter)`.
 pub fn to_csv(df: DataFrame, null_marker: str = "", delimiter: u8 = ',') -> str {
     df.to_csv(null_marker, delimiter)
 }
 
-/// Parse TSV (tab-separated values) text into a DataFrame via `from_csv(..., '\t')`.
 pub fn DataFrame.from_tsv(text: str, header: bool = true) -> DataFrame fails { bml.core.Error } {
     DataFrame.from_csv(text, header, '\t')?
 }
 
-/// Free-function alias of `DataFrame.from_tsv`.
 pub fn from_tsv(text: str, header: bool = true) -> DataFrame fails { bml.core.Error } {
     DataFrame.from_tsv(text, header)?
 }
 
-/// Serialize the frame as TSV (tab-separated values) via `to_csv(null_marker, '\t')`.
 pub fn DataFrame.to_tsv(df: DataFrame, null_marker: str = "") -> str {
     df.to_csv(null_marker, '\t')
 }
 
-/// Free-function alias of `DataFrame.to_tsv`.
 pub fn to_tsv(df: DataFrame, null_marker: str = "") -> str {
     df.to_tsv(null_marker)
 }

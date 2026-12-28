@@ -21,44 +21,52 @@ pub struct Vector {
 }
 
 pub fn Vector.from_f64(values: [f64]) -> Vector {
-    let data: Vec<f64> = []
-    for x in values { data.push(x) }
-    Vector { data: Data.F64(move data), len: values.len() }
+    Vector { data: Data.F64(values.to_vec()), len: values.len() }
 }
 
 pub fn Vector.from_f32(values: [f32]) -> Vector {
-    let data: Vec<f32> = []
-    for x in values { data.push(x) }
-    Vector { data: Data.F32(move data), len: values.len() }
+    Vector { data: Data.F32(values.to_vec()), len: values.len() }
+}
+
+/// Zero-copy constructor taking ownership of a `Vec<f64>`.
+pub fn Vector.from_vec_f64(move values: Vec<f64>) -> Vector {
+    let len = values.len()
+    Vector { data: Data.F64(move values), len }
+}
+
+/// Zero-copy constructor taking ownership of a `Vec<f32>`.
+pub fn Vector.from_vec_f32(move values: Vec<f32>) -> Vector {
+    let len = values.len()
+    Vector { data: Data.F32(move values), len }
+}
+
+/// Borrow the backing `f64` slice without copying, or `.None` if stored as `F32`.
+pub fn Vector.as_f64_slice(v: Vector) -> Option<[f64]> from { v } {
+    match v.data {
+        .F64(xs) => .Some(xs.view_of()),
+        .F32(_) => .None,
+    }
+}
+
+/// Borrow the backing `f32` slice without copying, or `.None` if stored as `F64`.
+pub fn Vector.as_f32_slice(v: Vector) -> Option<[f32]> from { v } {
+    match v.data {
+        .F32(xs) => .Some(xs.view_of()),
+        .F64(_) => .None,
+    }
 }
 
 pub fn Vector.zeros(dtype: DType, len: u64) -> Vector {
     match dtype {
-        .F64 => {
-            let data: Vec<f64> = []
-            for _ in 0..len { data.push(0.0) }
-            Vector { data: Data.F64(move data), len }
-        }
-        .F32 => {
-            let data: Vec<f32> = []
-            for _ in 0..len { data.push(0.0) }
-            Vector { data: Data.F32(move data), len }
-        }
+        .F64 => Vector { data: Data.F64(std.Vec.filled<f64>(len, 0.0)), len },
+        .F32 => Vector { data: Data.F32(std.Vec.filled<f32>(len, 0.0f32)), len },
     }
 }
 
 pub fn Vector.filled(dtype: DType, len: u64, value: f64) -> Vector {
     match dtype {
-        .F64 => {
-            let data: Vec<f64> = []
-            for _ in 0..len { data.push(value) }
-            Vector { data: Data.F64(move data), len }
-        }
-        .F32 => {
-            let data: Vec<f32> = []
-            for _ in 0..len { data.push(value.to_f32()) }
-            Vector { data: Data.F32(move data), len }
-        }
+        .F64 => Vector { data: Data.F64(std.Vec.filled<f64>(len, value)), len },
+        .F32 => Vector { data: Data.F32(std.Vec.filled<f32>(len, value.to_f32())), len },
     }
 }
 
@@ -83,37 +91,49 @@ pub fn Vector.get(v: Vector, i: u64) -> f64 fails { bml.core.Error } {
 
 pub fn Vector.set(mut v: Vector, i: u64, value: f64) fails { bml.core.Error } {
     let idx = checked_index(i, v.len)?
-    let next = match v.data {
+    let prev = std.mem.replace(mut v.data, Data.F64([]))
+    v.data = match move prev {
         .F64(xs) => {
-            let ys: Vec<f64> = []
-            for j in 0..xs.len() { ys.push(if j == idx { value } else { xs[j] }) }
-            Data.F64(move ys)
+            xs[idx] = value
+            Data.F64(move xs)
         }
         .F32(xs) => {
-            let ys: Vec<f32> = []
-            for j in 0..xs.len() { ys.push(if j == idx { value.to_f32() } else { xs[j] }) }
-            Data.F32(move ys)
+            xs[idx] = value.to_f32()
+            Data.F32(move xs)
         }
     }
-    v.data = move next
 }
 
+@overflow(wrap)
 pub fn Vector.to_f64_vec(v: Vector) -> Vec<f64> {
-    let out: Vec<f64> = []
     match v.data {
-        .F64(xs) => { for x in xs { out.push(x) } }
-        .F32(xs) => { for x in xs { out.push(x.to_f64()) } }
+        .F64(xs) => xs.clone(),
+        .F32(xs) => {
+            let out = std.Vec.with_capacity<f64>(v.len)
+            let i: u64 = 0
+            while i < v.len {
+                out.push(xs[i].to_f64())
+                i += 1
+            }
+            out
+        }
     }
-    out
 }
 
+@overflow(wrap)
 pub fn Vector.to_f32_vec(v: Vector) -> Vec<f32> {
-    let out: Vec<f32> = []
     match v.data {
-        .F64(xs) => { for x in xs { out.push(x.to_f32()) } }
-        .F32(xs) => { for x in xs { out.push(x) } }
+        .F64(xs) => {
+            let out = std.Vec.with_capacity<f32>(v.len)
+            let i: u64 = 0
+            while i < v.len {
+                out.push(xs[i].to_f32())
+                i += 1
+            }
+            out
+        }
+        .F32(xs) => xs.clone(),
     }
-    out
 }
 
 pub fn Vector.to_list_str(v: Vector) -> str {
@@ -129,50 +149,158 @@ pub fn Vector.to_list_str(v: Vector) -> str {
     out
 }
 
+@overflow(wrap)
+priv fn vec_binary_f64_same(x: [f64], y: [f64], op: u64) -> Vec<f64> {
+    let n = x.len()
+    assert y.len() >= n
+    let out = std.Vec.filled<f64>(n, 0.0)
+    let dst = out.view_of_mut()
+    let i: u64 = 0
+    if op == 0 {
+        while i + 4 <= n {
+            std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(y, i)), mut dst, i)
+            i += 4
+        }
+        while i < n { dst[i] = x[i] + y[i]; i += 1 }
+    } else if op == 1 {
+        while i + 4 <= n {
+            std.simd.f64x4.store_slice(std.simd.f64x4.sub(std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(y, i)), mut dst, i)
+            i += 4
+        }
+        while i < n { dst[i] = x[i] - y[i]; i += 1 }
+    } else if op == 2 {
+        while i + 4 <= n {
+            std.simd.f64x4.store_slice(std.simd.f64x4.mul(std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(y, i)), mut dst, i)
+            i += 4
+        }
+        while i < n { dst[i] = x[i] * y[i]; i += 1 }
+    } else {
+        while i + 4 <= n {
+            std.simd.f64x4.store_slice(std.simd.f64x4.div(std.simd.f64x4.load_slice(x, i), std.simd.f64x4.load_slice(y, i)), mut dst, i)
+            i += 4
+        }
+        while i < n { dst[i] = x[i] / y[i]; i += 1 }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn vec_binary_f32_same(x: [f32], y: [f32], op: u64) -> Vec<f32> {
+    let n = x.len()
+    assert y.len() >= n
+    let out = std.Vec.filled<f32>(n, 0.0f32)
+    let dst = out.view_of_mut()
+    let i: u64 = 0
+    if op == 0 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut dst, i)
+            i += 8
+        }
+        while i < n { dst[i] = x[i] + y[i]; i += 1 }
+    } else if op == 1 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut dst, i)
+            i += 8
+        }
+        while i < n { dst[i] = x[i] - y[i]; i += 1 }
+    } else if op == 2 {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut dst, i)
+            i += 8
+        }
+        while i < n { dst[i] = x[i] * y[i]; i += 1 }
+    } else {
+        while i + 8 <= n {
+            std.simd.f32x8.store_slice(std.simd.f32x8.div(std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut dst, i)
+            i += 8
+        }
+        while i < n { dst[i] = x[i] / y[i]; i += 1 }
+    }
+    out
+}
+
+@overflow(wrap)
 priv fn binary(a: Vector, b: Vector, op: u64) -> Vector fails { bml.core.Error } {
     if a.len != b.len {
         fail bml.core.Error.DimensionMismatch { lhs: a.len, rhs: b.len }
     }
+    let n = a.len
     match (a.data, b.data) {
-        (.F32(x), .F32(y)) => {
-            let out: Vec<f32> = []
-            for i in 0..a.len {
-                let xv = x[i].to_f64()
-                let yv = y[i].to_f64()
-                let r = match op { 0 => xv + yv, 1 => xv - yv, 2 => xv * yv, _ => xv / yv }
-                out.push(r.to_f32())
-            }
-            Vector { data: Data.F32(move out), len: a.len }
-        }
+        (.F32(x), .F32(y)) => Vector { data: Data.F32(vec_binary_f32_same(x.view_of(), y.view_of(), op)), len: n },
         (.F32(x), .F64(y)) => {
-            let out: Vec<f64> = []
-            for i in 0..a.len {
+            let out = std.Vec.with_capacity<f64>(n)
+            let i: u64 = 0
+            while i < n {
                 let xv = x[i].to_f64()
                 let yv = y[i]
                 let r = match op { 0 => xv + yv, 1 => xv - yv, 2 => xv * yv, _ => xv / yv }
                 out.push(r)
+                i += 1
             }
-            Vector { data: Data.F64(move out), len: a.len }
+            Vector { data: Data.F64(move out), len: n }
         }
         (.F64(x), .F32(y)) => {
-            let out: Vec<f64> = []
-            for i in 0..a.len {
+            let out = std.Vec.with_capacity<f64>(n)
+            let i: u64 = 0
+            while i < n {
                 let xv = x[i]
                 let yv = y[i].to_f64()
                 let r = match op { 0 => xv + yv, 1 => xv - yv, 2 => xv * yv, _ => xv / yv }
                 out.push(r)
+                i += 1
             }
-            Vector { data: Data.F64(move out), len: a.len }
+            Vector { data: Data.F64(move out), len: n }
         }
-        (.F64(x), .F64(y)) => {
-            let out: Vec<f64> = []
-            for i in 0..a.len {
-                let xv = x[i]
-                let yv = y[i]
-                let r = match op { 0 => xv + yv, 1 => xv - yv, 2 => xv * yv, _ => xv / yv }
-                out.push(r)
+        (.F64(x), .F64(y)) => Vector { data: Data.F64(vec_binary_f64_same(x.view_of(), y.view_of(), op)), len: n },
+    }
+}
+
+@overflow(wrap)
+priv fn vec_scalar_op(v: Vector, s: f64, op: u64) -> Vector {
+    let n = v.len
+    match v.data {
+        .F64(xs) => {
+            let src = xs.view_of()
+            let out = std.Vec.filled<f64>(n, 0.0)
+            let dst = out.view_of_mut()
+            let sv = std.simd.f64x4.splat(s)
+            let i: u64 = 0
+            if op == 0 {
+                while i + 4 <= n { std.simd.f64x4.store_slice(std.simd.f64x4.add(std.simd.f64x4.load_slice(src, i), sv), mut dst, i); i += 4 }
+                while i < n { dst[i] = src[i] + s; i += 1 }
+            } else if op == 1 {
+                while i + 4 <= n { std.simd.f64x4.store_slice(std.simd.f64x4.sub(std.simd.f64x4.load_slice(src, i), sv), mut dst, i); i += 4 }
+                while i < n { dst[i] = src[i] - s; i += 1 }
+            } else if op == 2 {
+                while i + 4 <= n { std.simd.f64x4.store_slice(std.simd.f64x4.mul(std.simd.f64x4.load_slice(src, i), sv), mut dst, i); i += 4 }
+                while i < n { dst[i] = src[i] * s; i += 1 }
+            } else {
+                while i + 4 <= n { std.simd.f64x4.store_slice(std.simd.f64x4.div(std.simd.f64x4.load_slice(src, i), sv), mut dst, i); i += 4 }
+                while i < n { dst[i] = src[i] / s; i += 1 }
             }
-            Vector { data: Data.F64(move out), len: a.len }
+            Vector { data: Data.F64(move out), len: n }
+        }
+        .F32(xs) => {
+            let sf = s.to_f32()
+            let src = xs.view_of()
+            let out = std.Vec.filled<f32>(n, 0.0f32)
+            let dst = out.view_of_mut()
+            let sv = std.simd.f32x8.splat(sf)
+            let i: u64 = 0
+            if op == 0 {
+                while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(src, i), sv), mut dst, i); i += 8 }
+                while i < n { dst[i] = src[i] + sf; i += 1 }
+            } else if op == 1 {
+                while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(src, i), sv), mut dst, i); i += 8 }
+                while i < n { dst[i] = src[i] - sf; i += 1 }
+            } else if op == 2 {
+                while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(src, i), sv), mut dst, i); i += 8 }
+                while i < n { dst[i] = src[i] * sf; i += 1 }
+            } else {
+                while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.div(std.simd.f32x8.load_slice(src, i), sv), mut dst, i); i += 8 }
+                while i < n { dst[i] = src[i] / sf; i += 1 }
+            }
+            Vector { data: Data.F32(move out), len: n }
         }
     }
 }
@@ -182,41 +310,45 @@ pub fn Vector.sub(a: Vector, b: Vector) -> Vector fails { bml.core.Error } { bin
 pub fn Vector.mul(a: Vector, b: Vector) -> Vector fails { bml.core.Error } { binary(a, b, 2)? }
 pub fn Vector.div(a: Vector, b: Vector) -> Vector fails { bml.core.Error } { binary(a, b, 3)? }
 
-pub fn Vector.add_scalar(v: Vector, s: f64) -> Vector {
-    let other = Vector.filled(v.dtype(), v.len, s)
-    binary(v, other, 0) ?? Vector.zeros(v.dtype(), 0)
-}
+pub fn Vector.add_scalar(v: Vector, s: f64) -> Vector { vec_scalar_op(v, s, 0) }
+pub fn Vector.sub_scalar(v: Vector, s: f64) -> Vector { vec_scalar_op(v, s, 1) }
+pub fn Vector.mul_scalar(v: Vector, s: f64) -> Vector { vec_scalar_op(v, s, 2) }
+pub fn Vector.div_scalar(v: Vector, s: f64) -> Vector { vec_scalar_op(v, s, 3) }
 
-pub fn Vector.sub_scalar(v: Vector, s: f64) -> Vector {
-    let other = Vector.filled(v.dtype(), v.len, s)
-    binary(v, other, 1) ?? Vector.zeros(v.dtype(), 0)
-}
-
-pub fn Vector.mul_scalar(v: Vector, s: f64) -> Vector {
-    let other = Vector.filled(v.dtype(), v.len, s)
-    binary(v, other, 2) ?? Vector.zeros(v.dtype(), 0)
-}
-
-pub fn Vector.div_scalar(v: Vector, s: f64) -> Vector {
-    let other = Vector.filled(v.dtype(), v.len, s)
-    binary(v, other, 3) ?? Vector.zeros(v.dtype(), 0)
-}
-
+@overflow(wrap)
 pub fn Vector.dot(a: Vector, b: Vector) -> f64 fails { bml.core.Error } {
     if a.len != b.len {
         fail bml.core.Error.DimensionMismatch { lhs: a.len, rhs: b.len }
     }
-    let acc: f64 = 0.0
-    for i in 0..a.len {
-        acc += a.get(i)? * b.get(i)?
+    match (a.data, b.data) {
+        (.F64(x), .F64(y)) => dot_f64_slices(x.view_of(), y.view_of()),
+        (.F32(x), .F32(y)) => dot_f32_as_f64(x.view_of(), y.view_of()),
+        (.F64(x), .F32(y)) => {
+            let acc: f64 = 0.0
+            let i: u64 = 0
+            while i < a.len { acc += x[i] * y[i].to_f64(); i += 1 }
+            acc
+        }
+        (.F32(x), .F64(y)) => {
+            let acc: f64 = 0.0
+            let i: u64 = 0
+            while i < a.len { acc += x[i].to_f64() * y[i]; i += 1 }
+            acc
+        }
     }
-    acc
 }
 
+@overflow(wrap)
 pub fn Vector.sum(v: Vector) -> f64 {
-    let acc: f64 = 0.0
-    for i in 0..v.len { acc += v.get(i) ?? 0.0 }
-    acc
+    match v.data {
+        .F64(xs) => sum_f64_slice(xs.view_of()),
+        .F32(xs) => {
+            let acc: f64 = 0.0
+            let i: u64 = 0
+            while i < v.len { acc += xs[i].to_f64(); i += 1 }
+            acc
+        }
+    }
 }
 
 pub fn Vector.mean(v: Vector) -> f64 fails { bml.core.Error } {
@@ -225,48 +357,99 @@ pub fn Vector.mean(v: Vector) -> f64 fails { bml.core.Error } {
 }
 
 /// Population variance when ddof == 0, sample variance when ddof == 1.
+@overflow(wrap)
 pub fn Vector.variance(v: Vector, ddof: u64) -> f64 fails { bml.core.Error } {
     if v.len <= ddof { fail bml.core.Error.EmptyInput }
     let m = v.mean()?
-    let acc: f64 = 0.0
-    for i in 0..v.len {
-        let d = (v.get(i)?) - m
-        acc += d * d
+    let n = v.len
+    let acc: f64 = match v.data {
+        .F64(xs) => {
+            let src = xs.view_of()
+            let mv = std.simd.f64x4.splat(m)
+            let sv = std.simd.f64x4.splat(0.0)
+            let i: u64 = 0
+            while i + 4 <= n {
+                let d = std.simd.f64x4.sub(std.simd.f64x4.load_slice(src, i), mv)
+                sv = std.simd.f64x4.fma(d, d, sv)
+                i += 4
+            }
+            let total = std.simd.f64x4.reduce_add(sv)
+            while i < n { let d = src[i] - m; total += d * d; i += 1 }
+            total
+        }
+        .F32(xs) => {
+            let total: f64 = 0.0
+            let i: u64 = 0
+            while i < n { let d = xs[i].to_f64() - m; total += d * d; i += 1 }
+            total
+        }
     }
-    acc / (v.len - ddof).to_f64()
+    acc / (n - ddof).to_f64()
 }
 
 pub fn Vector.std(v: Vector, ddof: u64) -> f64 fails { bml.core.Error } {
     v.variance(ddof)?.sqrt()
 }
 
+@overflow(wrap)
 pub fn Vector.norm(v: Vector) -> f64 {
-    let acc: f64 = 0.0
-    for i in 0..v.len {
-        let x = v.get(i) ?? 0.0
-        acc += x * x
+    let acc: f64 = match v.data {
+        .F64(xs) => dot_f64_slices(xs.view_of(), xs.view_of()),
+        .F32(xs) => dot_f32_as_f64(xs.view_of(), xs.view_of()),
     }
     acc.sqrt()
 }
 
+@overflow(wrap)
 pub fn Vector.argmax(v: Vector) -> u64 fails { bml.core.Error } {
     if v.len == 0 { fail bml.core.Error.EmptyInput }
     let best: u64 = 0
-    let best_val = v.get(0)?
-    for i in 1..v.len {
-        let x = v.get(i)?
-        if x > best_val { best = i; best_val = x }
+    match v.data {
+        .F64(xs) => {
+            let best_val = xs[0]
+            let i: u64 = 1
+            while i < v.len {
+                let x = xs[i]
+                if x > best_val { best = i; best_val = x }
+                i += 1
+            }
+        }
+        .F32(xs) => {
+            let best_val = xs[0]
+            let i: u64 = 1
+            while i < v.len {
+                let x = xs[i]
+                if x > best_val { best = i; best_val = x }
+                i += 1
+            }
+        }
     }
     best
 }
 
+@overflow(wrap)
 pub fn Vector.argmin(v: Vector) -> u64 fails { bml.core.Error } {
     if v.len == 0 { fail bml.core.Error.EmptyInput }
     let best: u64 = 0
-    let best_val = v.get(0)?
-    for i in 1..v.len {
-        let x = v.get(i)?
-        if x < best_val { best = i; best_val = x }
+    match v.data {
+        .F64(xs) => {
+            let best_val = xs[0]
+            let i: u64 = 1
+            while i < v.len {
+                let x = xs[i]
+                if x < best_val { best = i; best_val = x }
+                i += 1
+            }
+        }
+        .F32(xs) => {
+            let best_val = xs[0]
+            let i: u64 = 1
+            while i < v.len {
+                let x = xs[i]
+                if x < best_val { best = i; best_val = x }
+                i += 1
+            }
+        }
     }
     best
 }
@@ -275,20 +458,30 @@ pub fn Vector.slice(v: Vector, start: u64, end: u64) -> Vector fails { bml.core.
     if start > end || end > v.len {
         fail bml.core.Error.IndexOutOfBounds { index: end, len: v.len }
     }
-    let out: Vec<f64> = []
-    for i in start..end { out.push(v.get(i)?) }
-    let result = Vector { data: Data.F64(move out), len: end - start }
-    match v.dtype() {
-        .F64 => result,
-        .F32 => Vector.from_f32(result.to_f32_vec()),
+    match v.data {
+        .F64(xs) => Vector { data: Data.F64(xs.view_of()[start..end].to_vec()), len: end - start },
+        .F32(xs) => Vector { data: Data.F32(xs.view_of()[start..end].to_vec()), len: end - start },
     }
 }
 
 /// Index of the first non-finite value, if any.
+@overflow(wrap)
 pub fn Vector.first_non_finite(v: Vector) -> Option<u64> {
-    for i in 0..v.len {
-        let x = v.get(i) ?? 0.0
-        if !std.f64.is_finite(x) { return .Some(i) }
+    match v.data {
+        .F64(xs) => {
+            let i: u64 = 0
+            while i < v.len {
+                if !std.f64.is_finite(xs[i]) { return .Some(i) }
+                i += 1
+            }
+        }
+        .F32(xs) => {
+            let i: u64 = 0
+            while i < v.len {
+                if !std.f32.is_finite(xs[i]) { return .Some(i) }
+                i += 1
+            }
+        }
     }
     .None
 }
@@ -314,4 +507,11 @@ test "vector basics and dtype promotion" {
     assert d.dot(Vector.from_f32([3.0f32, 4.0f32]))? == 11.0
     assert a.argmax()? == 2
     assert a.slice(1, 3)?.to_f64_vec()[1] == 3.0
+    let m = Vector.from_vec_f64([10.0, 20.0, 30.0])
+    m.set(1, 99.0)?
+    assert m.get(1)? == 99.0
+    match m.as_f64_slice() {
+        .Some(s) => assert s.len() == 3 && s[2] == 30.0
+        .None => assert false
+    }
 }

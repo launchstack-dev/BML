@@ -1,9 +1,11 @@
 namespace bml.linalg
 
-/// Relative pivot threshold used by `solve`, `solve_matrix`, `inv`, and `det`.
-/// A pivot with absolute value <= SINGULAR_TOL * max_abs(A) marks the matrix singular.
+/// Relative pivot threshold used by `solve`, `solve_matrix`, `inv`, `slogdet`, and `det`.
+/// After equilibrating each non-zero row to unit infinity-norm, a pivot with
+/// absolute value <= SINGULAR_TOL marks the matrix singular.
 pub const SINGULAR_TOL: f64 = 1e-14
 
+@overflow(wrap)
 priv fn check_finite(values: [f64]) fails { bml.core.Error } {
     for i in 0..values.len() {
         if !values[i].is_finite() {
@@ -12,6 +14,7 @@ priv fn check_finite(values: [f64]) fails { bml.core.Error } {
     }
 }
 
+@overflow(wrap)
 priv fn max_abs(values: [f64]) -> f64 {
     let best: f64 = 0.0
     for i in 0..values.len() {
@@ -23,12 +26,153 @@ priv fn max_abs(values: [f64]) -> f64 {
     best
 }
 
-/// Shared Gaussian elimination with partial pivoting on [A | B] in f64.
+@inline(always)
+@overflow(wrap)
+priv fn elim_row_f64(mut row: [f64], dst_off: u64, src_off: u64, factor: f64, len: u64) {
+    if len == 0 { return }
+    assert dst_off <= row.len() && len <= row.len() - dst_off
+    assert src_off <= row.len() && len <= row.len() - src_off
+    let fv = std.simd.f64x4.splat(-factor)
+    let j: u64 = 0
+    while j + 4 <= len {
+        let dv = std.simd.f64x4.load_slice(row, dst_off + j)
+        let sv = std.simd.f64x4.load_slice(row, src_off + j)
+        std.simd.f64x4.store_slice(std.simd.f64x4.fma(fv, sv, dv), mut row, dst_off + j)
+        j += 4
+    }
+    while j < len {
+        row[dst_off + j] = row[dst_off + j] - factor * row[src_off + j]
+        j += 1
+    }
+}
+
+/// Shared row-equilibrated Gaussian elimination with partial pivoting on [A | B] in f64.
+/// Scaling each row i by 1 / max_j |A_{ij}| prevents false singular rejections and bad
+/// pivot choices on poorly row-scaled systems (such as diag(1.0, 1e-15)) while still
+/// rejecting genuinely rank-deficient or ill-conditioned equilibrated systems.
 /// A is n x n, B is n x rhs; returns X row-major (n x rhs).
-/// Fails InvalidShape for non-square A, EmptyInput for n == 0 or rhs == 0,
-/// DimensionMismatch when B.rows != A.rows, NonFinite for any non-finite entry
-/// in A (flat row-major index) or B (flat row-major index), and Singular { pivot: k }
-/// when the best pivot in column k has |pivot| <= SINGULAR_TOL * max_abs(A).
+@overflow(wrap)
+priv fn solve_core_slices(av: [f64], bv: [f64], n: u64, rhs: u64) -> Vec<f64> fails { bml.core.Error } {
+    check_finite(av)?
+    check_finite(bv)?
+    let w = n + rhs
+    let aug = std.Vec.filled<f64>(n * w, 0.0)
+    let am = aug.view_of_mut()
+    let ri: u64 = 0
+    while ri < n {
+        let a_off = ri * n
+        let rmax: f64 = 0.0
+        let j0: u64 = 0
+        while j0 < n {
+            let v = av[a_off + j0].abs()
+            if v > rmax { rmax = v }
+            j0 += 1
+        }
+        let dst = ri * w
+        if rmax > 0.0 {
+            let inv_r = 1.0 / rmax
+            let j1: u64 = 0
+            while j1 < n {
+                am[dst + j1] = av[a_off + j1] * inv_r
+                j1 += 1
+            }
+            let b_off = ri * rhs
+            let j2: u64 = 0
+            while j2 < rhs {
+                am[dst + n + j2] = bv[b_off + j2] * inv_r
+                j2 += 1
+            }
+        } else {
+            let _ = std.slice.copy_from<f64>(mut am[(dst + n)..(dst + w)], bv[(ri * rhs)..(ri * rhs + rhs)])
+        }
+        ri += 1
+    }
+    let tol = SINGULAR_TOL
+    let k: u64 = 0
+    while k < n {
+        let p = k
+        let k_row = k * w
+        let best = am[k_row + k].abs()
+        let i = k + 1
+        while i < n {
+            let cand = am[i * w + k].abs()
+            if cand > best {
+                best = cand
+                p = i
+            }
+            i += 1
+        }
+        if !best.is_finite() {
+            fail bml.core.Error.NonFinite { index: k }
+        }
+        if best <= tol {
+            fail bml.core.Error.Singular { pivot: k }
+        }
+        if p != k {
+            let p_row = p * w
+            let j: u64 = k
+            while j < w {
+                let tmp = am[k_row + j]
+                am[k_row + j] = am[p_row + j]
+                am[p_row + j] = tmp
+                j += 1
+            }
+        }
+        let d = am[k_row + k]
+        let inv_d = 1.0 / d
+        let tail_start = k + 1
+        let tail_len = w - tail_start
+        let i2 = k + 1
+        while i2 < n {
+            let i_row = i2 * w
+            let factor = am[i_row + k] * inv_d
+            if factor != 0.0 {
+                am[i_row + k] = 0.0
+                elim_row_f64(mut am, i_row + tail_start, k_row + tail_start, factor, tail_len)
+            }
+            i2 += 1
+        }
+        k += 1
+    }
+    let x = std.Vec.filled<f64>(n * rhs, 0.0)
+    let xm = x.view_of_mut()
+    let ii: u64 = 0
+    while ii < n {
+        let i = n - 1 - ii
+        let i_row = i * w
+        let d = am[i_row + i]
+        if !d.is_finite() || d == 0.0 {
+            fail bml.core.Error.Singular { pivot: i }
+        }
+        if rhs == 1 {
+            let acc = am[i_row + n] - bml.array.dot_f64_offset(am, i_row + i + 1, xm, i + 1, n - 1 - i)
+            let val = acc / d
+            if !val.is_finite() {
+                fail bml.core.Error.NonFinite { index: i }
+            }
+            xm[i] = val
+        } else {
+            let c: u64 = 0
+            while c < rhs {
+                let acc = am[i_row + n + c]
+                let j = i + 1
+                while j < n {
+                    acc -= am[i_row + j] * xm[j * rhs + c]
+                    j += 1
+                }
+                let val = acc / d
+                if !val.is_finite() {
+                    fail bml.core.Error.NonFinite { index: i * rhs + c }
+                }
+                xm[i * rhs + c] = val
+                c += 1
+            }
+        }
+        ii += 1
+    }
+    x
+}
+
 priv fn solve_core(a: bml.array.Array, b: bml.array.Array) -> Vec<f64> fails { bml.core.Error } {
     let n = a.rows()
     let acols = a.cols()
@@ -46,79 +190,11 @@ priv fn solve_core(a: bml.array.Array, b: bml.array.Array) -> Vec<f64> fails { b
     if rhs == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let av = a.to_f64_vec()
-    let bv = b.to_f64_vec()
-    check_finite(av)?
-    check_finite(bv)?
-    let amax = max_abs(av)
-    let w = n + rhs
-    let aug: Vec<f64> = []
-    for i in 0..n {
-        for j in 0..n {
-            aug.push(av[i * n + j])
-        }
-        for j in 0..rhs {
-            aug.push(bv[i * rhs + j])
-        }
-    }
-    let tol = SINGULAR_TOL * amax
-    for k in 0..n {
-        let p = k
-        let best = aug[k * w + k].abs()
-        for i in k + 1..n {
-            let cand = aug[i * w + k].abs()
-            if cand > best {
-                best = cand
-                p = i
-            }
-        }
-        if !best.is_finite() {
-            fail bml.core.Error.NonFinite { index: k }
-        }
-        if best <= tol {
-            fail bml.core.Error.Singular { pivot: k }
-        }
-        if p != k {
-            for j in 0..w {
-                let tmp = aug[k * w + j]
-                aug[k * w + j] = aug[p * w + j]
-                aug[p * w + j] = tmp
-            }
-        }
-        let d = aug[k * w + k]
-        for i in k + 1..n {
-            let factor = aug[i * w + k] / d
-            if factor != 0.0 {
-                aug[i * w + k] = 0.0
-                for j in k + 1..w {
-                    aug[i * w + j] = aug[i * w + j] - factor * aug[k * w + j]
-                }
-            }
-        }
-    }
-    let x: Vec<f64> = []
-    for _ in 0..(n * rhs) {
-        x.push(0.0)
-    }
-    for ii in 0..n {
-        let i = n - 1 - ii
-        let d = aug[i * w + i]
-        if !d.is_finite() || d == 0.0 {
-            fail bml.core.Error.Singular { pivot: i }
-        }
-        for c in 0..rhs {
-            let acc = aug[i * w + n + c]
-            for j in i + 1..n {
-                acc -= aug[i * w + j] * x[j * rhs + c]
-            }
-            let val = acc / d
-            if !val.is_finite() {
-                fail bml.core.Error.NonFinite { index: i * rhs + c }
-            }
-            x[i * rhs + c] = val
-        }
-    }
-    x
+    let a_owned = if a.dtype() == .F64 { [] } else { a.to_f64_vec() }
+    let av = match a.as_f64_slice() { .Some(s) => s, .None => a_owned.view_of() }
+    let b_owned = if b.dtype() == .F64 { [] } else { b.to_f64_vec() }
+    let bv = match b.as_f64_slice() { .Some(s) => s, .None => b_owned.view_of() }
+    solve_core_slices(av, bv, n, rhs)?
 }
 
 /// Solve the square linear system A x = b with partial-pivoting Gaussian elimination.
@@ -138,10 +214,12 @@ pub fn solve(a: bml.array.Array, b: bml.array.Vector) -> bml.array.Vector fails 
     if b.len() != n {
         fail bml.core.Error.DimensionMismatch { lhs: n, rhs: b.len() }
     }
-    let bvals = b.to_f64_vec()
-    let bmat = bml.array.Array.from_f64(n, 1, bvals)?
-    let x = solve_core(a, bmat)?
-    bml.array.Vector.from_f64(x)
+    let a_owned = if a.dtype() == .F64 { [] } else { a.to_f64_vec() }
+    let av = match a.as_f64_slice() { .Some(s) => s, .None => a_owned.view_of() }
+    let b_owned = if b.dtype() == .F64 { [] } else { b.to_f64_vec() }
+    let bv = match b.as_f64_slice() { .Some(s) => s, .None => b_owned.view_of() }
+    let x = solve_core_slices(av, bv, n, 1)?
+    bml.array.Vector.from_vec_f64(move x)
 }
 
 /// Solve A X = B for an n x n matrix A and an n x rhs matrix B.
@@ -167,7 +245,7 @@ pub fn solve_matrix(a: bml.array.Array, b: bml.array.Array) -> bml.array.Array f
         fail bml.core.Error.EmptyInput
     }
     let x = solve_core(a, b)?
-    bml.array.Array.from_f64(n, rhs, x)?
+    bml.array.Array.from_vec_f64(n, rhs, move x)?
 }
 
 /// Matrix inverse computed by solving A X = I with partial-pivoting elimination.
@@ -182,26 +260,23 @@ pub fn inv(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
     if n == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let eye: Vec<f64> = []
-    for i in 0..n {
-        for j in 0..n {
-            if i == j {
-                eye.push(1.0)
-            } else {
-                eye.push(0.0)
-            }
-        }
-    }
-    let id = bml.array.Array.from_f64(n, n, eye)?
-    let x = solve_core(a, id)?
-    bml.array.Array.from_f64(n, n, x)?
+    let eye = std.Vec.filled<f64>(n * n, 0.0)
+    let em = eye.view_of_mut()
+    let i: u64 = 0
+    while i < n { em[i * n + i] = 1.0; i += 1 }
+    let a_owned = if a.dtype() == .F64 { [] } else { a.to_f64_vec() }
+    let av = match a.as_f64_slice() { .Some(s) => s, .None => a_owned.view_of() }
+    let x = solve_core_slices(av, eye.view_of(), n, n)?
+    bml.array.Array.from_vec_f64(n, n, move x)?
 }
 
-/// Determinant of a square matrix via partial-pivoting elimination.
-/// Returns 0.0 when the matrix is singular under the threshold
-/// |pivot| <= 1e-14 * max_abs(A). Fails InvalidShape for non-square A,
-/// EmptyInput for a 0 x 0 matrix, and NonFinite for non-finite entries.
-pub fn det(a: bml.array.Array) -> f64 fails { bml.core.Error } {
+/// Sign and natural logarithm of the absolute determinant `(sign, logabsdet)` via
+/// row-equilibrated partial-pivoting elimination, matching `numpy.linalg.slogdet`.
+/// Returns `(0.0, -inf)` when the matrix has a zero row or an equilibrated pivot
+/// with `|pivot| <= SINGULAR_TOL`. Fails InvalidShape for non-square A, EmptyInput
+/// for a 0 x 0 matrix, and NonFinite for non-finite entries.
+@overflow(wrap)
+pub fn slogdet(a: bml.array.Array) -> (f64, f64) fails { bml.core.Error } {
     let n = a.rows()
     let acols = a.cols()
     if acols != n {
@@ -210,51 +285,93 @@ pub fn det(a: bml.array.Array) -> f64 fails { bml.core.Error } {
     if n == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let av = a.to_f64_vec()
+    let a_owned = if a.dtype() == .F64 { [] } else { a.to_f64_vec() }
+    let av = match a.as_f64_slice() { .Some(s) => s, .None => a_owned.view_of() }
     check_finite(av)?
-    let amax = max_abs(av)
-    let tol = SINGULAR_TOL * amax
-    let lu: Vec<f64> = []
-    for i in 0..(n * n) {
-        lu.push(av[i])
+    let lu = std.Vec.filled<f64>(n * n, 0.0)
+    let lm = lu.view_of_mut()
+    let logabs: f64 = 0.0
+    let ri: u64 = 0
+    while ri < n {
+        let off = ri * n
+        let rmax: f64 = 0.0
+        let j0: u64 = 0
+        while j0 < n {
+            let v = av[off + j0].abs()
+            if v > rmax { rmax = v }
+            j0 += 1
+        }
+        if rmax == 0.0 {
+            return (0.0, std.f64.NEG_INFINITY)
+        }
+        logabs += rmax.ln()
+        let inv_r = 1.0 / rmax
+        let j1: u64 = 0
+        while j1 < n {
+            lm[off + j1] = av[off + j1] * inv_r
+            j1 += 1
+        }
+        ri += 1
     }
     let sign: f64 = 1.0
-    let product: f64 = 1.0
-    for k in 0..n {
+    let k: u64 = 0
+    while k < n {
         let p = k
-        let best = lu[k * n + k].abs()
-        for i in k + 1..n {
-            let cand = lu[i * n + k].abs()
+        let k_row = k * n
+        let best = lm[k_row + k].abs()
+        let i = k + 1
+        while i < n {
+            let cand = lm[i * n + k].abs()
             if cand > best {
                 best = cand
                 p = i
             }
+            i += 1
         }
         if !best.is_finite() {
             fail bml.core.Error.NonFinite { index: k }
         }
-        if best <= tol {
-            return 0.0
+        if best <= SINGULAR_TOL {
+            return (0.0, std.f64.NEG_INFINITY)
         }
         if p != k {
-            for j in 0..n {
-                let tmp = lu[k * n + j]
-                lu[k * n + j] = lu[p * n + j]
-                lu[p * n + j] = tmp
+            let p_row = p * n
+            let j = k
+            while j < n {
+                let tmp = lm[k_row + j]
+                lm[k_row + j] = lm[p_row + j]
+                lm[p_row + j] = tmp
+                j += 1
             }
             sign = -sign
         }
-        let pivot = lu[k * n + k]
-        product *= pivot
-        for i in k + 1..n {
-            let factor = lu[i * n + k] / pivot
-            if factor != 0.0 {
-                lu[i * n + k] = 0.0
-                for j in k + 1..n {
-                    lu[i * n + j] = lu[i * n + j] - factor * lu[k * n + j]
-                }
-            }
+        let pivot = lm[k_row + k]
+        if pivot < 0.0 {
+            sign = -sign
         }
+        logabs += pivot.abs().ln()
+        let inv_p = 1.0 / pivot
+        let tail_start = k + 1
+        let tail_len = n - tail_start
+        let i2 = k + 1
+        while i2 < n {
+            let i_row = i2 * n
+            let factor = lm[i_row + k] * inv_p
+            if factor != 0.0 {
+                lm[i_row + k] = 0.0
+                elim_row_f64(mut lm, i_row + tail_start, k_row + tail_start, factor, tail_len)
+            }
+            i2 += 1
+        }
+        k += 1
     }
-    sign * product
+    (sign, logabs)
+}
+
+/// Determinant of a square matrix computed via `slogdet` to avoid intermediate
+/// pivot-product overflow or underflow when large and small rows cancel.
+/// Returns 0.0 when singular under the row-equilibrated `SINGULAR_TOL` threshold.
+pub fn det(a: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let (sign, logabs) = slogdet(a)?
+    if sign == 0.0 { 0.0 } else { sign * logabs.exp() }
 }

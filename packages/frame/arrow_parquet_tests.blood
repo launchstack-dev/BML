@@ -1,0 +1,134 @@
+namespace bml.frame
+
+priv fn make_all_dtypes_df() -> DataFrame fails { bml.core.Error } {
+    let c_f64 = Column.from_f64_masked("f64", [1.5, -2.25, 0.0, 3.125], [true, true, false, true])?
+    let c_f32 = Column.from_f32_masked("f32", [0.5f32, 0.0f32, -1.5f32, 2.0f32], [true, false, true, true])?
+    let c_i64 = Column.from_i64_masked("i64", [10i64, -20i64, 30i64, 0i64], [true, true, true, false])?
+    let c_bool = Column.from_bool_masked("flag", [true, false, true, false], [true, false, true, true])?
+    let c_str = Column.from_str_masked("label", ["alpha", "b,c", "", "delta"], [true, true, false, true])?
+    DataFrame.new([c_f64, c_f32, c_i64, c_bool, c_str])?
+}
+
+priv fn assert_all_dtypes_equal(a: DataFrame, b: DataFrame) -> () fails { bml.core.Error } {
+    assert a.nrows() == b.nrows()
+    assert a.ncols() == b.ncols()
+    for j in 0..a.ncols() {
+        let ca = a.column_at(j)?
+        let cb = b.column_at(j)?
+        assert ca.name() == cb.name()
+        assert ca.dtype() == cb.dtype()
+        for i in 0..a.nrows() {
+            assert ca.is_null(i)? == cb.is_null(i)?
+            if !ca.is_null(i)? {
+                match ca.dtype() {
+                    .F64 => assert std.f64.to_bits(ca.get_f64(i)?) == std.f64.to_bits(cb.get_f64(i)?)
+                    .F32 => assert std.f32.to_bits(ca.get_f32(i)?) == std.f32.to_bits(cb.get_f32(i)?)
+                    .I64 => assert ca.get_i64(i)? == cb.get_i64(i)?
+                    .Bool => assert ca.get_bool(i)? == cb.get_bool(i)?
+                    .Str => assert ca.get_str(i)? == cb.get_str(i)?
+                }
+            }
+        }
+    }
+}
+
+test "Arrow RecordBatch and IPC stream round-trip all five dtypes and nulls" {
+    let df = make_all_dtypes_df()?
+    let batch = df.to_arrow_batch()?
+    assert batch.num_rows() == 4
+    assert batch.num_columns() == 5
+    let from_batch = DataFrame.from_arrow_batch(batch)?
+    assert_all_dtypes_equal(df, from_batch)?
+
+    let ipc = df.to_arrow_ipc()?
+    assert ipc.len() > 32
+    let from_ipc = DataFrame.from_arrow_ipc(ipc)?
+    assert_all_dtypes_equal(df, from_ipc)?
+}
+
+test "Arrow IPC stream round-trips empty batch and rejects corruption" {
+    let empty = DataFrame.new([
+        Column.empty("x", .F64),
+        Column.empty("k", .I64),
+        Column.empty("s", .Str),
+    ])?
+    let ipc = empty.to_arrow_ipc()?
+    let back = DataFrame.from_arrow_ipc(ipc)?
+    assert back.nrows() == 0
+    assert back.ncols() == 3
+    assert back.column_at(0)?.dtype() == .F64
+    assert back.column_at(1)?.dtype() == .I64
+    assert back.column_at(2)?.dtype() == .Str
+
+    let bad = try {
+        let _ = DataFrame.from_arrow_ipc([0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 1u8, 2u8])?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => false
+    }
+    assert bad
+}
+
+test "official csv bridge round-trips quoted fields, newlines, TSV, and nulls" {
+    let text = "id,flag,score,note\n1,true,1.5,\"hello, world\"\n2,false,,\"line1\nline2\"\n3,,3.25,\"say \"\"hi\"\"\"\n"
+    let df_off = DataFrame.from_csv_official(text, true, ',')?
+    let df_ref = DataFrame.from_csv(text, true, ',')?
+    assert_all_dtypes_equal(df_off, df_ref)?
+
+    let exported = df_off.to_csv_official(',')?
+    let roundtrip = DataFrame.from_csv_official(exported, true, ',')?
+    assert_all_dtypes_equal(df_off, roundtrip)?
+
+    let tsv = df_off.to_csv_official('\t')?
+    let from_tsv = DataFrame.from_csv_official(tsv, true, '\t')?
+    assert_all_dtypes_equal(df_off, from_tsv)?
+
+    let bad_empty = try {
+        let _ = DataFrame.from_csv_official("", true, ',')?
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true
+        _ => false
+    }
+    assert bad_empty
+
+    let bad_dup = try {
+        let _ = DataFrame.from_csv_official("a,a\n1,2\n", true, ',')?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN } => true
+        _ => false
+    }
+    assert bad_dup
+}
+
+test "parquet bridge rejects bad magic and truncated buffers" {
+    let bad_magic = std.bytes.of_str("NOT_PARQUET_BYTES_123456")
+    let r1 = try {
+        let _ = parquet_inspect(bad_magic)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => false
+    }
+    assert r1
+
+    let r2 = try {
+        let _ = parquet_column_stats([0u8, 1u8, 2u8, 3u8], "x")?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => false
+    }
+    assert r2
+
+    let r3 = try {
+        let _ = parquet_sum_i64(bad_magic, "x")?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => false
+    }
+    assert r3
+}

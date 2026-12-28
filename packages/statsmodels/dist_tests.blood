@@ -53,6 +53,9 @@ test "f upper tail known values" {
     assert f_sf(0.0, 2.0, 5.0) == 1.0
     assert f_sf(std.f64.INFINITY, 2.0, 5.0) == 0.0
     assert std.f64.is_nan(f_sf(1.0, 0.0, 5.0))
+    // Small x with moderate-large b: I_x(1, 500) = 1 - (1 - x)^500 ~= 500*x - 124750*x^2 = 4.9999999987525e-10.
+    let ix_tiny = reg_inc_beta(1.0, 500.0, 1.0e-12)
+    assert (ix_tiny - 4.9999999987525e-10).abs() < 1.0e-18
 }
 
 test "chi-square upper tail known values" {

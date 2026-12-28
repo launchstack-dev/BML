@@ -1,0 +1,670 @@
+namespace bml.array
+
+// Official `blas` (anomalyco/blood@v0.0.19) service bridge and pure-Blood
+// SIMD BLAS provider (`SimdBlas`).
+//
+// `matmul_blas`, `matvec_blas`, and `dot_blas` require `blas.Blas`, so callers
+// run pure Blood via `provide { blas.Ref }` (the default), upgrade to BML's
+// pure-Blood cache-blocked SIMD kernels via `provide { bml.array.SimdBlas }`
+// (zero FFI, DT_NEEDED = [libc.so.6]), or opt into native LP64 CBLAS
+// (`blas.cblas.Live`) in their own application.
+
+priv fn map_blas_err(err: blas.Error) -> bml.core.Error {
+    match err {
+        .InvalidStride { .. } => bml.core.Error.InvalidConfig { code: 1001 }
+        .InvalidLeadingDim { expected, actual } => bml.core.Error.DimensionMismatch { lhs: expected, rhs: actual }
+        .BufferTooSmall { expected, actual } => bml.core.Error.DimensionMismatch { lhs: expected, rhs: actual }
+        .DimensionOverflow => bml.core.Error.InvalidConfig { code: 1002 }
+    }
+}
+
+priv fn simd_blas_strides(trans: blas.Transpose, ld: u64) -> (u64, u64) {
+    match trans {
+        .NoTrans => (ld, 1u64),
+        .Trans => (1u64, ld),
+    }
+}
+
+priv fn resolve_dnrm2_overflow_local(scale: f64, ssq: f64, r: f64) -> f64 {
+    let scale_down = std.f64.from_bits(0x3bf0_0000_0000_0000u64)
+    let max_s = std.f64.from_bits(0x7bef_ffff_ffff_ffffu64)
+    let next_s = std.f64.from_bits(0x7bf0_0000_0000_0000u64)
+    let half_ulp_s = std.f64.from_bits(0x7890_0000_0000_0000u64)
+    let s = scale * scale_down
+    let p_hi = s * r
+    let gap = if p_hi == next_s {
+        half_ulp_s
+    } else if p_hi == max_s {
+        -half_ulp_s
+    } else {
+        return if p_hi > next_s { std.f64.INFINITY } else { std.f64.MAX }
+    }
+    let p_lo = std.f64.fma(s, r, -p_hi)
+    let r_lo = std.f64.fma(-r, r, ssq) / (2.0f64 * r)
+    if std.f64.fma(s, r_lo, gap + p_lo) < 0.0f64 {
+        std.f64.MAX
+    } else {
+        std.f64.INFINITY
+    }
+}
+
+/// Pure-Blood SIMD provider for `blas.Blas` backed by `bml.array` cache-blocked
+/// FMA kernels on contiguous operands, with exact strided fallbacks and full
+/// CBLAS/Ref validation and `beta == 0.0` NaN-clearing semantics (zero FFI).
+pub layer SimdBlas: blas.Blas {
+    @overflow(wrap)
+    fn sdot(n: u64, x: [f32], incx: u64, y: [f32], incy: u64) -> f32 fails { blas.Error } {
+        blas.validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        if n == 0u64 { return 0.0f32 }
+        if incx == 1u64 && incy == 1u64 {
+            let acc = std.simd.f32x8.splat(0.0f32)
+            let i: u64 = 0
+            while i + 8 <= n {
+                acc = std.simd.f32x8.fma(
+                    std.simd.f32x8.load_slice(x, i),
+                    std.simd.f32x8.load_slice(y, i),
+                    acc,
+                )
+                i += 8
+            }
+            let total = std.simd.f32x8.reduce_add(acc)
+            while i < n {
+                total += x[i] * y[i]
+                i += 1
+            }
+            return total
+        }
+        let acc: f32 = 0.0f32
+        for i in 0u64..n {
+            acc += x[i * incx] * y[i * incy]
+        }
+        acc
+    }
+
+    @overflow(wrap)
+    fn ddot(n: u64, x: [f64], incx: u64, y: [f64], incy: u64) -> f64 fails { blas.Error } {
+        blas.validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        if n == 0u64 { return 0.0f64 }
+        if incx == 1u64 && incy == 1u64 {
+            return dot_f64_offset(x, 0, y, 0, n)
+        }
+        let acc: f64 = 0.0f64
+        for i in 0u64..n {
+            acc += x[i * incx] * y[i * incy]
+        }
+        acc
+    }
+
+    @overflow(wrap)
+    fn saxpy(n: u64, alpha: f32, x: [f32], incx: u64, mut y: [f32], incy: u64) fails { blas.Error } {
+        blas.validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        if n == 0u64 || alpha == 0.0f32 { return }
+        if incx == 1u64 && incy == 1u64 {
+            let av = std.simd.f32x8.splat(alpha)
+            let i: u64 = 0
+            while i + 8 <= n {
+                let yv = std.simd.f32x8.fma(av, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i))
+                std.simd.f32x8.store_slice(yv, mut y, i)
+                i += 8
+            }
+            while i < n {
+                y[i] += alpha * x[i]
+                i += 1
+            }
+            return
+        }
+        for i in 0u64..n {
+            y[i * incy] += alpha * x[i * incx]
+        }
+    }
+
+    @overflow(wrap)
+    fn daxpy(n: u64, alpha: f64, x: [f64], incx: u64, mut y: [f64], incy: u64) fails { blas.Error } {
+        blas.validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        if n == 0u64 || alpha == 0.0f64 { return }
+        if incx == 1u64 && incy == 1u64 {
+            axpy_f64_offset(mut y, 0, x, 0, alpha, n)
+            return
+        }
+        for i in 0u64..n {
+            y[i * incy] += alpha * x[i * incx]
+        }
+    }
+
+    @overflow(wrap)
+    fn sscal(n: u64, alpha: f32, mut x: [f32], incx: u64) fails { blas.Error } {
+        blas.validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 || alpha == 1.0f32 { return }
+        if incx == 1u64 {
+            let av = std.simd.f32x8.splat(alpha)
+            let i: u64 = 0
+            while i + 8 <= n {
+                std.simd.f32x8.store_slice(std.simd.f32x8.mul(av, std.simd.f32x8.load_slice(x, i)), mut x, i)
+                i += 8
+            }
+            while i < n {
+                x[i] = alpha * x[i]
+                i += 1
+            }
+            return
+        }
+        for i in 0u64..n {
+            x[i * incx] = alpha * x[i * incx]
+        }
+    }
+
+    @overflow(wrap)
+    fn dscal(n: u64, alpha: f64, mut x: [f64], incx: u64) fails { blas.Error } {
+        blas.validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 || alpha == 1.0f64 { return }
+        if incx == 1u64 {
+            let av = std.simd.f64x4.splat(alpha)
+            let i: u64 = 0
+            while i + 4 <= n {
+                std.simd.f64x4.store_slice(std.simd.f64x4.mul(av, std.simd.f64x4.load_slice(x, i)), mut x, i)
+                i += 4
+            }
+            while i < n {
+                x[i] = alpha * x[i]
+                i += 1
+            }
+            return
+        }
+        for i in 0u64..n {
+            x[i * incx] = alpha * x[i * incx]
+        }
+    }
+
+    fn snrm2(n: u64, x: [f32], incx: u64) -> f32 fails { blas.Error } {
+        blas.validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 { return 0.0f32 }
+        let scale: f64 = 0.0f64
+        let ssq: f64 = 1.0f64
+        let has_inf: bool = false
+        for i in 0u64..n {
+            let v = x[i * incx]
+            if v.is_nan() { return std.f32.NAN }
+            if v.is_infinite() {
+                has_inf = true
+            } else if !has_inf {
+                let ax = v.to_f64().abs()
+                if ax != 0.0f64 {
+                    if scale < ax {
+                        let r = scale / ax
+                        ssq = 1.0f64 + ssq * r * r
+                        scale = ax
+                    } else {
+                        let r = ax / scale
+                        ssq += r * r
+                    }
+                }
+            }
+        }
+        if has_inf { return std.f32.INFINITY }
+        (scale * ssq.sqrt()).to_f32()
+    }
+
+    fn dnrm2(n: u64, x: [f64], incx: u64) -> f64 fails { blas.Error } {
+        blas.validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 { return 0.0f64 }
+        let scale: f64 = 0.0f64
+        let ssq: f64 = 1.0f64
+        let has_inf: bool = false
+        for i in 0u64..n {
+            let v = x[i * incx]
+            if v.is_nan() { return std.f64.NAN }
+            if v.is_infinite() {
+                has_inf = true
+            } else if !has_inf {
+                let ax = v.abs()
+                if ax != 0.0f64 {
+                    if scale < ax {
+                        let r = scale / ax
+                        ssq = 1.0f64 + ssq * r * r
+                        scale = ax
+                    } else {
+                        let r = ax / scale
+                        ssq += r * r
+                    }
+                }
+            }
+        }
+        if has_inf { return std.f64.INFINITY }
+        let r = ssq.sqrt()
+        let prod = scale * r
+        if prod.is_infinite() || (prod == std.f64.MAX && ssq > 1.0f64) {
+            resolve_dnrm2_overflow_local(scale, ssq, r)
+        } else {
+            prod
+        }
+    }
+
+    @overflow(wrap)
+    fn sgemv(
+        trans: blas.Transpose,
+        m: u64,
+        n: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        x: [f32],
+        incx: u64,
+        beta: f32,
+        mut y: [f32],
+        incy: u64,
+    ) fails { blas.Error } {
+        blas.validate_gemv(trans, m, n, lda, a.len(), incx, x.len(), incy, y.len())?
+        let (len_x, len_y) = blas.gemv_lens(trans, m, n)
+        if len_y == 0u64 { return }
+        blas.scale_or_zero_vec_f32(len_y, beta, mut y, incy)?
+        if alpha == 0.0f32 || len_x == 0u64 { return }
+        let (as_i, as_j) = simd_blas_strides(trans, lda)
+        for i in 0u64..len_y {
+            let acc: f32 = 0.0f32
+            let base = i * as_i
+            for j in 0u64..len_x {
+                acc += a[base + j * as_j] * x[j * incx]
+            }
+            y[i * incy] += alpha * acc
+        }
+    }
+
+    @overflow(wrap)
+    fn dgemv(
+        trans: blas.Transpose,
+        m: u64,
+        n: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        x: [f64],
+        incx: u64,
+        beta: f64,
+        mut y: [f64],
+        incy: u64,
+    ) fails { blas.Error } {
+        blas.validate_gemv(trans, m, n, lda, a.len(), incx, x.len(), incy, y.len())?
+        let (len_x, len_y) = blas.gemv_lens(trans, m, n)
+        if len_y == 0u64 { return }
+        blas.scale_or_zero_vec_f64(len_y, beta, mut y, incy)?
+        if alpha == 0.0f64 || len_x == 0u64 { return }
+        if incx == 1u64 && incy == 1u64 {
+            match trans {
+                .NoTrans => {
+                    for i in 0u64..m {
+                        y[i] += alpha * dot_f64_offset(a, i * lda, x, 0, n)
+                    }
+                    return
+                }
+                .Trans => {
+                    for i in 0u64..m {
+                        axpy_f64_offset(mut y, 0, a, i * lda, alpha * x[i], n)
+                    }
+                    return
+                }
+            }
+        }
+        let (as_i, as_j) = simd_blas_strides(trans, lda)
+        for i in 0u64..len_y {
+            let acc: f64 = 0.0f64
+            let base = i * as_i
+            for j in 0u64..len_x {
+                acc += a[base + j * as_j] * x[j * incx]
+            }
+            y[i * incy] += alpha * acc
+        }
+    }
+
+    @overflow(wrap)
+    fn sgemm(
+        trans_a: blas.Transpose,
+        trans_b: blas.Transpose,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        b: [f32],
+        ldb: u64,
+        beta: f32,
+        mut c: [f32],
+        ldc: u64,
+    ) fails { blas.Error } {
+        blas.validate_gemm(trans_a, trans_b, m, n, k, lda, a.len(), ldb, b.len(), ldc, c.len())?
+        if m == 0u64 || n == 0u64 { return }
+        blas.scale_or_zero_matrix_f32(m, n, beta, mut c, ldc)?
+        if alpha == 0.0f32 || k == 0u64 { return }
+        if trans_a == .NoTrans && trans_b == .NoTrans && lda == k && ldb == n && ldc == n && alpha == 1.0f32 && beta == 0.0f32 {
+            gemm_f32_into(a, b, mut c, m, k, n)
+            return
+        }
+        let (as_i, as_p) = simd_blas_strides(trans_a, lda)
+        let (bs_p, bs_j) = simd_blas_strides(trans_b, ldb)
+        for i in 0u64..m {
+            let c_row = i * ldc
+            let a_base = i * as_i
+            for j in 0u64..n {
+                let acc: f32 = 0.0f32
+                let b_base = j * bs_j
+                for p in 0u64..k {
+                    acc += a[a_base + p * as_p] * b[b_base + p * bs_p]
+                }
+                c[c_row + j] += alpha * acc
+            }
+        }
+    }
+
+    @overflow(wrap)
+    fn dgemm(
+        trans_a: blas.Transpose,
+        trans_b: blas.Transpose,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        b: [f64],
+        ldb: u64,
+        beta: f64,
+        mut c: [f64],
+        ldc: u64,
+    ) fails { blas.Error } {
+        blas.validate_gemm(trans_a, trans_b, m, n, k, lda, a.len(), ldb, b.len(), ldc, c.len())?
+        if m == 0u64 || n == 0u64 { return }
+        blas.scale_or_zero_matrix_f64(m, n, beta, mut c, ldc)?
+        if alpha == 0.0f64 || k == 0u64 { return }
+
+        let a_packed = match trans_a { .NoTrans => lda == k, .Trans => lda == m }
+        let b_packed = match trans_b { .NoTrans => ldb == n, .Trans => ldb == k }
+        if a_packed && b_packed && ldc == n {
+            if alpha == 1.0f64 {
+                let acc = beta != 0.0f64
+                match (trans_a, trans_b) {
+                    (.NoTrans, .NoTrans) => { gemm_f64_acc_into(a, b, mut c, m, k, n, acc); return }
+                    (.NoTrans, .Trans) => { gemm_f64_nt_into(a, b, mut c, m, k, n, acc); return }
+                    (.Trans, .NoTrans) => { gemm_f64_tn_into(a, b, mut c, m, k, n, acc); return }
+                    (.Trans, .Trans) => {}
+                }
+            } else {
+                match (trans_a, trans_b) {
+                    (.NoTrans, .NoTrans) => {
+                        let tmp = std.Vec.filled<f64>(m * n, 0.0)
+                        gemm_f64_acc_into(a, b, mut tmp.view_of_mut(), m, k, n, false)
+                        axpy_f64_offset(mut c, 0, tmp.view_of(), 0, alpha, m * n)
+                        return
+                    }
+                    (.NoTrans, .Trans) => {
+                        let tmp = std.Vec.filled<f64>(m * n, 0.0)
+                        gemm_f64_nt_into(a, b, mut tmp.view_of_mut(), m, k, n, false)
+                        axpy_f64_offset(mut c, 0, tmp.view_of(), 0, alpha, m * n)
+                        return
+                    }
+                    (.Trans, .NoTrans) => {
+                        let tmp = std.Vec.filled<f64>(m * n, 0.0)
+                        gemm_f64_tn_into(a, b, mut tmp.view_of_mut(), m, k, n, false)
+                        axpy_f64_offset(mut c, 0, tmp.view_of(), 0, alpha, m * n)
+                        return
+                    }
+                    (.Trans, .Trans) => {}
+                }
+            }
+        }
+
+        let (as_i, as_p) = simd_blas_strides(trans_a, lda)
+        let (bs_p, bs_j) = simd_blas_strides(trans_b, ldb)
+        for i in 0u64..m {
+            let c_row = i * ldc
+            let a_base = i * as_i
+            for j in 0u64..n {
+                let acc: f64 = 0.0f64
+                let b_base = j * bs_j
+                for p in 0u64..k {
+                    acc += a[a_base + p * as_p] * b[b_base + p * bs_p]
+                }
+                c[c_row + j] += alpha * acc
+            }
+        }
+    }
+}
+
+/// Matrix multiplication delegated to any `blas.Blas` provider (`blas.Ref` or `bml.array.SimdBlas`).
+/// Uses `sgemm` for `F32 x F32 -> F32` and `dgemm` otherwise (mixed dtypes promote to `F64`).
+pub fn Array.matmul_blas(a: Array, b: Array) -> Array needs { blas.Blas } fails { bml.core.Error } {
+    if a.cols != b.rows {
+        fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.rows }
+    }
+    let m = a.rows
+    let k = a.cols
+    let n = b.cols
+    let out_f32 = a.dtype() == .F32 && b.dtype() == .F32
+    if m == 0 || n == 0 {
+        return Array.zeros(if out_f32 { .F32 } else { .F64 }, m, n)?
+    }
+    if k == 0 {
+        return Array.zeros(if out_f32 { .F32 } else { .F64 }, m, n)?
+    }
+    if out_f32 {
+        let av = a.as_f32_slice() ?? []
+        let bv = b.as_f32_slice() ?? []
+        let cv = std.Vec.filled<f32>(m * n, 0.0f32)
+        try {
+            blas.Blas.sgemm(.NoTrans, .NoTrans, m, n, k, 1.0f32, av, k, bv, n, 0.0f32, mut cv, n)?
+        } catch {
+            err => fail map_blas_err(err)
+        }
+        Array.from_vec_f32(m, n, move cv)?
+    } else {
+        let cv = std.Vec.filled<f64>(m * n, 0.0)
+        match (a.as_f64_slice(), b.as_f64_slice()) {
+            (.Some(av), .Some(bv)) => {
+                try {
+                    blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, av, k, bv, n, 0.0, mut cv, n)?
+                } catch {
+                    err => fail map_blas_err(err)
+                }
+            }
+            _ => {
+                let av = a.to_f64_vec()
+                let bv = b.to_f64_vec()
+                try {
+                    blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, av, k, bv, n, 0.0, mut cv, n)?
+                } catch {
+                    err => fail map_blas_err(err)
+                }
+            }
+        }
+        Array.from_vec_f64(m, n, move cv)?
+    }
+}
+
+/// Matrix-vector multiplication delegated to any `blas.Blas` provider (`blas.Ref` or `bml.array.SimdBlas`).
+pub fn Array.matvec_blas(a: Array, x: Vector) -> Vector needs { blas.Blas } fails { bml.core.Error } {
+    if a.cols != x.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: x.len() }
+    }
+    let m = a.rows
+    let n = a.cols
+    let out_f32 = a.dtype() == .F32 && x.dtype() == .F32
+    if m == 0 || n == 0 {
+        return Vector.zeros(if out_f32 { .F32 } else { .F64 }, m)
+    }
+    if out_f32 {
+        let av = a.as_f32_slice() ?? []
+        let xv = x.as_f32_slice() ?? []
+        let yv = std.Vec.filled<f32>(m, 0.0f32)
+        try {
+            blas.Blas.sgemv(.NoTrans, m, n, 1.0f32, av, n, xv, 1, 0.0f32, mut yv, 1)?
+        } catch {
+            err => fail map_blas_err(err)
+        }
+        Vector.from_vec_f32(move yv)
+    } else {
+        let yv = std.Vec.filled<f64>(m, 0.0)
+        match (a.as_f64_slice(), x.as_f64_slice()) {
+            (.Some(av), .Some(xv)) => {
+                try {
+                    blas.Blas.dgemv(.NoTrans, m, n, 1.0, av, n, xv, 1, 0.0, mut yv, 1)?
+                } catch {
+                    err => fail map_blas_err(err)
+                }
+            }
+            _ => {
+                let av = a.to_f64_vec()
+                let xv = x.to_f64_vec()
+                try {
+                    blas.Blas.dgemv(.NoTrans, m, n, 1.0, av, n, xv, 1, 0.0, mut yv, 1)?
+                } catch {
+                    err => fail map_blas_err(err)
+                }
+            }
+        }
+        Vector.from_vec_f64(move yv)
+    }
+}
+
+/// Dot product delegated to any `blas.Blas` provider (`blas.Ref` or `bml.array.SimdBlas`).
+pub fn Vector.dot_blas(a: Vector, b: Vector) -> f64 needs { blas.Blas } fails { bml.core.Error } {
+    if a.len() != b.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: a.len(), rhs: b.len() }
+    }
+    let n = a.len()
+    if n == 0 {
+        return 0.0
+    }
+    if a.dtype() == .F32 && b.dtype() == .F32 {
+        let av = a.as_f32_slice() ?? []
+        let bv = b.as_f32_slice() ?? []
+        let res = try {
+            blas.Blas.sdot(n, av, 1, bv, 1)?
+        } catch {
+            err => fail map_blas_err(err)
+        }
+        res.to_f64()
+    } else {
+        match (a.as_f64_slice(), b.as_f64_slice()) {
+            (.Some(av), .Some(bv)) => {
+                try {
+                    blas.Blas.ddot(n, av, 1, bv, 1)?
+                } catch {
+                    err => fail map_blas_err(err)
+                }
+            }
+            _ => {
+                let av = a.to_f64_vec()
+                let bv = b.to_f64_vec()
+                try {
+                    blas.Blas.ddot(n, av, 1, bv, 1)?
+                } catch {
+                    err => fail map_blas_err(err)
+                }
+            }
+        }
+    }
+}
+
+test "matmul_blas, matvec_blas, and dot_blas match Array/Vector via blas.Ref" {
+    provide { blas.Ref } {
+        let a64 = Array.from_f64(2, 3, [1.5, -2.0, 3.25, 0.5, 4.0, -1.5])?
+        let b64 = Array.from_f64(3, 2, [2.0, -1.0, 0.5, 3.0, -2.0, 1.5])?
+        let c_blas = a64.matmul_blas(b64)?
+        let c_ref = a64.matmul(b64)?
+        assert c_blas.shape() == c_ref.shape() && c_blas.dtype() == .F64
+        for i in 0..c_ref.len() {
+            assert (c_blas.get_linear(i)? - c_ref.get_linear(i)?).abs() <= 1e-12
+        }
+
+        let a32 = Array.from_f32(2, 3, [1.0f32, 2.0f32, -3.0f32, 4.0f32, -1.0f32, 0.5f32])?
+        let b32 = Array.from_f32(3, 2, [0.5f32, 1.5f32, -2.0f32, 0.25f32, 1.0f32, -0.5f32])?
+        let c32_blas = a32.matmul_blas(b32)?
+        let c32_ref = a32.matmul(b32)?
+        assert c32_blas.dtype() == .F32
+        for i in 0..c32_ref.len() {
+            assert (c32_blas.get_linear(i)? - c32_ref.get_linear(i)?).abs() <= 1e-5
+        }
+
+        // Mixed f32 @ f64 promotes to f64
+        let c_mix = a32.matmul_blas(b64)?
+        assert c_mix.dtype() == .F64
+        let c_mix_ref = a32.matmul(b64)?
+        for i in 0..c_mix_ref.len() {
+            assert (c_mix.get_linear(i)? - c_mix_ref.get_linear(i)?).abs() <= 1e-12
+        }
+
+        let x64 = Vector.from_f64([1.0, -2.0, 0.5])
+        let mv = a64.matvec_blas(x64)?
+        let mv_ref = a64.matvec(x64)?
+        for i in 0..mv_ref.len() {
+            assert (mv.get(i)? - mv_ref.get(i)?).abs() <= 1e-12
+        }
+
+        let y64 = Vector.from_f64([3.0, 4.0, -6.0])
+        assert (x64.dot_blas(y64)? - x64.dot(y64)?).abs() <= 1e-12
+
+        // Empty boundary cases
+        let e_a = Array.zeros(.F64, 0, 3)?
+        let e_b = Array.zeros(.F64, 3, 2)?
+        assert e_a.matmul_blas(e_b)?.shape() == (0, 2)
+        assert Vector.from_f64([]).dot_blas(Vector.from_f64([]))? == 0.0
+
+        // Shape mismatch errors
+        let bad = try { let _ = a64.matmul_blas(a64)?; false } catch {
+            bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true
+            _ => false
+        }
+        assert bad
+        let bad_dot = try { let _ = x64.dot_blas(Vector.from_f64([1.0]))?; false } catch {
+            bml.core.Error.DimensionMismatch { lhs: 3, rhs: 1 } => true
+            _ => false
+        }
+        assert bad_dot
+    }
+}
+
+test "SimdBlas matches blas.Ref across Level 1, 2, and 3 operations" {
+    let m: u64 = 17
+    let k: u64 = 19
+    let n: u64 = 21
+    let rng = bml.core.SplitMix64.new(31415)
+    let av = std.Vec.with_capacity<f64>(m * k)
+    let bv = std.Vec.with_capacity<f64>(k * n)
+    let bt_v = std.Vec.with_capacity<f64>(n * k)
+    let xv = std.Vec.with_capacity<f64>(k)
+    for _ in 0..(m * k) { av.push(rng.next_f64() - 0.5) }
+    for _ in 0..(k * n) { bv.push(rng.next_f64() - 0.5) }
+    for _ in 0..(n * k) { bt_v.push(rng.next_f64() - 0.5) }
+    for _ in 0..k { xv.push(rng.next_f64() - 0.5) }
+
+    let c_ref = std.Vec.filled<f64>(m * n, std.f64.NAN)
+    let c_simd = std.Vec.filled<f64>(m * n, std.f64.NAN)
+    let c_nt_ref = std.Vec.filled<f64>(m * n, 1.0)
+    let c_nt_simd = std.Vec.filled<f64>(m * n, 1.0)
+    let y_ref = std.Vec.filled<f64>(m, 2.0)
+    let y_simd = std.Vec.filled<f64>(m, 2.0)
+
+    let d_ref = provide { blas.Ref } {
+        blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, av.view_of(), k, bv.view_of(), n, 0.0, mut c_ref.view_of_mut(), n)?
+        blas.Blas.dgemm(.NoTrans, .Trans, m, n, k, -0.75, av.view_of(), k, bt_v.view_of(), k, 0.5, mut c_nt_ref.view_of_mut(), n)?
+        blas.Blas.dgemv(.NoTrans, m, k, 1.25, av.view_of(), k, xv.view_of(), 1, -0.5, mut y_ref.view_of_mut(), 1)?
+        blas.Blas.ddot(k, xv.view_of(), 1, xv.view_of(), 1)?
+    }
+    let d_simd = provide { SimdBlas } {
+        blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, av.view_of(), k, bv.view_of(), n, 0.0, mut c_simd.view_of_mut(), n)?
+        blas.Blas.dgemm(.NoTrans, .Trans, m, n, k, -0.75, av.view_of(), k, bt_v.view_of(), k, 0.5, mut c_nt_simd.view_of_mut(), n)?
+        blas.Blas.dgemv(.NoTrans, m, k, 1.25, av.view_of(), k, xv.view_of(), 1, -0.5, mut y_simd.view_of_mut(), 1)?
+        let a_arr = Array.from_f64(m, k, av.view_of())?
+        let b_arr = Array.from_f64(k, n, bv.view_of())?
+        let prod = a_arr.matmul_blas(b_arr)?
+        assert prod.shape() == (m, n)
+        blas.Blas.ddot(k, xv.view_of(), 1, xv.view_of(), 1)?
+    }
+    assert (d_ref - d_simd).abs() <= 1e-12
+    for i in 0..(m * n) {
+        assert (c_ref[i] - c_simd[i]).abs() <= 1e-12
+        assert (c_nt_ref[i] - c_nt_simd[i]).abs() <= 1e-12
+    }
+    for i in 0..m {
+        assert (y_ref[i] - y_simd[i]).abs() <= 1e-12
+    }
+}

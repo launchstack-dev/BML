@@ -155,20 +155,36 @@ pub fn Csr.to_dense(a: Csr) -> bml.array.Array fails { bml.core.Error } {
     bml.array.Array.from_f64(a.rows, a.cols, vals)?
 }
 
+@overflow(wrap)
+priv fn csr_matvec_slices(indptr: [u64], indices: [u64], data: [f64], rows: u64, xv: [f64], mut out: [f64]) {
+    let i: u64 = 0
+    while i < rows {
+        let acc: f64 = 0.0
+        let p = indptr[i]
+        let end = indptr[i + 1]
+        while p < end {
+            acc += data[p] * xv[indices[p]]
+            p += 1
+        }
+        out[i] = acc
+        i += 1
+    }
+}
+
+@overflow(wrap)
 pub fn Csr.matvec(a: Csr, x: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
     if x.len() != a.cols {
         fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: x.len() }
     }
     x.require_finite()?
-    let out: Vec<f64> = []
-    for i in 0..a.rows {
-        let acc: f64 = 0.0
-        for p in a.indptr[i]..a.indptr[i + 1] {
-            acc += a.data[p] * x.get(a.indices[p])?
-        }
-        out.push(acc)
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
     }
-    bml.array.Vector.from_f64(out)
+    let out = std.Vec.filled<f64>(a.rows, 0.0)
+    csr_matvec_slices(a.indptr.view_of(), a.indices.view_of(), a.data.view_of(), a.rows, xv, mut out.view_of_mut())
+    bml.array.Vector.from_vec_f64(move out)
 }
 
 pub fn Csr.matmat(a: Csr, b: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
@@ -265,7 +281,9 @@ pub fn csr_matvec(a: Csr, x: bml.array.Vector) -> bml.array.Vector fails { bml.c
 }
 
 /// Solve Ax = b by conjugate gradient for a symmetric positive-definite CSR matrix.
+/// Reuses four preallocated work buffers (`x`, `r`, `p`, `ap`) with zero per-iteration heap allocations.
 /// Returns (solution, iterations, residual l2 norm). x0 defaults to zero when None.
+@overflow(wrap)
 pub fn solve_cg(a: Csr, b: bml.array.Vector, x0: Option<bml.array.Vector>, tol: f64, max_iter: u64) -> (bml.array.Vector, u64, f64) fails { bml.core.Error } {
     if a.rows != a.cols { fail bml.core.Error.InvalidShape { rows: a.rows, cols: a.cols } }
     let n = a.rows
@@ -274,55 +292,116 @@ pub fn solve_cg(a: Csr, b: bml.array.Vector, x0: Option<bml.array.Vector>, tol: 
         fail bml.core.Error.InvalidConfig { code: 504 }
     }
     b.require_finite()?
-    let x: Vec<f64> = []
+    let b_owned = if b.dtype() == .F64 { [] } else { b.to_f64_vec() }
+    let bv = match b.as_f64_slice() {
+        .Some(s) => s,
+        .None => b_owned.view_of(),
+    }
+    let x = std.Vec.filled<f64>(n, 0.0)
     match x0 {
         .Some(v) => {
             if v.len() != n { fail bml.core.Error.DimensionMismatch { lhs: n, rhs: v.len() } }
             v.require_finite()?
-            for i in 0..n { x.push(v.get(i)?) }
+            let xm0 = x.view_of_mut()
+            match v.as_f64_slice() {
+                .Some(vs) => { let _ = std.slice.copy_from<f64>(mut xm0, vs) }
+                .None => {
+                    let vv = v.to_f64_vec()
+                    let _ = std.slice.copy_from<f64>(mut xm0, vv.view_of())
+                }
+            }
         }
-        .None => {
-            for _ in 0..n { x.push(0.0) }
+        .None => {}
+    }
+    let indptr_s = a.indptr.view_of()
+    let indices_s = a.indices.view_of()
+    let data_s = a.data.view_of()
+    let ap = std.Vec.filled<f64>(n, 0.0)
+    let r = std.Vec.filled<f64>(n, 0.0)
+    let p = std.Vec.filled<f64>(n, 0.0)
+    csr_matvec_slices(indptr_s, indices_s, data_s, n, x.view_of(), mut ap.view_of_mut())
+    {
+        let rm0 = r.view_of_mut()
+        let pm0 = p.view_of_mut()
+        let aps0 = ap.view_of()
+        let i0: u64 = 0
+        while i0 + 4 <= n {
+            let diff = std.simd.f64x4.sub(std.simd.f64x4.load_slice(bv, i0), std.simd.f64x4.load_slice(aps0, i0))
+            std.simd.f64x4.store_slice(diff, mut rm0, i0)
+            std.simd.f64x4.store_slice(diff, mut pm0, i0)
+            i0 += 4
+        }
+        while i0 < n {
+            let d = bv[i0] - aps0[i0]
+            rm0[i0] = d
+            pm0[i0] = d
+            i0 += 1
         }
     }
-    let xv = bml.array.Vector.from_f64(x.clone())
-    let ax = a.matvec(xv.clone())?
-    let rvals: Vec<f64> = []
-    for i in 0..n { rvals.push(b.get(i)? - ax.get(i)?) }
-    let r = bml.array.Vector.from_f64(rvals)
-    let p = r.clone()
-    let rsold = r.dot(r.clone())?
-    let bnorm = b.dot(b.clone())?.sqrt()
+    let rsold = bml.array.dot_f64_offset(r.view_of(), 0, r.view_of(), 0, n)
+    let bnorm = bml.array.dot_f64_offset(bv, 0, bv, 0, n).sqrt()
     let threshold = tol * if bnorm > 0.0 { bnorm } else { 1.0 }
     let residual = rsold.sqrt()
     if residual <= threshold {
-        return (xv, 0, residual)
+        return (bml.array.Vector.from_vec_f64(move x), 0, residual)
     }
-    let outcome = loop (iter: u64 = 1, x: Vec<f64> = x, r: bml.array.Vector = r, p: bml.array.Vector = p, rsold: f64 = rsold) {
-        let ap = a.matvec(p.clone())?
-        let pap = p.dot(ap.clone())?
+    let iter: u64 = 1
+    loop {
+        csr_matvec_slices(indptr_s, indices_s, data_s, n, p.view_of(), mut ap.view_of_mut())
+        let pap = bml.array.dot_f64_offset(p.view_of(), 0, ap.view_of(), 0, n)
         if !std.f64.is_finite(pap) { fail bml.core.Error.NonFinite { index: iter } }
         if pap <= 0.0 { fail bml.core.Error.Singular { pivot: iter } }
         let alpha = rsold / pap
-        let next_x: Vec<f64> = []
-        for i in 0..n { next_x.push(x[i] + alpha * p.get(i)?) }
-        let rvals2: Vec<f64> = []
-        for i in 0..n { rvals2.push(r.get(i)? - alpha * ap.get(i)?) }
-        let r_new = bml.array.Vector.from_f64(rvals2)
-        let rsnew = r_new.dot(r_new.clone())?
+        {
+            let xm = x.view_of_mut()
+            let rm = r.view_of_mut()
+            let ps = p.view_of()
+            let aps = ap.view_of()
+            let av = std.simd.f64x4.splat(alpha)
+            let i: u64 = 0
+            while i + 4 <= n {
+                let pv = std.simd.f64x4.load_slice(ps, i)
+                let apv = std.simd.f64x4.load_slice(aps, i)
+                let xv = std.simd.f64x4.load_slice(xm, i)
+                let rv = std.simd.f64x4.load_slice(rm, i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(xv, std.simd.f64x4.mul(av, pv)), mut xm, i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.sub(rv, std.simd.f64x4.mul(av, apv)), mut rm, i)
+                i += 4
+            }
+            while i < n {
+                xm[i] = xm[i] + alpha * ps[i]
+                rm[i] = rm[i] - alpha * aps[i]
+                i += 1
+            }
+        }
+        let rsnew = bml.array.dot_f64_offset(r.view_of(), 0, r.view_of(), 0, n)
         let res = rsnew.sqrt()
         if res <= threshold {
-            break (bml.array.Vector.from_f64(next_x), iter, res)
+            return (bml.array.Vector.from_vec_f64(move x), iter, res)
         }
         if iter >= max_iter {
             fail bml.core.Error.NoConvergence { iterations: iter }
         }
         let beta = rsnew / rsold
-        let pvals: Vec<f64> = []
-        for i in 0..n { pvals.push(r_new.get(i)? + beta * p.get(i)?) }
-        continue(iter + 1, next_x, r_new, bml.array.Vector.from_f64(pvals), rsnew)
+        {
+            let pm = p.view_of_mut()
+            let rs = r.view_of()
+            let bvec = std.simd.f64x4.splat(beta)
+            let i: u64 = 0
+            while i + 4 <= n {
+                let rv = std.simd.f64x4.load_slice(rs, i)
+                let pv = std.simd.f64x4.load_slice(pm, i)
+                std.simd.f64x4.store_slice(std.simd.f64x4.add(rv, std.simd.f64x4.mul(bvec, pv)), mut pm, i)
+                i += 4
+            }
+            while i < n {
+                pm[i] = rs[i] + beta * pm[i]
+                i += 1
+            }
+        }
+        rsold = rsnew
+        iter += 1
     }
-    outcome
 }
 
 test "CSR construction, duplicates, access, transpose, and arithmetic" {

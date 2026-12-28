@@ -4,5 +4,6 @@ Package {
     caps: []
     deps: [
         Dep { name: "bml.core", source: .Path { path: "../core" } }
+        Dep { name: "blas", source: .Blood }
     ]
 }

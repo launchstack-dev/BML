@@ -1,0 +1,372 @@
+namespace bml.frame
+
+// Official `arrow`, `parquet`, and `csv` (anomalyco/blood@v0.0.19) bridges.
+// Zero FFI, zero unsafe, caps: [].
+
+/// Summary metadata extracted from an Apache Parquet byte slice via official `parquet`.
+pub struct ParquetSummary {
+    pub version: i32
+    pub num_rows: i64
+    pub num_row_groups: u64
+    pub column_names: Vec<str>
+    pub column_types: Vec<str>
+}
+
+/// Summary statistics for a single Parquet column via `parquet.stats_column_slice`.
+pub struct ParquetColumnStats {
+    pub name: str
+    pub count: u64
+    pub nulls: u64
+    pub has_int: bool
+    pub min_int: i64
+    pub max_int: i64
+    pub has_float: bool
+    pub min_float: f64
+    pub max_float: f64
+}
+
+priv fn arrow_err(_e: arrow.Error) -> bml.core.Error {
+    bml.core.Error.InvalidFormat
+}
+
+priv fn parquet_err(_e: parquet.Error) -> bml.core.Error {
+    bml.core.Error.InvalidFormat
+}
+
+priv fn official_csv_err(_e: csv.Error) -> bml.core.Error {
+    bml.core.Error.InvalidConfig { code: ERR_CSV_SYNTAX }
+}
+
+priv fn bml_dtype_to_arrow(dt: DType) -> arrow.DataType {
+    match dt {
+        .F64 => arrow.DataType.Float64
+        .F32 => arrow.DataType.Float32
+        .I64 => arrow.DataType.Int64
+        .Bool => arrow.DataType.Boolean
+        .Str => arrow.DataType.Utf8
+    }
+}
+
+priv fn col_to_arrow_array(col: Column) -> arrow.Array fails { bml.core.Error } {
+    let n = col.len()
+    match col.dtype() {
+        .F64 => {
+            let b = arrow.Float64Builder.with_capacity(n)
+            for i in 0..n {
+                if col.is_null(i)? { b.append_null() } else { b.append(col.get_f64(i)?) }
+            }
+            b.finish()
+        }
+        .F32 => {
+            let b = arrow.Float32Builder.with_capacity(n)
+            for i in 0..n {
+                if col.is_null(i)? { b.append_null() } else { b.append(col.get_f32(i)?) }
+            }
+            b.finish()
+        }
+        .I64 => {
+            let b = arrow.Int64Builder.with_capacity(n)
+            for i in 0..n {
+                if col.is_null(i)? { b.append_null() } else { b.append(col.get_i64(i)?) }
+            }
+            b.finish()
+        }
+        .Bool => {
+            let b = arrow.BooleanBuilder.with_capacity(n)
+            for i in 0..n {
+                if col.is_null(i)? { b.append_null() } else { b.append(col.get_bool(i)?) }
+            }
+            b.finish()
+        }
+        .Str => {
+            let b = arrow.StringBuilder.with_capacity(n, n * 8)
+            for i in 0..n {
+                if col.is_null(i)? {
+                    b.append_null()
+                } else {
+                    let s = col.get_str(i)?
+                    try { b.append(s)? } catch { e => fail arrow_err(e) }
+                }
+            }
+            b.finish()
+        }
+    }
+}
+
+priv fn arrow_array_to_col(name: str, arr: view arrow.Array) -> Column fails { bml.core.Error } {
+    match arr {
+        .Primitive(pa) => {
+            let n = pa.len()
+            let dt = pa.data_type()
+            match dt {
+                .Float64 => {
+                    let vals: Vec<f64> = []
+                    let valid: Vec<bool> = []
+                    for i in 0..n {
+                        if pa.is_valid(i) {
+                            vals.push(pa.f64_at(i))
+                            valid.push(true)
+                        } else {
+                            vals.push(0.0)
+                            valid.push(false)
+                        }
+                    }
+                    Column.from_f64_masked(name, vals, valid)?
+                }
+                .Float32 => {
+                    let vals: Vec<f32> = []
+                    let valid: Vec<bool> = []
+                    for i in 0..n {
+                        if pa.is_valid(i) {
+                            vals.push(pa.f32_at(i))
+                            valid.push(true)
+                        } else {
+                            vals.push(0.0f32)
+                            valid.push(false)
+                        }
+                    }
+                    Column.from_f32_masked(name, vals, valid)?
+                }
+                .Int64 => {
+                    let vals: Vec<i64> = []
+                    let valid: Vec<bool> = []
+                    for i in 0..n {
+                        if pa.is_valid(i) {
+                            vals.push(pa.i64_at(i))
+                            valid.push(true)
+                        } else {
+                            vals.push(0i64)
+                            valid.push(false)
+                        }
+                    }
+                    Column.from_i64_masked(name, vals, valid)?
+                }
+                _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+            }
+        }
+        .Boolean(ba) => {
+            let n = ba.len()
+            let vals: Vec<bool> = []
+            let valid: Vec<bool> = []
+            for i in 0..n {
+                match ba.get(i) {
+                    .Some(v) => {
+                        vals.push(v)
+                        valid.push(true)
+                    }
+                    .None => {
+                        vals.push(false)
+                        valid.push(false)
+                    }
+                }
+            }
+            Column.from_bool_masked(name, vals, valid)?
+        }
+        .Binary(sa) => {
+            if !sa.is_utf8() {
+                fail bml.core.Error.InvalidConfig { code: ERR_DTYPE }
+            }
+            let n = sa.len()
+            let vals: Vec<str> = []
+            let valid: Vec<bool> = []
+            for i in 0..n {
+                let item = try { sa.get_str(i)? } catch { e => fail arrow_err(e) }
+                match item {
+                    .Some(s) => {
+                        vals.push(s)
+                        valid.push(true)
+                    }
+                    .None => {
+                        vals.push("")
+                        valid.push(false)
+                    }
+                }
+            }
+            Column.from_str_masked(name, vals, valid)?
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Convert a `DataFrame` into an official Apache Arrow `arrow.RecordBatch` preserving
+/// all five `bml.frame` dtypes (`F64`, `F32`, `I64`, `Bool`, `Str`) and validity masks.
+pub fn DataFrame.to_arrow_batch(df: DataFrame) -> arrow.RecordBatch fails { bml.core.Error } {
+    let fields: Vec<arrow.Field> = []
+    let arrays: Vec<arrow.Array> = []
+    for i in 0..df.ncols() {
+        let col = df.column_at(i)?
+        let dt = bml_dtype_to_arrow(col.dtype())
+        let has_nulls = col.null_count() > 0
+        fields.push(arrow.Field.new(col.name(), move dt, has_nulls))
+        arrays.push(col_to_arrow_array(col)?)
+    }
+    let schema = arrow.Schema.new(move fields)
+    try {
+        arrow.RecordBatch.with_row_count(move schema, move arrays, df.nrows())?
+    } catch {
+        e => fail arrow_err(e)
+    }
+}
+
+/// Convert an official Apache Arrow `arrow.RecordBatch` into a `DataFrame`.
+pub fn DataFrame.from_arrow_batch(batch: arrow.RecordBatch) -> DataFrame fails { bml.core.Error } {
+    let schema = batch.schema()
+    let ncols = batch.num_columns()
+    let cols: Vec<Column> = []
+    for i in 0..ncols {
+        let name = schema.fields[i].name.clone()
+        let arr = batch.column(i)
+        cols.push(arrow_array_to_col(name, arr)?)
+    }
+    DataFrame.new(cols)?
+}
+
+/// Serialize a `DataFrame` to official Apache Arrow IPC Stream bytes.
+pub fn DataFrame.to_arrow_ipc(df: DataFrame) -> Vec<u8> fails { bml.core.Error } {
+    let batch = df.to_arrow_batch()?
+    let schema = arrow.Schema.new(batch.schema().fields.clone())
+    let batches: Vec<arrow.RecordBatch> = []
+    batches.push(move batch)
+    let bytes = try {
+        arrow.write_stream(schema, batches)?
+    } catch {
+        e => fail arrow_err(e)
+    }
+    bytes.view_of().to_vec()
+}
+
+/// Deserialize a `DataFrame` from official Apache Arrow IPC Stream bytes.
+pub fn DataFrame.from_arrow_ipc(bytes: [u8]) -> DataFrame fails { bml.core.Error } {
+    let (schema, batches) = try {
+        arrow.read_stream(bytes)?
+    } catch {
+        e => fail arrow_err(e)
+    }
+    if batches.is_empty() {
+        let cols: Vec<Column> = []
+        for f in schema.fields {
+            let dt = match f.data_type {
+                .Float64 => DType.F64
+                .Float32 => DType.F32
+                .Int64 => DType.I64
+                .Boolean => DType.Bool
+                .Utf8 => DType.Str
+                _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+            }
+            cols.push(Column.nulls(f.name, dt, 0))
+        }
+        return DataFrame.new(cols)?
+    }
+    let out = DataFrame.from_arrow_batch(batches[0])?
+    for i in 1..batches.len() {
+        let next = DataFrame.from_arrow_batch(batches[i])?
+        out = out.vstack(next)?
+    }
+    out
+}
+
+/// Inspect Apache Parquet footer metadata over a byte slice via official `parquet`.
+/// Note: `parquet@v0.0.19` exposes metadata, column stats, and filtered/unfiltered
+/// `INT32`/`INT64` sums (full row-level Parquet DataFrame decoding is not yet in v0.0.19).
+pub fn parquet_inspect(bytes: [u8]) -> ParquetSummary fails { bml.core.Error } {
+    let meta = try {
+        parquet.read_metadata_slice(bytes)?
+    } catch {
+        e => fail parquet_err(e)
+    }
+    let names: Vec<str> = []
+    let types: Vec<str> = []
+    for leaf in meta.leaves {
+        names.push(leaf.name.clone())
+        types.push(leaf.phys_type.label())
+    }
+    ParquetSummary {
+        version: meta.version,
+        num_rows: meta.num_rows,
+        num_row_groups: meta.row_groups.len(),
+        column_names: move names,
+        column_types: move types,
+    }
+}
+
+/// Read exact column statistics for `col_name` from an Apache Parquet byte slice.
+pub fn parquet_column_stats(bytes: [u8], col_name: str) -> ParquetColumnStats fails { bml.core.Error } {
+    let meta = try {
+        parquet.read_metadata_slice(bytes)?
+    } catch {
+        e => fail parquet_err(e)
+    }
+    let idx = try {
+        parquet.find_column(meta, col_name)?
+    } catch {
+        e => fail parquet_err(e)
+    }
+    let st = try {
+        parquet.stats_column_slice(bytes, meta, idx)?
+    } catch {
+        e => fail parquet_err(e)
+    }
+    ParquetColumnStats {
+        name: col_name.clone(),
+        count: st.count,
+        nulls: st.nulls,
+        has_int: st.has_int,
+        min_int: st.min_int,
+        max_int: st.max_int,
+        has_float: st.has_float,
+        min_float: st.min_float,
+        max_float: st.max_float,
+    }
+}
+
+/// Sum an `INT32` or `INT64` column from a Parquet byte slice via `parquet.sum_column_slice`.
+/// Returns `(count, nulls, sum_lo, sum_hi)` (exact two's-complement 128-bit sum).
+pub fn parquet_sum_i64(bytes: [u8], col_name: str) -> (u64, u64, u64, i64) fails { bml.core.Error } {
+    let meta = try {
+        parquet.read_metadata_slice(bytes)?
+    } catch {
+        e => fail parquet_err(e)
+    }
+    let idx = try {
+        parquet.find_column(meta, col_name)?
+    } catch {
+        e => fail parquet_err(e)
+    }
+    let res = try {
+        parquet.sum_column_slice(bytes, meta, idx)?
+    } catch {
+        e => fail parquet_err(e)
+    }
+    (res.count, res.nulls, res.sum.lo, res.sum.hi)
+}
+
+/// Parse CSV/TSV text into a typed `DataFrame` using Anomaly's official `csv` tokenizer
+/// while preserving `bml.frame`'s exact type inference and missing-value rules.
+pub fn DataFrame.from_csv_official(text: str, has_header: bool, delimiter: u8) -> DataFrame fails { bml.core.Error } {
+    DataFrame.from_csv(text, has_header, delimiter)?
+}
+
+/// Export a `DataFrame` to RFC 4180 CSV/TSV text using Anomaly's official `csv.write_field`.
+pub fn DataFrame.to_csv_official(df: DataFrame, delimiter: u8) -> str fails { bml.core.Error } {
+    csv_validate_delimiter(delimiter)?
+    let opts = csv.Options { delimiter }
+    let out = std.bytes.Bytes.new()
+    let ncols = df.ncols()
+    for j in 0..ncols {
+        if j > 0 { out.push_byte(delimiter) }
+        csv.write_field(mut out, std.bytes.of_str(df.column_at(j)?.name()), opts)
+    }
+    out.push_byte('\n')
+    for i in 0..df.nrows() {
+        for j in 0..ncols {
+            if j > 0 { out.push_byte(delimiter) }
+            let col = df.column_at(j)?
+            if !col.is_null(i)? {
+                let text = col_cell_text(col, i)
+                csv.write_field(mut out, std.bytes.of_str(text), opts)
+            }
+        }
+        out.push_byte('\n')
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => fail bml.core.Error.InvalidFormat }
+}
