@@ -1,0 +1,812 @@
+namespace bml.statsmodels
+
+// Vector autoregression VAR(p) fitted by equation-by-equation ordinary least
+// squares with deterministic trends (none / constant / constant+linear /
+// constant+linear+quadratic), lag order selection by AIC/BIC/HQIC/FPE,
+// multi-step forecasts with Gaussian forecast intervals, companion stability
+// diagnostics, orthogonalized and non-orthogonalized impulse responses, and
+// forecast error variance decomposition. Matches
+// `statsmodels.tsa.vector_ar.var_model.VAR` for models without user exog.
+
+priv const VAR_LOG_2PI: f64 = 1.8378770664093453
+
+/// Deterministic trend specification for `Var`.
+/// Maps to statsmodels trend codes: `.None` ("n"), `.Constant` ("c"),
+/// `.ConstantTrend` ("ct"), `.ConstantTrendQuad` ("ctt").
+@derive(Copy, Eq, Show)
+pub enum VarTrend {
+    None
+    Constant
+    ConstantTrend
+    ConstantTrendQuad
+}
+
+/// Number of deterministic columns prepended to each VAR equation.
+pub fn VarTrend.ntrend(trend: VarTrend) -> u64 {
+    match trend {
+        .None => 0
+        .Constant => 1
+        .ConstantTrend => 2
+        .ConstantTrendQuad => 3
+    }
+}
+
+priv fn var_push_det(mut out: Vec<f64>, trend: VarTrend, time_1based: f64) {
+    match trend {
+        .None => {}
+        .Constant => { out.push(1.0) }
+        .ConstantTrend => {
+            out.push(1.0)
+            out.push(time_1based)
+        }
+        .ConstantTrendQuad => {
+            out.push(1.0)
+            out.push(time_1based)
+            out.push(time_1based * time_1based)
+        }
+    }
+}
+
+/// Vector autoregression model specification.
+@derive(Copy)
+pub struct Var {
+    pub lags: u64 = 1
+    pub trend: VarTrend = .Constant
+}
+
+/// Fitted VAR(p) results.
+///
+/// Conventions:
+/// - `params()` has shape `(ntrend + neqs * lags, neqs)` with columns ordered
+///   by equation, matching `statsmodels` `VARResults.params`: deterministic
+///   terms first, then lag 1 predictors `[y_1, ..., y_k]`, ..., lag p.
+/// - `sigma_u()` is the unbiased residual covariance `SSE / df_resid` with
+///   `df_resid = nobs - (neqs * lags + ntrend)`; `sigma_u_mle()` rescales it
+///   by `df_resid / nobs`.
+/// - `llf()` uses the Gaussian likelihood evaluated at `sigma_u_mle()`.
+/// - `aic()`, `bic()`, `hqic()`, `fpe()` follow Luetkepohl's information
+///   criteria as implemented by `VARResults.info_criteria`.
+pub struct VarResults {
+    priv neqs: u64
+    priv lags: u64
+    priv trend: VarTrend
+    priv ntrend: u64
+    priv nobs_orig: u64
+    priv nobs: u64
+    priv df_resid: u64
+    priv df_model: u64
+    priv params: bml.array.Array
+    priv sigma_u: bml.array.Array
+    priv sigma_u_mle: bml.array.Array
+    priv resid: bml.array.Array
+    priv fitted: bml.array.Array
+    priv history: bml.array.Array
+    priv llf: f64
+    priv aic: f64
+    priv bic: f64
+    priv hqic: f64
+    priv fpe: f64
+}
+
+pub fn VarResults.neqs(r: VarResults) -> u64 { r.neqs }
+pub fn VarResults.lags(r: VarResults) -> u64 { r.lags }
+pub fn VarResults.trend(r: VarResults) -> VarTrend { r.trend }
+pub fn VarResults.ntrend(r: VarResults) -> u64 { r.ntrend }
+pub fn VarResults.nobs(r: VarResults) -> u64 { r.nobs }
+pub fn VarResults.nobs_orig(r: VarResults) -> u64 { r.nobs_orig }
+pub fn VarResults.df_resid(r: VarResults) -> u64 { r.df_resid }
+pub fn VarResults.df_model(r: VarResults) -> u64 { r.df_model }
+pub fn VarResults.params(r: VarResults) -> bml.array.Array { r.params.clone() }
+pub fn VarResults.sigma_u(r: VarResults) -> bml.array.Array { r.sigma_u.clone() }
+pub fn VarResults.sigma_u_mle(r: VarResults) -> bml.array.Array { r.sigma_u_mle.clone() }
+pub fn VarResults.resid(r: VarResults) -> bml.array.Array { r.resid.clone() }
+pub fn VarResults.fittedvalues(r: VarResults) -> bml.array.Array { r.fitted.clone() }
+pub fn VarResults.llf(r: VarResults) -> f64 { r.llf }
+pub fn VarResults.aic(r: VarResults) -> f64 { r.aic }
+pub fn VarResults.bic(r: VarResults) -> f64 { r.bic }
+pub fn VarResults.hqic(r: VarResults) -> f64 { r.hqic }
+pub fn VarResults.fpe(r: VarResults) -> f64 { r.fpe }
+
+/// Deterministic-term coefficients transposed to `(neqs, ntrend)`.
+pub fn VarResults.det_coefs(r: VarResults) -> bml.array.Array fails { bml.core.Error } {
+    let k = r.neqs
+    let nt = r.ntrend
+    if nt == 0 {
+        return bml.array.Array.from_f64(k, 0, [])?
+    }
+    let pv = r.params.to_f64_vec()
+    let out: Vec<f64> = []
+    for e in 0..k {
+        for d in 0..nt {
+            out.push(pv[d * k + e])
+        }
+    }
+    bml.array.Array.from_f64(k, nt, out)?
+}
+
+/// Constant-term coefficient vector of length `neqs` (empty when the trend has
+/// no constant term).
+pub fn VarResults.intercepts(r: VarResults) -> bml.array.Vector {
+    let k = r.neqs
+    if r.ntrend == 0 {
+        return bml.array.Vector.from_f64([])
+    }
+    let pv = r.params.to_f64_vec()
+    let out: Vec<f64> = []
+    for e in 0..k {
+        out.push(pv[e])
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+/// Coefficient matrix `A_lag` (`neqs x neqs`) for `1 <= lag <= lags`, with
+/// entry `(response, predictor)` equal to the coefficient on the predictor's
+/// `lag`-th lag in the response equation.
+pub fn VarResults.lag_coefs(r: VarResults, lag: u64) -> bml.array.Array fails { bml.core.Error } {
+    if lag == 0 || lag > r.lags {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    let k = r.neqs
+    let nt = r.ntrend
+    let pv = r.params.to_f64_vec()
+    let out: Vec<f64> = []
+    let lag_block = nt + (lag - 1) * k
+    for e in 0..k {
+        for j in 0..k {
+            out.push(pv[(lag_block + j) * k + e])
+        }
+    }
+    bml.array.Array.from_f64(k, k, out)?
+}
+
+/// Companion matrix of the VAR(1) representation, shape `(neqs*lags, neqs*lags)`.
+pub fn VarResults.companion_matrix(r: VarResults) -> bml.array.Array fails { bml.core.Error } {
+    let k = r.neqs
+    let p = r.lags
+    if p == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    let n = k * p
+    let nt = r.ntrend
+    let pv = r.params.to_f64_vec()
+    let out: Vec<f64> = []
+    for _ in 0..(n * n) {
+        out.push(0.0)
+    }
+    for e in 0..k {
+        for l in 0..p {
+            let lag_block = nt + l * k
+            for j in 0..k {
+                out[e * n + l * k + j] = pv[(lag_block + j) * k + e]
+            }
+        }
+    }
+    for i in 1..p {
+        for e in 0..k {
+            out[(i * k + e) * n + (i - 1) * k + e] = 1.0
+        }
+    }
+    bml.array.Array.from_f64(n, n, out)?
+}
+
+/// Eigenvalues of the companion matrix whose modulus is `<= 1` mark an
+/// unstable (or unit-root) VAR(1) representation.
+pub fn VarResults.is_stable(r: VarResults) -> bool fails { bml.core.Error } {
+    if r.lags == 0 {
+        return true
+    }
+    let comp = r.companion_matrix()?
+    let eigs = bml.linalg.eig(comp)?
+    for i in 0..eigs.len() {
+        let (re, im) = eigs[i]
+        let modulus = (re * re + im * im).sqrt()
+        if !std.f64.is_finite(modulus) || modulus > 1.0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Sorted ascending moduli of the companion matrix eigenvalues
+/// (`abs(statsmodels VARResults.roots)` sorted).
+pub fn VarResults.root_moduli(r: VarResults) -> bml.array.Vector fails { bml.core.Error } {
+    let out: Vec<f64> = []
+    if r.lags == 0 {
+        return bml.array.Vector.from_f64(out)
+    }
+    let comp = r.companion_matrix()?
+    let eigs = bml.linalg.eig(comp)?
+    for i in 0..eigs.len() {
+        let (re, im) = eigs[i]
+        out.push((re * re + im * im).sqrt())
+    }
+    // Insertion sort ascending.
+    let n = out.len()
+    for i in 1..n {
+        let key = out[i]
+        let j: u64 = i
+        while j > 0 && out[j - 1] > key {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = key
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+// ---------------------------------------------------------------------------
+// Internal estimation core shared by `Var.fit` and `Var.select_order`.
+
+priv struct VarCore {
+    params: bml.array.Array
+    sigma_u: bml.array.Array
+    sigma_u_mle: bml.array.Array
+    resid: bml.array.Array
+    fitted: bml.array.Array
+    nobs: u64
+    df_resid: u64
+    df_model: u64
+    llf: f64
+    aic: f64
+    bic: f64
+    hqic: f64
+    fpe: f64
+}
+
+priv fn var_estimate(
+    endog: bml.array.Array,
+    lags: u64,
+    trend: VarTrend,
+    offset: u64,
+    k: u64,
+    t_total: u64,
+    ntrend: u64,
+) -> VarCore fails { bml.core.Error } {
+    let p_total = k * lags + ntrend
+    let nobs = t_total - offset - lags
+    let df_model = k * lags + ntrend
+    let df_resid = nobs - df_model
+    let yv = endog.to_f64_vec()
+
+    let z_vals: Vec<f64> = []
+    let y_vals: Vec<f64> = []
+    for s in 0..nobs {
+        let t_idx = offset + lags + s
+        // Trend time index relative to the (possibly offset) sample, 1-based,
+        // matching statsmodels get_var_endog + the `z[:, i] += lags` shift.
+        let time_1b = (lags + s + 1).to_f64()
+        var_push_det(mut z_vals, trend, time_1b)
+        for l in 1..=lags {
+            let base = (t_idx - l) * k
+            for j in 0..k {
+                z_vals.push(yv[base + j])
+            }
+        }
+        let ybase = t_idx * k
+        for j in 0..k {
+            y_vals.push(yv[ybase + j])
+        }
+    }
+    let z = bml.array.Array.from_f64(nobs, p_total, z_vals.clone())?
+    let y_sample = bml.array.Array.from_f64(nobs, k, y_vals.clone())?
+    let sol = bml.linalg.lstsq_matrix_rcond(z, y_sample, 1.0e-15)?
+    let params = sol.solution.clone()
+    let fitted = z.matmul(params)?
+    let resid = y_sample.sub(fitted)?
+    let sse = resid.transpose().matmul(resid)?
+    let sigma_u = sse.scale(1.0 / df_resid.to_f64())
+    let sigma_u_mle = sigma_u.scale(df_resid.to_f64() / nobs.to_f64())
+
+    let (sign, ld_raw) = bml.linalg.slogdet(sigma_u_mle)?
+    let ld = if sign <= 0.0 { std.f64.NEG_INFINITY } else { ld_raw }
+    let nobs_f = nobs.to_f64()
+    let k_f = k.to_f64()
+    let llf = -(nobs_f * k_f / 2.0) * VAR_LOG_2PI - (nobs_f / 2.0) * (ld + k_f)
+    let free_params = (lags * k * k + k * ntrend).to_f64()
+    let aic = ld + (2.0 / nobs_f) * free_params
+    let bic = ld + ((nobs_f.ln()) / nobs_f) * free_params
+    let hqic = ld + ((2.0 * (nobs_f.ln()).ln()) / nobs_f) * free_params
+    let fpe = ((nobs + df_model).to_f64() / df_resid.to_f64()).pow(k_f) * ld.exp()
+
+    VarCore {
+        params
+        sigma_u
+        sigma_u_mle
+        resid
+        fitted
+        nobs
+        df_resid
+        df_model
+        llf
+        aic
+        bic
+        hqic
+        fpe
+    }
+}
+
+/// Fit a VAR(lags) model on `endog` (`T x k`) by equation-by-equation OLS.
+pub fn Var.fit(model: Var, endog: bml.array.Array) -> VarResults fails { bml.core.Error } {
+    let t = endog.rows()
+    let k = endog.cols()
+    if t == 0 || k == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    endog.require_finite()?
+    let ntrend = model.trend.ntrend()
+    let p_total = k * model.lags + ntrend
+    if p_total == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ORDER }
+    }
+    if t <= model.lags || (t - model.lags) <= p_total {
+        fail bml.core.Error.InvalidShape { rows: t, cols: model.lags + p_total + 1 }
+    }
+    let core = var_estimate(endog, model.lags, model.trend, 0, k, t, ntrend)?
+    VarResults {
+        neqs: k
+        lags: model.lags
+        trend: model.trend
+        ntrend
+        nobs_orig: t
+        nobs: core.nobs
+        df_resid: core.df_resid
+        df_model: core.df_model
+        params: core.params.clone()
+        sigma_u: core.sigma_u.clone()
+        sigma_u_mle: core.sigma_u_mle.clone()
+        resid: core.resid.clone()
+        fitted: core.fitted.clone()
+        history: endog.clone()
+        llf: core.llf
+        aic: core.aic
+        bic: core.bic
+        hqic: core.hqic
+        fpe: core.fpe
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lag order selection.
+
+/// Lag order selection diagnostics across candidate VAR orders.
+pub struct VarOrderSelection {
+    priv p_min: u64
+    priv aic_scores: bml.array.Vector
+    priv bic_scores: bml.array.Vector
+    priv hqic_scores: bml.array.Vector
+    priv fpe_scores: bml.array.Vector
+    priv selected_aic: u64
+    priv selected_bic: u64
+    priv selected_hqic: u64
+    priv selected_fpe: u64
+}
+
+pub fn VarOrderSelection.aic_scores(s: VarOrderSelection) -> bml.array.Vector { s.aic_scores.clone() }
+pub fn VarOrderSelection.bic_scores(s: VarOrderSelection) -> bml.array.Vector { s.bic_scores.clone() }
+pub fn VarOrderSelection.hqic_scores(s: VarOrderSelection) -> bml.array.Vector { s.hqic_scores.clone() }
+pub fn VarOrderSelection.fpe_scores(s: VarOrderSelection) -> bml.array.Vector { s.fpe_scores.clone() }
+pub fn VarOrderSelection.selected_aic(s: VarOrderSelection) -> u64 { s.selected_aic }
+pub fn VarOrderSelection.selected_bic(s: VarOrderSelection) -> u64 { s.selected_bic }
+pub fn VarOrderSelection.selected_hqic(s: VarOrderSelection) -> u64 { s.selected_hqic }
+pub fn VarOrderSelection.selected_fpe(s: VarOrderSelection) -> u64 { s.selected_fpe }
+pub fn VarOrderSelection.p_min(s: VarOrderSelection) -> u64 { s.p_min }
+
+priv fn var_argmin(v: [f64]) -> u64 {
+    let best: u64 = 0
+    let best_val = v[0]
+    for i in 1..v.len() {
+        if v[i] < best_val {
+            best_val = v[i]
+            best = i
+        }
+    }
+    best
+}
+
+/// Select VAR lag order up to `maxlags` by AIC, BIC, HQIC, and FPE on the
+/// common effective sample starting at `maxlags`, matching
+/// `VAR.select_order(maxlags, trend)` (without user exogenous variables).
+/// Candidate orders are `0..=maxlags` when `trend != .None` and `1..=maxlags`
+/// when `trend == .None`.
+pub fn Var.select_order(
+    endog: bml.array.Array,
+    maxlags: u64,
+    trend: VarTrend,
+) -> VarOrderSelection fails { bml.core.Error } {
+    let t = endog.rows()
+    let k = endog.cols()
+    if t == 0 || k == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    endog.require_finite()?
+    let ntrend = trend.ntrend()
+    if t <= k + ntrend {
+        fail bml.core.Error.InvalidShape { rows: t, cols: k + ntrend + 1 }
+    }
+    let max_estimable = (t - k - ntrend) / (1 + k)
+    let p_min: u64 = if trend == .None { 1 } else { 0 }
+    if maxlags < p_min || maxlags > max_estimable {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ORDER }
+    }
+    let aics: Vec<f64> = []
+    let bics: Vec<f64> = []
+    let hqics: Vec<f64> = []
+    let fpes: Vec<f64> = []
+    for p in p_min..=maxlags {
+        let offset = maxlags - p
+        let core = var_estimate(endog, p, trend, offset, k, t, ntrend)?
+        aics.push(core.aic)
+        bics.push(core.bic)
+        hqics.push(core.hqic)
+        fpes.push(core.fpe)
+    }
+    VarOrderSelection {
+        p_min
+        aic_scores: bml.array.Vector.from_f64(aics.clone())
+        bic_scores: bml.array.Vector.from_f64(bics.clone())
+        hqic_scores: bml.array.Vector.from_f64(hqics.clone())
+        fpe_scores: bml.array.Vector.from_f64(fpes.clone())
+        selected_aic: p_min + var_argmin(aics.view_of())
+        selected_bic: p_min + var_argmin(bics.view_of())
+        selected_hqic: p_min + var_argmin(hqics.view_of())
+        selected_fpe: p_min + var_argmin(fpes.view_of())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Forecasts and forecast intervals.
+
+/// Multi-step VAR forecast means and `(1 - alpha)` Gaussian forecast intervals.
+/// Each matrix has shape `(steps, neqs)`.
+pub struct VarForecastInterval {
+    priv mean: bml.array.Array
+    priv se: bml.array.Array
+    priv lower: bml.array.Array
+    priv upper: bml.array.Array
+}
+
+pub fn VarForecastInterval.mean(f: VarForecastInterval) -> bml.array.Array { f.mean.clone() }
+pub fn VarForecastInterval.se(f: VarForecastInterval) -> bml.array.Array { f.se.clone() }
+pub fn VarForecastInterval.lower(f: VarForecastInterval) -> bml.array.Array { f.lower.clone() }
+pub fn VarForecastInterval.upper(f: VarForecastInterval) -> bml.array.Array { f.upper.clone() }
+
+/// Linear minimum-MSE VAR forecasts for `steps` periods from the last `lags`
+/// observations `y` (`lags x k`, oldest first, most recent last).
+pub fn VarResults.forecast(r: VarResults, y: bml.array.Array, steps: u64) -> bml.array.Array fails { bml.core.Error } {
+    if steps == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    let k = r.neqs
+    let p = r.lags
+    if y.cols() != k {
+        fail bml.core.Error.DimensionMismatch { lhs: k, rhs: y.cols() }
+    }
+    if y.rows() < p {
+        fail bml.core.Error.InvalidShape { rows: y.rows(), cols: p }
+    }
+    y.require_finite()?
+    let yv = y.to_f64_vec()
+    let pv = r.params.to_f64_vec()
+    let nt = r.ntrend
+    let out: Vec<f64> = []
+    for h in 0..steps {
+        let time = (r.nobs_orig + h + 1).to_f64()
+        let det_vals: Vec<f64> = []
+        var_push_det(mut det_vals, r.trend, time)
+        for e in 0..k {
+            let acc: f64 = 0.0
+            for d in 0..nt {
+                acc += det_vals[d] * pv[d * k + e]
+            }
+            for l in 1..=p {
+                let lag_block = nt + (l - 1) * k
+                for j in 0..k {
+                    let prior: f64 = if h + 1 <= l {
+                        yv[(p + h - l) * k + j]
+                    } else {
+                        out[(h - l) * k + j]
+                    }
+                    acc += pv[(lag_block + j) * k + e] * prior
+                }
+            }
+            out.push(acc)
+        }
+    }
+    bml.array.Array.from_f64(steps, k, out)?
+}
+
+priv fn var_lag_mats(r: VarResults) -> Vec<f64> {
+    let k = r.neqs
+    let p = r.lags
+    let nt = r.ntrend
+    let pv = r.params.to_f64_vec()
+    let out: Vec<f64> = []
+    for l in 0..p {
+        let lag_block = nt + l * k
+        for e in 0..k {
+            for j in 0..k {
+                out.push(pv[(lag_block + j) * k + e])
+            }
+        }
+    }
+    out
+}
+
+// MA(infinity) coefficient matrices Phi_0 .. Phi_maxn stored time-major,
+// each k x k row-major.
+priv fn var_ma_flat(lag_mats: [f64], p: u64, k: u64, maxn: u64) -> Vec<f64> {
+    let kk = k * k
+    let out: Vec<f64> = []
+    for _ in 0..((maxn + 1) * kk) {
+        out.push(0.0)
+    }
+    for i in 0..k {
+        out[i * k + i] = 1.0
+    }
+    for h in 1..=maxn {
+        let jmax = if h < p { h } else { p }
+        for j in 1..=jmax {
+            let phi_off = (h - j) * kk
+            let a_off = (j - 1) * kk
+            let dst = h * kk
+            for row in 0..k {
+                for col in 0..k {
+                    let acc: f64 = 0.0
+                    for m in 0..k {
+                        acc += out[phi_off + row * k + m] * lag_mats[a_off + m * k + col]
+                    }
+                    out[dst + row * k + col] += acc
+                }
+            }
+        }
+    }
+    out
+}
+
+// Forecast error covariance diagonal `forecast_vars[h, e]` for h = 0..steps-1.
+priv fn var_forecast_vars(r: VarResults, steps: u64) -> Vec<f64> {
+    let k = r.neqs
+    let kk = k * k
+    let lags = var_lag_mats(r)
+    let phis = var_ma_flat(lags.view_of(), r.lags, k, steps - 1)
+    let sig = r.sigma_u.to_f64_vec()
+    let prior: Vec<f64> = []
+    for _ in 0..kk {
+        prior.push(0.0)
+    }
+    let out: Vec<f64> = []
+    for h in 0..steps {
+        let phi_off = h * kk
+        for row in 0..k {
+            for col in 0..k {
+                let acc: f64 = 0.0
+                for a in 0..k {
+                    for b in 0..k {
+                        acc += phis[phi_off + row * k + a] * sig[a * k + b] * phis[phi_off + col * k + b]
+                    }
+                }
+                prior[row * k + col] += acc
+            }
+        }
+        for e in 0..k {
+            out.push(prior[e * k + e])
+        }
+    }
+    out
+}
+
+/// Multi-step forecasts with Gaussian `(1 - alpha)` forecast intervals,
+/// matching `VARResults.forecast_interval(y, steps, alpha)`.
+pub fn VarResults.forecast_interval(
+    r: VarResults,
+    y: bml.array.Array,
+    steps: u64,
+    alpha: f64,
+) -> VarForecastInterval fails { bml.core.Error } {
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA }
+    }
+    let mean_mat = r.forecast(y, steps)?
+    let q = bml.sci.normal_ppf(1.0 - 0.5 * alpha)?
+    let k = r.neqs
+    let mv = mean_mat.to_f64_vec()
+    let fv = var_forecast_vars(r, steps)
+    let se_vals: Vec<f64> = []
+    let lo_vals: Vec<f64> = []
+    let hi_vals: Vec<f64> = []
+    for i in 0..(steps * k) {
+        let variance = if fv[i] > 0.0 { fv[i] } else { 0.0 }
+        let s = variance.sqrt()
+        se_vals.push(s)
+        lo_vals.push(mv[i] - q * s)
+        hi_vals.push(mv[i] + q * s)
+    }
+    VarForecastInterval {
+        mean: mean_mat
+        se: bml.array.Array.from_f64(steps, k, se_vals)?
+        lower: bml.array.Array.from_f64(steps, k, lo_vals)?
+        upper: bml.array.Array.from_f64(steps, k, hi_vals)?
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Impulse responses and forecast error variance decomposition.
+
+/// Impulse response analysis result.
+///
+/// Each family stores `periods + 1` matrices of shape `(neqs, neqs)` in
+/// time-major order, where entry `(response, impulse)` is the response of the
+/// response variable to a shock in the impulse variable. `*_flat()` accessors
+/// return the time-major flattened vector of length `(periods + 1) * neqs^2`.
+pub struct VarIrf {
+    priv neqs: u64
+    priv periods: u64
+    priv irfs: Vec<f64>
+    priv orth_irfs: Vec<f64>
+    priv cum_effects: Vec<f64>
+    priv orth_cum_effects: Vec<f64>
+}
+
+pub fn VarIrf.neqs(r: VarIrf) -> u64 { r.neqs }
+pub fn VarIrf.periods(r: VarIrf) -> u64 { r.periods }
+pub fn VarIrf.irfs_flat(r: VarIrf) -> bml.array.Vector { bml.array.Vector.from_f64(r.irfs.clone()) }
+pub fn VarIrf.orth_irfs_flat(r: VarIrf) -> bml.array.Vector { bml.array.Vector.from_f64(r.orth_irfs.clone()) }
+pub fn VarIrf.cum_effects_flat(r: VarIrf) -> bml.array.Vector { bml.array.Vector.from_f64(r.cum_effects.clone()) }
+pub fn VarIrf.orth_cum_effects_flat(r: VarIrf) -> bml.array.Vector { bml.array.Vector.from_f64(r.orth_cum_effects.clone()) }
+
+priv fn var_irf_block(vals: [f64], k: u64, h: u64) -> bml.array.Array fails { bml.core.Error } {
+    let kk = k * k
+    let off = h * kk
+    let out: Vec<f64> = []
+    for i in 0..kk {
+        out.push(vals[off + i])
+    }
+    bml.array.Array.from_f64(k, k, out)?
+}
+
+pub fn VarIrf.irf(r: VarIrf, h: u64) -> bml.array.Array fails { bml.core.Error } {
+    if h > r.periods {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    var_irf_block(r.irfs.view_of(), r.neqs, h)?
+}
+
+pub fn VarIrf.orth_irf(r: VarIrf, h: u64) -> bml.array.Array fails { bml.core.Error } {
+    if h > r.periods {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    var_irf_block(r.orth_irfs.view_of(), r.neqs, h)?
+}
+
+pub fn VarIrf.cum_effect(r: VarIrf, h: u64) -> bml.array.Array fails { bml.core.Error } {
+    if h > r.periods {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    var_irf_block(r.cum_effects.view_of(), r.neqs, h)?
+}
+
+pub fn VarIrf.orth_cum_effect(r: VarIrf, h: u64) -> bml.array.Array fails { bml.core.Error } {
+    if h > r.periods {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    var_irf_block(r.orth_cum_effects.view_of(), r.neqs, h)?
+}
+
+/// Impulse responses up to horizon `periods` (matrices for `h = 0..=periods`),
+/// matching `VARResults.irf(periods)`: non-orthogonalized MA coefficients,
+/// Cholesky-orthogonalized responses using `P = chol(sigma_u)` with
+/// `sigma_u = P P^T`, and their cumulative sums.
+pub fn VarResults.irf(r: VarResults, periods: u64) -> VarIrf fails { bml.core.Error } {
+    let k = r.neqs
+    let kk = k * k
+    let lags = var_lag_mats(r)
+    let irfs = var_ma_flat(lags.view_of(), r.lags, k, periods)
+    let p_chol = bml.linalg.cholesky(r.sigma_u)?
+    let pv = p_chol.to_f64_vec()
+    let total = (periods + 1) * kk
+    let orth: Vec<f64> = []
+    for _ in 0..total {
+        orth.push(0.0)
+    }
+    for h in 0..=periods {
+        let off = h * kk
+        for row in 0..k {
+            for col in 0..k {
+                let acc: f64 = 0.0
+                for t in 0..k {
+                    acc += irfs[off + row * k + t] * pv[t * k + col]
+                }
+                orth[off + row * k + col] = acc
+            }
+        }
+    }
+    let cum: Vec<f64> = []
+    let orth_cum: Vec<f64> = []
+    for i in 0..total {
+        if i < kk {
+            cum.push(irfs[i])
+            orth_cum.push(orth[i])
+        } else {
+            cum.push(cum[i - kk] + irfs[i])
+            orth_cum.push(orth_cum[i - kk] + orth[i])
+        }
+    }
+    VarIrf {
+        neqs: k
+        periods
+        irfs
+        orth_irfs: orth
+        cum_effects: cum
+        orth_cum_effects: orth_cum
+    }
+}
+
+/// Forecast error variance decomposition result.
+/// `decomp()` has shape `(neqs, periods, neqs)` with axes
+/// `(equation, horizon, orthogonalized shock)`, matching
+/// `statsmodels VARResults.fevd(periods).decomp`.
+pub struct VarFevd {
+    priv neqs: u64
+    priv periods: u64
+    priv decomp: Vec<f64>
+}
+
+pub fn VarFevd.neqs(r: VarFevd) -> u64 { r.neqs }
+pub fn VarFevd.periods(r: VarFevd) -> u64 { r.periods }
+pub fn VarFevd.flat(r: VarFevd) -> bml.array.Vector { bml.array.Vector.from_f64(r.decomp.clone()) }
+
+/// Decomposition slice for equation `eq`: `(periods, neqs)` matrix whose row
+/// `h` gives each shock's share of the `h+1`-step forecast error variance.
+pub fn VarFevd.decomp(r: VarFevd, eq: u64) -> bml.array.Array fails { bml.core.Error } {
+    if eq >= r.neqs {
+        fail bml.core.Error.InvalidShape { rows: eq, cols: r.neqs }
+    }
+    let k = r.neqs
+    let off = eq * r.periods * k
+    let out: Vec<f64> = []
+    for i in 0..(r.periods * k) {
+        out.push(r.decomp[off + i])
+    }
+    bml.array.Array.from_f64(r.periods, k, out)?
+}
+
+/// Forecast error variance decomposition up to `periods` horizons (rows
+/// `h = 0..periods-1` of the orthogonally squared cumulative MA coefficients
+/// divided by the cumulative forecast error variance diagonal), matching
+/// `VARResults.fevd(periods).decomp`.
+pub fn VarResults.fevd(r: VarResults, periods: u64) -> VarFevd fails { bml.core.Error } {
+    if periods == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
+    }
+    let k = r.neqs
+    let kk = k * k
+    let ma = r.irf(periods)?
+    let orth = ma.orth_irfs.clone()
+    // Cumulative squared orthogonalized MA coefficients for m = 0..periods-1.
+    let sq: Vec<f64> = []
+    for _ in 0..(periods * kk) {
+        sq.push(0.0)
+    }
+    for h in 0..periods {
+        let off = h * kk
+        for i in 0..kk {
+            let v = orth[off + i] * orth[off + i]
+            sq[off + i] = if h == 0 { v } else { sq[off - kk + i] + v }
+        }
+    }
+    let vars = var_forecast_vars(r, periods)
+    let out: Vec<f64> = []
+    for eq in 0..k {
+        for h in 0..periods {
+            let var_h = vars[h * k + eq]
+            for j in 0..k {
+                out.push(sq[h * kk + eq * k + j] / var_h)
+            }
+        }
+    }
+    VarFevd {
+        neqs: k
+        periods
+        decomp: out
+    }
+}

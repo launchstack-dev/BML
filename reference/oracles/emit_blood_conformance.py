@@ -2072,6 +2072,76 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("forecast_lower", "sx_fc.lower()", "jvec_f64"),
                 ("forecast_upper", "sx_fc.upper()", "jvec_f64"),
             ]
+        elif op == "var_fit_two_lags_forecast":
+            lags = int(opts["lags"]); steps = int(opts["steps"])
+            alpha_v = flit(float(opts["alpha"]), "f64")
+            lines.append(f"let res = bml.statsmodels.Var {{ lags: {lags}u64, trend: bml.statsmodels.VarTrend.Constant }}.fit({v['Y']}.clone())?")
+            lines.append(f"let fc = res.forecast({v['y_init']}.clone(), {steps}u64)?")
+            lines.append(f"let fi = res.forecast_interval({v['y_init']}.clone(), {steps}u64, {alpha_v})?")
+            lines.append("let comp = res.companion_matrix()?")
+            lines.append("let mods = res.root_moduli()?")
+            lines.append("let stab = if res.is_stable()? { 1u64 } else { 0u64 }")
+            outputs += [
+                ("params", "res.params()", "jarray"),
+                ("sigma_u", "res.sigma_u()", "jarray"),
+                ("sigma_u_mle", "res.sigma_u_mle()", "jarray"),
+                ("llf", "res.llf()", "jf64"),
+                ("aic", "res.aic()", "jf64"),
+                ("bic", "res.bic()", "jf64"),
+                ("hqic", "res.hqic()", "jf64"),
+                ("fpe", "res.fpe()", "jf64"),
+                ("resid", "res.resid()", "jarray"),
+                ("fittedvalues", "res.fittedvalues()", "jarray"),
+                ("forecast_mean", "fc", "jarray"),
+                ("forecast_lower", "fi.lower()", "jarray"),
+                ("forecast_upper", "fi.upper()", "jarray"),
+                ("companion_matrix", "comp", "jarray"),
+                ("root_moduli", "mods", "jvec_f64"),
+                ("is_stable", "stab", "ju64"),
+            ]
+        elif op == "var_irf_fevd":
+            lags = int(opts["lags"]); ip = int(opts["irf_periods"]); fp = int(opts["fevd_periods"])
+            lines.append(f"let res = bml.statsmodels.Var {{ lags: {lags}u64, trend: bml.statsmodels.VarTrend.Constant }}.fit({v['Y']}.clone())?")
+            lines.append(f"let ir = res.irf({ip}u64)?")
+            lines.append(f"let fd = res.fevd({fp}u64)?")
+            outputs += [
+                ("irfs", "ir.irfs_flat()", "jvec_f64"),
+                ("orth_irfs", "ir.orth_irfs_flat()", "jvec_f64"),
+                ("cum_effects", "ir.cum_effects_flat()", "jvec_f64"),
+                ("orth_cum_effects", "ir.orth_cum_effects_flat()", "jvec_f64"),
+                ("fevd", "fd.flat()", "jvec_f64"),
+            ]
+        elif op in ("var_select_order_trend_c", "var_select_order_trend_n"):
+            ml = int(opts["maxlags"])
+            tr = "Constant" if op.endswith("_c") else "None"
+            lines.append(f"let sel = bml.statsmodels.Var.select_order({v['Y']}.clone(), {ml}u64, bml.statsmodels.VarTrend.{tr})?")
+            outputs += [
+                ("aic_scores", "sel.aic_scores()", "jvec_f64"),
+                ("bic_scores", "sel.bic_scores()", "jvec_f64"),
+                ("hqic_scores", "sel.hqic_scores()", "jvec_f64"),
+                ("fpe_scores", "sel.fpe_scores()", "jvec_f64"),
+                ("selected_aic", "sel.selected_aic()", "ju64"),
+                ("selected_bic", "sel.selected_bic()", "ju64"),
+                ("selected_hqic", "sel.selected_hqic()", "ju64"),
+                ("selected_fpe", "sel.selected_fpe()", "ju64"),
+            ]
+        elif op == "var_trend_ct_and_ctt":
+            lags = int(opts["lags"]); steps = int(opts["steps"])
+            alpha_v = flit(float(opts["alpha"]), "f64")
+            lines.append(f"let rct = bml.statsmodels.Var {{ lags: {lags}u64, trend: bml.statsmodels.VarTrend.ConstantTrend }}.fit({v['Y']}.clone())?")
+            lines.append(f"let rctt = bml.statsmodels.Var {{ lags: {lags}u64, trend: bml.statsmodels.VarTrend.ConstantTrendQuad }}.fit({v['Y']}.clone())?")
+            lines.append(f"let fict = rct.forecast_interval({v['y_init']}.clone(), {steps}u64, {alpha_v})?")
+            lines.append(f"let fictt = rctt.forecast_interval({v['y_init']}.clone(), {steps}u64, {alpha_v})?")
+            outputs += [
+                ("ct_params", "rct.params()", "jarray"),
+                ("ct_forecast", "fict.mean()", "jarray"),
+                ("ct_lower", "fict.lower()", "jarray"),
+                ("ct_upper", "fict.upper()", "jarray"),
+                ("ctt_params", "rctt.params()", "jarray"),
+                ("ctt_forecast", "fictt.mean()", "jarray"),
+                ("ctt_lower", "fictt.lower()", "jarray"),
+                ("ctt_upper", "fictt.upper()", "jarray"),
+            ]
         else:
             if op == "ols":
                 lines.append(f"let fitted = bml.statsmodels.Ols.fit(bml.statsmodels.Ols {{ add_intercept: {ai} }}, {v['X']}.clone(), {v['y']}.clone())?")

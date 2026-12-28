@@ -19,6 +19,8 @@ from statsmodels.tsa.holtwinters import Holt, SimpleExpSmoothing
 from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 from statsmodels.tsa.stattools import acf, adfuller, pacf
+from statsmodels.tsa.vector_ar.var_model import VAR
+from statsmodels.tsa.vector_ar.util import comp_matrix
 
 from common import arr, make_fixture, scalar, write_module_fixtures
 from datasets import linear_data
@@ -752,6 +754,151 @@ def build() -> list[dict[str, Any]]:
         "SARIMAX(y, order=(1, 0, 1), trend='n') exact state-space Kalman filter MLE, innovations, and 4-step forecast with 95% intervals.",
         options={"p": 1, "d": 0, "q": 1, "sp": 0, "sd": 0, "sq": 0, "s": 0, "include_constant": False, "steps": 4, "alpha": 0.05},
         tol={"rtol": 1e-4, "atol": 1e-5},
+    )
+
+    # 21. VAR(2) with constant trend on a deterministic 3-variable system.
+    var_rng = np.random.default_rng(20261228)
+    var_T = 48
+    var_k = 3
+    var_A1 = np.array([[0.45, 0.10, -0.08], [-0.12, 0.40, 0.15], [0.05, -0.10, 0.50]], dtype=np.float64)
+    var_A2 = np.array([[0.10, -0.05, 0.04], [0.08, 0.12, -0.06], [-0.04, 0.09, 0.15]], dtype=np.float64)
+    var_c = np.array([0.6, -0.3, 0.2], dtype=np.float64)
+    var_Y = np.zeros((var_T, var_k), dtype=np.float64)
+    var_Y[0] = [1.0, 0.5, -0.4]
+    var_Y[1] = [0.8, 0.3, -0.1]
+    for t in range(2, var_T):
+        var_Y[t] = var_c + var_A1 @ var_Y[t - 1] + var_A2 @ var_Y[t - 2] + var_rng.normal(0.0, 0.15, var_k)
+    var_res = VAR(var_Y).fit(2, trend="c")
+    var_fc = np.asarray(var_res.forecast(var_Y[-2:], steps=5), dtype=np.float64)
+    var_fi = var_res.forecast_interval(var_Y[-2:], steps=5, alpha=0.05)
+    var_comp = comp_matrix(var_res.coefs)
+    var_moduli = np.sort(np.abs(np.linalg.eigvals(var_comp)))
+    add_sm_case(
+        "var_fit_two_lags_forecast",
+        "statsmodels.tsa.vector_ar.var_model.VAR",
+        "var_fit_two_lags_forecast",
+        {"Y": arr(var_Y, "f64"), "y_init": arr(var_Y[-2:], "f64")},
+        {
+            "params": arr(var_res.params, "f64"),
+            "sigma_u": arr(var_res.sigma_u, "f64"),
+            "sigma_u_mle": arr(var_res.sigma_u_mle, "f64"),
+            "llf": scalar(float(var_res.llf), "f64"),
+            "aic": scalar(float(var_res.aic), "f64"),
+            "bic": scalar(float(var_res.bic), "f64"),
+            "hqic": scalar(float(var_res.hqic), "f64"),
+            "fpe": scalar(float(var_res.fpe), "f64"),
+            "resid": arr(var_res.resid, "f64"),
+            "fittedvalues": arr(var_res.fittedvalues, "f64"),
+            "forecast_mean": arr(var_fc, "f64"),
+            "forecast_lower": arr(var_fi.forc_lower, "f64"),
+            "forecast_upper": arr(var_fi.forc_upper, "f64"),
+            "companion_matrix": arr(var_comp, "f64"),
+            "root_moduli": arr(var_moduli, "f64"),
+            "is_stable": scalar(1 if var_res.is_stable() else 0, "i64"),
+        },
+        "VAR(Y).fit(2, trend='c') OLS params, sigma_u/sigma_u_mle, Gaussian loglik, Luetkepohl AIC/BIC/HQIC/FPE, residuals, fitted values, 5-step forecast with 95% intervals, companion matrix, and sorted root moduli.",
+        options={"lags": 2, "trend": "c", "steps": 5, "alpha": 0.05},
+        int_keys={"is_stable"},
+    )
+
+    # 22. Impulse responses and forecast error variance decomposition.
+    var_ir = var_res.irf(6)
+    var_fevd = var_res.fevd(5)
+    add_sm_case(
+        "var_irf_fevd",
+        "statsmodels.tsa.vector_ar.var_model.VARResults.irf",
+        "var_irf_fevd",
+        {"Y": arr(var_Y, "f64")},
+        {
+            "irfs": arr(np.asarray(var_ir.irfs, dtype=np.float64).reshape(-1), "f64"),
+            "orth_irfs": arr(np.asarray(var_ir.orth_irfs, dtype=np.float64).reshape(-1), "f64"),
+            "cum_effects": arr(np.asarray(var_ir.cum_effects, dtype=np.float64).reshape(-1), "f64"),
+            "orth_cum_effects": arr(np.asarray(var_ir.orth_cum_effects, dtype=np.float64).reshape(-1), "f64"),
+            "fevd": arr(np.asarray(var_fevd.decomp, dtype=np.float64).reshape(-1), "f64"),
+        },
+        "VAR(Y).fit(2, trend='c').irf(6) MA coefficients, Cholesky-orthogonalized IRFs, cumulative effects, and fevd(5).decomp flattened in C order.",
+        options={"lags": 2, "trend": "c", "irf_periods": 6, "fevd_periods": 5},
+    )
+
+    # 23-24. Lag order selection by AIC/BIC/HQIC/FPE for trend 'c' and trend 'n'.
+    var2_rng = np.random.default_rng(77)
+    var2_T = 60
+    var2_Y = np.zeros((var2_T, 2), dtype=np.float64)
+    var2_Y[0] = [0.3, -0.2]
+    for t in range(1, var2_T):
+        var2_Y[t] = 0.2 + np.array([[0.55, 0.1], [0.15, 0.45]]) @ var2_Y[t - 1] + var2_rng.normal(0.0, 0.2, 2)
+    sel_c = VAR(var2_Y).select_order(maxlags=5, trend="c")
+    add_sm_case(
+        "var_select_order_trend_c",
+        "statsmodels.tsa.vector_ar.var_model.VAR.select_order",
+        "var_select_order_trend_c",
+        {"Y": arr(var2_Y, "f64")},
+        {
+            "aic_scores": arr(np.asarray(sel_c.ics["aic"], dtype=np.float64), "f64"),
+            "bic_scores": arr(np.asarray(sel_c.ics["bic"], dtype=np.float64), "f64"),
+            "hqic_scores": arr(np.asarray(sel_c.ics["hqic"], dtype=np.float64), "f64"),
+            "fpe_scores": arr(np.asarray(sel_c.ics["fpe"], dtype=np.float64), "f64"),
+            "selected_aic": scalar(int(sel_c.aic), "i64"),
+            "selected_bic": scalar(int(sel_c.bic), "i64"),
+            "selected_hqic": scalar(int(sel_c.hqic), "i64"),
+            "selected_fpe": scalar(int(sel_c.fpe), "i64"),
+        },
+        "VAR(Y).select_order(maxlags=5, trend='c') IC arrays for orders 0..5 on the common sample starting at lag 5 and selected orders.",
+        options={"maxlags": 5, "trend": "c"},
+        int_keys={"selected_aic", "selected_bic", "selected_hqic", "selected_fpe"},
+    )
+    sel_n = VAR(var2_Y).select_order(maxlags=5, trend="n")
+    add_sm_case(
+        "var_select_order_trend_n",
+        "statsmodels.tsa.vector_ar.var_model.VAR.select_order",
+        "var_select_order_trend_n",
+        {"Y": arr(var2_Y, "f64")},
+        {
+            "aic_scores": arr(np.asarray(sel_n.ics["aic"], dtype=np.float64), "f64"),
+            "bic_scores": arr(np.asarray(sel_n.ics["bic"], dtype=np.float64), "f64"),
+            "hqic_scores": arr(np.asarray(sel_n.ics["hqic"], dtype=np.float64), "f64"),
+            "fpe_scores": arr(np.asarray(sel_n.ics["fpe"], dtype=np.float64), "f64"),
+            "selected_aic": scalar(int(sel_n.aic), "i64"),
+            "selected_bic": scalar(int(sel_n.bic), "i64"),
+            "selected_hqic": scalar(int(sel_n.hqic), "i64"),
+            "selected_fpe": scalar(int(sel_n.fpe), "i64"),
+        },
+        "VAR(Y).select_order(maxlags=5, trend='n') IC arrays for orders 1..5 and selected orders.",
+        options={"maxlags": 5, "trend": "n"},
+        int_keys={"selected_aic", "selected_bic", "selected_hqic", "selected_fpe"},
+    )
+
+    # 25. Deterministic trends 'ct' and 'ctt': params, forecasts, and intervals.
+    var3_Y = np.zeros((26, 2), dtype=np.float64)
+    var3_Y[0] = [1.0, 0.2]
+    for t in range(1, 26):
+        var3_Y[t] = (
+            0.4
+            + 0.1 * (t + 1)
+            + np.array([[0.5, 0.05], [-0.05, 0.35]]) @ var3_Y[t - 1]
+            + var2_rng.normal(0.0, 0.1, 2)
+        )
+    rct = VAR(var3_Y).fit(1, trend="ct")
+    rctt = VAR(var3_Y).fit(1, trend="ctt")
+    fict = rct.forecast_interval(var3_Y[-1:], steps=4, alpha=0.05)
+    fictt = rctt.forecast_interval(var3_Y[-1:], steps=4, alpha=0.05)
+    add_sm_case(
+        "var_trend_ct_and_ctt",
+        "statsmodels.tsa.vector_ar.var_model.VAR",
+        "var_trend_ct_and_ctt",
+        {"Y": arr(var3_Y, "f64"), "y_init": arr(var3_Y[-1:], "f64")},
+        {
+            "ct_params": arr(rct.params, "f64"),
+            "ct_forecast": arr(np.asarray(fict.point_forecast, dtype=np.float64), "f64"),
+            "ct_lower": arr(np.asarray(fict.forc_lower, dtype=np.float64), "f64"),
+            "ct_upper": arr(np.asarray(fict.forc_upper, dtype=np.float64), "f64"),
+            "ctt_params": arr(rctt.params, "f64"),
+            "ctt_forecast": arr(np.asarray(fictt.point_forecast, dtype=np.float64), "f64"),
+            "ctt_lower": arr(np.asarray(fictt.forc_lower, dtype=np.float64), "f64"),
+            "ctt_upper": arr(np.asarray(fictt.forc_upper, dtype=np.float64), "f64"),
+        },
+        "VAR(Y).fit(1, trend='ct') and VAR(Y).fit(1, trend='ctt'): deterministic-term params plus 4-step forecasts and 95% intervals.",
+        options={"lags": 1, "steps": 4, "alpha": 0.05},
     )
     return out
 

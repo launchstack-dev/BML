@@ -1,0 +1,221 @@
+namespace bml.statsmodels
+
+test "VAR(1) recovers exact constant coefficients, forecasts, and stability" {
+    // Exact noiseless bivariate VAR(1):
+    // y1_t = 0.5 + 0.6*y1_{t-1} - 0.2*y2_{t-1}
+    // y2_t = -0.3 + 0.1*y1_{t-1} + 0.4*y2_{t-1}
+    let y1: Vec<f64> = [1.0]
+    let y2: Vec<f64> = [-0.5]
+    for _ in 1..40u64 {
+        let i = y1.len() - 1
+        let n1 = 0.5 + 0.6 * y1[i] - 0.2 * y2[i]
+        let n2 = -0.3 + 0.1 * y1[i] + 0.4 * y2[i]
+        y1.push(n1)
+        y2.push(n2)
+    }
+    let vals: Vec<f64> = []
+    for i in 0..40u64 {
+        vals.push(y1[i])
+        vals.push(y2[i])
+    }
+    let endog = bml.array.Array.from_f64(40, 2, vals.clone())?
+    let res = Var { lags: 1, trend: .Constant }.fit(endog)?
+    assert res.neqs() == 2
+    assert res.lags() == 1
+    assert res.nobs() == 39
+    assert res.df_model() == 3
+    assert res.df_resid() == 36
+    assert res.params().rows() == 3
+    assert res.params().cols() == 2
+    // params layout: rows [const, y1_{t-1}, y2_{t-1}], columns [eq1, eq2].
+    let p = res.params()
+    let tol = 1.0e-9
+    assert (p.get(0, 0)? - 0.5).abs() < tol
+    assert (p.get(1, 0)? - 0.6).abs() < tol
+    assert (p.get(2, 0)? + 0.2).abs() < tol
+    assert (p.get(0, 1)? + 0.3).abs() < tol
+    assert (p.get(1, 1)? - 0.1).abs() < tol
+    assert (p.get(2, 1)? - 0.4).abs() < tol
+    let a1 = res.lag_coefs(1)?
+    assert (a1.get(0, 0)? - 0.6).abs() < tol
+    assert (a1.get(0, 1)? + 0.2).abs() < tol
+    assert (a1.get(1, 0)? - 0.1).abs() < tol
+    assert (a1.get(1, 1)? - 0.4).abs() < tol
+    let intercepts = res.intercepts()
+    assert (intercepts.get(0)? - 0.5).abs() < tol
+    assert (intercepts.get(1)? + 0.3).abs() < tol
+    assert res.is_stable()?
+
+    // Companion matrix [[0.6, -0.2], [0.1, 0.4]].
+    let comp = res.companion_matrix()?
+    assert (comp.get(0, 0)? - 0.6).abs() < tol
+    assert (comp.get(0, 1)? + 0.2).abs() < tol
+    assert (comp.get(1, 0)? - 0.1).abs() < tol
+    assert (comp.get(1, 1)? - 0.4).abs() < tol
+    let mods = res.root_moduli()?
+    assert mods.len() == 2
+    assert mods.get(0)? <= mods.get(1)?
+    assert mods.get(1)? < 0.7
+
+    // Exact recursive forecast from the last observation.
+    let last = bml.array.Array.from_f64(1, 2, [y1[39], y2[39]])?
+    let fc = res.forecast(last, 4)?
+    assert fc.rows() == 4
+    assert fc.cols() == 2
+    let f1_0 = 0.5 + 0.6 * y1[39] - 0.2 * y2[39]
+    let f2_0 = -0.3 + 0.1 * y1[39] + 0.4 * y2[39]
+    assert (fc.get(0, 0)? - f1_0).abs() < 1.0e-8
+    assert (fc.get(0, 1)? - f2_0).abs() < 1.0e-8
+    let f1_1 = 0.5 + 0.6 * f1_0 - 0.2 * f2_0
+    let f2_1 = -0.3 + 0.1 * f1_0 + 0.4 * f2_0
+    assert (fc.get(1, 0)? - f1_1).abs() < 1.0e-8
+    assert (fc.get(1, 1)? - f2_1).abs() < 1.0e-8
+
+    let fi = res.forecast_interval(last, 3, 0.05)?
+    assert fi.mean().rows() == 3
+    assert fi.mean().cols() == 2
+    for h in 0..3u64 {
+        for e in 0..2u64 {
+            assert (fi.mean().get(h, e)? - fc.get(h, e)?).abs() < 1.0e-9
+            assert fi.lower().get(h, e)? <= fi.mean().get(h, e)?
+            assert fi.upper().get(h, e)? >= fi.mean().get(h, e)?
+        }
+    }
+}
+
+test "VAR(2) select_order, IRF, FEVD, and trend handling" {
+    // Deterministic stationary bivariate VAR(2) with constant.
+    let rng = bml.core.SplitMix64.new(4242)
+    let y1: Vec<f64> = [0.2, -0.4]
+    let y2: Vec<f64> = [0.1, 0.3]
+    for t in 2..80u64 {
+        let u1 = (rng.next_f64() - 0.5) * 0.4
+        let u2 = (rng.next_f64() - 0.5) * 0.4
+        let n1 = 0.3 + 0.5 * y1[t - 1] - 0.15 * y2[t - 1] + 0.1 * y1[t - 2] + u1
+        let n2 = -0.1 + 0.2 * y1[t - 1] + 0.45 * y2[t - 1] - 0.12 * y2[t - 2] + u2
+        y1.push(n1)
+        y2.push(n2)
+    }
+    let vals: Vec<f64> = []
+    for i in 0..80u64 {
+        vals.push(y1[i])
+        vals.push(y2[i])
+    }
+    let endog = bml.array.Array.from_f64(80, 2, vals.clone())?
+    let sel = Var.select_order(endog, 4, .Constant)?
+    assert sel.p_min() == 0
+    assert sel.aic_scores().len() == 5
+    assert sel.bic_scores().len() == 5
+    assert sel.hqic_scores().len() == 5
+    assert sel.fpe_scores().len() == 5
+    assert sel.selected_aic() <= 4
+    assert sel.selected_bic() <= 4
+    assert sel.selected_bic() >= 1
+    let sel_n = Var.select_order(endog, 4, .None)?
+    assert sel_n.p_min() == 1
+    assert sel_n.aic_scores().len() == 4
+    assert sel_n.selected_aic() >= 1
+
+    let res = Var { lags: 2, trend: .Constant }.fit(endog)?
+    assert res.lags() == 2
+    assert res.neqs() == 2
+    assert res.df_model() == 5
+    assert res.nobs() == 78
+    assert res.is_stable()?
+    assert res.llf().is_finite()
+
+    // IRF horizon 0 is identity; cumulative effects accumulate.
+    let ir = res.irf(6)?
+    assert ir.periods() == 6
+    assert ir.irfs_flat().len() == 7 * 4
+    let ir0 = ir.irf(0)?
+    assert (ir0.get(0, 0)? - 1.0).abs() < 1.0e-12
+    assert (ir0.get(1, 1)? - 1.0).abs() < 1.0e-12
+    assert ir0.get(0, 1)?.abs() < 1.0e-12
+    let ch = bml.linalg.cholesky(res.sigma_u())?
+    let orth0 = ir.orth_irf(0)?
+    for i in 0..2u64 {
+        for j in 0..2u64 {
+            assert (orth0.get(i, j)? - ch.get(i, j)?).abs() < 1.0e-10
+        }
+    }
+    let cum1 = ir.cum_effect(1)?
+    let ir1 = ir.irf(1)?
+    let orth_cum2 = ir.orth_cum_effect(2)?
+    let orth1 = ir.orth_irf(1)?
+    let orth2 = ir.orth_irf(2)?
+    for i in 0..2u64 {
+        for j in 0..2u64 {
+            assert (cum1.get(i, j)? - (ir0.get(i, j)? + ir1.get(i, j)?)).abs() < 1.0e-10
+            assert (orth_cum2.get(i, j)? - (orth0.get(i, j)? + orth1.get(i, j)? + orth2.get(i, j)?)).abs() < 1.0e-10
+        }
+    }
+
+    // FEVD shares sum to 1 for each equation and horizon.
+    let fd = res.fevd(4)?
+    assert fd.neqs() == 2
+    assert fd.periods() == 4
+    assert fd.flat().len() == 2 * 4 * 2
+    for eq in 0..2u64 {
+        let d = fd.decomp(eq)?
+        assert d.rows() == 4
+        assert d.cols() == 2
+        for h in 0..4u64 {
+            let share = d.get(h, 0)? + d.get(h, 1)?
+            assert (share - 1.0).abs() < 1.0e-8
+            assert d.get(h, 0)? >= 0.0
+            assert d.get(h, 1)? >= 0.0
+        }
+    }
+
+    // Trend .ConstantTrend fits a linear deterministic trend and forecasts it.
+    let lt = Var { lags: 1, trend: .ConstantTrend }.fit(endog)?
+    assert lt.ntrend() == 2
+    assert lt.params().rows() == 4
+    assert lt.det_coefs()?.rows() == 2
+    assert lt.det_coefs()?.cols() == 2
+    let last = bml.array.Array.from_f64(1, 2, [y1[79], y2[79]])?
+    let fct = lt.forecast(last, 2)?
+    assert fct.rows() == 2
+    assert fct.get(0, 0)?.is_finite()
+    let ltq = Var { lags: 1, trend: .ConstantTrendQuad }.fit(endog)?
+    assert ltq.ntrend() == 3
+    assert ltq.params().rows() == 5
+
+    // Explosive scalar process is unstable.
+    let grow: Vec<f64> = [1.0]
+    for _ in 1..30u64 {
+        grow.push(1.05 * grow[grow.len() - 1])
+    }
+    let gv: Vec<f64> = []
+    for i in 0..30u64 {
+        gv.push(grow[i])
+    }
+    let scalar = bml.array.Array.from_f64(30, 1, gv)?
+    let exp_res = Var { lags: 1, trend: .None }.fit(scalar)?
+    assert !exp_res.is_stable()?
+    assert exp_res.root_moduli().get(0)? > 1.0
+}
+
+test "VAR validates inputs and reports configuration errors" {
+    let ok = bml.array.Array.from_f64(5, 1, [1.0, 2.0, 1.5, 2.5, 2.0])?
+    let empty = bml.array.Array.from_f64(0, 0, [])?
+    let empty_err = try { Var { lags: 1, trend: .Constant }.fit(empty)?; false } catch { bml.core.Error.EmptyInput => true, err => fail err }
+    assert empty_err
+    let short = bml.array.Array.from_f64(3, 1, [1.0, 2.0, 3.0])?
+    let short_err = try { Var { lags: 2, trend: .Constant }.fit(short)?; false } catch { bml.core.Error.InvalidShape { rows: _, cols: _ } => true, err => fail err }
+    assert short_err
+    let res = Var { lags: 1, trend: .Constant }.fit(ok)?
+    let bad_alpha = try { res.forecast_interval(ok, 1, 1.5)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA } => true, err => fail err }
+    assert bad_alpha
+    let zero_steps = try { res.forecast(ok, 0)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_LAG } => true, err => fail err }
+    assert zero_steps
+    let bad_lag = try { res.lag_coefs(0)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_LAG } => true, err => fail err }
+    assert bad_lag
+    let short_order = try { Var.select_order(ok, 3, .Constant)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_ORDER } => true, err => fail err }
+    // 5 observations and maxlags 3 is not estimable.
+    assert short_order
+    let bad_cols = bml.array.Array.from_f64(1, 2, [1.0, 2.0])?
+    let bad_cols_err = try { res.forecast(bad_cols, 1)?; false } catch { bml.core.Error.DimensionMismatch { lhs: _, rhs: _ } => true, err => fail err }
+    assert bad_cols_err
+}

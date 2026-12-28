@@ -38,7 +38,7 @@ Status is a coverage classification, not evidence. Scorecards also record implem
 | [`bml.linalg`](linalg.md) | NumPy 2.5.5, SciPy 1.18.1 | 41 | 15 | Dense f64 row-equilibrated `solve`, `solve_matrix`, `inv`, `slogdet`, `det`, `lu`, `cholesky`, `qr`, `eigh`, `eigh_generalized`, `eig`, `svd`, `lstsq`, `pinv`, `matrix_rank`, `expm`, norms |
 | [`bml.sci`](sci.md) | SciPy 1.18.1, NumPy 2.5.5 | 42 | 48 | Special functions, 8 probability distributions, hypothesis tests, quadrature/RK4 ODE, root finding/optimization, 1D/cubic spline interpolation, radix-2 + Bluestein `O(n log n)` FFT, signal, spatial, CSR sparse + zero-alloc CG |
 | [`bml.frame`](frame.md) | pandas 3.1.2 | 31 | 18 | Typed masked `Column`/`DataFrame`, arithmetic, selection/filter/sort, joins, groupby, `pivot_table`/`melt`/`get_dummies`, rolling/expanding/EWM windows, string/categorical/ISO-date ops, CSV/TSV + official `csv`/`arrow` IPC/`parquet` metadata, `BMDF` sealed codec |
-| [`bml.statsmodels`](statsmodels.md) | statsmodels 0.15.0, SciPy 1.18.1 | 49 | 27 | OLS/WLS/GLS (whitened TSS/`R^2`/`F`), general `Glm` (6 families, links, offset/exposure), `Logit`/`Probit`/`Poisson`/`NegativeBinomial`, `Rlm` Huber/`RidgeOls`, whitened diagnostics + HC0..HC3, `AutoReg`/SES/`Holt`/seasonal decompose/ACF/PACF/Ljung-Box/ADF, `KalmanFilter`/`Sarimax`, `KaplanMeier`/`CoxPH`, `BMSM` codec |
+| [`bml.statsmodels`](statsmodels.md) | statsmodels 0.15.0, SciPy 1.18.1 | 52 | 32 | OLS/WLS/GLS (whitened TSS/`R^2`/`F`), general `Glm` (6 families, links, offset/exposure), `Logit`/`Probit`/`Poisson`/`NegativeBinomial`, `Rlm` Huber/`RidgeOls`, whitened diagnostics + HC0..HC3, `AutoReg`/`Var`(p)/SES/`Holt`/seasonal decompose/ACF/PACF/Ljung-Box/ADF, `KalmanFilter`/`Sarimax`, `KaplanMeier`/`CoxPH`, `BMSM` codec |
 | [`bml.ml`](ml.md) | scikit-learn 1.10.0, SciPy 1.18.1 | 135 | 64 | QR/SVD Linear, Ridge/Lasso/ElasticNet/SGD/MAD Huber, Logistic, Scalers/Imputer/OneHot/Polynomial, SelectKBest/RFE/VarianceThreshold, KNN, NB, calibrated CART/RF/Bagging/SAMME AdaBoost/GBR, WSS3 SMO SVM/SVR, RBF GP, KMeans, DBSCAN, SpectralClustering, TSNE, PCA, Isotonic, GMM, OneVsRest{Logistic,Svm}, CountVectorizer/TfidfTransformer/TfidfVectorizer, KFold/GridSearchCV, `BMML`/`BMS4`/`BMW3` codecs |
 | [`bml.torch`](torch.md) | PyTorch 2.16.0+cpu | 56 | 64 | Explicit `Session`/`Tape` N-D (`1D`..`5D`) autograd, Kaiming/Glorot init, elementwise/reduction/shape ops, `Linear`/`Mlp`/`Sequential`, `Conv1d`/`Conv2d`/`Conv3d`/`ConvTranspose1d`/`ConvTranspose2d`/pooling, `LayerNorm`/`BatchNorm`, `Dropout`, `Embedding`, `Rnn`/`Gru`/`Lstm`, SDPA/`MultiHeadAttention`/`TransformerEncoderLayer`, SGD/Adam/AdamW/RMSprop/Adagrad, LR schedulers, `DataLoader`, grad clip, official `gguf` loader, `BMTP`/`BMT2` codecs |
 | [`bml.vision`](vision.md) | torchvision 0.29.2+cpu | 11 | 8 | `ImageTensor` (`CHW` f64 + PPM/PGM + official `image` PNG/JPEG/WebP/BMP/QOI/GIF/Lanczos codecs), deterministic/seeded image transforms, `Box`/`box_iou`/`nms`, `ImageDataset`, `SmallConvNet` (`BMV1` sealed weights) |
@@ -47,9 +47,9 @@ Status is a coverage classification, not evidence. Scorecards also record implem
 | [`bml.ptx`](../../packages/ptx) | Standalone pure-Blood PTX compiler (`caps: []`, `deps: []`, zero FFI) | 4 | pure-Blood | Typed PTX IR, verifier, emitter, `f16`/`bf16`/`fp8` codecs, `sm_70`/`sm_89` Tensor Core generators, warp-cooperative NVPTX64 kernels |
 | [`bml.gpu`](../../packages/gpu) | Opt-in CUDA PTX | 19 | CPU/CUDA parity | Runtime `dlopen("libcuda.so.1")` PTX ISA 7.0 & 8.7 (`sm_89` Tensor Cores `f16`/`bf16`/`fp8`), warp-cooperative Blood->NVPTX64 kernels, linear `GpuSession`, `GpuAutograd` reverse-mode tape (`BMT2`), CPU fallback |
 
-## Verified 311-cassette breakdown across 15 modules
+## Verified 316-cassette breakdown across 15 modules
 
-`tools/stage1-e2e.sh` regenerates all fixtures, emits `packages/conformance/generated_cases.blood`, runs `artifacts/bml-conformance`, and verifies `reference/judge.py` with **311 passed, 0 failed, 0 missing** (see also [upstream-anomaly-watch.md](../upstream-anomaly-watch.md) for the upstream compiler & `pkg/*` audit):
+`tools/stage1-e2e.sh` (and remote Colab verification via `tools/bml_colab.ipynb`) regenerates all fixtures, emits `packages/conformance/generated_cases.blood`, runs `artifacts/bml-conformance`, and verifies `reference/judge.py` with **316 passed, 0 failed, 0 missing** (see also [upstream-anomaly-watch.md](../upstream-anomaly-watch.md) for the upstream compiler & `pkg/*` audit):
 
 | Fixture module (`reference/fixtures/<module>/`) | Target package | Oracle | Cassettes |
 | --- | --- | --- | --- |
@@ -57,7 +57,7 @@ Status is a coverage classification, not evidence. Scorecards also record implem
 | `linalg` | `bml.linalg` | NumPy 2.5.5, SciPy 1.18.1 | 15 |
 | `sci` | `bml.sci` | SciPy 1.18.1, NumPy 2.5.5 | 48 |
 | `frame` | `bml.frame` | pandas 3.1.2 | 18 |
-| `statsmodels` | `bml.statsmodels` | statsmodels 0.15.0 | 27 |
+| `statsmodels` | `bml.statsmodels` | statsmodels 0.15.0 | 32 |
 | `preprocessing` | `bml.ml` (Stage 1) | scikit-learn 1.10.0 | 6 |
 | `linear` | `bml.ml` (Stage 1) | scikit-learn 1.10.0 | 6 |
 | `logistic` | `bml.ml` (Stage 1) | scikit-learn 1.10.0, SciPy 1.18.1 | 2 |
@@ -68,7 +68,7 @@ Status is a coverage classification, not evidence. Scorecards also record implem
 | `torch` | `bml.torch` | PyTorch 2.16.0+cpu | 64 |
 | `vision` | `bml.vision` | torchvision 0.29.2+cpu | 8 |
 | `audio` | `bml.audio` | torchaudio 2.11.1+cpu | 7 |
-| **Total (15 modules)** | **All pure-Blood packages** | **Pinned dev-only venvs** | **311** |
+| **Total (15 modules)** | **All pure-Blood packages** | **Pinned dev-only venvs** | **316** |
 
 ## Comparator policy
 

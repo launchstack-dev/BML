@@ -867,7 +867,7 @@ def plot_conformance_kpi_coverage(judge: dict, kaggle: dict) -> None:
     k_pass = sum(1 for c in k_checks if c.get("pass"))
     k_total = len(k_checks)
     tiles = [
-        ("443 / 443", "Unit tests", "424 pure + 19 bml.gpu", BML_RED),
+        ("446 / 446", "Unit tests", "427 pure + 19 bml.gpu", BML_RED),
         (f"{passed} / {total}", "Oracle cassettes", "15 API families", PY_BLUE),
         (f"{k_pass} / {k_total}", "Kaggle parity", "shapes & convex", BML_RED),
         ("6 / 6", "Sealed reloads", "BMML/BMW3/BMV1/BMA1", INDIGO),

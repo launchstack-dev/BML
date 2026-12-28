@@ -128,6 +128,11 @@ STATSMODELS_IDS = {
     "statsmodels/kaplan_meier_right_censored",
     "statsmodels/coxph_breslow_right_censored",
     "statsmodels/sarimax_kalman_ar1_ma1_forecast",
+    "statsmodels/var_fit_two_lags_forecast",
+    "statsmodels/var_irf_fevd",
+    "statsmodels/var_select_order_trend_c",
+    "statsmodels/var_select_order_trend_n",
+    "statsmodels/var_trend_ct_and_ctt",
 }
 ML_WAVE2_IDS = {
     "ml/knn_classifier",
