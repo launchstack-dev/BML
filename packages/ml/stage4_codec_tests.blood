@@ -50,7 +50,7 @@ test "stage4 codec: FittedKMeans round trip and corruption detection" {
         false
     } catch {
         bml.core.Error.ChecksumMismatch => true,
-        _ => false,
+        err => fail err,
     }
     assert checksum
 
@@ -61,7 +61,7 @@ test "stage4 codec: FittedKMeans round trip and corruption detection" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_trunc
 
@@ -74,7 +74,7 @@ test "stage4 codec: FittedKMeans round trip and corruption detection" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_tag
     let wrong_version = payload.clone()
@@ -85,7 +85,7 @@ test "stage4 codec: FittedKMeans round trip and corruption detection" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_version
     let bad_magic = payload.clone()
@@ -96,7 +96,7 @@ test "stage4 codec: FittedKMeans round trip and corruption detection" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert magic
     let trailing = payload.clone()
@@ -107,7 +107,7 @@ test "stage4 codec: FittedKMeans round trip and corruption detection" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_trailing
 }
@@ -170,7 +170,7 @@ test "stage4 codec: FittedPCA round trip and cross-tag rejection" {
         false
     } catch {
         bml.core.Error.ChecksumMismatch => true,
-        _ => false,
+        err => fail err,
     }
     assert checksum
     let payload = bml.core.unseal(bytes)?
@@ -182,7 +182,7 @@ test "stage4 codec: FittedPCA round trip and cross-tag rejection" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_tag
     let trailing = payload.clone()
@@ -193,7 +193,7 @@ test "stage4 codec: FittedPCA round trip and cross-tag rejection" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_trailing
 
@@ -207,7 +207,7 @@ test "stage4 codec: FittedPCA round trip and cross-tag rejection" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert cross_err
 }
@@ -261,7 +261,7 @@ test "stage4 codec: FittedGaussianNB round trip and corruption detection" {
         false
     } catch {
         bml.core.Error.ChecksumMismatch => true,
-        _ => false,
+        err => fail err,
     }
     assert checksum
     let payload = bml.core.unseal(bytes)?
@@ -273,7 +273,7 @@ test "stage4 codec: FittedGaussianNB round trip and corruption detection" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_version
     let wrong_tag = payload.clone()
@@ -284,7 +284,7 @@ test "stage4 codec: FittedGaussianNB round trip and corruption detection" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_tag
     let trailing = payload.clone()
@@ -295,7 +295,7 @@ test "stage4 codec: FittedGaussianNB round trip and corruption detection" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_trailing
     let truncated = bytes.slice(0, 15)
@@ -305,7 +305,7 @@ test "stage4 codec: FittedGaussianNB round trip and corruption detection" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_short
 }

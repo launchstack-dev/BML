@@ -81,8 +81,8 @@ pub fn OneVsRestLogistic.fit(model: OneVsRestLogistic, x: bml.array.Array, y: bm
     let base = LogisticRegression { C: model.C, fit_intercept: model.fit_intercept, max_iter: model.max_iter, tol: model.tol }
     let models: Vec<FittedLogistic> = []
     for c in classes {
-        let yb = ovr_binary_targets(y.clone(), c)
-        models.push(base.fit(x.clone(), yb)?)
+        let yb = ovr_binary_targets(y, c)
+        models.push(base.fit(x, yb)?)
     }
     FittedOneVsRestLogistic { models: move models, classes, n_features: x.cols() }
 }
@@ -90,13 +90,13 @@ pub fn OneVsRestLogistic.fit(model: OneVsRestLogistic, x: bml.array.Array, y: bm
 pub fn FittedOneVsRestLogistic.decision_function(f: FittedOneVsRestLogistic, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
     let decisions: Vec<bml.array.Vector> = []
     for m in f.models {
-        decisions.push(m.decision_function(x.clone())?)
+        decisions.push(m.decision_function(x)?)
     }
     ovr_decision_matrix(decisions, x.rows(), f.classes.len())?
 }
 
 pub fn FittedOneVsRestLogistic.predict_proba(f: FittedOneVsRestLogistic, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
-    let dec = f.decision_function(x.clone())?
+    let dec = f.decision_function(x)?
     let rows = dec.rows()
     let cols = f.classes.len()
     let vals: Vec<f64> = []
@@ -121,14 +121,14 @@ pub fn FittedOneVsRestLogistic.predict_proba(f: FittedOneVsRestLogistic, x: bml.
 pub fn FittedOneVsRestLogistic.predict(f: FittedOneVsRestLogistic, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
     let decisions: Vec<bml.array.Vector> = []
     for m in f.models {
-        decisions.push(m.decision_function(x.clone())?)
+        decisions.push(m.decision_function(x)?)
     }
-    ovr_argmax_predict(decisions, f.classes.clone(), x.rows())?
+    ovr_argmax_predict(decisions, f.classes, x.rows())?
 }
 
 pub fn FittedOneVsRestLogistic.score(f: FittedOneVsRestLogistic, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
-    let pred = f.predict(x.clone())?
-    accuracy_score(y.clone(), pred)?
+    let pred = f.predict(x)?
+    accuracy_score(y, pred)?
 }
 
 pub fn FittedOneVsRestLogistic.classes(f: FittedOneVsRestLogistic) -> bml.array.Vector {
@@ -144,8 +144,8 @@ pub fn OneVsRestSvm.fit(model: OneVsRestSvm, x: bml.array.Array, y: bml.array.Ve
     let base = SvmClassifier { C: model.C, kernel: model.kernel, max_iter: model.max_iter, tol: model.tol }
     let models: Vec<FittedSvmClassifier> = []
     for c in classes {
-        let yb = ovr_binary_targets(y.clone(), c)
-        models.push(base.fit(x.clone(), yb)?)
+        let yb = ovr_binary_targets(y, c)
+        models.push(base.fit(x, yb)?)
     }
     FittedOneVsRestSvm { models: move models, classes, n_features: x.cols() }
 }
@@ -153,7 +153,7 @@ pub fn OneVsRestSvm.fit(model: OneVsRestSvm, x: bml.array.Array, y: bml.array.Ve
 pub fn FittedOneVsRestSvm.decision_function(f: FittedOneVsRestSvm, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
     let decisions: Vec<bml.array.Vector> = []
     for m in f.models {
-        decisions.push(m.decision_function(x.clone())?)
+        decisions.push(m.decision_function(x)?)
     }
     ovr_decision_matrix(decisions, x.rows(), f.classes.len())?
 }
@@ -161,14 +161,14 @@ pub fn FittedOneVsRestSvm.decision_function(f: FittedOneVsRestSvm, x: bml.array.
 pub fn FittedOneVsRestSvm.predict(f: FittedOneVsRestSvm, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
     let decisions: Vec<bml.array.Vector> = []
     for m in f.models {
-        decisions.push(m.decision_function(x.clone())?)
+        decisions.push(m.decision_function(x)?)
     }
-    ovr_argmax_predict(decisions, f.classes.clone(), x.rows())?
+    ovr_argmax_predict(decisions, f.classes, x.rows())?
 }
 
 pub fn FittedOneVsRestSvm.score(f: FittedOneVsRestSvm, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
-    let pred = f.predict(x.clone())?
-    accuracy_score(y.clone(), pred)?
+    let pred = f.predict(x)?
+    accuracy_score(y, pred)?
 }
 
 pub fn FittedOneVsRestSvm.classes(f: FittedOneVsRestSvm) -> bml.array.Vector {

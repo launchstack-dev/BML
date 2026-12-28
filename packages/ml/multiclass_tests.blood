@@ -21,20 +21,20 @@ priv fn ovr_test_y() -> bml.array.Vector {
 test "OneVsRestLogistic multiclass lifecycle" {
     let x = ovr_test_x()?
     let y = ovr_test_y()
-    let fitted = (OneVsRestLogistic {}).fit(x.clone(), y.clone())?
+    let fitted = (OneVsRestLogistic {}).fit(x, y)?
     assert fitted.classes().to_f64_vec() == [2.0, 5.0, 9.0]
     assert fitted.n_classes() == 3
-    let dec = fitted.decision_function(x.clone())?
+    let dec = fitted.decision_function(x)?
     assert dec.shape() == (9, 3)
-    let proba = fitted.predict_proba(x.clone())?
+    let proba = fitted.predict_proba(x)?
     assert proba.shape() == (9, 3)
     for i in 0..9 {
         let row_sum = proba.get(i, 0)? + proba.get(i, 1)? + proba.get(i, 2)?
         assert (row_sum - 1.0).abs() < 1.0e-12
     }
-    let pred = fitted.predict(x.clone())?
+    let pred = fitted.predict(x)?
     assert pred.to_f64_vec() == y.to_f64_vec()
-    assert (fitted.score(x.clone(), y.clone())? - 1.0).abs() < 1.0e-15
+    assert (fitted.score(x, y)? - 1.0).abs() < 1.0e-15
     // predict is the argmax of decision_function with ties to the lowest class column.
     for i in 0..9 {
         let best: u64 = 0
@@ -46,25 +46,25 @@ test "OneVsRestLogistic multiclass lifecycle" {
         assert pred.get(i)? == fitted.classes().get(best)?
     }
     let single_class = bml.array.Vector.from_f64([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
-    let bad = try { (OneVsRestLogistic {}).fit(x.clone(), single_class)?; false } catch { bml.core.Error.InvalidLabels {} => true, _ => false }
+    let bad = try { (OneVsRestLogistic {}).fit(x, single_class)?; false } catch { bml.core.Error.InvalidLabels {} => true, err => fail err }
     assert bad
-    let wrong_cols = try { fitted.predict(bml.array.Array.from_f64(1, 3, [0.0, 0.0, 0.0])?)?; false } catch { bml.core.Error.DimensionMismatch { lhs: _, rhs: _ } => true, _ => false }
+    let wrong_cols = try { fitted.predict(bml.array.Array.from_f64(1, 3, [0.0, 0.0, 0.0])?)?; false } catch { bml.core.Error.DimensionMismatch { lhs: _, rhs: _ } => true, err => fail err }
     assert wrong_cols
 }
 
 test "OneVsRestSvm multiclass lifecycle" {
     let x = ovr_test_x()?
     let y = ovr_test_y()
-    let linear = (OneVsRestSvm { C: 1.0, kernel: .Linear }).fit(x.clone(), y.clone())?
+    let linear = (OneVsRestSvm { C: 1.0, kernel: .Linear }).fit(x, y)?
     assert linear.classes().to_f64_vec() == [2.0, 5.0, 9.0]
     assert linear.n_classes() == 3
-    assert linear.decision_function(x.clone())?.shape() == (9, 3)
-    assert linear.predict(x.clone())?.to_f64_vec() == y.to_f64_vec()
-    assert (linear.score(x.clone(), y.clone())? - 1.0).abs() < 1.0e-15
-    let rbf = (OneVsRestSvm { C: 1.0, kernel: .Rbf { gamma: 0.5 } }).fit(x.clone(), y.clone())?
-    assert rbf.predict(x.clone())?.to_f64_vec() == y.to_f64_vec()
-    assert (rbf.score(x.clone(), y.clone())? - 1.0).abs() < 1.0e-15
+    assert linear.decision_function(x)?.shape() == (9, 3)
+    assert linear.predict(x)?.to_f64_vec() == y.to_f64_vec()
+    assert (linear.score(x, y)? - 1.0).abs() < 1.0e-15
+    let rbf = (OneVsRestSvm { C: 1.0, kernel: .Rbf { gamma: 0.5 } }).fit(x, y)?
+    assert rbf.predict(x)?.to_f64_vec() == y.to_f64_vec()
+    assert (rbf.score(x, y)? - 1.0).abs() < 1.0e-15
     let single_class = bml.array.Vector.from_f64([3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0, 3.0])
-    let bad = try { (OneVsRestSvm {}).fit(x.clone(), single_class)?; false } catch { bml.core.Error.InvalidLabels {} => true, _ => false }
+    let bad = try { (OneVsRestSvm {}).fit(x, single_class)?; false } catch { bml.core.Error.InvalidLabels {} => true, err => fail err }
     assert bad
 }

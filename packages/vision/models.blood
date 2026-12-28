@@ -29,7 +29,7 @@ pub fn ImageBatch.to_leaves(batch: ImageBatch, mut s: bml.torch.Session) -> (u64
         batch.width,
         batch.nchw_values,
     )?
-    let y_id = bml.torch.Session.leaf(mut s, batch.one_hot_targets.clone())?
+    let y_id = bml.torch.Session.leaf(mut s, batch.one_hot_targets)?
     (x_id, y_id)
 }
 
@@ -162,7 +162,7 @@ pub fn ImageDataset.batch_at(
 
 /// Pure-Blood convolutional classifier:
 /// `Conv2d -> ReLU -> MaxPool2d -> Flatten -> Linear`.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct SmallConvNet {
     pub conv: bml.torch.Conv2d
     pub pool: bml.torch.MaxPool2d
@@ -321,7 +321,7 @@ pub fn SmallConvNet.predict_classes(
     let logits_id = match logits_res {
         .Ok(id) => id
         .Err(e) => {
-            let _ = try { bml.torch.Session.truncate(mut s, mark)?; () } catch { _ => () }
+            let _ = try { bml.torch.Session.truncate(mut s, mark)?; () } catch { _ => fail e }
             fail e
         }
     }

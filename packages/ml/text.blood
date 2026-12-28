@@ -82,7 +82,7 @@ priv fn text_lower_byte(b: u8) -> u8 {
 
 priv fn text_flush_token(mut tokens: Vec<str>, mut current: Vec<u8>) {
     if current.len() >= 2 {
-        tokens.push(std.text.from_utf8(current.clone()) ?? "")
+        tokens.push(std.text.from_utf8(current) ?? "")
     }
     current.clear()
 }
@@ -248,7 +248,7 @@ pub fn FittedCountVectorizer.transform(f: FittedCountVectorizer, docs: Vec<str>)
 }
 
 pub fn CountVectorizer.fit_transform(model: CountVectorizer, docs: Vec<str>) -> (FittedCountVectorizer, bml.array.Array) fails { bml.core.Error } {
-    let fitted = model.fit(docs.clone())?
+    let fitted = model.fit(docs)?
     let counts = fitted.transform(docs)?
     (fitted, counts)
 }
@@ -336,7 +336,7 @@ pub fn TfidfVectorizer.fit(model: TfidfVectorizer, docs: Vec<str>) -> FittedTfid
         binary: model.binary
         vocabulary: model.vocabulary.clone()
     }
-    let counter = counter_model.fit(docs.clone())?
+    let counter = counter_model.fit(docs)?
     let counts = counter.transform(docs)?
     let tfidf_model = TfidfTransformer { use_idf: model.use_idf, smooth_idf: model.smooth_idf, sublinear_tf: model.sublinear_tf, norm: model.norm }
     let transformer = tfidf_model.fit(counts)?
@@ -349,7 +349,7 @@ pub fn FittedTfidfVectorizer.transform(f: FittedTfidfVectorizer, docs: Vec<str>)
 }
 
 pub fn TfidfVectorizer.fit_transform(model: TfidfVectorizer, docs: Vec<str>) -> (FittedTfidfVectorizer, bml.array.Array) fails { bml.core.Error } {
-    let fitted = model.fit(docs.clone())?
+    let fitted = model.fit(docs)?
     let out = fitted.transform(docs)?
     (fitted, out)
 }

@@ -611,12 +611,12 @@ test "matmul_blas, matvec_blas, and dot_blas match Array/Vector via blas.Ref" {
         // Shape mismatch errors
         let bad = try { let _ = a64.matmul_blas(a64)?; false } catch {
             bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true
-            _ => false
+            err => fail err
         }
         assert bad
         let bad_dot = try { let _ = x64.dot_blas(Vector.from_f64([1.0]))?; false } catch {
             bml.core.Error.DimensionMismatch { lhs: 3, rhs: 1 } => true
-            _ => false
+            err => fail err
         }
         assert bad_dot
     }

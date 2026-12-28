@@ -44,9 +44,9 @@ pub fn least_squares(a: bml.array.Array, b: bml.array.Vector) -> bml.array.Vecto
     if a.rows() != b.len() { fail bml.core.Error.DimensionMismatch { lhs: a.rows(), rhs: b.len() } }
     a.require_finite()?
     b.require_finite()?
-    let fact = bml.linalg.svd(a.clone())?
+    let fact = bml.linalg.svd(a)?
     let smax = if fact.s.len() > 0 { fact.s.get(0)? } else { 0.0 }
-    let utb = fact.u.transpose().matvec(b.clone())?
+    let utb = fact.u.transpose().matvec(b)?
     let scaled: Vec<f64> = []
     for j in 0..fact.s.len() {
         let s = fact.s.get(j)?
@@ -291,7 +291,7 @@ pub fn nelder_mead(objective: bml.array.Vector -> f64, x0: bml.array.Vector, ste
         if iter > max_iter {
             break (best, f_best, iter - 1, false)
         }
-        let centroid = nm_centroid(simplex.clone(), true)?
+        let centroid = nm_centroid(simplex, true)?
         // Reflected point.
         let refl_vals: Vec<f64> = []
         for j in 0..n { refl_vals.push(centroid.get(j)? + (centroid.get(j)? - worst.get(j)?)) }
@@ -360,7 +360,7 @@ pub fn nelder_mead(objective: bml.array.Vector -> f64, x0: bml.array.Vector, ste
 test "least squares via SVD, including underdetermined minimum norm" {
     let a = bml.array.Array.from_f64(3, 2, [1.0, 1.0, 1.0, 2.0, 1.0, 3.0])?
     let b = bml.array.Vector.from_f64([3.0, 5.0, 7.0])
-    let x = least_squares(a.clone(), b.clone())?
+    let x = least_squares(a, b)?
     assert (x.get(0)? - 1.0).abs() < 1e-10
     assert (x.get(1)? - 2.0).abs() < 1e-10
     let au = bml.array.Array.from_f64(2, 3, [1.0, 1.0, 0.0, 0.0, 1.0, 1.0])?
@@ -376,7 +376,7 @@ test "golden section finds a scalar minimum" {
     assert converged && iterations >= 1
     assert (x - 0.7).abs() < 1e-7
     assert (fx - 0.25).abs() < 1e-12
-    let bad = try { minimize_scalar_golden({ t => t }, 1.0, 1.0, 1e-8, 10)?; false } catch { bml.core.Error.InvalidConfig { code: 801 } => true, _ => false }
+    let bad = try { minimize_scalar_golden({ t => t }, 1.0, 1.0, 1e-8, 10)?; false } catch { bml.core.Error.InvalidConfig { code: 801 } => true, err => fail err }
     assert bad
 }
 
@@ -404,6 +404,6 @@ test "brentq and brentq_fn solve bracketed nonlinear roots accurately" {
     let (r_sq, _, conv3) = brentq({ t => t * t - 2.0 }, 0.0, 2.0, 1e-13, 100)?
     let two: f64 = 2.0
     assert conv3 && (r_sq - two.sqrt()).abs() < 1e-12
-    let bad_bracket = try { brentq({ t => t * t + 1.0 }, -1.0, 1.0, 1e-10, 50)?; false } catch { bml.core.Error.InvalidConfig { code: 804 } => true, _ => false }
+    let bad_bracket = try { brentq({ t => t * t + 1.0 }, -1.0, 1.0, 1e-10, 50)?; false } catch { bml.core.Error.InvalidConfig { code: 804 } => true, err => fail err }
     assert bad_bracket
 }

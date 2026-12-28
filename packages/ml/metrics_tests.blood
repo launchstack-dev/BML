@@ -13,7 +13,7 @@ test "accuracy_score basic and errors" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 5, rhs: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert dim
     let empty = bml.array.Vector.from_f64([])
@@ -23,7 +23,7 @@ test "accuracy_score basic and errors" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert empty_err
     let nan_y = bml.array.Vector.from_f64([0.0, std.f64.NAN])
@@ -33,7 +33,7 @@ test "accuracy_score basic and errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index } if index == 1 => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite
 }
@@ -51,7 +51,7 @@ test "mean_squared_error basic and errors" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert dim
     let empty = bml.array.Vector.from_f64([])
@@ -61,7 +61,7 @@ test "mean_squared_error basic and errors" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert empty_err
     let inf_y = bml.array.Vector.from_f64([1.0, std.f64.INFINITY, 3.0])
@@ -71,7 +71,7 @@ test "mean_squared_error basic and errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index } if index == 1 => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite
 }
@@ -94,7 +94,7 @@ test "r2_score basic, constant target and errors" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert dim
     let empty = bml.array.Vector.from_f64([])
@@ -104,7 +104,7 @@ test "r2_score basic, constant target and errors" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert empty_err
     let nan_pred = bml.array.Vector.from_f64([1.0, std.f64.NAN, 3.0])
@@ -114,7 +114,7 @@ test "r2_score basic, constant target and errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index } if index == 1 => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite
 }
@@ -173,7 +173,7 @@ test "precision, recall and f1 binary, macro, micro, weighted and zero division"
         false
     } catch {
         bml.core.Error.UnsupportedMulticlass => true,
-        _ => false,
+        err => fail err,
     }
     assert multi_err
     let single = bml.array.Vector.from_f64([1.0, 1.0, 1.0])
@@ -182,7 +182,7 @@ test "precision, recall and f1 binary, macro, micro, weighted and zero division"
         false
     } catch {
         bml.core.Error.InvalidLabels => true,
-        _ => false,
+        err => fail err,
     }
     assert single_err
 }
@@ -223,7 +223,7 @@ test "mean_absolute_error, log_loss and roc_auc_score with ties" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_prob
 
@@ -239,7 +239,7 @@ test "mean_absolute_error, log_loss and roc_auc_score with ties" {
         false
     } catch {
         bml.core.Error.InvalidLabels => true,
-        _ => false,
+        err => fail err,
     }
     assert auc_single
     let auc_multi = try {
@@ -247,7 +247,7 @@ test "mean_absolute_error, log_loss and roc_auc_score with ties" {
         false
     } catch {
         bml.core.Error.UnsupportedMulticlass => true,
-        _ => false,
+        err => fail err,
     }
     assert auc_multi
 }

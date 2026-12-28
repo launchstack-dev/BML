@@ -5,8 +5,8 @@ test "Huber RLM resists gross vertical outlier and downweights contaminated row"
     let x = bml.array.Array.from_f64(9, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])?
     let y = bml.array.Vector.from_f64([3.02, 4.98, 7.01, 8.99, 11.03, 12.97, 15.01, 16.99, 100.0])
 
-    let ols = Ols.fit(Ols {}, x.clone(), y.clone())?
-    let rlm = Rlm.fit(Rlm { add_intercept: true, huber_t: 1.345, max_iter: 50, tol: 1.0e-9 }, x.clone(), y)?
+    let ols = Ols.fit(Ols {}, x, y)?
+    let rlm = Rlm.fit(Rlm { add_intercept: true, huber_t: 1.345, max_iter: 50, tol: 1.0e-9 }, x, y)?
 
     assert rlm.converged()
     assert rlm.iterations() >= 1 && rlm.iterations() <= 50
@@ -41,9 +41,9 @@ test "Huber RLM resists gross vertical outlier and downweights contaminated row"
 test "Huber RLM with large tuning threshold matches OLS params and bse" {
     let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
     let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
-    let ols = Ols.fit(Ols {}, x.clone(), y.clone())?
+    let ols = Ols.fit(Ols {}, x, y)?
     // With huge huber_t, all weights equal 1.0, m = 1.0, kappa = 1.0, and H1 == OLS covariance.
-    let rlm = Rlm.fit(Rlm { add_intercept: true, huber_t: 1000.0, max_iter: 50, tol: 1.0e-12 }, x.clone(), y)?
+    let rlm = Rlm.fit(Rlm { add_intercept: true, huber_t: 1000.0, max_iter: 50, tol: 1.0e-12 }, x, y)?
     assert rlm.converged()
     for j in 0..2 {
         assert (rlm.params().get(j)? - ols.params().get(j)?).abs() < 1.0e-10
@@ -55,7 +55,7 @@ test "Huber RLM with large tuning threshold matches OLS params and bse" {
 
     // Exact noiseless line also converges in 1 step with zero scale and zero bse.
     let y_exact = bml.array.Vector.from_f64([3.0, 5.0, 7.0, 9.0, 11.0, 13.0])
-    let r_exact = Rlm.fit(Rlm {}, x.clone(), y_exact)?
+    let r_exact = Rlm.fit(Rlm {}, x, y_exact)?
     assert r_exact.converged()
     assert r_exact.scale() == 0.0
     assert (r_exact.params().get(0)? - 1.0).abs() < 1.0e-12
@@ -63,9 +63,9 @@ test "Huber RLM with large tuning threshold matches OLS params and bse" {
     assert r_exact.bse().get(0)? == 0.0 && r_exact.bse().get(1)? == 0.0
 
     // Error paths: bad huber_t and bad config.
-    let bad_t = try { Rlm.fit(Rlm { huber_t: 0.0 }, x.clone(), bml.array.Vector.from_f64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_HUBER_T } => true, _ => false }
+    let bad_t = try { Rlm.fit(Rlm { huber_t: 0.0 }, x, bml.array.Vector.from_f64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_HUBER_T } => true, err => fail err }
     assert bad_t
-    let bad_cfg = try { Rlm.fit(Rlm { max_iter: 0 }, x, bml.array.Vector.from_f64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_CONFIG } => true, _ => false }
+    let bad_cfg = try { Rlm.fit(Rlm { max_iter: 0 }, x, bml.array.Vector.from_f64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]))?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_CONFIG } => true, err => fail err }
     assert bad_cfg
 }
 
@@ -73,8 +73,8 @@ test "RidgeOls equals OLS at alpha zero, shrinks slopes monotonically, and stabi
     let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
     let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
 
-    let ols = Ols.fit(Ols {}, x.clone(), y.clone())?
-    let r0 = RidgeOls.fit(RidgeOls { alpha: 0.0, add_intercept: true, penalize_intercept: false }, x.clone(), y.clone())?
+    let ols = Ols.fit(Ols {}, x, y)?
+    let r0 = RidgeOls.fit(RidgeOls { alpha: 0.0, add_intercept: true, penalize_intercept: false }, x, y)?
 
     for j in 0..2 {
         assert (r0.params().get(j)? - ols.params().get(j)?).abs() < 1.0e-10
@@ -89,8 +89,8 @@ test "RidgeOls equals OLS at alpha zero, shrinks slopes monotonically, and stabi
     // When intercept is unpenalized and x is centered, beta_0 = mean(y) regardless of alpha,
     // and beta_1(alpha) = (x^T y) / (17.5 + alpha).
     let xc = bml.array.Array.from_f64(6, 1, [-2.5, -1.5, -0.5, 0.5, 1.5, 2.5])?
-    let r_pen = RidgeOls.fit(RidgeOls { alpha: 2.5 }, xc.clone(), y.clone())?
-    let r_ols_c = Ols.fit(Ols {}, xc.clone(), y.clone())?
+    let r_pen = RidgeOls.fit(RidgeOls { alpha: 2.5 }, xc, y)?
+    let r_ols_c = Ols.fit(Ols {}, xc, y)?
     assert (r_pen.params().get(0)? - y.mean()?).abs() < 1.0e-12
     let expected_slope = r_ols_c.params().get(1)? * (17.5 / (17.5 + 2.5))
     assert (r_pen.params().get(1)? - expected_slope).abs() < 1.0e-12
@@ -115,13 +115,13 @@ test "RidgeOls equals OLS at alpha zero, shrinks slopes monotonically, and stabi
         5.0, 5.0,
         6.0, 6.0,
     ])?
-    let ols_sing = try { Ols.fit(Ols {}, x_col.clone(), y.clone())?; false } catch { bml.core.Error.Singular { pivot: _ } => true, _ => false }
+    let ols_sing = try { Ols.fit(Ols {}, x_col, y)?; false } catch { bml.core.Error.Singular { pivot: _ } => true, err => fail err }
     assert ols_sing
-    let r_col = RidgeOls.fit(RidgeOls { alpha: 1.0 }, x_col, y.clone())?
+    let r_col = RidgeOls.fit(RidgeOls { alpha: 1.0 }, x_col, y)?
     // By symmetry of equal penalty on identical columns, beta_1 == beta_2.
     assert (r_col.params().get(1)? - r_col.params().get(2)?).abs() < 1.0e-11
     assert r_col.sigma2() > 0.0
 
-    let bad_alpha = try { RidgeOls.fit(RidgeOls { alpha: -0.1 }, x, y)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RIDGE_ALPHA } => true, _ => false }
+    let bad_alpha = try { RidgeOls.fit(RidgeOls { alpha: -0.1 }, x, y)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RIDGE_ALPHA } => true, err => fail err }
     assert bad_alpha
 }

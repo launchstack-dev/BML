@@ -24,7 +24,7 @@ test "VarianceThreshold drops constant and low-variance columns" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert none_left
 }
@@ -63,7 +63,7 @@ test "SelectKBest Chi2 and FClassif pick informative columns in original order" 
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert neg_err
 }
@@ -164,7 +164,7 @@ test "OneHotEncoder, MinMaxScaler, RobustScaler and SimpleImputer" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert unk_err
     let ohe_ign = (OneHotEncoder { handle_unknown_ignore: true }).fit(x_cat)?
@@ -234,7 +234,7 @@ test "OneHotEncoder, MinMaxScaler, RobustScaler and SimpleImputer" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert inf_err
 }

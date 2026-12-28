@@ -87,15 +87,15 @@ test "LinearRegression handles rank-deficient and nearly-collinear 1e-8 designs"
     // Collinear duplicate columns return minimum-norm least squares [0.5, 0.5] via SVD fallback.
     let x = bml.array.Array.from_f64(3, 2, [1.0, 1.0, 2.0, 2.0, 3.0, 3.0])?
     let y = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
-    let fit_dup = (LinearRegression {}).fit(x.clone(), y.clone())?
+    let fit_dup = (LinearRegression {}).fit(x, y)?
     assert (fit_dup.coefficients().get(0)? - 0.5).abs() < 1e-11
     assert (fit_dup.coefficients().get(1)? - 0.5).abs() < 1e-11
     assert fit_dup.intercept().abs() < 1e-11
-    assert (fit_dup.score(x, y.clone())? - 1.0).abs() < 1e-12
+    assert (fit_dup.score(x, y)? - 1.0).abs() < 1e-12
 
     // Constant column zeroes out the uninformative slope cleanly.
     let constant = bml.array.Array.from_f64(3, 2, [1.0, 2.0, 1.0, 3.0, 1.0, 4.0])?
-    let fit_const = (LinearRegression {}).fit(constant.clone(), y.clone())?
+    let fit_const = (LinearRegression {}).fit(constant, y)?
     assert fit_const.coefficients().get(0)?.abs() < 1e-12
     assert (fit_const.coefficients().get(1)? - 1.0).abs() < 1e-11
     assert (fit_const.intercept() + 1.0).abs() < 1e-11
@@ -112,7 +112,7 @@ test "LinearRegression handles rank-deficient and nearly-collinear 1e-8 designs"
         6.0, 6.0 - 1.0e-8,
     ])?
     let y_ill = bml.array.Vector.from_f64([3.0, 5.0 + 2.0e-8, 7.0, 9.0 - 2.0e-8, 11.0 + 2.0e-8, 13.0 - 2.0e-8])
-    let fit_ill = (LinearRegression {}).fit(x_ill.clone(), y_ill.clone())?
+    let fit_ill = (LinearRegression {}).fit(x_ill, y_ill)?
     assert (fit_ill.coefficients().get(0)? + fit_ill.coefficients().get(1)? - 2.0).abs() < 1e-7
     assert (fit_ill.coefficients().get(1)? - 2.0).abs() < 1e-5
     assert (fit_ill.intercept() - 1.0).abs() < 1e-7
@@ -128,7 +128,7 @@ test "Linear and Ridge validation errors" {
         false
     } catch {
         bml.core.Error.ShapeMismatch { rows: 2, cols: 2, len: 3 } => true,
-        _ => false,
+        err => fail err,
     }
     assert shape
     let ridge_neg = try {
@@ -137,7 +137,7 @@ test "Linear and Ridge validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert ridge_neg
     let ridge_nan = try {
@@ -146,7 +146,7 @@ test "Linear and Ridge validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert ridge_nan
     let ridge_inf = try {
@@ -155,7 +155,7 @@ test "Linear and Ridge validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert ridge_inf
 
@@ -167,7 +167,7 @@ test "Linear and Ridge validation errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index } if index == 2 => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite_x
 
@@ -178,7 +178,7 @@ test "Linear and Ridge validation errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index } if index == 1 => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite_y
 
@@ -190,7 +190,7 @@ test "Linear and Ridge validation errors" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert empty_err
 }
@@ -206,7 +206,7 @@ test "FittedLinear predict and score errors" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert dim
     let bad_x = bml.array.Array.from_f64(1, 1, [std.f64.INFINITY])?
@@ -216,7 +216,7 @@ test "FittedLinear predict and score errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 0 } => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite
     let short_y = bml.array.Vector.from_f64([1.0, 2.0])
@@ -226,7 +226,7 @@ test "FittedLinear predict and score errors" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 4 } => true,
-        _ => false,
+        err => fail err,
     }
     assert score_dim
 }

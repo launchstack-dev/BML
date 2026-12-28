@@ -1060,18 +1060,18 @@ test "from_rows, identity and finiteness helpers" {
     assert a.first_non_finite() is .None
     let v = bml.array.Vector.from_f64([1.0, std.f64.NAN, 3.0])
     assert v.first_non_finite() is .Some(1)
-    let bad = try { v.require_finite()?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    let bad = try { v.require_finite()?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, err => fail err }
     assert bad
 }
 
 test "errors are typed" {
-    let bad = try { Array.from_f64(2, 2, [1.0, 2.0, 3.0])?; false } catch { bml.core.Error.ShapeMismatch { rows: _, cols: _, len: _ } => true, _ => false }
+    let bad = try { Array.from_f64(2, 2, [1.0, 2.0, 3.0])?; false } catch { bml.core.Error.ShapeMismatch { rows: _, cols: _, len: _ } => true, err => fail err }
     assert bad
     let a = Array.zeros(.F64, 2, 3)?
     let b = Array.zeros(.F64, 2, 2)?
-    let incompatible = try { a.add(b)?; false } catch { bml.core.Error.BroadcastMismatch { lhs_rows: _, lhs_cols: _, rhs_rows: _, rhs_cols: _ } => true, _ => false }
+    let incompatible = try { a.add(b)?; false } catch { bml.core.Error.BroadcastMismatch { lhs_rows: _, lhs_cols: _, rhs_rows: _, rhs_cols: _ } => true, err => fail err }
     assert incompatible
-    let prod = try { a.matmul(b)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true, _ => false }
+    let prod = try { a.matmul(b)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true, err => fail err }
     assert prod
 }
 

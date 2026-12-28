@@ -105,7 +105,7 @@ test "quantiles match numpy linear interpolation" {
     assert quantile(v, 0.5)? == 2.5
     assert (quantile(v, 0.25)? - 1.75).abs() < 1e-15
     assert quantile(v, 1.0)? == 4.0
-    let bad = try { quantile(v, 1.5)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad = try { quantile(v, 1.5)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, err => fail err }
     assert bad
 }
 

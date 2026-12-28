@@ -166,7 +166,7 @@ pub fn polyfit_eval(x: bml.array.Vector, y: bml.array.Vector, degree: u64, x_new
         }
     }
     let design = bml.array.Array.from_f64(n, p, design_vals)?
-    let coef = least_squares(design, y.clone())?
+    let coef = least_squares(design, y)?
     let out: Vec<f64> = []
     for q in 0..x_new.len() {
         let xv = x_new.get(q)?
@@ -346,25 +346,25 @@ pub fn solve_ivp_rk4(
 test "trapezoid, cumulative, and Simpson integrals" {
     let x = bml.array.Vector.from_f64([0.0, 0.5, 1.0, 1.5, 2.0])
     let y = bml.array.Vector.from_f64([0.0, 0.25, 1.0, 2.25, 4.0])
-    assert (integrate_trapezoid(x.clone(), y.clone())? - 2.75).abs() < 1e-12
-    let c = cumulative_trapezoid(x.clone(), y.clone())?
+    assert (integrate_trapezoid(x, y)? - 2.75).abs() < 1e-12
+    let c = cumulative_trapezoid(x, y)?
     assert c.len() == 5 && c.get(0)? == 0.0
-    assert (c.get(4)? - integrate_trapezoid(x.clone(), y.clone())?).abs() < 1e-15
-    assert (integrate_simpson(x.clone(), y.clone())? - 8.0 / 3.0).abs() < 1e-12
+    assert (c.get(4)? - integrate_trapezoid(x, y)?).abs() < 1e-15
+    assert (integrate_simpson(x, y)? - 8.0 / 3.0).abs() < 1e-12
     let bad_x = bml.array.Vector.from_f64([0.0, 0.0, 1.0])
     let bad_y = bml.array.Vector.from_f64([0.0, 1.0, 4.0])
-    let bad = try { integrate_trapezoid(bad_x, bad_y)?; false } catch { bml.core.Error.InvalidConfig { code: 701 } => true, _ => false }
+    let bad = try { integrate_trapezoid(bad_x, bad_y)?; false } catch { bml.core.Error.InvalidConfig { code: 701 } => true, err => fail err }
     assert bad
 }
 
 test "linear interpolation and polynomial fit" {
     let x = bml.array.Vector.from_f64([0.0, 1.0, 2.0, 4.0])
     let y = bml.array.Vector.from_f64([0.0, 1.0, 4.0, 16.0])
-    let got = interp_linear(x.clone(), y.clone(), bml.array.Vector.from_f64([0.5, 1.5, 3.0]))?
+    let got = interp_linear(x, y, bml.array.Vector.from_f64([0.5, 1.5, 3.0]))?
     assert got.to_f64_vec() == [0.5, 2.5, 10.0]
-    let outside = try { interp_linear(x.clone(), y.clone(), bml.array.Vector.from_f64([5.0]))?; false } catch { bml.core.Error.InvalidConfig { code: 703 } => true, _ => false }
+    let outside = try { interp_linear(x, y, bml.array.Vector.from_f64([5.0]))?; false } catch { bml.core.Error.InvalidConfig { code: 703 } => true, err => fail err }
     assert outside
-    let fitted = polyfit_eval(x.clone(), y.clone(), 2, bml.array.Vector.from_f64([3.0, 5.0]))?
+    let fitted = polyfit_eval(x, y, 2, bml.array.Vector.from_f64([3.0, 5.0]))?
     assert (fitted.get(0)? - 9.0).abs() < 1e-8
     assert (fitted.get(1)? - 25.0).abs() < 1e-8
 }

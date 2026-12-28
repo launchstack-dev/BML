@@ -391,7 +391,6 @@ pub fn Vector.std(v: Vector, ddof: u64) -> f64 fails { bml.core.Error } {
     v.variance(ddof)?.sqrt()
 }
 
-@overflow(wrap)
 pub fn Vector.norm(v: Vector) -> f64 {
     let acc: f64 = match v.data {
         .F64(xs) => dot_f64_slices(xs.view_of(), xs.view_of()),

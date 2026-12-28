@@ -171,7 +171,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert neg_smoothing
     let nan_smoothing = try {
@@ -180,7 +180,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert nan_smoothing
 
@@ -190,7 +190,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert mnb_zero_alpha
     let mnb_neg_alpha = try {
@@ -199,7 +199,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert mnb_neg_alpha
     let bnb_nan_alpha = try {
@@ -208,7 +208,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert bnb_nan_alpha
 
@@ -220,7 +220,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 3 } => true,
-        _ => false,
+        err => fail err,
     }
     assert mnb_neg
     let bnb_neg = try {
@@ -229,7 +229,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 3 } => true,
-        _ => false,
+        err => fail err,
     }
     assert bnb_neg
 
@@ -243,7 +243,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 3 } => true,
-        _ => false,
+        err => fail err,
     }
     assert mnb_predict_neg
     let bnb_proba_neg = try {
@@ -252,7 +252,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 3 } => true,
-        _ => false,
+        err => fail err,
     }
     assert bnb_proba_neg
 
@@ -263,7 +263,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.ShapeMismatch { rows: 4, cols: 2, len: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert mnb_shape
 
@@ -275,7 +275,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert gnb_nonfinite
 
@@ -287,7 +287,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert gnb_empty
 
@@ -298,7 +298,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert gnb_dim
     let mnb_dim = try {
@@ -307,7 +307,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert mnb_dim
     let bnb_predict_empty = try {
@@ -316,7 +316,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert bnb_predict_empty
     let gnb_proba_bad = try {
@@ -325,7 +325,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert gnb_proba_bad
     let gnb_score_bad = try {
@@ -334,7 +334,7 @@ test "naive bayes: validation errors for all three variants" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 4 } => true,
-        _ => false,
+        err => fail err,
     }
     assert gnb_score_bad
 }

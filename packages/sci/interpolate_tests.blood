@@ -14,7 +14,7 @@ test "interp1d_linear handles interior points and all boundary modes" {
     let filled = interp1d_linear(x, y, q, .Fill { value: -1.0 })?
     assert filled.to_f64_vec() == [-1.0, 15.0, 25.0, -1.0]
 
-    let rejected = try { interp1d_linear(x, y, q, .Reject)?; false } catch { bml.core.Error.InvalidConfig { code: 710 } => true, _ => false }
+    let rejected = try { interp1d_linear(x, y, q, .Reject)?; false } catch { bml.core.Error.InvalidConfig { code: 710 } => true, err => fail err }
     assert rejected
 }
 

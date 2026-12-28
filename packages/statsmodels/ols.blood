@@ -113,7 +113,7 @@ priv fn build_design(x: bml.array.Array, add_intercept: bool) -> bml.array.Array
 
 /// Linear predictor eta = design * beta.
 @overflow(wrap)
-priv fn linear_predict(design: bml.array.Array, beta: [f64], n: u64, k: u64) -> Vec<f64> fails { bml.core.Error } {
+priv fn linear_predict(design: bml.array.Array, beta: [f64], n: u64, k: u64) -> Vec<f64> {
     let d_owned = if design.dtype() == .F64 { [] } else { design.to_f64_vec() }
     let dv = match design.as_f64_slice() {
         .Some(s) => s,
@@ -399,7 +399,7 @@ pub fn Ols.fit(model: Ols, x: bml.array.Array, y: bml.array.Vector) -> OlsResult
     for i in 0..n {
         uncentered += yv[i] * yv[i]
     }
-    fit_linear_core(design.clone(), y64.clone(), design, y64, model.add_intercept, centered, uncentered, 0.0, "OLS", DEFAULT_ALPHA)?
+    fit_linear_core(design, y64, design, y64, model.add_intercept, centered, uncentered, 0.0, "OLS", DEFAULT_ALPHA)?
 }
 
 /// Regression coefficients (intercept first when present).

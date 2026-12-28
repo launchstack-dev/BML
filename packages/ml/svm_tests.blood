@@ -81,7 +81,7 @@ test "SvmClassifier validation and error paths" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_c
 
@@ -90,7 +90,7 @@ test "SvmClassifier validation and error paths" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_gamma
 
@@ -99,7 +99,7 @@ test "SvmClassifier validation and error paths" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_deg
 
@@ -108,7 +108,7 @@ test "SvmClassifier validation and error paths" {
         false
     } catch {
         bml.core.Error.InvalidLabels => true,
-        _ => false,
+        err => fail err,
     }
     assert single
 
@@ -117,7 +117,7 @@ test "SvmClassifier validation and error paths" {
         false
     } catch {
         bml.core.Error.UnsupportedMulticlass => true,
-        _ => false,
+        err => fail err,
     }
     assert multi
 
@@ -127,7 +127,7 @@ test "SvmClassifier validation and error paths" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert dim_err
 }
@@ -167,7 +167,7 @@ test "SvmRegressor fits linear target and validates configuration" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_kernel
 
@@ -176,7 +176,7 @@ test "SvmRegressor fits linear target and validates configuration" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_eps
 }
@@ -188,8 +188,8 @@ test "SvmClassifier RBF preserves shift invariance and batch-size invariance on 
         s_off + 1.5, 0.0,  s_off + 1.6, 0.2,  s_off + 1.4, 0.1,  s_off + 1.7, -0.1,  s_off + 1.3, -0.1,
     ])?
     let y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0])
-    let fit_big = (SvmClassifier { C: 1.0, kernel: .Rbf { gamma: 1.0 } }).fit(x_big.clone(), y.clone())?
-    assert fit_big.score(x_big, y.clone())? == 1.0
+    let fit_big = (SvmClassifier { C: 1.0, kernel: .Rbf { gamma: 1.0 } }).fit(x_big, y)?
+    assert fit_big.score(x_big, y)? == 1.0
 
     // Batch-size invariance across the rows == 8 GEMM dispatch threshold with n_sv >= 8.
     let m_off: f64 = 5.0e7
@@ -204,8 +204,8 @@ test "SvmClassifier RBF preserves shift invariance and batch-size invariance on 
         m_off + 0.125, 0.02,  m_off + 0.125, 0.02,  m_off + 0.125, 0.02,  m_off + 0.125, 0.02,
         m_off + 0.125, 0.02,  m_off + 0.125, 0.02,  m_off + 0.125, 0.02,  m_off + 0.125, 0.02,
     ])?
-    let df1 = fit_med.decision_function(q1.clone())?.get(0)?
-    let df8 = fit_med.decision_function(q8.clone())?.get(0)?
+    let df1 = fit_med.decision_function(q1)?.get(0)?
+    let df8 = fit_med.decision_function(q8)?.get(0)?
     assert (df1 - df8).abs() < 1e-12
     assert fit_med.predict(q1)?.get(0)? == fit_med.predict(q8)?.get(0)?
 }

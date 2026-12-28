@@ -12,7 +12,7 @@ test "KaplanMeier hand-calculated product-limit curve with ties and right censor
     let durations = bml.array.Vector.from_f64([4.0, 2.0, 8.0, 1.0, 2.0, 5.0])
     let events = bml.array.Vector.from_f64([0.0, 1.0, 1.0, 1.0, 0.0, 1.0])
 
-    let km = KaplanMeier.fit(KaplanMeier {}, durations.clone(), events.clone())?
+    let km = KaplanMeier.fit(KaplanMeier {}, durations, events)?
     let km_free = kaplan_meier(durations, events)?
     assert km.nobs() == 6 && km.total_events() == 4
     assert km.times().len() == 5
@@ -66,12 +66,12 @@ test "KaplanMeier uncensored empirical survival, heavy censoring NaN median, and
     assert std.f64.is_nan(km_cens.median_survival())
 
     // Typed error checks.
-    let empty_err = try { kaplan_meier(bml.array.Vector.from_f64([]), bml.array.Vector.from_f64([]))?; false } catch { bml.core.Error.EmptyInput {} => true, _ => false }
+    let empty_err = try { kaplan_meier(bml.array.Vector.from_f64([]), bml.array.Vector.from_f64([]))?; false } catch { bml.core.Error.EmptyInput {} => true, err => fail err }
     assert empty_err
-    let dim_err = try { kaplan_meier(bml.array.Vector.from_f64([1.0, 2.0]), bml.array.Vector.from_f64([1.0]))?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true, _ => false }
+    let dim_err = try { kaplan_meier(bml.array.Vector.from_f64([1.0, 2.0]), bml.array.Vector.from_f64([1.0]))?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true, err => fail err }
     assert dim_err
-    let neg_t = try { kaplan_meier(bml.array.Vector.from_f64([-0.5, 1.0]), bml.array.Vector.from_f64([1.0, 1.0]))?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DURATION } => true, _ => false }
+    let neg_t = try { kaplan_meier(bml.array.Vector.from_f64([-0.5, 1.0]), bml.array.Vector.from_f64([1.0, 1.0]))?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DURATION } => true, err => fail err }
     assert neg_t
-    let bad_ev = try { kaplan_meier(bml.array.Vector.from_f64([1.0, 2.0]), bml.array.Vector.from_f64([1.0, 2.0]))?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_EVENT } => true, _ => false }
+    let bad_ev = try { kaplan_meier(bml.array.Vector.from_f64([1.0, 2.0]), bml.array.Vector.from_f64([1.0, 2.0]))?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_EVENT } => true, err => fail err }
     assert bad_ev
 }

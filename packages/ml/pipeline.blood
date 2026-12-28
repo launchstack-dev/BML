@@ -1,6 +1,7 @@
 namespace bml.ml
 
 /// Pipeline stage specification.
+@derive(Copy)
 pub enum Stage {
     Scaler(StandardScaler)
     Linear(LinearRegression)

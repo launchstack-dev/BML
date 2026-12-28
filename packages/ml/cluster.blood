@@ -208,8 +208,7 @@ priv fn km_run_flat(xv: [f64], n: u64, p: u64, k: u64, max_iter: u64, tol: f64, 
     while cleanup < k {
         let counts = std.Vec.filled<u64>(k, 0)
         for i in 0..n { counts[labels[i]] += 1 }
-        let has_empty = false
-        for c in 0..k { if counts[c] == 0 { has_empty = true; break } }
+        let has_empty = for c in 0..k { if counts[c] == 0 { break true } } else { false }
         if !has_empty { break }
         let fixed = km_fix_empty_flat(xv, labels.view_of(), centers.view_of(), n, k, p)
         labels = move fixed

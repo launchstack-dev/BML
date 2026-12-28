@@ -206,7 +206,7 @@ test "decomposition: PCA f32 input and validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert too_many
     let too_many_wide = try {
@@ -215,7 +215,7 @@ test "decomposition: PCA f32 input and validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert too_many_wide
     let one_sample = try {
@@ -224,7 +224,7 @@ test "decomposition: PCA f32 input and validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert one_sample
     let empty = try {
@@ -233,7 +233,7 @@ test "decomposition: PCA f32 input and validation errors" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert empty
     let bad_x = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, std.f64.NAN])?
@@ -243,7 +243,7 @@ test "decomposition: PCA f32 input and validation errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 3 } => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite
 
@@ -254,7 +254,7 @@ test "decomposition: PCA f32 input and validation errors" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true,
-        _ => false,
+        err => fail err,
     }
     assert wrong_cols
     let transform_empty = try {
@@ -263,7 +263,7 @@ test "decomposition: PCA f32 input and validation errors" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert transform_empty
     let transform_bad = try {
@@ -272,7 +272,7 @@ test "decomposition: PCA f32 input and validation errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert transform_bad
 
@@ -283,7 +283,7 @@ test "decomposition: PCA f32 input and validation errors" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert inverse_wrong
     let inverse_empty = try {
@@ -292,7 +292,7 @@ test "decomposition: PCA f32 input and validation errors" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert inverse_empty
     let inverse_bad = try {
@@ -301,7 +301,7 @@ test "decomposition: PCA f32 input and validation errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 0 } => true,
-        _ => false,
+        err => fail err,
     }
     assert inverse_bad
     let score_bad = try {
@@ -310,7 +310,7 @@ test "decomposition: PCA f32 input and validation errors" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true,
-        _ => false,
+        err => fail err,
     }
     assert score_bad
 }

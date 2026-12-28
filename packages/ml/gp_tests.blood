@@ -57,7 +57,7 @@ test "GaussianProcessRegressor normalize_y, noisy observations and error paths" 
         false
     } catch {
         bml.core.Error.Singular { pivot: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert sing
 
@@ -66,7 +66,7 @@ test "GaussianProcessRegressor normalize_y, noisy observations and error paths" 
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_ls
 
@@ -75,7 +75,7 @@ test "GaussianProcessRegressor normalize_y, noisy observations and error paths" 
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_alpha
 }

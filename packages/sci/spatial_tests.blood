@@ -34,6 +34,6 @@ test "spatial_knn finds nearest neighbors and breaks ties deterministically" {
     assert res.indices[1][0] == 4
     assert (res.distances.get(1, 0)? - 0.1).abs() < 1e-14
 
-    let bad_k = try { spatial_knn(train, queries, 6, .Euclidean)?; false } catch { bml.core.Error.InvalidConfig { code: 921 } => true, _ => false }
+    let bad_k = try { spatial_knn(train, queries, 6, .Euclidean)?; false } catch { bml.core.Error.InvalidConfig { code: 921 } => true, err => fail err }
     assert bad_k
 }

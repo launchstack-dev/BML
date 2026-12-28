@@ -41,7 +41,7 @@ test "JPEG encode/decode round-trip and Lanczos resampling" {
         }
     }
     let img = ImageTensor.from_u8_hwc(hw, hw, 3, data)?
-    let jpg = encode_jpeg(img.clone(), 92u8)?
+    let jpg = encode_jpeg(img, 92u8)?
     assert jpg.len() > 4 && jpg[0] == 0xffu8 && jpg[1] == 0xd8u8
 
     let dec = decode_image_rgb(jpg)?
@@ -75,7 +75,7 @@ test "image codecs reject corrupted bytes and invalid JPEG quality" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true
-        _ => false
+        err => fail err
     }
     assert bad_dec
 
@@ -85,7 +85,7 @@ test "image codecs reject corrupted bytes and invalid JPEG quality" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: ERR_IMAGE_CONFIG } => true
-        _ => false
+        err => fail err
     }
     assert bad_q
 }

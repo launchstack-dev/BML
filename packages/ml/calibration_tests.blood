@@ -40,7 +40,7 @@ test "IsotonicRegression PAVA pools violators, handles ties/bounds and interpola
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert oob_err
 

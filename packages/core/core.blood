@@ -146,7 +146,7 @@ test "envelope round trips and detects corruption" {
     assert opened[0] == 'b'
     let corrupted = sealed.clone()
     corrupted[sealed.len() - 1] ^= 1
-    let bad = try { unseal(corrupted)?; false } catch { Error.ChecksumMismatch {} => true, _ => false }
+    let bad = try { unseal(corrupted)?; false } catch { Error.ChecksumMismatch {} => true, err => fail err }
     assert bad
 }
 

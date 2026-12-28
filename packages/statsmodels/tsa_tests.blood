@@ -13,12 +13,12 @@ test "AutoReg fits AR(1) and AR(2), selects true lag by BIC, and builds Wold for
     let y = bml.array.Vector.from_f64(ys.clone())
 
     // Lag order selection up to maxlag = 5 by BIC and AIC should both pick p = 2.
-    let sel = ar_select_order(y.clone(), 5, .Bic, .Constant)?
+    let sel = ar_select_order(y, 5, .Bic, .Constant)?
     assert sel.selected_lag() == 2
     assert sel.aic_scores().len() == 6
     assert sel.bic_scores().len() == 6
 
-    let ar = AutoReg.fit_select(y.clone(), 5, .Bic, .Constant)?
+    let ar = AutoReg.fit_select(y, 5, .Bic, .Constant)?
     assert ar.lags() == 2
     assert ar.nobs() == 148
     assert (ar.params().get(0)? - 1.5).abs() < 0.25
@@ -62,7 +62,7 @@ test "AutoReg fits AR(1) and AR(2), selects true lag by BIC, and builds Wold for
 test "SimpleExpSmoothing and Holt fit smoothing params and forecast accurately" {
     // Noisy constant series around 10.0: SES finds interior alpha in [0, 0.5] and forecasts ~10.
     let y_const = bml.array.Vector.from_f64([10.0, 10.4, 9.6, 10.3, 9.7, 10.2, 9.8, 10.1, 9.9, 10.0])
-    let ses = SimpleExpSmoothing.fit(SimpleExpSmoothing {}, y_const.clone())?
+    let ses = SimpleExpSmoothing.fit(SimpleExpSmoothing {}, y_const)?
     assert ses.alpha() >= 0.0 && ses.alpha() < 0.5
     assert (ses.level() - 10.0).abs() < 0.2
     let ses_fc = ses.forecast(3)?
@@ -87,12 +87,12 @@ test "SimpleExpSmoothing and Holt fit smoothing params and forecast accurately" 
 
     // Noisy linear trend: Holt SSE strictly beats flat SimpleExpSmoothing SSE.
     let y_nlin = bml.array.Vector.from_f64([2.0, 4.1, 5.9, 8.2, 9.8, 12.1, 13.9, 16.0, 18.1, 19.9])
-    let holt_n = Holt.fit(Holt {}, y_nlin.clone())?
+    let holt_n = Holt.fit(Holt {}, y_nlin)?
     let ses_n = SimpleExpSmoothing.fit(SimpleExpSmoothing {}, y_nlin)?
     assert holt_n.sse() < 0.25 * ses_n.sse()
     assert (holt_n.forecast(2)?.get(0)? - 22.0).abs() < 0.4
 
-    let bad_sm = try { Holt.fit_fixed(Holt {}, bml.array.Vector.from_f64([1.0, 2.0, 3.0]), 1.5, 0.2)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_SMOOTHING } => true, _ => false }
+    let bad_sm = try { Holt.fit_fixed(Holt {}, bml.array.Vector.from_f64([1.0, 2.0, 3.0]), 1.5, 0.2)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_SMOOTHING } => true, err => fail err }
     assert bad_sm
 }
 
@@ -147,9 +147,9 @@ test "seasonal_decompose recovers additive and multiplicative components for odd
     }
 
     // Negative value in Multiplicative fails ERR_BAD_RESPONSE; too-short series fails ERR_BAD_PERIOD.
-    let neg_mul = try { seasonal_decompose(bml.array.Vector.from_f64([1.0, -2.0, 1.0, 2.0]), 2, .Multiplicative)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } => true, _ => false }
+    let neg_mul = try { seasonal_decompose(bml.array.Vector.from_f64([1.0, -2.0, 1.0, 2.0]), 2, .Multiplicative)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } => true, err => fail err }
     assert neg_mul
-    let short_per = try { seasonal_decompose(bml.array.Vector.from_f64([1.0, 2.0, 3.0]), 2, .Additive)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_PERIOD } => true, _ => false }
+    let short_per = try { seasonal_decompose(bml.array.Vector.from_f64([1.0, 2.0, 3.0]), 2, .Additive)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_PERIOD } => true, err => fail err }
     assert short_per
 }
 
@@ -157,11 +157,11 @@ test "acf, pacf, ljung_box, and adfuller distinguish stationary AR from unit-roo
     // 1. Exact alternating sequence [1, -1, 1, -1, 1, -1, 1, -1] (n = 8):
     // mean = 0, c0 = 8, c1 = -7 => rho_1 = -7/8 = -0.875, c2 = +6 => rho_2 = 0.75.
     let alt = bml.array.Vector.from_f64([1.0, -1.0, 1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
-    let r_alt = acf(alt.clone(), 3)?
+    let r_alt = acf(alt, 3)?
     assert r_alt.get(0)? == 1.0
     assert (r_alt.get(1)? + 0.875).abs() < 1.0e-14
     assert (r_alt.get(2)? - 0.75).abs() < 1.0e-14
-    let p_alt = pacf(alt.clone(), 3)?
+    let p_alt = pacf(alt, 3)?
     assert p_alt.get(0)? == 1.0
     assert (p_alt.get(1)? + 0.875).abs() < 1.0e-14
     for k in 1..=3u64 {
@@ -192,12 +192,12 @@ test "acf, pacf, ljung_box, and adfuller distinguish stationary AR from unit-roo
 
     // White noise passes Ljung-Box (high p-value > 0.05), whereas random walk fails strongly.
     let lb_wn = ljung_box(wn, 5)?
-    let lb_rw = ljung_box(rw.clone(), 5)?
+    let lb_rw = ljung_box(rw, 5)?
     assert lb_wn.pvalue() > 0.05
     assert lb_rw.pvalue() < 1.0e-10
 
     // Stationary AR(1) strongly rejects unit root in ADF (t-stat << crit_1pct, pvalue < 0.01).
-    let adf_stat = adfuller(ar1.clone(), 1, .Constant)?
+    let adf_stat = adfuller(ar1, 1, .Constant)?
     assert adf_stat.crit_1pct() < adf_stat.crit_5pct() && adf_stat.crit_5pct() < adf_stat.crit_10pct()
     assert adf_stat.statistic() < adf_stat.crit_1pct()
     assert adf_stat.pvalue() < 0.01
@@ -213,6 +213,6 @@ test "acf, pacf, ljung_box, and adfuller distinguish stationary AR from unit-roo
     assert adf_rw.pvalue() > 0.05
 
     // Unsupported trend `.Trend` without constant fails ERR_BAD_TREND.
-    let bad_tr = try { adfuller(bml.array.Vector.from_f64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), 0, .Trend)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_TREND } => true, _ => false }
+    let bad_tr = try { adfuller(bml.array.Vector.from_f64([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), 0, .Trend)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_TREND } => true, err => fail err }
     assert bad_tr
 }

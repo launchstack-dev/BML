@@ -169,28 +169,28 @@ test "ndarray 1D Vector and 2D Array interop and NaN/Inf masks" {
 }
 
 test "ndarray typed error handling" {
-    let bad_shape = try { NdArray.from_f64([2, 2], [1.0, 2.0, 3.0])?; false } catch { bml.core.Error.ShapeMismatch { rows: _, cols: _, len: _ } => true, _ => false }
+    let bad_shape = try { NdArray.from_f64([2, 2], [1.0, 2.0, 3.0])?; false } catch { bml.core.Error.ShapeMismatch { rows: _, cols: _, len: _ } => true, err => fail err }
     assert bad_shape
 
     let a = NdArray.zeros([2, 3])?
-    let bad_dim = try { a.get([0])?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true, _ => false }
+    let bad_dim = try { a.get([0])?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true, err => fail err }
     assert bad_dim
 
-    let bad_oob = try { a.get([2, 0])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 2, len: 2 } => true, _ => false }
+    let bad_oob = try { a.get([2, 0])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 2, len: 2 } => true, err => fail err }
     assert bad_oob
 
-    let bad_perm = try { a.permute([1, 1])?; false } catch { bml.core.Error.InvalidConfig { code: 1001 } => true, _ => false }
+    let bad_perm = try { a.permute([1, 1])?; false } catch { bml.core.Error.InvalidConfig { code: 1001 } => true, err => fail err }
     assert bad_perm
 
-    let bad_bcast = try { a.add(NdArray.zeros([2, 2])?)?; false } catch { bml.core.Error.BroadcastMismatch { lhs_rows: _, lhs_cols: _, rhs_rows: _, rhs_cols: _ } => true, _ => false }
+    let bad_bcast = try { a.add(NdArray.zeros([2, 2])?)?; false } catch { bml.core.Error.BroadcastMismatch { lhs_rows: _, lhs_cols: _, rhs_rows: _, rhs_cols: _ } => true, err => fail err }
     assert bad_bcast
 
-    let bad_to_vec = try { a.to_vector()?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 1 } => true, _ => false }
+    let bad_to_vec = try { a.to_vector()?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 1 } => true, err => fail err }
     assert bad_to_vec
 
     let empty = NdArray.zeros([0, 3])?
-    let bad_mean = try { empty.mean_all()?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    let bad_mean = try { empty.mean_all()?; false } catch { bml.core.Error.EmptyInput => true, err => fail err }
     assert bad_mean
-    let bad_min = try { empty.min_axis(0, false)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    let bad_min = try { empty.min_axis(0, false)?; false } catch { bml.core.Error.EmptyInput => true, err => fail err }
     assert bad_min
 }

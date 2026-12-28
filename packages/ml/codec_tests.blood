@@ -195,7 +195,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert empty_err
 
@@ -206,7 +206,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert garbage_err
 
@@ -218,7 +218,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert magic_err
 
@@ -230,7 +230,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.ChecksumMismatch => true,
-        _ => false,
+        err => fail err,
     }
     assert checksum_err
 
@@ -242,7 +242,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert trunc_err
 
@@ -254,7 +254,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert ext_err
 
@@ -264,7 +264,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert wrong_tag
 
@@ -279,7 +279,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert short_err
 
@@ -294,7 +294,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert trailing_err
 
@@ -311,7 +311,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert version_err
 
@@ -322,7 +322,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert unknown_err
 
@@ -334,7 +334,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert flag_err
 
@@ -347,7 +347,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert vec_err
 
@@ -363,7 +363,7 @@ test "Persistence rejects corrupted and unknown bytes" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert nan_err
 }
@@ -384,7 +384,7 @@ test "Persistence rejects invalid pipeline structure and checksum corruption" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert mismatch_err
 
@@ -396,7 +396,7 @@ test "Persistence rejects invalid pipeline structure and checksum corruption" {
         false
     } catch {
         bml.core.Error.ChecksumMismatch => true,
-        _ => false,
+        err => fail err,
     }
     assert corrupt_err
 }

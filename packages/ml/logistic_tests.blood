@@ -135,7 +135,7 @@ test "LogisticRegression label and config errors" {
         false
     } catch {
         bml.core.Error.InvalidLabels => true,
-        _ => false,
+        err => fail err,
     }
     assert one_class
     let three_class = try {
@@ -144,7 +144,7 @@ test "LogisticRegression label and config errors" {
         false
     } catch {
         bml.core.Error.UnsupportedMulticlass => true,
-        _ => false,
+        err => fail err,
     }
     assert three_class
     let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0])
@@ -154,7 +154,7 @@ test "LogisticRegression label and config errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_c_zero
     let bad_c_neg = try {
@@ -163,7 +163,7 @@ test "LogisticRegression label and config errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_c_neg
     let bad_c_nan = try {
@@ -172,7 +172,7 @@ test "LogisticRegression label and config errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_c_nan
     let bad_tol = try {
@@ -181,7 +181,7 @@ test "LogisticRegression label and config errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_tol
     let shape = try {
@@ -190,7 +190,7 @@ test "LogisticRegression label and config errors" {
         false
     } catch {
         bml.core.Error.ShapeMismatch { rows: 3, cols: 1, len: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert shape
     let bad_x = bml.array.Array.from_f64(3, 1, [-1.0, std.f64.NAN, 1.0])?
@@ -200,7 +200,7 @@ test "LogisticRegression label and config errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index } if index == 1 => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite
     let bad_y = try {
@@ -209,7 +209,7 @@ test "LogisticRegression label and config errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index } if index == 1 => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_y
 }
@@ -223,7 +223,7 @@ test "LogisticRegression reports non-convergence" {
         false
     } catch {
         bml.core.Error.NoConvergence { iterations: 0 } => true,
-        _ => false,
+        err => fail err,
     }
     assert zero_iters
     let one_iter = try {
@@ -232,7 +232,7 @@ test "LogisticRegression reports non-convergence" {
         false
     } catch {
         bml.core.Error.NoConvergence { iterations: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert one_iter
 }
@@ -248,7 +248,7 @@ test "FittedLogistic method validation" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert dim_decf
     let dim_proba = try {
@@ -257,7 +257,7 @@ test "FittedLogistic method validation" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert dim_proba
     let dim_pred = try {
@@ -266,7 +266,7 @@ test "FittedLogistic method validation" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert dim_pred
     let bad_x = bml.array.Array.from_f64(1, 1, [std.f64.NAN])?
@@ -276,7 +276,7 @@ test "FittedLogistic method validation" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 0 } => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite
     let short_y = bml.array.Vector.from_f64([0.0, 1.0])
@@ -286,7 +286,7 @@ test "FittedLogistic method validation" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 4 } => true,
-        _ => false,
+        err => fail err,
     }
     assert score_dim
 }

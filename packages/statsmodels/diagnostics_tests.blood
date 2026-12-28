@@ -34,11 +34,11 @@ test "hat leverage properties on multi-regressor and no-intercept designs" {
     assert (h1.get(3)? - (16.0 / 30.0)).abs() < 1.0e-12
 
     // Error paths: empty, wide (rows < cols), non-finite.
-    let empty_err = try { hat_diagonals(bml.array.Array.zeros(.F64, 0, 0)?)?; false } catch { bml.core.Error.EmptyInput {} => true, _ => false }
+    let empty_err = try { hat_diagonals(bml.array.Array.zeros(.F64, 0, 0)?)?; false } catch { bml.core.Error.EmptyInput {} => true, err => fail err }
     assert empty_err
-    let wide_err = try { hat_diagonals(bml.array.Array.from_f64(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, _ => false }
+    let wide_err = try { hat_diagonals(bml.array.Array.from_f64(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, err => fail err }
     assert wide_err
-    let nan_err = try { hat_diagonals(bml.array.Array.from_f64(2, 1, [1.0, std.f64.NAN])?)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    let nan_err = try { hat_diagonals(bml.array.Array.from_f64(2, 1, [1.0, std.f64.NAN])?)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, err => fail err }
     assert nan_err
 }
 
@@ -53,8 +53,8 @@ test "standardized, studentized, and Cooks distance match leave-one-out OLS refi
         7.0, 2.0,
     ])?
     let y = bml.array.Vector.from_f64([2.1, 4.9, 5.2, 9.8, 9.7, 14.6, 15.9])
-    let fit = Ols.fit(Ols { add_intercept: true }, x.clone(), y.clone())?
-    let diag = fit.diagnostics(x.clone())?
+    let fit = Ols.fit(Ols { add_intercept: true }, x, y)?
+    let diag = fit.diagnostics(x)?
     let design = bml.array.Array.from_f64(7, 3, [
         1.0, 1.0, 0.0,
         1.0, 2.0, 1.0,
@@ -64,7 +64,7 @@ test "standardized, studentized, and Cooks distance match leave-one-out OLS refi
         1.0, 6.0, 3.0,
         1.0, 7.0, 2.0,
     ])?
-    let direct = ols_diagnostics(fit.residuals(), design.clone())?
+    let direct = ols_diagnostics(fit.residuals(), design)?
 
     let n: u64 = 7
     let k: u64 = 3
@@ -111,14 +111,14 @@ test "standardized, studentized, and Cooks distance match leave-one-out OLS refi
     }
 
     // Also test OlsResults.diagnostics on a no-intercept model.
-    let fit_noint = Ols.fit(Ols { add_intercept: false }, x.clone(), y)?
+    let fit_noint = Ols.fit(Ols { add_intercept: false }, x, y)?
     let diag_noint = fit_noint.diagnostics(x)?
     assert (diag_noint.leverage().sum() - 2.0).abs() < 1.0e-12
 
     // DimensionMismatch and InvalidShape checks.
-    let dim_err = try { standardized_residuals(bml.array.Vector.from_f64([1.0, 2.0]), design.clone())?; false } catch { bml.core.Error.DimensionMismatch { lhs: 7, rhs: 2 } => true, _ => false }
+    let dim_err = try { standardized_residuals(bml.array.Vector.from_f64([1.0, 2.0]), design)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 7, rhs: 2 } => true, err => fail err }
     assert dim_err
-    let shape_err = try { cooks_distance(bml.array.Vector.from_f64([1.0, 2.0]), bml.array.Array.from_f64(2, 2, [1.0, 0.0, 0.0, 1.0])?)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 2 } => true, _ => false }
+    let shape_err = try { cooks_distance(bml.array.Vector.from_f64([1.0, 2.0]), bml.array.Array.from_f64(2, 2, [1.0, 0.0, 0.0, 1.0])?)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 2 } => true, err => fail err }
     assert shape_err
 }
 
@@ -141,9 +141,9 @@ test "durbin watson bounds and autocorrelation regimes" {
     assert (dw_neg - (50.0 / 14.0)).abs() < 1.0e-14
 
     // Length < 2 fails InvalidShape; NaN fails NonFinite.
-    let short_err = try { durbin_watson(bml.array.Vector.from_f64([1.0]))?; false } catch { bml.core.Error.InvalidShape { rows: 1, cols: 1 } => true, _ => false }
+    let short_err = try { durbin_watson(bml.array.Vector.from_f64([1.0]))?; false } catch { bml.core.Error.InvalidShape { rows: 1, cols: 1 } => true, err => fail err }
     assert short_err
-    let nan_err = try { durbin_watson(bml.array.Vector.from_f64([1.0, std.f64.INFINITY]))?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    let nan_err = try { durbin_watson(bml.array.Vector.from_f64([1.0, std.f64.INFINITY]))?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, err => fail err }
     assert nan_err
 }
 
@@ -164,7 +164,7 @@ test "jarque bera exact zero on mesokurtic symmetric sample and rejection on out
     assert jb1.statistic() > 15.0
     assert jb1.pvalue() < 0.001
 
-    let short_err = try { jarque_bera(bml.array.Vector.from_f64([0.0]))?; false } catch { bml.core.Error.InvalidShape { rows: 1, cols: 1 } => true, _ => false }
+    let short_err = try { jarque_bera(bml.array.Vector.from_f64([0.0]))?; false } catch { bml.core.Error.InvalidShape { rows: 1, cols: 1 } => true, err => fail err }
     assert short_err
 }
 
@@ -226,9 +226,9 @@ test "variance inflation factors exact correlation formula and collinearity infi
     assert vif_col.get(1)? == std.f64.INFINITY
 
     // Error paths: EmptyInput and n <= p.
-    let empty_err = try { variance_inflation_factors(bml.array.Array.zeros(.F64, 0, 0)?)?; false } catch { bml.core.Error.EmptyInput {} => true, _ => false }
+    let empty_err = try { variance_inflation_factors(bml.array.Array.zeros(.F64, 0, 0)?)?; false } catch { bml.core.Error.EmptyInput {} => true, err => fail err }
     assert empty_err
-    let shape_err = try { variance_inflation_factors(bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 2 } => true, _ => false }
+    let shape_err = try { variance_inflation_factors(bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 2 } => true, err => fail err }
     assert shape_err
 }
 
@@ -242,10 +242,10 @@ test "HC0 to HC3 scaling identities, equal-leverage equivalence, and unit-levera
         1.0,  1.0,
     ])?
     let e_bal = bml.array.Vector.from_f64([0.4, -0.4, 0.2, -0.2])
-    let c0 = hc_covariance(e_bal.clone(), bal_design.clone(), .Hc0)?
-    let c1 = hc_covariance(e_bal.clone(), bal_design.clone(), .Hc1)?
-    let c2 = hc_covariance(e_bal.clone(), bal_design.clone(), .Hc2)?
-    let c3 = hc_covariance(e_bal.clone(), bal_design.clone(), .Hc3)?
+    let c0 = hc_covariance(e_bal, bal_design, .Hc0)?
+    let c1 = hc_covariance(e_bal, bal_design, .Hc1)?
+    let c2 = hc_covariance(e_bal, bal_design, .Hc2)?
+    let c3 = hc_covariance(e_bal, bal_design, .Hc3)?
     for a in 0..2 {
         for b in 0..2 {
             assert (c0.get(a, b)? - c0.get(b, a)?).abs() < 1.0e-15
@@ -254,7 +254,7 @@ test "HC0 to HC3 scaling identities, equal-leverage equivalence, and unit-levera
             assert (c3.get(a, b)? - 4.0 * c0.get(a, b)?).abs() < 1.0e-14
         }
     }
-    let s0 = hc_bse(e_bal.clone(), bal_design.clone(), .Hc0)?
+    let s0 = hc_bse(e_bal, bal_design, .Hc0)?
     let s3 = hc_bse(e_bal, bal_design, .Hc3)?
     assert (s3.get(0)? - 2.0 * s0.get(0)?).abs() < 1.0e-14
     assert (s3.get(1)? - 2.0 * s0.get(1)?).abs() < 1.0e-14
@@ -268,11 +268,11 @@ test "HC0 to HC3 scaling identities, equal-leverage equivalence, and unit-levera
         0.0, 1.0,
     ])?
     let e_lev1 = bml.array.Vector.from_f64([0.0, 0.3, -0.1, -0.2])
-    let _ = hc_covariance(e_lev1.clone(), lev1_design.clone(), .Hc0)?
-    let _ = hc_covariance(e_lev1.clone(), lev1_design.clone(), .Hc1)?
-    let bad_hc2 = try { hc_covariance(e_lev1.clone(), lev1_design.clone(), .Hc2)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG } => true, _ => false }
+    let _ = hc_covariance(e_lev1, lev1_design, .Hc0)?
+    let _ = hc_covariance(e_lev1, lev1_design, .Hc1)?
+    let bad_hc2 = try { hc_covariance(e_lev1, lev1_design, .Hc2)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG } => true, err => fail err }
     assert bad_hc2
-    let bad_hc3 = try { hc_bse(e_lev1, lev1_design, .Hc3)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG } => true, _ => false }
+    let bad_hc3 = try { hc_bse(e_lev1, lev1_design, .Hc3)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG } => true, err => fail err }
     assert bad_hc3
 }
 
@@ -280,8 +280,8 @@ test "WLS and GLS diagnostics use whitened estimation leverage and residuals" {
     let x = bml.array.Array.from_f64(5, 1, [1.0, 2.0, 3.0, 4.0, 5.0])?
     let y = bml.array.Vector.from_f64([2.1, 3.9, 6.2, 7.8, 10.1])
     let w = bml.array.Vector.from_f64([1.0, 1.0, 1.0, 1.0, 100.0])
-    let wls_fit = Wls.fit(Wls {}, x.clone(), y.clone(), w.clone())?
-    let wdiag = wls_fit.diagnostics(x.clone())?
+    let wls_fit = Wls.fit(Wls {}, x, y, w)?
+    let wdiag = wls_fit.diagnostics(x)?
     // Exact weighted leverage h_4 = 150 / 151 ~= 0.9933774834437086 (within 1e-3 of 0.9926),
     // and sum_i h_i == k == 2.
     assert (wdiag.leverage().sum() - 2.0).abs() < 1.0e-12
@@ -312,13 +312,13 @@ test "WLS and GLS diagnostics use whitened estimation leverage and residuals" {
         0.0, 0.0, 0.0, 1.0, 0.0,
         0.0, 0.0, 0.0, 0.0, 0.01,
     ])?
-    let gls_fit = Gls.fit(Gls {}, x.clone(), y, sig)?
-    let gdiag = gls_fit.diagnostics(x.clone())?
+    let gls_fit = Gls.fit(Gls {}, x, y, sig)?
+    let gdiag = gls_fit.diagnostics(x)?
     for i in 0..5 {
         assert (gdiag.leverage().get(i)? - wdiag.leverage().get(i)?).abs() < 1.0e-12
         assert (gdiag.cooks_distance().get(i)? - wdiag.cooks_distance().get(i)?).abs() < 1.0e-9
     }
-    let bp_w = wls_fit.breusch_pagan(x.clone())?
+    let bp_w = wls_fit.breusch_pagan(x)?
     let bp_g = gls_fit.breusch_pagan(x)?
     assert (bp_w.lm() - bp_g.lm()).abs() < 1.0e-10
 }

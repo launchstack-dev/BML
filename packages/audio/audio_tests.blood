@@ -72,27 +72,27 @@ test "WAV PCM16 corruption and truncation rejection" {
     let wav_bytes = encode_wav_pcm16(wf)?
 
     let trunc = wav_bytes[0..(wav_bytes.len() - 2)].to_vec()
-    let bad_trunc = try { decode_wav_pcm16(trunc)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    let bad_trunc = try { decode_wav_pcm16(trunc)?; false } catch { bml.core.Error.InvalidFormat {} => true, err => fail err }
     assert bad_trunc
 
     let bad_riff = wav_bytes.clone()
     bad_riff[0] = 'X'
-    let err_riff = try { decode_wav_pcm16(bad_riff)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    let err_riff = try { decode_wav_pcm16(bad_riff)?; false } catch { bml.core.Error.InvalidFormat {} => true, err => fail err }
     assert err_riff
 
     let bad_wave = wav_bytes.clone()
     bad_wave[8] = 'Z'
-    let err_wave = try { decode_wav_pcm16(bad_wave)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    let err_wave = try { decode_wav_pcm16(bad_wave)?; false } catch { bml.core.Error.InvalidFormat {} => true, err => fail err }
     assert err_wave
 
     let bad_fmt = wav_bytes.clone()
     bad_fmt[20] = 3u8
-    let err_fmt = try { decode_wav_pcm16(bad_fmt)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    let err_fmt = try { decode_wav_pcm16(bad_fmt)?; false } catch { bml.core.Error.InvalidFormat {} => true, err => fail err }
     assert err_fmt
 
     let bad_bits = wav_bytes.clone()
     bad_bits[34] = 24u8
-    let err_bits = try { decode_wav_pcm16(bad_bits)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    let err_bits = try { decode_wav_pcm16(bad_bits)?; false } catch { bml.core.Error.InvalidFormat {} => true, err => fail err }
     assert err_bits
 
     let odd_wav: Vec<u8> = []
@@ -108,7 +108,7 @@ test "WAV PCM16 corruption and truncation rejection" {
     odd_wav[41] = 0u8
     odd_wav[42] = 0u8
     odd_wav[43] = 0u8
-    let err_align = try { decode_wav_pcm16(odd_wav)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    let err_align = try { decode_wav_pcm16(odd_wav)?; false } catch { bml.core.Error.InvalidFormat {} => true, err => fail err }
     assert err_align
 }
 
@@ -217,7 +217,7 @@ test "mel_filterbank HTK and Slaney properties, ortho DCT-II, MFCC, and amplitud
     assert mfccs.shape() == (8, 9)
 
     let test_spec = bml.array.Array.from_f64(1, 3, [1.0, 0.01, 1.0e-12])?
-    let db_pow = amplitude_to_db(test_spec.clone(), true, .Some(40.0))?
+    let db_pow = amplitude_to_db(test_spec, true, .Some(40.0))?
     assert approx_eq(db_pow.get(0, 0)?, 0.0, 1e-11)
     assert approx_eq(db_pow.get(0, 1)?, -20.0, 1e-11)
     assert approx_eq(db_pow.get(0, 2)?, -40.0, 1e-11)
@@ -232,10 +232,10 @@ test "resample_linear, windowed-sinc resample, SpecAugment masking, and SNR-scal
     let tone = make_sine_wave(orig_sr, 250.0, 160, 0.75)
     let wf = Waveform.new(orig_sr, 1, tone)?
 
-    let lin_up = resample_linear(wf.clone(), 16000)?
+    let lin_up = resample_linear(wf, 16000)?
     assert lin_up.num_frames() == 320 && lin_up.sample_rate == 16000
 
-    let sinc_up = resample(wf.clone(), 16000)?
+    let sinc_up = resample(wf, 16000)?
     assert sinc_up.num_frames() == 320 && sinc_up.sample_rate == 16000
     let sinc_back = resample(sinc_up, 8000)?
     assert sinc_back.num_frames() == 160
@@ -244,26 +244,26 @@ test "resample_linear, windowed-sinc resample, SpecAugment masking, and SNR-scal
     }
 
     let spec = bml.array.Array.filled(.F64, 6, 8, 5.0)?
-    let tm = time_masking_range(spec.clone(), 2, 3, 0.0)?
+    let tm = time_masking_range(spec, 2, 3, 0.0)?
     assert approx_eq(tm.get(0, 1)?, 5.0, 1e-12)
     assert approx_eq(tm.get(3, 2)?, 0.0, 1e-12)
     assert approx_eq(tm.get(5, 4)?, 0.0, 1e-12)
     assert approx_eq(tm.get(5, 5)?, 5.0, 1e-12)
 
-    let fm = freq_masking_range(spec.clone(), 1, 2, -1.0)?
+    let fm = freq_masking_range(spec, 1, 2, -1.0)?
     assert approx_eq(fm.get(0, 0)?, 5.0, 1e-12)
     assert approx_eq(fm.get(1, 7)?, -1.0, 1e-12)
     assert approx_eq(fm.get(2, 3)?, -1.0, 1e-12)
     assert approx_eq(fm.get(3, 0)?, 5.0, 1e-12)
 
-    let stm1 = time_masking(spec.clone(), 3, 0.0, 101)?
-    let stm2 = time_masking(spec.clone(), 3, 0.0, 101)?
+    let stm1 = time_masking(spec, 3, 0.0, 101)?
+    let stm2 = time_masking(spec, 3, 0.0, 101)?
     assert stm1.to_f64_vec() == stm2.to_f64_vec()
-    let sfm1 = freq_masking(spec.clone(), 2, 0.0, 202)?
+    let sfm1 = freq_masking(spec, 2, 0.0, 202)?
     let sfm2 = freq_masking(spec, 2, 0.0, 202)?
     assert sfm1.to_f64_vec() == sfm2.to_f64_vec()
 
-    let noisy = add_noise(wf.clone(), 20.0, 4242)?
+    let noisy = add_noise(wf, 20.0, 4242)?
     let sig_p: f64 = 0.0
     let err_p: f64 = 0.0
     for i in 0..wf.samples.len() {
@@ -312,10 +312,10 @@ test "AudioDataset MFCC extraction, AudioClassifier training, and bit-exact BMA1
     let opt = bml.torch.Adam { lr: 0.03, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
     let opt_state = bml.torch.Adam.init(opt, s, AudioClassifier.parameters(clf))
 
-    let first_loss = AudioClassifier.train_step(clf, mut s, batch.clone(), opt, mut opt_state)?
+    let first_loss = AudioClassifier.train_step(clf, mut s, batch, opt, mut opt_state)?
     let last_loss = first_loss
     for _ in 0..45 {
-        last_loss = AudioClassifier.train_step(clf, mut s, batch.clone(), opt, mut opt_state)?
+        last_loss = AudioClassifier.train_step(clf, mut s, batch, opt, mut opt_state)?
     }
     assert last_loss < first_loss * 0.2
 
@@ -351,7 +351,7 @@ test "AudioDataset MFCC extraction, AudioClassifier training, and bit-exact BMA1
     // Checksum corruption detection + atomic rollback check.
     let corrupt = blob.clone()
     corrupt[blob.len() - 1] ^= 1u8
-    let bad_crc = try { AudioClassifier.load(clf2, mut s2, corrupt)?; false } catch { bml.core.Error.ChecksumMismatch {} => true, _ => false }
+    let bad_crc = try { AudioClassifier.load(clf2, mut s2, corrupt)?; false } catch { bml.core.Error.ChecksumMismatch {} => true, err => fail err }
     assert bad_crc
     let after_fail_w0 = bml.torch.Session.tensor_vec(s2, load_ids[0])?
     let ref_w0 = bml.torch.Session.tensor_vec(s, orig_ids[0])?
@@ -359,6 +359,6 @@ test "AudioDataset MFCC extraction, AudioClassifier training, and bit-exact BMA1
 
     let s3 = bml.torch.Session.new()
     let wrong_clf = AudioClassifier.new(mut s3, 1, 12, 16, 2)?
-    let bad_arch = try { AudioClassifier.load(wrong_clf, mut s3, blob)?; false } catch { bml.core.Error.InvalidConfig { .. } => true, _ => false }
+    let bad_arch = try { AudioClassifier.load(wrong_clf, mut s3, blob)?; false } catch { bml.core.Error.InvalidConfig { .. } => true, err => fail err }
     assert bad_arch
 }

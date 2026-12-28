@@ -119,7 +119,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert k_zero
 
@@ -129,7 +129,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert k_too_big
 
@@ -139,7 +139,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert reg_k_zero
 
@@ -149,7 +149,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert reg_k_big
 
@@ -159,7 +159,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.ShapeMismatch { rows: 6, cols: 2, len: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert shape
 
@@ -171,7 +171,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite_x
 
@@ -181,7 +181,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite_y
 
@@ -191,7 +191,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert empty
 
@@ -202,7 +202,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert wrong_cols
 
@@ -212,7 +212,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert predict_bad
 
@@ -222,7 +222,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert predict_empty
 
@@ -232,7 +232,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert proba_empty
 
@@ -243,7 +243,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 0 } => true,
-        _ => false,
+        err => fail err,
     }
     assert reg_bad
 
@@ -253,7 +253,7 @@ test "neighbors: configuration and input validation" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 6 } => true,
-        _ => false,
+        err => fail err,
     }
     assert score_bad
 }

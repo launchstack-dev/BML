@@ -143,7 +143,7 @@ test "solve and det use the documented relative pivot threshold" {
     let (s_tiny, la_tiny) = slogdet(tiny)?
     assert s_tiny == 0.0 && la_tiny == std.f64.NEG_INFINITY
     let b = bml.array.Vector.from_f64([1.0, 2.0])
-    let flagged = try { solve(tiny, b)?; false } catch { bml.core.Error.Singular { pivot: 1 } => true, _ => false }
+    let flagged = try { solve(tiny, b)?; false } catch { bml.core.Error.Singular { pivot: 1 } => true, err => fail err }
     assert flagged
     let ok = bml.array.Array.from_f64(2, 2, [1.0, 1.0, 1.0, 1.0 + 1.0e-10])?
     let x = solve(ok, b)?
@@ -153,7 +153,7 @@ test "solve and det use the documented relative pivot threshold" {
     // Row-equilibrated solve handles extreme diagonal and row-scaled systems accurately.
     let diag_scaled = bml.array.Array.from_f64(2, 2, [1.0, 0.0, 0.0, 1.0e-15])?
     let b_scaled = bml.array.Vector.from_f64([3.0, 2.0e-15])
-    let x_scaled = solve(diag_scaled.clone(), b_scaled)?
+    let x_scaled = solve(diag_scaled, b_scaled)?
     assert (x_scaled.get(0)? - 3.0).abs() < 1e-14
     assert (x_scaled.get(1)? - 2.0).abs() < 1e-14
     assert (det(diag_scaled)? - 1.0e-15).abs() < 1e-28
@@ -176,7 +176,7 @@ test "solve and det use the documented relative pivot threshold" {
         0.0, 0.0, 2.0e-200, 0.0,
         0.0, 0.0, 0.0, 1.0e-200,
     ])?
-    let (s_can, la_can) = slogdet(cancel_diag.clone())?
+    let (s_can, la_can) = slogdet(cancel_diag)?
     assert s_can == -1.0 && (la_can - 2.0f64.ln()).abs() < 1e-11
     assert (det(cancel_diag)? + 2.0).abs() < 1e-11
 }
@@ -184,49 +184,49 @@ test "solve and det use the documented relative pivot threshold" {
 test "solve reports typed errors for bad shapes, singular, and non-finite inputs" {
     let rect = bml.array.Array.from_f64(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?
     let b2 = bml.array.Vector.from_f64([1.0, 2.0])
-    let bad_shape = try { solve(rect, b2)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, _ => false }
+    let bad_shape = try { solve(rect, b2)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, err => fail err }
     assert bad_shape
     let a2 = bml.array.Array.from_f64(2, 2, [2.0, 1.0, 1.0, 3.0])?
-    let bad_len = try { solve(a2, bml.array.Vector.from_f64([1.0, 2.0, 3.0]))?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true, _ => false }
+    let bad_len = try { solve(a2, bml.array.Vector.from_f64([1.0, 2.0, 3.0]))?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true, err => fail err }
     assert bad_len
     let sing = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 2.0, 4.0])?
     let b_sing = bml.array.Vector.from_f64([1.0, 2.0])
-    let singular = try { solve(sing, b_sing)?; false } catch { bml.core.Error.Singular { pivot: 1 } => true, _ => false }
+    let singular = try { solve(sing, b_sing)?; false } catch { bml.core.Error.Singular { pivot: 1 } => true, err => fail err }
     assert singular
     let zero = bml.array.Array.zeros(.F64, 2, 2)?
-    let zero_sing = try { solve(zero, b_sing)?; false } catch { bml.core.Error.Singular { pivot: 0 } => true, _ => false }
+    let zero_sing = try { solve(zero, b_sing)?; false } catch { bml.core.Error.Singular { pivot: 0 } => true, err => fail err }
     assert zero_sing
     let nan_a = bml.array.Array.from_f64(2, 2, [1.0, 0.0, 0.0, std.f64.NAN])?
-    let nan_fail = try { solve(nan_a, b_sing)?; false } catch { bml.core.Error.NonFinite { index: 3 } => true, _ => false }
+    let nan_fail = try { solve(nan_a, b_sing)?; false } catch { bml.core.Error.NonFinite { index: 3 } => true, err => fail err }
     assert nan_fail
     let inf_b = bml.array.Vector.from_f64([1.0, std.f64.INFINITY])
-    let inf_fail = try { solve(a2, inf_b)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    let inf_fail = try { solve(a2, inf_b)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, err => fail err }
     assert inf_fail
     let empty = bml.array.Array.from_f64(0, 0, [])?
     let empty_vec = bml.array.Vector.from_f64([])
-    let empty_fail = try { solve(empty, empty_vec)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    let empty_fail = try { solve(empty, empty_vec)?; false } catch { bml.core.Error.EmptyInput => true, err => fail err }
     assert empty_fail
-    let inv_rect = try { inv(rect)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, _ => false }
+    let inv_rect = try { inv(rect)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, err => fail err }
     assert inv_rect
-    let inv_sing = try { inv(sing)?; false } catch { bml.core.Error.Singular { pivot: _ } => true, _ => false }
+    let inv_sing = try { inv(sing)?; false } catch { bml.core.Error.Singular { pivot: _ } => true, err => fail err }
     assert inv_sing
-    let inv_nan = try { inv(nan_a)?; false } catch { bml.core.Error.NonFinite { index: 3 } => true, _ => false }
+    let inv_nan = try { inv(nan_a)?; false } catch { bml.core.Error.NonFinite { index: 3 } => true, err => fail err }
     assert inv_nan
-    let det_rect = try { det(rect)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, _ => false }
+    let det_rect = try { det(rect)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, err => fail err }
     assert det_rect
-    let det_nan = try { det(nan_a)?; false } catch { bml.core.Error.NonFinite { index: 3 } => true, _ => false }
+    let det_nan = try { det(nan_a)?; false } catch { bml.core.Error.NonFinite { index: 3 } => true, err => fail err }
     assert det_nan
-    let det_empty = try { det(empty)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    let det_empty = try { det(empty)?; false } catch { bml.core.Error.EmptyInput => true, err => fail err }
     assert det_empty
     let b3 = bml.array.Array.from_f64(3, 1, [1.0, 2.0, 3.0])?
-    let sm_dim = try { solve_matrix(a2, b3)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true, _ => false }
+    let sm_dim = try { solve_matrix(a2, b3)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true, err => fail err }
     assert sm_dim
     let b_zero_cols = bml.array.Array.from_f64(2, 0, [])?
-    let sm_empty = try { solve_matrix(a2, b_zero_cols)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    let sm_empty = try { solve_matrix(a2, b_zero_cols)?; false } catch { bml.core.Error.EmptyInput => true, err => fail err }
     assert sm_empty
     let b_nan = bml.array.Array.from_f64(2, 1, [1.0, std.f64.NAN])?
-    let sm_nan = try { solve_matrix(a2, b_nan)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    let sm_nan = try { solve_matrix(a2, b_nan)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, err => fail err }
     assert sm_nan
-    let sm_sing = try { solve_matrix(sing, bml.array.Array.from_f64(2, 1, [1.0, 2.0])?)?; false } catch { bml.core.Error.Singular { pivot: 1 } => true, _ => false }
+    let sm_sing = try { solve_matrix(sing, bml.array.Array.from_f64(2, 1, [1.0, 2.0])?)?; false } catch { bml.core.Error.Singular { pivot: 1 } => true, err => fail err }
     assert sm_sing
 }

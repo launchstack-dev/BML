@@ -113,7 +113,7 @@ test "StandardScaler errors are typed" {
         false
     } catch {
         bml.core.Error.NonFinite { index } if index == 3 => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite_fit
 
@@ -125,7 +125,7 @@ test "StandardScaler errors are typed" {
         false
     } catch {
         bml.core.Error.NonFinite { index } if index == 3 => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite_transform
     let inf_x = bml.array.Array.from_f64(1, 2, [std.f64.INFINITY, 1.0])?
@@ -135,7 +135,7 @@ test "StandardScaler errors are typed" {
         false
     } catch {
         bml.core.Error.NonFinite { index } if index == 0 => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite_inf
 
@@ -146,7 +146,7 @@ test "StandardScaler errors are typed" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert dim
     let dim_inv = try {
@@ -155,7 +155,7 @@ test "StandardScaler errors are typed" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert dim_inv
 
@@ -166,7 +166,7 @@ test "StandardScaler errors are typed" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert empty_err
 }

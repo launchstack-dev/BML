@@ -89,7 +89,7 @@ priv fn sparse_soft_threshold(v: f64, thr: f64) -> f64 {
 
 /// Build centered column-major X (`col * n + i`), centered y, xbar, ybar.
 @overflow(wrap)
-priv fn sparse_centered_colmajor(x: bml.array.Array, y: bml.array.Vector, fit_intercept: bool) -> (Vec<f64>, Vec<f64>, Vec<f64>, f64) fails { bml.core.Error } {
+priv fn sparse_centered_colmajor(x: bml.array.Array, y: bml.array.Vector, fit_intercept: bool) -> (Vec<f64>, Vec<f64>, Vec<f64>, f64) {
     let n = x.rows()
     let p = x.cols()
     let nf = n.to_f64()
@@ -129,7 +129,6 @@ priv fn sparse_centered_colmajor(x: bml.array.Array, y: bml.array.Vector, fit_in
     (xc_col, yc, xbar, ybar)
 }
 
-@overflow(wrap)
 priv fn sparse_intercept_from(xbar: [f64], ybar: f64, w: [f64], fit_intercept: bool) -> f64 {
     if !fit_intercept {
         return 0.0
@@ -155,7 +154,7 @@ priv fn sparse_fit_cd(x: bml.array.Array, y: bml.array.Vector, fit_intercept: bo
     let n = x.rows()
     let p = x.cols()
     let inv_n = 1.0 / n.to_f64()
-    let (xc_col, yc, xbar, ybar) = sparse_centered_colmajor(x, y, fit_intercept)?
+    let (xc_col, yc, xbar, ybar) = sparse_centered_colmajor(x, y, fit_intercept)
     let xcs = xc_col.view_of()
     let zsq = std.Vec.with_capacity<f64>(p)
     for j in 0..p {

@@ -562,7 +562,7 @@ pub fn nb_moment_alpha(y: bml.array.Vector, fitted: bml.array.Vector) -> f64 fai
 /// The `alpha` field of `model` is ignored.
 pub fn NegativeBinomial.fit_moment_alpha(model: NegativeBinomial, x: bml.array.Array, y: bml.array.Vector) -> GlmResults fails { bml.core.Error } {
     let pois = Glm { family: .Poisson, link: .Log, add_intercept: model.add_intercept, max_iter: model.max_iter, tol: model.tol, alpha_nb: 0.0 }
-    let pr = glm_fit_impl(pois, x.clone(), y.clone(), glm_empty_vector(), glm_empty_vector(), "Poisson")?
+    let pr = glm_fit_impl(pois, x, y, glm_empty_vector(), glm_empty_vector(), "Poisson")?
     let a = nb_moment_alpha(y, pr.fitted())?
     let m2 = NegativeBinomial { add_intercept: model.add_intercept, max_iter: model.max_iter, tol: model.tol, alpha: a }
     m2.fit(x, y)?

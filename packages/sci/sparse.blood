@@ -417,9 +417,9 @@ test "CSR construction, duplicates, access, transpose, and arithmetic" {
     let t = a.transpose()?
     assert t.shape() == (3, 2) && t.get(2, 0)? == 2.0
     let x = bml.array.Vector.from_f64([1.0, 2.0, 3.0])
-    let y = a.matvec(x.clone())?
+    let y = a.matvec(x)?
     assert y.get(0)? == 7.0 && y.get(1)? == 6.0
-    let bad = try { Csr.new(2, 2, [0u64, 2, 1], [0u64], [1.0])?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad = try { Csr.new(2, 2, [0u64, 2, 1], [0u64], [1.0])?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, err => fail err }
     assert bad
 }
 
@@ -432,6 +432,6 @@ test "conjugate gradient solves an SPD sparse system" {
     assert (x.get(1)? - 2.2222222222222223).abs() < 1e-8
     assert (x.get(2)? - 2.3888888888888888).abs() < 1e-8
     let a2 = Csr.from_dense(bml.array.Array.from_f64(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?)
-    let bad = try { solve_cg(a2, bml.array.Vector.from_f64([1.0, 2.0]), .None, 1e-10, 10)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, _ => false }
+    let bad = try { solve_cg(a2, bml.array.Vector.from_f64([1.0, 2.0]), .None, 1e-10, 10)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, err => fail err }
     assert bad
 }

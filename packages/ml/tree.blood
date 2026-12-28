@@ -523,8 +523,7 @@ pub fn DecisionTreeClassifier.fit(model: DecisionTreeClassifier, x: bml.array.Ar
         for c in 0..nc { cm[c] = 0 }
         for t in start..end { cm[ycs[sm[t]]] += 1 }
         let majority = tree_majority(counts.view_of())
-        let pure = false
-        for c in 0..nc { if counts[c] == m { pure = true; break } }
+        let pure = for c in 0..nc { if counts[c] == m { break true } } else { false }
         let too_small = m < model.min_samples_leaf || (m - model.min_samples_leaf < model.min_samples_leaf)
         let depth_stop = model.max_depth > 0 && task_depth >= model.max_depth
         let stop = pure || m < model.min_samples_split || too_small || depth_stop
@@ -642,8 +641,7 @@ pub fn DecisionTreeRegressor.fit(model: DecisionTreeRegressor, x: bml.array.Arra
             total_csum += yvs[sm[t]] - leaf_value
         }
         let first = yvs[sm[start]]
-        let pure = true
-        for t in (start + 1)..end { if yvs[sm[t]] != first { pure = false; break } }
+        let pure = for t in (start + 1)..end { if yvs[sm[t]] != first { break false } } else { true }
         let too_small = m < model.min_samples_leaf || (m - model.min_samples_leaf < model.min_samples_leaf)
         let depth_stop = model.max_depth > 0 && task_depth >= model.max_depth
         let stop = pure || m < model.min_samples_split || too_small || depth_stop

@@ -3,8 +3,8 @@ namespace bml.statsmodels
 test "OlsResults sealed codec round trips noisy and exact fits bitwise" {
     let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
     let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
-    let r = Ols.fit(Ols {}, x.clone(), y)?
-    let sealed = r.clone().to_bytes()
+    let r = Ols.fit(Ols {}, x, y)?
+    let sealed = r.to_bytes()
     assert sealed.len() > 20
     assert sealed[0] == 'B' && sealed[1] == 'M' && sealed[2] == 'L' && sealed[3] == '1'
 
@@ -42,7 +42,7 @@ test "OlsResults sealed codec round trips noisy and exact fits bitwise" {
     let x_z = bml.array.Array.from_f64(4, 1, [-1.0, 0.0, 1.0, 2.0])?
     let y_z = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0])
     let r_ex = Ols.fit(Ols {}, x_z, y_z)?
-    let dec_ex = OlsResults.from_bytes(r_ex.clone().to_bytes())?
+    let dec_ex = OlsResults.from_bytes(r_ex.to_bytes())?
     assert dec_ex.ssr() == 0.0
     assert dec_ex.loglik() == std.f64.INFINITY
     assert dec_ex.aic() == std.f64.NEG_INFINITY
@@ -56,7 +56,7 @@ test "GlmResults sealed codec round trips Logit and NegativeBinomial fits bitwis
     let y = bml.array.Vector.from_f64([0.0, 2.0, 1.0, 7.0, 3.0, 12.0, 6.0, 20.0])
     let r = NegativeBinomial { add_intercept: true, max_iter: 200, tol: 1.0e-9, alpha: 0.5 }.fit(x, y)?
 
-    let sealed = encode_glm_results(r.clone())
+    let sealed = encode_glm_results(r)
     let dec = GlmResults.from_bytes(sealed)?
     assert dec.converged() == r.converged()
     assert dec.iterations() == r.iterations()
@@ -85,7 +85,7 @@ test "GlmResults sealed codec round trips Logit and NegativeBinomial fits bitwis
 test "sealed codec rejects payload corruption, truncation, trailing garbage, and cross-model tags" {
     let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
     let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
-    let ols_res = Ols.fit(Ols {}, x.clone(), y)?
+    let ols_res = Ols.fit(Ols {}, x, y)?
     let ols_bytes = ols_res.to_bytes()
 
     let glm_res = Poisson { tol: 1.0e-9, max_iter: 100 }.fit(x, bml.array.Vector.from_f64([1.0, 2.0, 2.0, 4.0, 5.0, 8.0]))?
@@ -94,16 +94,16 @@ test "sealed codec rejects payload corruption, truncation, trailing garbage, and
     // 1. Payload bit flip -> ChecksumMismatch.
     let corrupted = ols_bytes.clone()
     corrupted[corrupted.len() - 3] ^= 0x04
-    let crc_err = try { OlsResults.from_bytes(corrupted)?; false } catch { bml.core.Error.ChecksumMismatch {} => true, _ => false }
+    let crc_err = try { OlsResults.from_bytes(corrupted)?; false } catch { bml.core.Error.ChecksumMismatch {} => true, err => fail err }
     assert crc_err
 
     // 2. Truncated envelope and truncated payload -> InvalidFormat.
     let short_env: Vec<u8> = ols_bytes[0..10].to_vec()
-    let trunc1 = try { OlsResults.from_bytes(short_env)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    let trunc1 = try { OlsResults.from_bytes(short_env)?; false } catch { bml.core.Error.InvalidFormat {} => true, err => fail err }
     assert trunc1
 
     let trunc_body: Vec<u8> = ols_bytes[0..(ols_bytes.len() - 5)].to_vec()
-    let trunc2 = try { OlsResults.from_bytes(trunc_body)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    let trunc2 = try { OlsResults.from_bytes(trunc_body)?; false } catch { bml.core.Error.InvalidFormat {} => true, err => fail err }
     assert trunc2
 
     // 3. Resealed truncated inner payload -> InvalidFormat (inner parser guard).
@@ -111,7 +111,7 @@ test "sealed codec rejects payload corruption, truncation, trailing garbage, and
     let cut_inner: Vec<u8> = raw_inner[0..(raw_inner.len() - 12)].to_vec()
     let resealed_cut: Vec<u8> = []
     bml.core.seal(cut_inner, mut resealed_cut)
-    let inner_trunc = try { OlsResults.from_bytes(resealed_cut)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    let inner_trunc = try { OlsResults.from_bytes(resealed_cut)?; false } catch { bml.core.Error.InvalidFormat {} => true, err => fail err }
     assert inner_trunc
 
     // 4. Resealed inner payload with trailing extra byte -> InvalidFormat.
@@ -119,12 +119,12 @@ test "sealed codec rejects payload corruption, truncation, trailing garbage, and
     padded_inner.push(0)
     let resealed_pad: Vec<u8> = []
     bml.core.seal(padded_inner, mut resealed_pad)
-    let pad_err = try { GlmResults.from_bytes(resealed_pad)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    let pad_err = try { GlmResults.from_bytes(resealed_pad)?; false } catch { bml.core.Error.InvalidFormat {} => true, err => fail err }
     assert pad_err
 
     // 5. Cross-model tag mismatch (decoding GlmResults as OlsResults and vice versa) -> InvalidFormat.
-    let cross1 = try { OlsResults.from_bytes(glm_bytes)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    let cross1 = try { OlsResults.from_bytes(glm_bytes)?; false } catch { bml.core.Error.InvalidFormat {} => true, err => fail err }
     assert cross1
-    let cross2 = try { GlmResults.from_bytes(ols_bytes)?; false } catch { bml.core.Error.InvalidFormat {} => true, _ => false }
+    let cross2 = try { GlmResults.from_bytes(ols_bytes)?; false } catch { bml.core.Error.InvalidFormat {} => true, err => fail err }
     assert cross2
 }

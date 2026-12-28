@@ -108,14 +108,14 @@ test "eig edge cases and typed errors" {
     assert ez.len() == 3 && ez[0].0 == 0.0 && ez[2].0 == 0.0
 
     let rect = bml.array.Array.from_f64(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?
-    let bad_shape = try { eig(rect)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, _ => false }
+    let bad_shape = try { eig(rect)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, err => fail err }
     assert bad_shape
 
     let empty = bml.array.Array.from_f64(0, 0, [])?
-    let bad_empty = try { eig(empty)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    let bad_empty = try { eig(empty)?; false } catch { bml.core.Error.EmptyInput => true, err => fail err }
     assert bad_empty
 
     let nan_m = bml.array.Array.from_f64(2, 2, [1.0, 2.0, std.f64.NAN, 4.0])?
-    let bad_nan = try { eig(nan_m)?; false } catch { bml.core.Error.NonFinite { index: 2 } => true, _ => false }
+    let bad_nan = try { eig(nan_m)?; false } catch { bml.core.Error.NonFinite { index: 2 } => true, err => fail err }
     assert bad_nan
 }

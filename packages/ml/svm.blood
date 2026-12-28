@@ -22,7 +22,6 @@ pub struct SvmClassifier {
 /// Linear epsilon-SVR minimizing `(0.5 / n) * ||w||_2^2 + (C / n) * sum_i max(0, |y_i - (w . x_i + b)| - epsilon)`
 /// via deterministic Robbins-Monro diminishing subgradient steps `eta0 / (1 + t / 100)`,
 /// tracking the best primal-objective iterate to avoid non-smooth kink oscillation.
-@derive(Copy)
 pub struct SvmRegressor {
     pub C: f64 = 1.0
     pub epsilon: f64 = 0.1

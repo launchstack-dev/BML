@@ -116,7 +116,7 @@ test "GridSearchCV selects best Ridge alpha, Lasso alpha and Logistic C and refi
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert empty_err
 }

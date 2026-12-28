@@ -132,7 +132,7 @@ test "cluster: KMeans config, shape and predict validation" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert zero_k
     let big_k = try {
@@ -141,7 +141,7 @@ test "cluster: KMeans config, shape and predict validation" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert big_k
     let zero_iter = try {
@@ -150,7 +150,7 @@ test "cluster: KMeans config, shape and predict validation" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 3 } => true,
-        _ => false,
+        err => fail err,
     }
     assert zero_iter
     let bad_tol = try {
@@ -159,7 +159,7 @@ test "cluster: KMeans config, shape and predict validation" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 4 } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_tol
     let nan_tol = try {
@@ -168,7 +168,7 @@ test "cluster: KMeans config, shape and predict validation" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 4 } => true,
-        _ => false,
+        err => fail err,
     }
     assert nan_tol
     let zero_init = try {
@@ -177,7 +177,7 @@ test "cluster: KMeans config, shape and predict validation" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 5 } => true,
-        _ => false,
+        err => fail err,
     }
     assert zero_init
 
@@ -187,7 +187,7 @@ test "cluster: KMeans config, shape and predict validation" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert empty
 
@@ -198,7 +198,7 @@ test "cluster: KMeans config, shape and predict validation" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite
 
@@ -209,7 +209,7 @@ test "cluster: KMeans config, shape and predict validation" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert wrong_cols
     let predict_empty = try {
@@ -218,7 +218,7 @@ test "cluster: KMeans config, shape and predict validation" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert predict_empty
     let predict_bad = try {
@@ -227,7 +227,7 @@ test "cluster: KMeans config, shape and predict validation" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert predict_bad
 }
@@ -278,11 +278,11 @@ test "DBSCAN all noise and validation errors" {
     assert fitted.labels().to_f64_vec() == [-1.0, -1.0, -1.0, -1.0]
     assert fitted.n_clusters() == 0 && fitted.noise_count() == 4
     assert fitted.core_sample_indices().is_empty()
-    let bad_eps = try { (DBSCAN { eps: 0.0, min_samples: 3 }).fit(x)?; false } catch { bml.core.Error.InvalidConfig { code: 20 } => true, _ => false }
+    let bad_eps = try { (DBSCAN { eps: 0.0, min_samples: 3 }).fit(x)?; false } catch { bml.core.Error.InvalidConfig { code: 20 } => true, err => fail err }
     assert bad_eps
-    let bad_min = try { (DBSCAN { eps: 0.5, min_samples: 0 }).fit(x)?; false } catch { bml.core.Error.InvalidConfig { code: 21 } => true, _ => false }
+    let bad_min = try { (DBSCAN { eps: 0.5, min_samples: 0 }).fit(x)?; false } catch { bml.core.Error.InvalidConfig { code: 21 } => true, err => fail err }
     assert bad_min
     let bad_x = bml.array.Array.from_f64(2, 1, [0.0, std.f64.NAN])?
-    let non_finite = try { (DBSCAN { eps: 0.5, min_samples: 2 }).fit(bad_x)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    let non_finite = try { (DBSCAN { eps: 0.5, min_samples: 2 }).fit(bad_x)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, err => fail err }
     assert non_finite
 }

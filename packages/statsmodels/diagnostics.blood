@@ -90,9 +90,9 @@ priv fn diag_sigma2(residuals: bml.array.Vector, n: u64, k: u64) -> f64 {
 /// Standardized residuals e_i / (sigma * sqrt(1 - h_i)).
 /// Requires n > k. A zero denominator yields +/-inf or NaN (see safe_ratio).
 pub fn standardized_residuals(residuals: bml.array.Vector, design: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
-    let (n, k) = diag_validate(design.clone(), residuals.clone())?
-    let hat = diag_hat_vec(design.clone())?
-    let sigma2 = diag_sigma2(residuals.clone(), n, k)
+    let (n, k) = diag_validate(design, residuals)?
+    let hat = diag_hat_vec(design)?
+    let sigma2 = diag_sigma2(residuals, n, k)
     let sigma = if sigma2 > 0.0 { sigma2.sqrt() } else { 0.0 }
     let out: Vec<f64> = []
     for i in 0..n {
@@ -106,12 +106,12 @@ pub fn standardized_residuals(residuals: bml.array.Vector, design: bml.array.Arr
 /// Externally studentized residuals using sigma_(i) (leave-one-out scale).
 /// Requires n - k >= 2 (ERR_BAD_DIAG otherwise).
 pub fn studentized_residuals(residuals: bml.array.Vector, design: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
-    let (n, k) = diag_validate(design.clone(), residuals.clone())?
+    let (n, k) = diag_validate(design, residuals)?
     if n - k < 2 {
         fail bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG }
     }
-    let hat = diag_hat_vec(design.clone())?
-    let sigma2 = diag_sigma2(residuals.clone(), n, k)
+    let hat = diag_hat_vec(design)?
+    let sigma2 = diag_sigma2(residuals, n, k)
     let df_resid = (n - k).to_f64()
     let out: Vec<f64> = []
     for i in 0..n {
@@ -127,9 +127,9 @@ pub fn studentized_residuals(residuals: bml.array.Vector, design: bml.array.Arra
 
 /// Cook's distance D_i = (e_i^2 / (k sigma2)) * (h_i / (1 - h_i)^2).
 pub fn cooks_distance(residuals: bml.array.Vector, design: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
-    let (n, k) = diag_validate(design.clone(), residuals.clone())?
-    let hat = diag_hat_vec(design.clone())?
-    let sigma2 = diag_sigma2(residuals.clone(), n, k)
+    let (n, k) = diag_validate(design, residuals)?
+    let hat = diag_hat_vec(design)?
+    let sigma2 = diag_sigma2(residuals, n, k)
     let kf = k.to_f64()
     let out: Vec<f64> = []
     for i in 0..n {
@@ -158,10 +158,10 @@ pub fn OlsDiagnostics.cooks_distance(r: OlsDiagnostics) -> bml.array.Vector { r.
 /// Leverage, standardized/studentized residuals, and Cook's distances for
 /// `residuals` from a fit with full design `design`. Requires n - k >= 2.
 pub fn ols_diagnostics(residuals: bml.array.Vector, design: bml.array.Array) -> OlsDiagnostics fails { bml.core.Error } {
-    let lev = hat_diagonals(design.clone())?
-    let stdr = standardized_residuals(residuals.clone(), design.clone())?
-    let stud = studentized_residuals(residuals.clone(), design.clone())?
-    let cook = cooks_distance(residuals.clone(), design)?
+    let lev = hat_diagonals(design)?
+    let stdr = standardized_residuals(residuals, design)?
+    let stud = studentized_residuals(residuals, design)?
+    let cook = cooks_distance(residuals, design)?
     OlsDiagnostics { leverage: lev, standardized: stdr, studentized: stud, cooks: cook }
 }
 
@@ -175,7 +175,7 @@ priv fn diag_infer_intercept(r: OlsResults) -> bool {
 /// in the whitened estimation space `(design_w, y_w - design_w * beta)`.
 /// Deserialized WLS/GLS results lacking stored whitened state fail ERR_BAD_DIAG.
 pub fn OlsResults.diagnostics(r: OlsResults, x: bml.array.Array) -> OlsDiagnostics fails { bml.core.Error } {
-    let add_int = diag_infer_intercept(r.clone())
+    let add_int = diag_infer_intercept(r)
     let design_unw = build_design(x, add_int)?
     let k = r.params.len()
     if design_unw.rows() != r.nobs {
@@ -218,6 +218,7 @@ pub fn durbin_watson(residuals: bml.array.Vector) -> f64 fails { bml.core.Error 
 }
 
 /// Jarque-Bera normality test on a residual vector (central moments).
+@derive(Copy)
 pub struct JarqueBeraResult {
     priv statistic: f64
     priv pvalue: f64
@@ -264,6 +265,7 @@ pub fn jarque_bera(residuals: bml.array.Vector) -> JarqueBeraResult fails { bml.
 }
 
 /// Breusch-Pagan heteroscedasticity test result.
+@derive(Copy)
 pub struct BreuschPaganResult {
     priv lm: f64
     priv lm_pvalue: f64
@@ -281,7 +283,7 @@ pub fn BreuschPaganResult.r2(r: BreuschPaganResult) -> f64 { r.r2 }
 pub fn BreuschPaganResult.df_model(r: BreuschPaganResult) -> u64 { r.df_model }
 
 priv fn breusch_pagan_core(residuals: bml.array.Vector, x: bml.array.Array, add_intercept: bool) -> BreuschPaganResult fails { bml.core.Error } {
-    validate_design_inputs(x.clone(), residuals.clone(), add_intercept)?
+    validate_design_inputs(x, residuals, add_intercept)?
     let n = residuals.len()
     let e2: Vec<f64> = []
     for i in 0..n {
@@ -306,7 +308,7 @@ pub fn breusch_pagan(residuals: bml.array.Vector, x: bml.array.Array, add_interc
 /// for remaining unmodeled heteroscedasticity. Deserialized WLS/GLS results
 /// without whitened residuals fail ERR_BAD_DIAG.
 pub fn OlsResults.breusch_pagan(r: OlsResults, x: bml.array.Array) -> BreuschPaganResult fails { bml.core.Error } {
-    let add_int = diag_infer_intercept(r.clone())
+    let add_int = diag_infer_intercept(r)
     if r.whitened_resid.len() == r.nobs {
         return breusch_pagan_core(bml.array.Vector.from_f64(r.whitened_resid.clone()), x, add_int)?
     }
@@ -349,7 +351,7 @@ pub fn variance_inflation_factors(x: bml.array.Array) -> bml.array.Vector fails 
         for i in 0..n {
             yv.push(x.get(i, j)?)
         }
-        let beta = bml.sci.least_squares(design_aux.clone(), bml.array.Vector.from_f64(yv.clone()))?
+        let beta = bml.sci.least_squares(design_aux, bml.array.Vector.from_f64(yv.clone()))?
         let k_aux = design_aux.cols()
         let mean_y: f64 = 0.0
         let ssr: f64 = 0.0
@@ -383,7 +385,7 @@ pub fn variance_inflation_factors(x: bml.array.Array) -> bml.array.Vector fails 
 }
 
 priv fn hc_weights(residuals: bml.array.Vector, design: bml.array.Array, kind: HcKind, n: u64, k: u64) -> Vec<f64> fails { bml.core.Error } {
-    let hat = diag_hat_vec(design.clone())?
+    let hat = diag_hat_vec(design)?
     let out: Vec<f64> = []
     for i in 0..n {
         let e = residuals.get(i)?
@@ -410,8 +412,8 @@ priv fn hc_weights(residuals: bml.array.Vector, design: bml.array.Array, kind: H
 /// residuals from a fit with full design `design` (intercept column included
 /// when present). Requires n > k; HC2/HC3 fail ERR_BAD_DIAG when some h_i >= 1.
 pub fn hc_covariance(residuals: bml.array.Vector, design: bml.array.Array, kind: HcKind) -> bml.array.Array fails { bml.core.Error } {
-    let (n, k) = diag_validate(design.clone(), residuals.clone())?
-    let w = hc_weights(residuals.clone(), design.clone(), kind, n, k)?
+    let (n, k) = diag_validate(design, residuals)?
+    let w = hc_weights(residuals, design, kind, n, k)?
     let xtx_vals: Vec<f64> = []
     for a in 0..k {
         for b in 0..k {
@@ -434,7 +436,7 @@ pub fn hc_covariance(residuals: bml.array.Vector, design: bml.array.Array, kind:
         }
     }
     let meat = bml.array.Array.from_f64(k, k, meat_vals)?
-    inv_xtx.clone().matmul(meat)?.matmul(inv_xtx)?
+    inv_xtx.matmul(meat)?.matmul(inv_xtx)?
 }
 
 /// Square roots of the HC covariance diagonal (NaN for a negative diagonal).
@@ -452,15 +454,15 @@ pub fn hc_bse(residuals: bml.array.Vector, design: bml.array.Array, kind: HcKind
 test "hat diagonals sum to rank and match simple regression formula" {
     let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
     let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
-    let r = Ols.fit(Ols {}, x.clone(), y)?
+    let r = Ols.fit(Ols {}, x, y)?
     let design = bml.array.Array.from_f64(6, 2, [1.0, 1.0, 1.0, 2.0, 1.0, 3.0, 1.0, 4.0, 1.0, 5.0, 1.0, 6.0])?
-    let hat = hat_diagonals(design.clone())?
+    let hat = hat_diagonals(design)?
     let mut_sum: f64 = 0.0
     for i in 0..6 { mut_sum += hat.get(i)? }
     assert (mut_sum - 2.0).abs() < 1e-12
     assert (hat.get(0)? - 0.5238095238095238).abs() < 1e-12
     assert (hat.get(2)? - 0.18095238095238095).abs() < 1e-12
-    let d = r.diagnostics(x.clone())?
+    let d = r.diagnostics(x)?
     assert (d.leverage().get(0)? - 0.5238095238095238).abs() < 1e-12
     assert (d.standardized_residuals().get(0)? - 1.080123449734645).abs() < 1e-9
     assert (d.standardized_residuals().get(4)? + 1.2429984091080108).abs() < 1e-9
@@ -468,13 +470,13 @@ test "hat diagonals sum to rank and match simple regression formula" {
     assert (d.studentized_residuals().get(4)? + 1.3740718301804364).abs() < 1e-9
     assert (d.cooks_distance().get(0)? - 0.6416666666666687).abs() < 1e-9
     assert (d.cooks_distance().get(1)? - 0.05944119795471023).abs() < 1e-9
-    let bad_df = try { studentized_residuals(bml.array.Vector.from_f64([1.0, 0.0, 0.0]), bml.array.Array.from_f64(3, 2, [1.0, 1.0, 1.0, 2.0, 1.0, 3.0])?)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG } => true, _ => false }
+    let bad_df = try { studentized_residuals(bml.array.Vector.from_f64([1.0, 0.0, 0.0]), bml.array.Array.from_f64(3, 2, [1.0, 1.0, 1.0, 2.0, 1.0, 3.0])?)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_DIAG } => true, err => fail err }
     assert bad_df
 }
 
 test "durbin watson bounds and known values, jarque bera known values" {
     let e = bml.array.Vector.from_f64([0.1, -0.06, -0.12, 0.12, -0.14, 0.1])
-    let dw = durbin_watson(e.clone())?
+    let dw = durbin_watson(e)?
     assert (dw - 2.944444444444448).abs() < 1e-9
     assert (durbin_watson(bml.array.Vector.from_f64([1.0, -1.0, 1.0, -1.0]))? - 3.0).abs() < 1e-12
     assert durbin_watson(bml.array.Vector.from_f64([1.0, 1.0, 1.0, 1.0]))? == 0.0
@@ -491,15 +493,15 @@ test "durbin watson bounds and known values, jarque bera known values" {
 test "breusch pagan known LM and variance inflation factors" {
     let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
     let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
-    let r = Ols.fit(Ols {}, x.clone(), y)?
-    let bp = breusch_pagan(r.residuals(), x.clone(), true)?
+    let r = Ols.fit(Ols {}, x, y)?
+    let bp = breusch_pagan(r.residuals(), x, true)?
     assert (bp.r2() - 0.22263450834880916).abs() < 1e-9
     assert (bp.lm() - 1.335807050092855).abs() < 1e-9
     assert (bp.lm_pvalue() - 0.24777475907023883).abs() < 1e-9
     assert bp.df_model() == 1
     assert (bp.fvalue() - 1.1455847255370928).abs() < 1e-9
     assert bp.f_pvalue() > 0.0 && bp.f_pvalue() < 1.0
-    let bp2 = r.breusch_pagan(x.clone())?
+    let bp2 = r.breusch_pagan(x)?
     assert (bp2.lm() - bp.lm()).abs() < 1e-12
     let xv = bml.array.Array.from_f64(8, 2, [1.0, 2.0, 2.0, 4.0, 3.0, 6.0, 4.0, 8.0, 5.0, 10.0, 6.0, 12.0, 7.0, 14.0, 8.0, 15.0])?
     let vif = variance_inflation_factors(xv)?
@@ -516,19 +518,19 @@ test "breusch pagan known LM and variance inflation factors" {
 test "HC0 to HC3 sandwich covariance known values" {
     let e = bml.array.Vector.from_f64([0.1, -0.06, -0.12, 0.12, -0.14, 0.1])
     let design = bml.array.Array.from_f64(6, 2, [1.0, 1.0, 1.0, 2.0, 1.0, 3.0, 1.0, 4.0, 1.0, 5.0, 1.0, 6.0])?
-    let b0 = hc_bse(e.clone(), design.clone(), .Hc0)?
+    let b0 = hc_bse(e, design, .Hc0)?
     assert (b0.get(0)? - 0.08818163074019476).abs() < 1e-9
     assert (b0.get(1)? - 0.02453818348981033).abs() < 1e-9
-    let b1 = hc_bse(e.clone(), design.clone(), .Hc1)?
+    let b1 = hc_bse(e, design, .Hc1)?
     assert (b1.get(0)? - 0.108).abs() < 1e-9
     assert (b1.get(1)? - 0.03005301438241096).abs() < 1e-9
-    let b2 = hc_bse(e.clone(), design.clone(), .Hc2)?
+    let b2 = hc_bse(e, design, .Hc2)?
     assert (b2.get(0)? - 0.120838262179398).abs() < 1e-9
     assert (b2.get(1)? - 0.033581251583778615).abs() < 1e-9
-    let b3 = hc_bse(e.clone(), design.clone(), .Hc3)?
+    let b3 = hc_bse(e, design, .Hc3)?
     assert (b3.get(0)? - 0.16852843985290783).abs() < 1e-9
     assert (b3.get(1)? - 0.04667136346861223).abs() < 1e-9
-    let cov = hc_covariance(e.clone(), design.clone(), .Hc0)?
+    let cov = hc_covariance(e, design, .Hc0)?
     assert cov.shape() == (2, 2)
     assert (cov.get(0, 0)? - 0.007776).abs() < 1e-12
     assert (cov.get(0, 1)? + 0.0018788571428571656).abs() < 1e-12

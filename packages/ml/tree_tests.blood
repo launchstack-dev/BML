@@ -231,12 +231,12 @@ test "tree: regressor limits, constant targets and per-feature importance" {
         shift + 0.0, shift + 0.1, shift - 0.1,
         shift + 1.0, shift + 1.1, shift + 0.9,
     ])
-    let dt0 = (DecisionTreeRegressor { max_depth: 2 }).fit(xt.clone(), y0.clone())?
-    let dt_s = (DecisionTreeRegressor { max_depth: 2 }).fit(xt.clone(), y_shifted)?
+    let dt0 = (DecisionTreeRegressor { max_depth: 2 }).fit(xt, y0)?
+    let dt_s = (DecisionTreeRegressor { max_depth: 2 }).fit(xt, y_shifted)?
     for j in 0..2 {
         assert (dt0.feature_importances().get(j)? - dt_s.feature_importances().get(j)?).abs() < 1e-6
     }
-    let p0 = dt0.predict(xt.clone())?
+    let p0 = dt0.predict(xt)?
     let ps = dt_s.predict(xt)?
     for i in 0..6 {
         assert ((ps.get(i)? - shift) - p0.get(i)?).abs() < 1e-5
@@ -260,7 +260,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_criterion
     let bad_split = try {
@@ -269,7 +269,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_split
     let bad_leaf = try {
@@ -278,7 +278,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 3 } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_leaf
     let reg_split = try {
@@ -287,7 +287,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert reg_split
     let reg_leaf = try {
@@ -296,7 +296,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 3 } => true,
-        _ => false,
+        err => fail err,
     }
     assert reg_leaf
 
@@ -306,7 +306,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.ShapeMismatch { rows: 4, cols: 1, len: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert shape
     let bad_x = bml.array.Array.from_f64(2, 2, [0.0, 1.0, std.f64.NAN, 3.0])?
@@ -317,7 +317,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite_x
     let clean_two = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?
@@ -327,7 +327,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite_y
     let empty = try {
@@ -336,7 +336,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert empty
 
@@ -348,7 +348,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert wrong_cols
     let predict_empty = try {
@@ -357,7 +357,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert predict_empty
     let predict_bad = try {
@@ -366,7 +366,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 0 } => true,
-        _ => false,
+        err => fail err,
     }
     assert predict_bad
     let reg_predict_bad = try {
@@ -375,7 +375,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 0 } => true,
-        _ => false,
+        err => fail err,
     }
     assert reg_predict_bad
     let score_bad = try {
@@ -384,7 +384,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 4 } => true,
-        _ => false,
+        err => fail err,
     }
     assert score_bad
     let reg_score_bad = try {
@@ -393,7 +393,7 @@ test "tree: f32 inputs and validation errors" {
         false
     } catch {
         bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert reg_score_bad
 }

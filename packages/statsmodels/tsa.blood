@@ -173,7 +173,7 @@ priv fn ar_fit_window(yv: [f64], start_t: u64, lags: u64, trend: ArTrend) -> Ols
             centered += d * d
             uncentered += y_eff_vals[i] * y_eff_vals[i]
         }
-        return fit_linear_core(design.clone(), y_eff.clone(), design, y_eff, true, centered, uncentered, 0.0, "AR", DEFAULT_ALPHA)?
+        return fit_linear_core(design, y_eff, design, y_eff, true, centered, uncentered, 0.0, "AR", DEFAULT_ALPHA)?
     }
 
     if has_const {
@@ -210,7 +210,7 @@ pub fn AutoReg.fit(model: AutoReg, y: bml.array.Vector) -> AutoRegResults fails 
     }
     y.require_finite()?
     let yv = y.to_f64_vec()
-    let ols = ar_fit_window(yv.clone(), model.lags, model.lags, model.trend)?
+    let ols = ar_fit_window(yv, model.lags, model.lags, model.trend)?
     let sigma2 = if ols.ssr() > 0.0 { ols.ssr() / ols.df_resid().to_f64() } else { 0.0 }
     AutoRegResults {
         params: ols.params()
@@ -258,7 +258,7 @@ pub fn ar_select_order(y: bml.array.Vector, maxlag: u64, criterion: IcKind, tren
     let best_score: f64 = std.f64.INFINITY
 
     for p in min_lag..=maxlag {
-        let fit_p = ar_fit_window(yv.clone(), maxlag, p, trend)?
+        let fit_p = ar_fit_window(yv, maxlag, p, trend)?
         let a = fit_p.aic()
         let b = fit_p.bic()
         let score = match criterion {
@@ -285,7 +285,7 @@ pub fn ar_select_order(y: bml.array.Vector, maxlag: u64, criterion: IcKind, tren
 /// Select the optimal lag order up to `maxlag` by `criterion` and refit
 /// `AutoReg` at the chosen lag on the full available sample `t = best_lag .. n - 1`.
 pub fn AutoReg.fit_select(y: bml.array.Vector, maxlag: u64, criterion: IcKind, trend: ArTrend) -> AutoRegResults fails { bml.core.Error } {
-    let sel = ar_select_order(y.clone(), maxlag, criterion, trend)?
+    let sel = ar_select_order(y, maxlag, criterion, trend)?
     AutoReg { lags: sel.selected_lag(), trend }.fit(y)?
 }
 
@@ -999,7 +999,7 @@ pub fn ljung_box_df(y: bml.array.Vector, lags: u64, model_df: u64) -> LjungBoxRe
     if lags == 0 {
         fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
     }
-    let rho_vec = acf(y.clone(), lags)?
+    let rho_vec = acf(y, lags)?
     let rho = rho_vec.to_f64_vec()
     let n = y.len()
     let nf = n.to_f64()
@@ -1039,6 +1039,7 @@ pub fn ljung_box(y: bml.array.Vector, lags: u64) -> LjungBoxResult fails { bml.c
 /// Null hypothesis: unit root (`gamma = 0` in
 /// `Delta y_t = gamma y_{t-1} + sum_{j=1..p} delta_j Delta y_{t-j} + trend + e_t`);
 /// alternative: stationarity (`gamma < 0`, left-tailed test).
+@derive(Copy)
 pub struct AdfResult {
     priv statistic: f64
     priv pvalue: f64
@@ -1213,7 +1214,7 @@ pub fn adfuller_autolag(y: bml.array.Vector, maxlag: u64, criterion: IcKind, tre
     let best_lag: u64 = 0
     let best_ic: f64 = std.f64.INFINITY
     for p in 0..=maxlag {
-        let (_, _, aic, bic) = adf_ols_at_lag(yv.clone(), maxlag, p, trend)?
+        let (_, _, aic, bic) = adf_ols_at_lag(yv, maxlag, p, trend)?
         let score = match criterion {
             .Aic => aic
             .Bic => bic

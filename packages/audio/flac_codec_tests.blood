@@ -15,11 +15,11 @@ priv fn make_flac_test_wave(sr: u64, ch: u64, frames: u64) -> Waveform fails { b
 
 test "FLAC 16-bit mono and stereo lossless round-trip and compression" {
     let mono = make_flac_test_wave(16000, 1, 2048)?
-    let flac_m = encode_flac(mono.clone())?
+    let flac_m = encode_flac(mono)?
     assert flac_m.len() > 4
     assert flac_m[0] == 'f' && flac_m[1] == 'L' && flac_m[2] == 'a' && flac_m[3] == 'C'
 
-    let wav_m = encode_wav_pcm16(mono.clone())?
+    let wav_m = encode_wav_pcm16(mono)?
     assert flac_m.len() < wav_m.len()
 
     let info_m = probe_flac(flac_m.clone())?
@@ -35,7 +35,7 @@ test "FLAC 16-bit mono and stereo lossless round-trip and compression" {
     }
 
     let stereo = make_flac_test_wave(16000, 2, 1024)?
-    let flac_s = encode_flac(stereo.clone())?
+    let flac_s = encode_flac(stereo)?
     let info_s = probe_flac(flac_s.clone())?
     assert info_s.channels == 2 && info_s.total_samples == 1024
 
@@ -52,7 +52,7 @@ test "FLAC rejects bad magic, truncation, and unsupported channel count" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true
-        _ => false
+        err => fail err
     }
     assert bad_probe
 
@@ -64,7 +64,7 @@ test "FLAC rejects bad magic, truncation, and unsupported channel count" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true
-        _ => false
+        err => fail err
     }
     assert bad_dec
 
@@ -74,7 +74,7 @@ test "FLAC rejects bad magic, truncation, and unsupported channel count" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG } => true
-        _ => false
+        err => fail err
     }
     assert bad_ch
 }

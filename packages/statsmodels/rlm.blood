@@ -127,8 +127,8 @@ priv fn rlm_wls_step(design: bml.array.Array, yv: [f64], weights: [f64]) -> Vec<
         yw.push(yv[i] * sw)
     }
     let dw = bml.array.Array.from_f64(n, k, xw)?
-    let qr_res = bml.linalg.qr(dw.clone())?
-    check_qr_rank(dw, qr_res.r.clone())?
+    let qr_res = bml.linalg.qr(dw)?
+    check_qr_rank(dw, qr_res.r)?
     let rhs: Vec<f64> = []
     for j in 0..k {
         let acc: f64 = 0.0
@@ -156,7 +156,7 @@ priv fn rlm_wls_step(design: bml.array.Array, yv: [f64], weights: [f64]) -> Vec<
 
 /// Fit Huber robust linear regression via IRLS with MAD scale.
 pub fn Rlm.fit(model: Rlm, x: bml.array.Array, y: bml.array.Vector) -> RlmResults fails { bml.core.Error } {
-    validate_design_inputs(x.clone(), y.clone(), model.add_intercept)?
+    validate_design_inputs(x, y, model.add_intercept)?
     if model.max_iter == 0 || !std.f64.is_finite(model.tol) || model.tol <= 0.0 {
         fail bml.core.Error.InvalidConfig { code: ERR_BAD_CONFIG }
     }
@@ -169,7 +169,7 @@ pub fn Rlm.fit(model: Rlm, x: bml.array.Array, y: bml.array.Vector) -> RlmResult
     let yv = y.to_f64_vec()
     let ones_w: Vec<f64> = []
     for _ in 0..n { ones_w.push(1.0) }
-    let beta0 = rlm_wls_step(design.clone(), yv.clone(), ones_w.clone())?
+    let beta0 = rlm_wls_step(design, yv, ones_w)?
 
     let init_resid: Vec<f64> = []
     for i in 0..n {
@@ -200,7 +200,7 @@ pub fn Rlm.fit(model: Rlm, x: bml.array.Array, y: bml.array.Vector) -> RlmResult
                 let w = if u <= model.huber_t { 1.0 } else { model.huber_t / u }
                 next_w.push(w)
             }
-            let next_beta = rlm_wls_step(design.clone(), yv.clone(), next_w.clone())?
+            let next_beta = rlm_wls_step(design, yv, next_w)?
             let next_resid: Vec<f64> = []
             for i in 0..n {
                 let pred: f64 = 0.0
@@ -390,7 +390,7 @@ pub fn RidgeOlsResults.predict(r: RidgeOlsResults, x: bml.array.Array) -> bml.ar
 
 /// Fit L2-penalized linear regression (`RidgeOls`).
 pub fn RidgeOls.fit(model: RidgeOls, x: bml.array.Array, y: bml.array.Vector) -> RidgeOlsResults fails { bml.core.Error } {
-    validate_design_inputs(x.clone(), y.clone(), model.add_intercept)?
+    validate_design_inputs(x, y, model.add_intercept)?
     if !std.f64.is_finite(model.alpha) || model.alpha < 0.0 {
         fail bml.core.Error.InvalidConfig { code: ERR_BAD_RIDGE_ALPHA }
     }
@@ -422,8 +422,8 @@ pub fn RidgeOls.fit(model: RidgeOls, x: bml.array.Array, y: bml.array.Vector) ->
     }
 
     let aug_design = bml.array.Array.from_f64(aug_rows, k, aug_vals)?
-    let qr_res = bml.linalg.qr(aug_design.clone())?
-    check_qr_rank(aug_design, qr_res.r.clone())?
+    let qr_res = bml.linalg.qr(aug_design)?
+    check_qr_rank(aug_design, qr_res.r)?
 
     let rhs: Vec<f64> = []
     for j in 0..k {

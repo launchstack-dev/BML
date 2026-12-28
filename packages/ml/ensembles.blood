@@ -242,8 +242,7 @@ priv fn ens_fit_tree_classifier(
             t0 += 1
         }
         let majority = tree_majority(counts)
-        let pure = false
-        for c in 0..nc { if counts[c] == total_w { pure = true; break } }
+        let pure = for c in 0..nc { if counts[c] == total_w { break true } } else { false }
         let too_small = total_w < min_samples_leaf || (total_w - min_samples_leaf < min_samples_leaf)
         let depth_stop = max_depth > 0 && task_depth >= max_depth
         let stop = pure || total_w < min_samples_split || too_small || depth_stop || (end - start) < 2

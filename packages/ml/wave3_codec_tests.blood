@@ -63,7 +63,7 @@ test "wave3 codec: KNN classifier (f64 + f32) and regressor round trip and corru
         false
     } catch {
         bml.core.Error.ChecksumMismatch => true,
-        _ => false,
+        err => fail err,
     }
     assert crc_ok
 
@@ -73,7 +73,7 @@ test "wave3 codec: KNN classifier (f64 + f32) and regressor round trip and corru
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert trunc_ok
 
@@ -82,7 +82,7 @@ test "wave3 codec: KNN classifier (f64 + f32) and regressor round trip and corru
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert cross_ok
 }
@@ -123,7 +123,7 @@ test "wave3 codec: DecisionTree classifier and regressor round trip and cycle re
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert trail_err
 }
@@ -188,7 +188,7 @@ test "wave3 codec: MultinomialNB, BernoulliNB and SVM (all kernels + regressor) 
         false
     } catch {
         bml.core.Error.ChecksumMismatch => true,
-        _ => false,
+        err => fail err,
     }
     assert crc_sr
 }
@@ -253,7 +253,7 @@ test "wave3 codec: all 6 Ensembles and GaussianProcessRegressor round trip and v
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert trunc_gp
 
@@ -265,7 +265,7 @@ test "wave3 codec: all 6 Ensembles and GaussianProcessRegressor round trip and v
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert ver_err
 
@@ -274,7 +274,7 @@ test "wave3 codec: all 6 Ensembles and GaussianProcessRegressor round trip and v
         false
     } catch {
         bml.core.Error.InvalidFormat => true,
-        _ => false,
+        err => fail err,
     }
     assert cross_gp
 }

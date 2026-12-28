@@ -65,7 +65,7 @@ test "ElasticNet matches Lasso/Ridge limits and groups correlated features" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_ratio
 }
@@ -110,7 +110,7 @@ test "SGDClassifier log and hinge losses, probabilities and determinism" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert no_proba
 }
@@ -142,7 +142,7 @@ test "SGDRegressor squared and absolute losses and HuberRegressor outlier robust
         false
     } catch {
         bml.core.Error.InvalidConfig { code: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert bad_delta
 
@@ -157,12 +157,12 @@ test "SGDRegressor squared and absolute losses and HuberRegressor outlier robust
          2.0,  2.0,
          3.0,  3.0,
     ])?
-    let huber0 = (HuberRegressor { alpha: 0.0, delta: 1.35, max_iter: 100, tol: 1e-7 }).fit(x_col.clone(), y_outlier)?
+    let huber0 = (HuberRegressor { alpha: 0.0, delta: 1.35, max_iter: 100, tol: 1e-7 }).fit(x_col, y_outlier)?
     let huber0_mse = mean_squared_error(y_clean.clone(), huber0.predict(x_col)?)?
     assert huber0_mse < 0.5
 
     let y_bin = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
-    let sgd_large_pen = (SGDClassifier { alpha: 100.0, eta0: 0.5, max_iter: 30 }).fit(x.clone(), y_bin)?
+    let sgd_large_pen = (SGDClassifier { alpha: 100.0, eta0: 0.5, max_iter: 30 }).fit(x, y_bin)?
     assert sgd_large_pen.coefficients().get(0)?.is_finite()
     assert sgd_large_pen.intercept().is_finite()
 
@@ -171,7 +171,7 @@ test "SGDRegressor squared and absolute losses and HuberRegressor outlier robust
         false
     } catch {
         bml.core.Error.NonFinite { index: _ } => true,
-        _ => false,
+        err => fail err,
     }
     assert sgd_div
 }

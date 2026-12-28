@@ -67,17 +67,16 @@ pub fn Gls.fit(model: Gls, x: bml.array.Array, y: bml.array.Vector, sigma: bml.a
     validate_design_inputs(x, y, model.add_intercept)?
     let n = x.rows()
     let design_orig = build_design(x, model.add_intercept)?
-    let k = design_orig.cols()
     if sigma.shape() != (n, n) {
         fail bml.core.Error.InvalidConfig { code: ERR_BAD_SIGMA }
     }
     let l = bml.linalg.cholesky(sigma)?
     let yv = y.to_f64_vec()
     let y_col = bml.array.Array.from_f64(n, 1u64, yv.clone())?
-    let y_w_arr = bml.linalg.solve_matrix(l.clone(), y_col)?
+    let y_w_arr = bml.linalg.solve_matrix(l, y_col)?
     let yw: Vec<f64> = []
     for i in 0..n { yw.push(y_w_arr.get(i, 0u64)?) }
-    let design_w = bml.linalg.solve_matrix(l.clone(), design_orig.clone())?
+    let design_w = bml.linalg.solve_matrix(l, design_orig)?
     let logdet: f64 = 0.0
     for j in 0..n { logdet += 2.0 * l.get(j, j)?.ln() }
     let uncentered: f64 = 0.0
@@ -421,15 +420,15 @@ test "WLS with unit weights equals OLS" {
     let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
     let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
     let w = bml.array.Vector.from_f64([1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
-    let a = Ols.fit(Ols {}, x.clone(), y.clone())?
-    let b = Wls.fit(Wls {}, x.clone(), y.clone(), w)?
+    let a = Ols.fit(Ols {}, x, y)?
+    let b = Wls.fit(Wls {}, x, y, w)?
     for j in 0..2 {
         assert (a.params().get(j)? - b.params().get(j)?).abs() < 1e-10
         assert (a.bse().get(j)? - b.bse().get(j)?).abs() < 1e-10
     }
     assert (a.r2() - b.r2()).abs() < 1e-12
     let bad_w = bml.array.Vector.from_f64([1.0, 0.0, 1.0, 1.0, 1.0, 1.0])
-    let bad = try { Wls.fit(Wls {}, x, y, bad_w)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_WEIGHT } => true, _ => false }
+    let bad = try { Wls.fit(Wls {}, x, y, bad_w)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_WEIGHT } => true, err => fail err }
     assert bad
 }
 
@@ -437,8 +436,8 @@ test "GLS with identity covariance equals OLS" {
     let x = bml.array.Array.from_f64(6, 1, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
     let y = bml.array.Vector.from_f64([2.5, 4.8, 7.2, 9.9, 12.1, 14.8])
     let sigma = bml.array.Array.identity(6)
-    let a = Ols.fit(Ols {}, x.clone(), y.clone())?
-    let b = Gls.fit(Gls {}, x.clone(), y.clone(), sigma)?
+    let a = Ols.fit(Ols {}, x, y)?
+    let b = Gls.fit(Gls {}, x, y, sigma)?
     for j in 0..2 {
         assert (a.params().get(j)? - b.params().get(j)?).abs() < 1e-9
         assert (a.bse().get(j)? - b.bse().get(j)?).abs() < 1e-9
@@ -451,9 +450,9 @@ test "GLS with identity covariance equals OLS" {
 test "GLS R2 and F statistics are invariant to Sigma scaling and match WLS and AR1 Pythagoras" {
     let x = bml.array.Array.from_f64(5, 1, [1.0, 2.0, 3.0, 4.0, 5.0])?
     let y = bml.array.Vector.from_f64([2.1, 3.9, 6.2, 7.8, 10.1])
-    let ols_r = Ols.fit(Ols {}, x.clone(), y.clone())?
-    let gls_small = Gls.fit(Gls {}, x.clone(), y.clone(), bml.array.Array.identity(5).mul_scalar(0.001))?
-    let gls_large = Gls.fit(Gls {}, x.clone(), y.clone(), bml.array.Array.identity(5).mul_scalar(250.0))?
+    let ols_r = Ols.fit(Ols {}, x, y)?
+    let gls_small = Gls.fit(Gls {}, x, y, bml.array.Array.identity(5).mul_scalar(0.001))?
+    let gls_large = Gls.fit(Gls {}, x, y, bml.array.Array.identity(5).mul_scalar(250.0))?
     assert (gls_small.r2() - ols_r.r2()).abs() < 1e-12
     assert (gls_large.r2() - ols_r.r2()).abs() < 1e-12
     assert (gls_small.adj_r2() - ols_r.adj_r2()).abs() < 1e-12
@@ -470,8 +469,8 @@ test "GLS R2 and F statistics are invariant to Sigma scaling and match WLS and A
         0.0, 0.0, 0.0, 0.25, 0.0,
         0.0, 0.0, 0.0, 0.0, 0.1,
     ])?
-    let wls_r = Wls.fit(Wls {}, x.clone(), y.clone(), w)?
-    let gls_d = Gls.fit(Gls {}, x.clone(), y.clone(), sig_diag)?
+    let wls_r = Wls.fit(Wls {}, x, y, w)?
+    let gls_d = Gls.fit(Gls {}, x, y, sig_diag)?
     assert (wls_r.r2() - gls_d.r2()).abs() < 1e-12
     assert (wls_r.tss() - gls_d.tss()).abs() < 1e-11
     assert (wls_r.ess() - gls_d.ess()).abs() < 1e-11
@@ -487,13 +486,13 @@ test "GLS R2 and F statistics are invariant to Sigma scaling and match WLS and A
         0.512, 0.64, 0.8, 1.0, 0.8,
         0.4096, 0.512, 0.64, 0.8, 1.0,
     ])?
-    let gls_ar1 = Gls.fit(Gls {}, x, y.clone(), sig_ar1.clone())?
+    let gls_ar1 = Gls.fit(Gls {}, x, y, sig_ar1)?
     let l_ar1 = bml.linalg.cholesky(sig_ar1)?
     let ones_col = bml.array.Array.from_f64(5, 1, [1.0, 1.0, 1.0, 1.0, 1.0])?
     let y_col = bml.array.Array.from_f64(5, 1, y.to_f64_vec())?
     let fit_col = bml.array.Array.from_f64(5, 1, gls_ar1.fitted().to_f64_vec())?
-    let w0_arr = bml.linalg.solve_matrix(l_ar1.clone(), ones_col)?
-    let yw_arr = bml.linalg.solve_matrix(l_ar1.clone(), y_col)?
+    let w0_arr = bml.linalg.solve_matrix(l_ar1, ones_col)?
+    let yw_arr = bml.linalg.solve_matrix(l_ar1, y_col)?
     let fw_arr = bml.linalg.solve_matrix(l_ar1, fit_col)?
     let w0_sq: f64 = 0.0
     let w0_y: f64 = 0.0
@@ -524,7 +523,7 @@ test "logit fits a binary separation problem" {
     assert p.get(7)? > 0.5
     assert r.llf() < 0.0 && r.aic() > 0.0
     let bad_y = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0])
-    let bad = try { Logit.fit(Logit {}, x, bad_y)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } => true, _ => false }
+    let bad = try { Logit.fit(Logit {}, x, bad_y)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } => true, err => fail err }
     assert bad
 }
 
@@ -538,6 +537,6 @@ test "poisson fits a log-linear count model" {
     for i in 0..7 { assert fit.get(i)? > 0.0 }
     assert r.llf() < 0.0 && r.deviance() > 0.0
     let bad_y = bml.array.Vector.from_f64([1.0, 1.0, 2.0, -3.0, 4.0, 6.0, 8.0])
-    let bad = try { Poisson.fit(Poisson {}, x, bad_y)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } => true, _ => false }
+    let bad = try { Poisson.fit(Poisson {}, x, bad_y)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } => true, err => fail err }
     assert bad
 }

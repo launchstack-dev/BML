@@ -41,7 +41,7 @@ test "t ppf matches scipy quantiles" {
     assert t_ppf(0.5, 7.0)? == 0.0
     assert t_ppf(0.0, 3.0)? == std.f64.NEG_INFINITY
     assert t_ppf(1.0, 3.0)? == std.f64.INFINITY
-    let bad = try { t_ppf(1.5, 3.0)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad = try { t_ppf(1.5, 3.0)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, err => fail err }
     assert bad
 }
 

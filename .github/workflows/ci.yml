@@ -30,14 +30,27 @@ jobs:
       - name: Fetch verified official .Blood dependencies
         run: blood pkg fetch
 
+      - name: Verify conformance codegen and NVPTX hash sync
+        run: |
+          python3 reference/oracles/emit_blood_conformance.py
+          git diff --exit-code packages/conformance/generated_cases.blood
+          src_sha="$(sha256sum packages/ptx/blood_kernels.blood | awk '{print $1}')"
+          grep -q "BLOOD_NVPTX_SOURCE_SHA256: str = \"${src_sha}\"" packages/gpu/blood_nvptx_gen.blood
+
       - name: Check workspace
         run: blood --db /tmp/bml-ci-db check
 
       - name: Run pure-Blood and CPU-fallback unit tests
         run: blood --db /tmp/bml-ci-db test
 
-      - name: Lint examples, PTX compiler, and optional GPU package
-        run: blood --db /tmp/bml-ci-db lint packages/examples packages/ptx packages/gpu
+      - name: Lint hand-written workspace packages
+        run: |
+          set -o pipefail
+          blood --db /tmp/bml-ci-db lint \
+            packages/core packages/array packages/linalg packages/sci \
+            packages/statsmodels packages/ml packages/vision packages/audio \
+            packages/ptx packages/gpu packages/examples 2>&1 | tee /tmp/bml-lint.txt
+          grep -qx "ok: 0 lint findings" /tmp/bml-lint.txt
 
       - name: Build and run real-dataset examples
         run: |
@@ -53,3 +66,8 @@ jobs:
           ! grep -E "libcuda|libpython|libtorch|libopenblas" /tmp/examples-needed.txt /tmp/conformance-needed.txt
           grep -q "libc.so.6" /tmp/examples-needed.txt
           grep -q "libc.so.6" /tmp/conformance-needed.txt
+
+      - name: Replay oracle conformance suite
+        run: |
+          ./artifacts/bml-conformance stage1-actual.json
+          python3 reference/judge.py --fixtures reference/fixtures --actual stage1-actual.json --quiet

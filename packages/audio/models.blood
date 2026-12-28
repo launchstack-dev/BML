@@ -76,8 +76,8 @@ pub struct AudioBatch {
 
 /// Append `(features_id, targets_id)` leaves on `s`.
 pub fn AudioBatch.to_leaves(batch: AudioBatch, mut s: bml.torch.Session) -> (u64, u64) fails { bml.core.Error } {
-    let x_id = bml.torch.Session.leaf(mut s, batch.features.clone())?
-    let y_id = bml.torch.Session.leaf(mut s, batch.one_hot_targets.clone())?
+    let x_id = bml.torch.Session.leaf(mut s, batch.features)?
+    let y_id = bml.torch.Session.leaf(mut s, batch.one_hot_targets)?
     (x_id, y_id)
 }
 

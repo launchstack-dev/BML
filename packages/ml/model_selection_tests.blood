@@ -113,7 +113,7 @@ test "model selection: KFold validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert one
     let zero = try {
@@ -122,7 +122,7 @@ test "model selection: KFold validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert zero
     let empty = try {
@@ -131,7 +131,7 @@ test "model selection: KFold validation errors" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert empty
     let too_many = try {
@@ -140,7 +140,7 @@ test "model selection: KFold validation errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert too_many
 }
@@ -245,7 +245,7 @@ test "model selection: StratifiedKFold shuffle determinism and errors" {
         false
     } catch {
         bml.core.Error.EmptyInput => true,
-        _ => false,
+        err => fail err,
     }
     assert empty
     let one = try {
@@ -254,7 +254,7 @@ test "model selection: StratifiedKFold shuffle determinism and errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert one
     let too_many = try {
@@ -263,7 +263,7 @@ test "model selection: StratifiedKFold shuffle determinism and errors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 2 } => true,
-        _ => false,
+        err => fail err,
     }
     assert too_many
     let bad_y = bml.array.Vector.from_f64([0.0, std.f64.NAN, 1.0, 0.0])
@@ -273,7 +273,7 @@ test "model selection: StratifiedKFold shuffle determinism and errors" {
         false
     } catch {
         bml.core.Error.NonFinite { index: 1 } => true,
-        _ => false,
+        err => fail err,
     }
     assert non_finite
 }
