@@ -1,0 +1,854 @@
+namespace bml.ml
+
+/// Uniform Manifold Approximation and Projection (UMAP) with exact pairwise
+/// Euclidean k-NN distances, local smooth bandwidth binary search, fuzzy
+/// simplicial set t-conorm symmetrization, Gauss-Newton curve fitting for
+/// `(a, b)`, deterministic normalized-Laplacian spectral initialization, and
+/// `SplitMix64` epoch-scheduled attractive/repulsive cross-entropy SGD.
+@derive(Copy)
+pub struct Umap {
+    pub n_components: u64 = 2
+    pub n_neighbors: u64 = 15
+    pub min_dist: f64 = 0.1
+    pub spread: f64 = 1.0
+    pub n_epochs: u64 = 200
+    pub learning_rate: f64 = 1.0
+    pub negative_sample_rate: u64 = 5
+    pub seed: u64 = 0
+}
+
+/// Fitted UMAP embedding and fuzzy graph model supporting out-of-sample
+/// `transform(x_new)`.
+pub struct FittedUmap {
+    pub embedding: bml.array.Array
+    pub graph_weights: bml.array.Array
+    pub a: f64
+    pub b: f64
+    pub train_data: bml.array.Array
+    pub n_components: u64
+    pub n_neighbors: u64
+    pub min_dist: f64
+    pub seed: u64
+    priv learning_rate: f64
+    priv n_epochs: u64
+    priv negative_sample_rate: u64
+}
+
+@inline(always)
+priv fn umap_clamp(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Nonlinear least-squares (Levenberg-Marquardt Gauss-Newton) fit of `(a, b)`
+/// for `psi(d) = 1 / (1 + a * d^(2b))` matching `1` for `d <= min_dist` and
+/// `exp(-(d - min_dist) / spread)` for `d > min_dist`.
+@overflow(wrap)
+priv fn umap_find_ab(min_dist: f64, spread: f64) -> (f64, f64) {
+    let m: u64 = 300
+    let d_max = if min_dist > spread { min_dist + 3.0 * spread } else { 3.0 * spread }
+    let ds = std.Vec.with_capacity<f64>(m)
+    let ys = std.Vec.with_capacity<f64>(m)
+    let denom_m = (m - 1).to_f64()
+    for i in 0..m {
+        let d = d_max * (i.to_f64() / denom_m)
+        ds.push(d)
+        let target = if d <= min_dist {
+            1.0
+        } else {
+            (-(d - min_dist) / spread).exp()
+        }
+        ys.push(target)
+    }
+
+    let a: f64 = 1.0
+    let b: f64 = 1.0
+    let lambda: f64 = 1e-3
+
+    for _iter in 0..120 {
+        let sse: f64 = 0.0
+        let h00: f64 = 0.0
+        let h01: f64 = 0.0
+        let h11: f64 = 0.0
+        let g0: f64 = 0.0
+        let g1: f64 = 0.0
+
+        for i in 1..m {
+            let d = ds[i]
+            let ln_d = d.ln()
+            let u = (2.0 * b * ln_d).exp()
+            let denom = 1.0 + a * u
+            let psi = 1.0 / denom
+            let r = psi - ys[i]
+            sse += r * r
+            let inv_d2 = 1.0 / (denom * denom)
+            let ja = -u * inv_d2
+            let jb = -(2.0 * a * ln_d * u) * inv_d2
+            h00 += ja * ja
+            h01 += ja * jb
+            h11 += jb * jb
+            g0 += ja * r
+            g1 += jb * r
+        }
+
+        let a00 = h00 + lambda * (h00 + 1e-6)
+        let a11 = h11 + lambda * (h11 + 1e-6)
+        let det = a00 * a11 - h01 * h01
+        if !det.is_finite() || det.abs() < 1e-30 {
+            lambda *= 10.0
+            continue
+        }
+        let da = -(a11 * g0 - h01 * g1) / det
+        let db = -(-h01 * g0 + a00 * g1) / det
+        if !da.is_finite() || !db.is_finite() {
+            lambda *= 10.0
+            continue
+        }
+
+        let step_scale: f64 = 1.0
+        let accepted = false
+        let cand_a = a
+        let cand_b = b
+        for _bt in 0..12 {
+            let na = a + step_scale * da
+            let nb = b + step_scale * db
+            if na > 1e-6 && na < 1e6 && nb > 1e-3 && nb < 100.0 {
+                let cand_sse: f64 = 0.0
+                for i in 1..m {
+                    let u = (2.0 * nb * ds[i].ln()).exp()
+                    let psi = 1.0 / (1.0 + na * u)
+                    let r = psi - ys[i]
+                    cand_sse += r * r
+                }
+                if cand_sse.is_finite() && cand_sse <= sse {
+                    cand_a = na
+                    cand_b = nb
+                    accepted = true
+                    break
+                }
+            }
+            step_scale *= 0.5
+        }
+
+        if accepted {
+            let diff = (cand_a - a).abs() + (cand_b - b).abs()
+            a = cand_a
+            b = cand_b
+            lambda = if lambda * 0.3 > 1e-9 { lambda * 0.3 } else { 1e-9 }
+            if diff < 1e-12 {
+                break
+            }
+        } else {
+            lambda *= 10.0
+            if lambda > 1e12 {
+                break
+            }
+        }
+    }
+    (a, b)
+}
+
+/// Find the `k` nearest Euclidean neighbors of `query[q_off..q_off+p]` in
+/// `train` (shape `n x p`), optionally excluding `exclude_idx`, breaking ties
+/// by ascending index.
+@overflow(wrap)
+priv fn umap_knn_row(
+    train: [f64],
+    n: u64,
+    p: u64,
+    query: [f64],
+    q_off: u64,
+    exclude_idx: u64,
+    has_exclude: bool,
+    k: u64,
+    mut best_idx: Vec<u64>,
+    mut best_dist: Vec<f64>,
+) {
+    best_idx.clear()
+    best_dist.clear()
+    for j in 0..n {
+        if has_exclude && j == exclude_idx {
+            continue
+        }
+        let d2_raw = bml.array.sq_dist_f64_offset(query, q_off, train, j * p, p)
+        let d = if d2_raw > 0.0 { d2_raw.sqrt() } else { 0.0 }
+        let cur_len = best_idx.len()
+        if cur_len == k && d >= best_dist[k - 1] {
+            continue
+        }
+        let pos = cur_len
+        for t in 0..cur_len {
+            if d < best_dist[t] {
+                pos = t
+                break
+            }
+        }
+        if cur_len < k {
+            best_idx.push(j)
+            best_dist.push(d)
+            let s = cur_len
+            while s > pos {
+                best_idx[s] = best_idx[s - 1]
+                best_dist[s] = best_dist[s - 1]
+                s -= 1
+            }
+            best_idx[pos] = j
+            best_dist[pos] = d
+        } else if pos < k {
+            let s = k - 1
+            while s > pos {
+                best_idx[s] = best_idx[s - 1]
+                best_dist[s] = best_dist[s - 1]
+                s -= 1
+            }
+            best_idx[pos] = j
+            best_dist[pos] = d
+        }
+    }
+}
+
+/// Compute local connectivity `rho` (nearest strictly positive neighbor
+/// distance) and binary-search smooth k-NN bandwidth `sigma` solving
+/// `sum_m exp(-max(0, d_m - rho) / sigma) = log2(k)`.
+@overflow(wrap)
+priv fn umap_smooth_knn_row(dists: [f64], global_mean_d: f64) -> (f64, f64) {
+    let k = dists.len()
+    let rho: f64 = 0.0
+    let row_sum: f64 = 0.0
+    for m in 0..k {
+        let dm = dists[m]
+        row_sum += dm
+        if rho == 0.0 && dm > 0.0 {
+            rho = dm
+        }
+    }
+    let row_mean = row_sum / k.to_f64()
+    let target = (k.to_f64()).ln() / (2.0f64).ln()
+
+    let lo: f64 = 0.0
+    let hi: f64 = 0.0
+    let has_hi = false
+    let mid: f64 = 1.0
+
+    for _step in 0..64 {
+        let psum: f64 = 0.0
+        for m in 0..k {
+            let diff = dists[m] - rho
+            if diff > 0.0 {
+                psum += (-diff / mid).exp()
+            } else {
+                psum += 1.0
+            }
+        }
+        if (psum - target).abs() < 1e-5 {
+            break
+        }
+        if psum > target {
+            hi = mid
+            has_hi = true
+            mid = 0.5 * (lo + hi)
+        } else {
+            lo = mid
+            if !has_hi {
+                mid *= 2.0
+            } else {
+                mid = 0.5 * (lo + hi)
+            }
+        }
+    }
+
+    let min_scale = if rho > 0.0 { 1e-3 * row_mean } else { 1e-3 * global_mean_d }
+    let sigma = if mid < min_scale { min_scale } else { mid }
+    let safe_sigma = if sigma > 1e-12 { sigma } else { 1e-12 }
+    (rho, safe_sigma)
+}
+
+/// Build the symmetric fuzzy simplicial set adjacency matrix `W` via
+/// probabilistic t-conorm `W = P + P^T - P * P^T`.
+@overflow(wrap)
+priv fn umap_build_fuzzy_graph(xv: [f64], n: u64, p: u64, k: u64) -> Vec<f64> {
+    let knn_idx = std.Vec.filled<u64>(n * k, 0)
+    let knn_dist = std.Vec.filled<f64>(n * k, 0.0)
+    let kim = knn_idx.view_of_mut()
+    let kdm = knn_dist.view_of_mut()
+
+    let best_idx = std.Vec.with_capacity<u64>(k)
+    let best_dist = std.Vec.with_capacity<f64>(k)
+    let total_d: f64 = 0.0
+
+    for i in 0..n {
+        umap_knn_row(xv, n, p, xv, i * p, i, true, k, mut best_idx, mut best_dist)
+        let row_off = i * k
+        for m in 0..k {
+            kim[row_off + m] = best_idx[m]
+            let dm = best_dist[m]
+            kdm[row_off + m] = dm
+            total_d += dm
+        }
+    }
+    let global_mean_d = total_d / (n * k).to_f64()
+
+    let p_mat = std.Vec.filled<f64>(n * n, 0.0)
+    let pm = p_mat.view_of_mut()
+    for i in 0..n {
+        let row_off = i * k
+        let (rho, sigma) = umap_smooth_knn_row(knn_dist[row_off..(row_off + k)], global_mean_d)
+        let i_row = i * n
+        for m in 0..k {
+            let nb = knn_idx[row_off + m]
+            let d = knn_dist[row_off + m]
+            let w = if d <= rho { 1.0 } else { (-(d - rho) / sigma).exp() }
+            pm[i_row + nb] = w
+        }
+    }
+
+    let w_mat = std.Vec.filled<f64>(n * n, 0.0)
+    let wm = w_mat.view_of_mut()
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let pij = p_mat[i * n + j]
+            let pji = p_mat[j * n + i]
+            let sym = pij + pji - pij * pji
+            wm[i * n + j] = sym
+            wm[j * n + i] = sym
+        }
+    }
+    w_mat
+}
+
+/// Check graph connectivity of symmetric weight matrix `w` via BFS from node 0.
+@overflow(wrap)
+priv fn umap_is_connected(w: [f64], n: u64) -> bool {
+    if n <= 1 {
+        return true
+    }
+    let visited = std.Vec.filled<u64>(n, 0)
+    let vm = visited.view_of_mut()
+    let queue = std.Vec.with_capacity<u64>(n)
+    vm[0] = 1
+    queue.push(0)
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        let row = u * n
+        for v in 0..n {
+            if vm[v] == 0 && w[row + v] > 0.0 {
+                vm[v] = 1
+                queue.push(v)
+            }
+        }
+    }
+    queue.len() == n
+}
+
+/// Deterministic Box-Muller standard normal draw from `SplitMix64`.
+priv fn umap_randn(mut rng: bml.core.SplitMix64) -> f64 {
+    let two_pi: f64 = 6.28318530717958647692
+    let u1_raw = rng.next_f64()
+    let u1 = if u1_raw > 1e-12 { u1_raw } else { 1e-12 }
+    let u2 = rng.next_f64()
+    (-2.0 * u1.ln()).sqrt() * (two_pi * u2).cos()
+}
+
+/// Deterministic spectral initialization using the smallest non-trivial
+/// eigenvectors of the normalized graph Laplacian via `bml.linalg.eigh`,
+/// with seeded Gaussian jitter and seeded uniform fallback.
+@overflow(wrap)
+priv fn umap_spectral_init(w: [f64], n: u64, d: u64, mut rng: bml.core.SplitMix64) -> Vec<f64> fails { bml.core.Error } {
+    if n >= d + 1 {
+        let connected = umap_is_connected(w, n)
+        let bridge: f64 = if connected { 0.0 } else { 1e-4 }
+        let deg = std.Vec.filled<f64>(n, 0.0)
+        let degm = deg.view_of_mut()
+        for i in 0..n {
+            let row = i * n
+            for j in 0..n {
+                if i != j {
+                    degm[i] += w[row + j] + bridge
+                }
+            }
+        }
+        let all_pos = for i in 0..n {
+            if !deg[i].is_finite() || deg[i] <= 1e-12 {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_pos {
+            let inv_sqrt_d = std.Vec.with_capacity<f64>(n)
+            for i in 0..n {
+                inv_sqrt_d.push(1.0 / deg[i].sqrt())
+            }
+            let lap_data = std.Vec.filled<f64>(n * n, 0.0)
+            let lm = lap_data.view_of_mut()
+            for i in 0..n {
+                lm[i * n + i] = 1.0
+                let isdi = inv_sqrt_d[i]
+                for j in (i + 1)..n {
+                    let wij = w[i * n + j] + bridge
+                    let s = -isdi * wij * inv_sqrt_d[j]
+                    lm[i * n + j] = s
+                    lm[j * n + i] = s
+                }
+            }
+            let eig_opt: Option<bml.linalg.Eigen> = try {
+                let lap = bml.array.Array.from_vec_f64(n, n, move lap_data)?
+                .Some(bml.linalg.eigh(lap)?)
+            } catch {
+                bml.core.Error.NoConvergence { iterations: _ } => .None,
+                err => fail err,
+            }
+            match eig_opt {
+                .Some(eig) => {
+                    let ev = eig.vectors.to_f64_vec()
+                    let y = std.Vec.filled<f64>(n * d, 0.0)
+                    let ym = y.view_of_mut()
+                    let ok = true
+                    for c in 0..d {
+                        let col = c + 1
+                        let best_row: u64 = 0
+                        let best_abs: f64 = -1.0
+                        for i in 0..n {
+                            let val = ev[i * n + col] * inv_sqrt_d[i]
+                            if !val.is_finite() {
+                                ok = false
+                                break
+                            }
+                            ym[i * d + c] = val
+                            let mag = val.abs()
+                            if mag > best_abs {
+                                best_abs = mag
+                                best_row = i
+                            }
+                        }
+                        if !ok {
+                            break
+                        }
+                        if ym[best_row * d + c] < 0.0 {
+                            for i in 0..n {
+                                ym[i * d + c] = -ym[i * d + c]
+                            }
+                        }
+                    }
+                    if ok {
+                        let max_abs: f64 = 0.0
+                        for k in 0..(n * d) {
+                            let mag = ym[k].abs()
+                            if mag > max_abs {
+                                max_abs = mag
+                            }
+                        }
+                        if max_abs > 1e-12 {
+                            let scale = 10.0 / max_abs
+                            for k in 0..(n * d) {
+                                ym[k] = ym[k] * scale + umap_randn(mut rng) * 1e-3
+                            }
+                            return y
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+
+    // Fallback: deterministic seeded uniform initialization in [-10, 10].
+    let fallback = std.Vec.with_capacity<f64>(n * d)
+    for _ in 0..(n * d) {
+        fallback.push(rng.next_f64() * 20.0 - 10.0)
+    }
+    fallback
+}
+
+/// Epoch-scheduled attractive/repulsive cross-entropy SGD optimization on the
+/// embedding `y` (row-major `n x d`).
+@overflow(wrap)
+priv fn umap_optimize_layout(
+    mut y: Vec<f64>,
+    w: [f64],
+    n: u64,
+    d: u64,
+    a: f64,
+    b: f64,
+    n_epochs: u64,
+    learning_rate: f64,
+    negative_sample_rate: u64,
+    mut rng: bml.core.SplitMix64,
+) -> () fails { bml.core.Error } {
+    let heads: Vec<u64> = []
+    let tails: Vec<u64> = []
+    let weights: Vec<f64> = []
+    let max_w: f64 = 0.0
+
+    for i in 0..n {
+        let row = i * n
+        for j in 0..n {
+            if i == j {
+                continue
+            }
+            let wij = w[row + j]
+            if wij > 0.0 {
+                heads.push(i)
+                tails.push(j)
+                weights.push(wij)
+                if wij > max_w {
+                    max_w = wij
+                }
+            }
+        }
+    }
+
+    let n_edges = heads.len()
+    if n_edges == 0 || max_w <= 0.0 {
+        return ()
+    }
+
+    let neg_rate_f = negative_sample_rate.to_f64()
+    let epochs_per_sample = std.Vec.with_capacity<f64>(n_edges)
+    let epochs_per_neg = std.Vec.with_capacity<f64>(n_edges)
+    let next_sample = std.Vec.with_capacity<f64>(n_edges)
+    let next_neg = std.Vec.with_capacity<f64>(n_edges)
+    for e in 0..n_edges {
+        let eps = max_w / weights[e]
+        let epn = eps / neg_rate_f
+        epochs_per_sample.push(eps)
+        epochs_per_neg.push(epn)
+        next_sample.push(eps)
+        next_neg.push(epn)
+    }
+
+    let ym = y.view_of_mut()
+    let nsm = next_sample.view_of_mut()
+    let nnm = next_neg.view_of_mut()
+    let n_epochs_f = n_epochs.to_f64()
+    let max_neg_per_fire = negative_sample_rate * 2 + 1
+
+    for epoch in 0..n_epochs {
+        let alpha = learning_rate * (1.0 - epoch.to_f64() / n_epochs_f)
+        let epoch_f = (epoch + 1).to_f64()
+
+        for e in 0..n_edges {
+            if nsm[e] > epoch_f + 1e-9 {
+                continue
+            }
+            let i = heads[e]
+            let j = tails[e]
+            let i_off = i * d
+            let j_off = j * d
+
+            let d2: f64 = 0.0
+            for c in 0..d {
+                let diff = ym[i_off + c] - ym[j_off + c]
+                d2 += diff * diff
+            }
+            if d2 > 0.0 {
+                let d2_safe = if d2 > 1e-12 { d2 } else { 1e-12 }
+                let d2_bm1 = d2_safe.pow(b - 1.0)
+                let d2_b = d2_bm1 * d2_safe
+                let grad_coeff = (-2.0 * a * b * d2_bm1) / (1.0 + a * d2_b)
+                for c in 0..d {
+                    let gd = umap_clamp(grad_coeff * (ym[i_off + c] - ym[j_off + c]), -4.0, 4.0)
+                    let step = alpha * gd
+                    ym[i_off + c] += step
+                    ym[j_off + c] -= step
+                }
+            }
+            nsm[e] += epochs_per_sample[e]
+
+            let neg_done: u64 = 0
+            while nnm[e] <= epoch_f + 1e-9 && neg_done < max_neg_per_fire {
+                nnm[e] += epochs_per_neg[e]
+                neg_done += 1
+                let k = rng.next_u64() % n
+                if k == i {
+                    continue
+                }
+                let k_off = k * d
+                let d2_neg: f64 = 0.0
+                for c in 0..d {
+                    let diff = ym[i_off + c] - ym[k_off + c]
+                    d2_neg += diff * diff
+                }
+                if d2_neg > 0.0 {
+                    let d2_neg_b = d2_neg.pow(b)
+                    let rep_coeff = (2.0 * b) / ((0.001 + d2_neg) * (1.0 + a * d2_neg_b))
+                    for c in 0..d {
+                        let gd = umap_clamp(rep_coeff * (ym[i_off + c] - ym[k_off + c]), -4.0, 4.0)
+                        ym[i_off + c] += alpha * gd
+                    }
+                } else {
+                    for c in 0..d {
+                        let sign = if (rng.next_u64() & 1) == 0 { 1.0 } else { -1.0 }
+                        ym[i_off + c] += alpha * 0.1 * sign
+                    }
+                }
+            }
+        }
+    }
+
+    for idx in 0..(n * d) {
+        if !ym[idx].is_finite() {
+            fail bml.core.Error.NonFinite { index: idx }
+        }
+    }
+}
+
+/// Fit UMAP on design matrix `x` (shape `n x p`).
+@overflow(wrap)
+pub fn Umap.fit(model: Umap, x: bml.array.Array) -> FittedUmap fails { bml.core.Error } {
+    validate_design_matrix(x)?
+    let n = x.rows()
+    let p = x.cols()
+    if model.n_components == 0 {
+        fail bml.core.Error.InvalidConfig { code: 70 }
+    }
+    if model.n_neighbors < 2 {
+        fail bml.core.Error.InvalidConfig { code: 71 }
+    }
+    if model.n_neighbors >= n {
+        fail bml.core.Error.InvalidConfig { code: 72 }
+    }
+    if !model.min_dist.is_finite() || model.min_dist < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 73 }
+    }
+    if !model.spread.is_finite() || model.spread <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 74 }
+    }
+    if model.n_epochs == 0 {
+        fail bml.core.Error.InvalidConfig { code: 75 }
+    }
+    if !model.learning_rate.is_finite() || model.learning_rate <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 76 }
+    }
+    if model.negative_sample_rate == 0 {
+        fail bml.core.Error.InvalidConfig { code: 77 }
+    }
+
+    let train_data = if x.dtype() == .F64 {
+        x.clone()
+    } else {
+        bml.array.Array.from_vec_f64(n, p, x.to_f64_vec())?
+    }
+    let xv = match train_data.as_f64_slice() {
+        .Some(s) => s,
+        .None => fail bml.core.Error.InvalidFormat,
+    }
+
+    let w_data = umap_build_fuzzy_graph(xv, n, p, model.n_neighbors)
+    let (a, b) = umap_find_ab(model.min_dist, model.spread)
+    let rng = bml.core.SplitMix64.new(model.seed)
+    let y = umap_spectral_init(w_data.view_of(), n, model.n_components, mut rng)?
+
+    umap_optimize_layout(
+        mut y,
+        w_data.view_of(),
+        n,
+        model.n_components,
+        a,
+        b,
+        model.n_epochs,
+        model.learning_rate,
+        model.negative_sample_rate,
+        mut rng,
+    )?
+
+    let embedding = bml.array.Array.from_vec_f64(n, model.n_components, move y)?
+    let graph_weights = bml.array.Array.from_vec_f64(n, n, move w_data)?
+
+    FittedUmap {
+        embedding
+        graph_weights
+        a
+        b
+        train_data
+        n_components: model.n_components
+        n_neighbors: model.n_neighbors
+        min_dist: model.min_dist
+        seed: model.seed
+        learning_rate: model.learning_rate
+        n_epochs: model.n_epochs
+        negative_sample_rate: model.negative_sample_rate
+    }
+}
+
+/// Fit UMAP and return the embedding directly.
+pub fn Umap.fit_transform(model: Umap, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let fitted = model.fit(x)?
+    fitted.embedding
+}
+
+/// Return a clone of the fitted training embedding (`n x n_components`).
+pub fn FittedUmap.embedding(f: FittedUmap) -> bml.array.Array {
+    f.embedding.clone()
+}
+
+/// Embed out-of-sample rows `x_new` (`m x p`) into the fitted UMAP space:
+/// each query initializes at the fuzzy-weighted barycenter of its `n_neighbors`
+/// training neighbors in embedding space and refines via attractive/repulsive
+/// cross-entropy SGD against the fixed training embedding.
+@overflow(wrap)
+pub fn FittedUmap.transform(f: FittedUmap, x_new: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let n = f.train_data.rows()
+    let p = f.train_data.cols()
+    let d = f.n_components
+    let k = f.n_neighbors
+    s4_check_predict_x(x_new, p)?
+
+    let m = x_new.rows()
+    let x_new_owned = if x_new.dtype() == .F64 { [] } else { x_new.to_f64_vec() }
+    let qv = match x_new.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_new_owned.view_of(),
+    }
+    let train_owned = if f.train_data.dtype() == .F64 { [] } else { f.train_data.to_f64_vec() }
+    let tv = match f.train_data.as_f64_slice() {
+        .Some(s) => s,
+        .None => train_owned.view_of(),
+    }
+    let emb_owned = if f.embedding.dtype() == .F64 { [] } else { f.embedding.to_f64_vec() }
+    let ev = match f.embedding.as_f64_slice() {
+        .Some(s) => s,
+        .None => emb_owned.view_of(),
+    }
+
+    let out = std.Vec.filled<f64>(m * d, 0.0)
+    let om = out.view_of_mut()
+    let best_idx = std.Vec.with_capacity<u64>(k)
+    let best_dist = std.Vec.with_capacity<f64>(k)
+    let nb_weights = std.Vec.filled<f64>(k, 0.0)
+    let eps_arr = std.Vec.filled<f64>(k, 0.0)
+    let epn_arr = std.Vec.filled<f64>(k, 0.0)
+    let ns_arr = std.Vec.filled<f64>(k, 0.0)
+    let nn_arr = std.Vec.filled<f64>(k, 0.0)
+
+    let t_epochs: u64 = if f.n_epochs / 3 >= 30 {
+        f.n_epochs / 3
+    } else if f.n_epochs < 30 {
+        f.n_epochs
+    } else {
+        30
+    }
+    let t_epochs_f = t_epochs.to_f64()
+    let init_lr = f.learning_rate * 0.25
+    let neg_rate_f = f.negative_sample_rate.to_f64()
+    let max_neg_per_fire = f.negative_sample_rate * 2 + 1
+
+    for q in 0..m {
+        umap_knn_row(tv, n, p, qv, q * p, 0, false, k, mut best_idx, mut best_dist)
+        let d_sum: f64 = 0.0
+        for t in 0..k {
+            d_sum += best_dist[t]
+        }
+        let mean_d = d_sum / k.to_f64()
+        let (rho, sigma) = umap_smooth_knn_row(best_dist.view_of(), mean_d)
+
+        let nbm = nb_weights.view_of_mut()
+        let w_sum: f64 = 0.0
+        let max_w: f64 = 0.0
+        for t in 0..k {
+            let dt = best_dist[t]
+            let wt = if dt <= rho { 1.0 } else { (-(dt - rho) / sigma).exp() }
+            nbm[t] = wt
+            w_sum += wt
+            if wt > max_w {
+                max_w = wt
+            }
+        }
+
+        // Fuzzy-weighted barycenter initialization in training embedding space.
+        let q_off = q * d
+        let inv_w = if w_sum > 1e-12 { 1.0 / w_sum } else { 1.0 / k.to_f64() }
+        for c in 0..d {
+            let acc: f64 = 0.0
+            for t in 0..k {
+                let nb_row = best_idx[t] * d
+                let wt = if w_sum > 1e-12 { nb_weights[t] } else { 1.0 }
+                acc += wt * ev[nb_row + c]
+            }
+            om[q_off + c] = acc * inv_w
+        }
+
+        // Refine against fixed training embedding via cross-entropy SGD.
+        let epsm = eps_arr.view_of_mut()
+        let epnm = epn_arr.view_of_mut()
+        let nsm = ns_arr.view_of_mut()
+        let nnm = nn_arr.view_of_mut()
+        for t in 0..k {
+            let wt = nb_weights[t]
+            let eps = if wt > 1e-12 && max_w > 0.0 { max_w / wt } else { t_epochs_f + 1.0 }
+            let epn = eps / neg_rate_f
+            epsm[t] = eps
+            epnm[t] = epn
+            nsm[t] = eps
+            nnm[t] = epn
+        }
+
+        let q_rng = bml.core.SplitMix64.new(f.seed ^ 0xA5A5A5A55A5A5A5A)
+        for epoch in 0..t_epochs {
+            let alpha = init_lr * (1.0 - epoch.to_f64() / t_epochs_f)
+            let epoch_f = (epoch + 1).to_f64()
+            for t in 0..k {
+                if nsm[t] > epoch_f + 1e-9 {
+                    continue
+                }
+                let j = best_idx[t]
+                let j_off = j * d
+                let d2: f64 = 0.0
+                for c in 0..d {
+                    let diff = om[q_off + c] - ev[j_off + c]
+                    d2 += diff * diff
+                }
+                if d2 > 0.0 {
+                    let d2_safe = if d2 > 1e-12 { d2 } else { 1e-12 }
+                    let d2_bm1 = d2_safe.pow(f.b - 1.0)
+                    let d2_b = d2_bm1 * d2_safe
+                    let grad_coeff = (-2.0 * f.a * f.b * d2_bm1) / (1.0 + f.a * d2_b)
+                    for c in 0..d {
+                        let gd = umap_clamp(grad_coeff * (om[q_off + c] - ev[j_off + c]), -4.0, 4.0)
+                        om[q_off + c] += alpha * gd
+                    }
+                }
+                nsm[t] += eps_arr[t]
+
+                let neg_done: u64 = 0
+                while nnm[t] <= epoch_f + 1e-9 && neg_done < max_neg_per_fire {
+                    nnm[t] += epn_arr[t]
+                    neg_done += 1
+                    let r = q_rng.next_u64() % n
+                    if r == j {
+                        continue
+                    }
+                    let r_off = r * d
+                    let d2_neg: f64 = 0.0
+                    for c in 0..d {
+                        let diff = om[q_off + c] - ev[r_off + c]
+                        d2_neg += diff * diff
+                    }
+                    if d2_neg > 0.0 {
+                        let d2_neg_b = d2_neg.pow(f.b)
+                        let rep_coeff = (2.0 * f.b) / ((0.001 + d2_neg) * (1.0 + f.a * d2_neg_b))
+                        for c in 0..d {
+                            let gd = umap_clamp(rep_coeff * (om[q_off + c] - ev[r_off + c]), -4.0, 4.0)
+                            om[q_off + c] += alpha * gd
+                        }
+                    }
+                }
+            }
+        }
+
+        for c in 0..d {
+            if !om[q_off + c].is_finite() {
+                fail bml.core.Error.NonFinite { index: q_off + c }
+            }
+        }
+    }
+
+    bml.array.Array.from_vec_f64(m, d, move out)?
+}

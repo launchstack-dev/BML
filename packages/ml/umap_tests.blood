@@ -1,0 +1,549 @@
+namespace bml.ml
+
+/// Helper: compute exact UMAP fuzzy cross-entropy loss between symmetric graph
+/// weights `w` (`n x n`) and low-dimensional embedding `emb` (`n x d`) using
+/// curve parameters `(a, b)`.
+priv fn umap_test_cross_entropy(w: bml.array.Array, emb: bml.array.Array, a: f64, b: f64) -> f64 fails { bml.core.Error } {
+    let n = emb.rows()
+    let d = emb.cols()
+    let loss: f64 = 0.0
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let wij = w.get(i, j)?
+            let d2: f64 = 0.0
+            for c in 0..d {
+                let diff = emb.get(i, c)? - emb.get(j, c)?
+                d2 += diff * diff
+            }
+            let q_raw = if d2 > 0.0 { 1.0 / (1.0 + a * d2.pow(b)) } else { 1.0 }
+            let q = if q_raw < 1e-12 { 1e-12 } else if q_raw > 1.0 - 1e-12 { 1.0 - 1e-12 } else { q_raw }
+            if wij > 0.0 {
+                loss -= wij * q.ln()
+            }
+            if wij < 1.0 {
+                loss -= (1.0 - wij) * (1.0 - q).ln()
+            }
+        }
+    }
+    loss
+}
+
+/// Helper: fraction of k-nearest neighbors in `x` preserved among the k-nearest
+/// neighbors in `emb`.
+priv fn umap_test_knn_recall(x: bml.array.Array, emb: bml.array.Array, k: u64) -> f64 {
+    let n = x.rows()
+    let p = x.cols()
+    let d = emb.cols()
+    let xv = x.to_f64_vec()
+    let ev = emb.to_f64_vec()
+    let hits: u64 = 0
+    let nb_x_idx = std.Vec.with_capacity<u64>(k)
+    let nb_x_dist = std.Vec.with_capacity<f64>(k)
+    let nb_e_idx = std.Vec.with_capacity<u64>(k)
+    let nb_e_dist = std.Vec.with_capacity<f64>(k)
+
+    for i in 0..n {
+        umap_knn_row(xv.view_of(), n, p, xv.view_of(), i * p, i, true, k, mut nb_x_idx, mut nb_x_dist)
+        umap_knn_row(ev.view_of(), n, d, ev.view_of(), i * d, i, true, k, mut nb_e_idx, mut nb_e_dist)
+        for a_idx in 0..k {
+            let target = nb_x_idx[a_idx]
+            for b_idx in 0..k {
+                if nb_e_idx[b_idx] == target {
+                    hits += 1
+                    break
+                }
+            }
+        }
+    }
+    hits.to_f64() / (n * k).to_f64()
+}
+
+test "Umap curve fitting (a, b) matches smooth target curve" {
+    let x = bml.array.Array.from_f64(12, 3, [
+        0.0, 0.0, 0.0,
+        0.2, 0.1, 0.0,
+        0.1, -0.2, 0.1,
+        -0.1, 0.2, -0.1,
+        5.0, 0.0, 0.0,
+        5.2, 0.1, 0.0,
+        5.1, -0.2, 0.1,
+        4.9, 0.2, -0.1,
+        0.0, 5.0, 0.0,
+        0.2, 5.1, 0.0,
+        0.1, 4.8, 0.1,
+        -0.1, 5.2, -0.1,
+    ])?
+
+    let fit_default = (Umap { n_neighbors: 4, min_dist: 0.1, spread: 1.0, n_epochs: 50, seed: 0 }).fit(x)?
+    // Standard UMAP (min_dist=0.1, spread=1.0) curve fit yields a ~ 1.577, b ~ 0.895
+    assert fit_default.a > 1.4 && fit_default.a < 1.8
+    assert fit_default.b > 0.8 && fit_default.b < 1.0
+
+    let fit_tight = (Umap { n_neighbors: 4, min_dist: 0.0, spread: 1.0, n_epochs: 50, seed: 0 }).fit(x)?
+    assert fit_tight.a > 1.7 && fit_tight.a < 2.2
+    assert fit_tight.b > 0.7 && fit_tight.b < 0.9
+
+    let fit_wide = (Umap { n_neighbors: 4, min_dist: 0.5, spread: 1.0, n_epochs: 50, seed: 0 }).fit(x)?
+    assert fit_wide.a > 0.4 && fit_wide.a < 0.8
+    assert fit_wide.b > 1.1 && fit_wide.b < 1.6
+
+    // Check residual RMSE of psi(d) against target on [0, 3 * spread]
+    let sse: f64 = 0.0
+    for i in 1..100 {
+        let d = 3.0 * (i.to_f64() / 99.0)
+        let target = if d <= 0.1 { 1.0 } else { (-(d - 0.1)).exp() }
+        let psi = 1.0 / (1.0 + fit_default.a * d.pow(2.0 * fit_default.b))
+        let err = psi - target
+        sse += err * err
+    }
+    let rmse = (sse / 99.0).sqrt()
+    assert rmse < 0.02
+}
+
+test "Umap separates clusters, preserves neighborhoods, reduces cross-entropy, and is deterministic" {
+    // Three well-separated 4D clusters (5 points each = 15 points)
+    let x = bml.array.Array.from_f64(15, 4, [
+        0.0, 0.0, 0.0, 0.0,
+        0.15, -0.1, 0.05, 0.0,
+       -0.1, 0.15, -0.05, 0.1,
+        0.05, 0.05, 0.15, -0.05,
+       -0.05, -0.15, 0.1, 0.05,
+        10.0, 0.0, 0.0, 0.0,
+        10.15, 0.1, -0.05, 0.0,
+        9.9, -0.15, 0.05, 0.1,
+        10.05, -0.05, 0.15, -0.05,
+        9.95, 0.15, -0.1, 0.05,
+        0.0, 10.0, 0.0, 0.0,
+        0.15, 10.1, -0.05, 0.0,
+       -0.1, 9.85, 0.05, 0.1,
+        0.05, 10.05, 0.15, -0.05,
+       -0.05, 9.95, -0.1, 0.05,
+    ])?
+
+    let model = Umap {
+        n_components: 2
+        n_neighbors: 4
+        min_dist: 0.1
+        spread: 1.0
+        n_epochs: 200
+        learning_rate: 1.0
+        negative_sample_rate: 5
+        seed: 42
+    }
+    let early_model = Umap {
+        n_components: 2
+        n_neighbors: 4
+        min_dist: 0.1
+        spread: 1.0
+        n_epochs: 1
+        learning_rate: 1.0
+        negative_sample_rate: 5
+        seed: 42
+    }
+
+    let early = early_model.fit(x)?
+    let fit1 = model.fit(x)?
+    let fit2 = model.fit(x)?
+    let emb1 = fit1.embedding()
+    let emb2 = fit2.embedding()
+
+    assert emb1.shape() == (15, 2)
+    assert fit1.graph_weights.shape() == (15, 15)
+    assert fit1.n_components == 2
+    assert fit1.n_neighbors == 4
+    assert fit1.seed == 42
+
+    // Graph weights must be symmetric with zero diagonal and entries in [0, 1]
+    for i in 0..15 {
+        assert fit1.graph_weights.get(i, i)? == 0.0
+        for j in (i + 1)..15 {
+            let wij = fit1.graph_weights.get(i, j)?
+            let wji = fit1.graph_weights.get(j, i)?
+            assert wij >= 0.0 && wij <= 1.0
+            assert (wij - wji).abs() < 1e-12
+        }
+    }
+
+    // Bit-identical determinism for identical seed
+    assert std.f64.to_bits(fit1.a) == std.f64.to_bits(fit2.a)
+    assert std.f64.to_bits(fit1.b) == std.f64.to_bits(fit2.b)
+    for i in 0..15 {
+        for c in 0..2 {
+            let v1 = emb1.get(i, c)?
+            let v2 = emb2.get(i, c)?
+            assert v1.is_finite()
+            assert std.f64.to_bits(v1) == std.f64.to_bits(v2)
+        }
+    }
+
+    // Cross-entropy objective decreases after full optimization compared to 1 epoch
+    let ce_early = umap_test_cross_entropy(early.graph_weights, early.embedding(), early.a, early.b)?
+    let ce_full = umap_test_cross_entropy(fit1.graph_weights, emb1, fit1.a, fit1.b)?
+    assert ce_early.is_finite() && ce_full.is_finite()
+    assert ce_full < ce_early
+
+    // Intra-cluster compactness vs inter-cluster separation
+    let intra_sum: f64 = 0.0
+    let intra_n: u64 = 0
+    let inter_sum: f64 = 0.0
+    let inter_n: u64 = 0
+    for i in 0..15 {
+        let ci = i / 5
+        for j in (i + 1)..15 {
+            let cj = j / 5
+            let dx = emb1.get(i, 0)? - emb1.get(j, 0)?
+            let dy = emb1.get(i, 1)? - emb1.get(j, 1)?
+            let dist = (dx * dx + dy * dy).sqrt()
+            if ci == cj {
+                intra_sum += dist
+                intra_n += 1
+            } else {
+                inter_sum += dist
+                inter_n += 1
+            }
+        }
+    }
+    let intra_mean = intra_sum / intra_n.to_f64()
+    let inter_mean = inter_sum / inter_n.to_f64()
+    assert inter_mean > intra_mean * 3.0
+
+    // High k-NN neighborhood recall in embedding space
+    let recall = umap_test_knn_recall(x, emb1, 4)
+    assert recall >= 0.85
+
+    // fit_transform matches fit().embedding()
+    let ft = model.fit_transform(x)?
+    assert ft.shape() == (15, 2)
+    assert std.f64.to_bits(ft.get(0, 0)?) == std.f64.to_bits(emb1.get(0, 0)?)
+}
+
+test "Umap transform maps new points near their matching cluster and is deterministic" {
+    let x_train = bml.array.Array.from_f64(15, 4, [
+        0.0, 0.0, 0.0, 0.0,
+        0.15, -0.1, 0.05, 0.0,
+       -0.1, 0.15, -0.05, 0.1,
+        0.05, 0.05, 0.15, -0.05,
+       -0.05, -0.15, 0.1, 0.05,
+        10.0, 0.0, 0.0, 0.0,
+        10.15, 0.1, -0.05, 0.0,
+        9.9, -0.15, 0.05, 0.1,
+        10.05, -0.05, 0.15, -0.05,
+        9.95, 0.15, -0.1, 0.05,
+        0.0, 10.0, 0.0, 0.0,
+        0.15, 10.1, -0.05, 0.0,
+       -0.1, 9.85, 0.05, 0.1,
+        0.05, 10.05, 0.15, -0.05,
+       -0.05, 9.95, -0.1, 0.05,
+    ])?
+
+    let fitted = (Umap {
+        n_components: 2
+        n_neighbors: 4
+        min_dist: 0.1
+        spread: 1.0
+        n_epochs: 200
+        learning_rate: 1.0
+        negative_sample_rate: 5
+        seed: 7
+    }).fit(x_train)?
+    let emb = fitted.embedding()
+
+    // Compute centroids of the 3 training clusters in embedding space
+    let cx = std.Vec.filled<f64>(3, 0.0)
+    let cy = std.Vec.filled<f64>(3, 0.0)
+    let cxm = cx.view_of_mut()
+    let cym = cy.view_of_mut()
+    for c in 0..3 {
+        for j in 0..5 {
+            cxm[c] += emb.get(c * 5 + j, 0)?
+            cym[c] += emb.get(c * 5 + j, 1)?
+        }
+        cxm[c] /= 5.0
+        cym[c] /= 5.0
+    }
+
+    // New query points near clusters 0, 1, 2
+    let x_new = bml.array.Array.from_f64(3, 4, [
+        0.02, -0.03, 0.01, 0.02,
+        10.02, 0.03, -0.02, 0.01,
+        -0.02, 10.04, 0.01, -0.02,
+    ])?
+
+    let z1 = fitted.transform(x_new)?
+    let z2 = fitted.transform(x_new)?
+    assert z1.shape() == (3, 2)
+
+    // Determinism of transform
+    for q in 0..3 {
+        for dim in 0..2 {
+            assert z1.get(q, dim)?.is_finite()
+            assert std.f64.to_bits(z1.get(q, dim)?) == std.f64.to_bits(z2.get(q, dim)?)
+        }
+    }
+
+    // Each query point must be closest to its matching cluster centroid
+    for q in 0..3 {
+        let qx = z1.get(q, 0)?
+        let qy = z1.get(q, 1)?
+        let best_c: u64 = 0
+        let best_d2: f64 = 1e300
+        for c in 0..3 {
+            let dx = qx - cx[c]
+            let dy = qy - cy[c]
+            let d2 = dx * dx + dy * dy
+            if d2 < best_d2 {
+                best_d2 = d2
+                best_c = c
+            }
+        }
+        assert best_c == q
+    }
+}
+
+test "Umap supports connected manifold, n_neighbors == 2, and spectral fallback" {
+    // 1. Connected chain in 3D embedded into 1D and 2D with n_neighbors = 2
+    let chain = bml.array.Array.from_f64(8, 3, [
+        0.0, 0.0, 0.0,
+        1.0, 0.1, 0.0,
+        2.0, 0.0, 0.1,
+        3.0, -0.1, 0.0,
+        4.0, 0.0, -0.1,
+        5.0, 0.1, 0.0,
+        6.0, 0.0, 0.1,
+        7.0, -0.1, 0.0,
+    ])?
+    let fit_k2 = (Umap {
+        n_components: 2
+        n_neighbors: 2
+        min_dist: 0.1
+        n_epochs: 80
+        seed: 11
+    }).fit(chain)?
+    let emb_k2 = fit_k2.embedding()
+    assert emb_k2.shape() == (8, 2)
+    for i in 0..8 {
+        assert emb_k2.get(i, 0)?.is_finite()
+        assert emb_k2.get(i, 1)?.is_finite()
+    }
+
+    // 2. Spectral fallback path when n_components >= n (n = 3, n_components = 3, n_neighbors = 2)
+    let tiny = bml.array.Array.from_f64(3, 2, [
+        0.0, 0.0,
+        1.0, 0.0,
+        0.0, 1.0,
+    ])?
+    let fit_fb = (Umap {
+        n_components: 3
+        n_neighbors: 2
+        min_dist: 0.1
+        n_epochs: 30
+        seed: 3
+    }).fit(tiny)?
+    let emb_fb = fit_fb.embedding()
+    assert emb_fb.shape() == (3, 3)
+    for i in 0..3 {
+        for c in 0..3 {
+            assert emb_fb.get(i, c)?.is_finite()
+        }
+    }
+}
+
+test "Umap validation errors" {
+    let x = bml.array.Array.from_f64(5, 2, [
+        0.0, 0.0,
+        0.1, 0.1,
+        3.0, 3.0,
+        3.1, 3.1,
+        6.0, 0.0,
+    ])?
+
+    // Empty input
+    let bad_empty = try {
+        let xe = bml.array.Array.from_f64(0, 2, [])?
+        let _ = (Umap { n_neighbors: 2 }).fit(xe)?
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        err => fail err,
+    }
+    assert bad_empty
+
+    // Non-finite input (NaN)
+    let bad_nan = try {
+        let xn = bml.array.Array.from_f64(4, 2, [0.0, std.f64.NAN, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0])?
+        let _ = (Umap { n_neighbors: 2 }).fit(xn)?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 1 } => true,
+        err => fail err,
+    }
+    assert bad_nan
+
+    // Non-finite input (Infinity)
+    let bad_inf = try {
+        let xi = bml.array.Array.from_f64(4, 2, [0.0, 0.0, 1.0, std.f64.INFINITY, 2.0, 2.0, 3.0, 3.0])?
+        let _ = (Umap { n_neighbors: 2 }).fit(xi)?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 3 } => true,
+        err => fail err,
+    }
+    assert bad_inf
+
+    // n_components == 0
+    let bad_comp = try {
+        let _ = (Umap { n_components: 0, n_neighbors: 2 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 70 } => true,
+        err => fail err,
+    }
+    assert bad_comp
+
+    // n_neighbors < 2
+    let bad_k_lo = try {
+        let _ = (Umap { n_neighbors: 1 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 71 } => true,
+        err => fail err,
+    }
+    assert bad_k_lo
+
+    // n_neighbors >= n
+    let bad_k_hi = try {
+        let _ = (Umap { n_neighbors: 5 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 72 } => true,
+        err => fail err,
+    }
+    assert bad_k_hi
+
+    // min_dist < 0
+    let bad_md = try {
+        let _ = (Umap { n_neighbors: 2, min_dist: -0.05 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 73 } => true,
+        err => fail err,
+    }
+    assert bad_md
+
+    // spread <= 0
+    let bad_sp = try {
+        let _ = (Umap { n_neighbors: 2, spread: 0.0 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 74 } => true,
+        err => fail err,
+    }
+    assert bad_sp
+
+    // n_epochs == 0
+    let bad_ep = try {
+        let _ = (Umap { n_neighbors: 2, n_epochs: 0 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 75 } => true,
+        err => fail err,
+    }
+    assert bad_ep
+
+    // learning_rate <= 0
+    let bad_lr = try {
+        let _ = (Umap { n_neighbors: 2, learning_rate: 0.0 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 76 } => true,
+        err => fail err,
+    }
+    assert bad_lr
+
+    // negative_sample_rate == 0
+    let bad_neg = try {
+        let _ = (Umap { n_neighbors: 2, negative_sample_rate: 0 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 77 } => true,
+        err => fail err,
+    }
+    assert bad_neg
+
+    // transform validation: dimension mismatch, empty, non-finite
+    let fitted = (Umap { n_neighbors: 2, n_epochs: 20, seed: 1 }).fit(x)?
+
+    let bad_t_dim = try {
+        let xw = bml.array.Array.from_f64(2, 3, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])?
+        let _ = fitted.transform(xw)?
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true,
+        err => fail err,
+    }
+    assert bad_t_dim
+
+    let bad_t_empty = try {
+        let xe = bml.array.Array.from_f64(0, 2, [])?
+        let _ = fitted.transform(xe)?
+        false
+    } catch {
+        bml.core.Error.EmptyInput => true,
+        err => fail err,
+    }
+    assert bad_t_empty
+
+    let bad_t_nan = try {
+        let xn = bml.array.Array.from_f64(1, 2, [0.0, std.f64.NAN])?
+        let _ = fitted.transform(xn)?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 1 } => true,
+        err => fail err,
+    }
+    assert bad_t_nan
+}
+
+test "Umap handles duplicate points, f32 input, and single-row transform invariance" {
+    // Dataset containing exact duplicate rows across two clusters
+    let x_dup = bml.array.Array.from_f64(10, 3, [
+        0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0,
+        0.1, 0.0, 0.0,
+        0.0, 0.1, 0.0,
+        0.1, 0.1, 0.0,
+        8.0, 8.0, 8.0,
+        8.0, 8.0, 8.0,
+        8.1, 8.0, 8.0,
+        8.0, 8.1, 8.0,
+        8.1, 8.1, 8.0,
+    ])?
+    let fit_dup = (Umap { n_components: 2, n_neighbors: 3, min_dist: 0.0, n_epochs: 100, seed: 5 }).fit(x_dup)?
+    let emb_dup = fit_dup.embedding()
+    assert emb_dup.shape() == (10, 2)
+    for i in 0..10 {
+        assert emb_dup.get(i, 0)?.is_finite()
+        assert emb_dup.get(i, 1)?.is_finite()
+    }
+
+    // f32 input promotes cleanly in fit and transform
+    let x_f32 = bml.array.Array.from_f32(8, 2, [
+        0.0f32, 0.0f32,
+        0.1f32, 0.0f32,
+        0.0f32, 0.1f32,
+        0.1f32, 0.1f32,
+        6.0f32, 6.0f32,
+        6.1f32, 6.0f32,
+        6.0f32, 6.1f32,
+        6.1f32, 6.1f32,
+    ])?
+    let fit_f32 = (Umap { n_components: 2, n_neighbors: 3, n_epochs: 80, seed: 9 }).fit(x_f32)?
+    let q_batch = bml.array.Array.from_f32(2, 2, [0.05f32, 0.05f32, 6.05f32, 6.05f32])?
+    let q_single = bml.array.Array.from_f32(1, 2, [6.05f32, 6.05f32])?
+    let zb = fit_f32.transform(q_batch)?
+    let zs = fit_f32.transform(q_single)?
+    assert zb.shape() == (2, 2)
+    assert zs.shape() == (1, 2)
+    assert std.f64.to_bits(zb.get(1, 0)?) == std.f64.to_bits(zs.get(0, 0)?)
+    assert std.f64.to_bits(zb.get(1, 1)?) == std.f64.to_bits(zs.get(0, 1)?)
+}
