@@ -2,16 +2,16 @@
 
 - Upstream reference: `statsmodels` (`0.15.0`), using SciPy (`1.18.1`) and NumPy (`2.5.5`).
 - Pinned oracle versions: statsmodels `0.15.0` (`reference/.venv-statsmodels`), SciPy `1.18.1`, and NumPy `2.5.5`.
-- Blood package state: built with **52 passing unit tests** and **32 statsmodels 0.15.0 cassettes** (`statsmodels/*`).
+- Blood package state: built with **62 passing unit tests** and **34 statsmodels 0.15.0 cassettes** (`statsmodels/*`).
 - Comparator and cassettes: [parity README](README.md).
 
 ## Comparator notes
 
-Fitted parameters, standard errors, t/z-statistics, two-sided p-values, confidence intervals, log-likelihood, deviance, AIC/BIC/HQIC/FPE, residuals, diagnostics, survival curves, Kalman filter innovations, VAR impulse responses/FEVD, and multi-step forecasts compare under family tolerances. Structured design matrices (`add_intercept: bool`) and typed enums (`GlmFamily`, `GlmLink`, `HcKind`, `ArTrend`, `VarTrend`, `IcKind`, `DecomposeMode`) replace formula strings. `CoxPHResults.baseline_cum_hazard` uses the standard right-continuous Breslow cumulative hazard `H_0(t_j) = sum_{l <= j} d_l / sum_{i in R(t_l)} exp(x_i^T beta)` at distinct observed event times (its increments match `PHReg(..., ties="breslow").baseline_cumulative_hazard` to `1e-13`).
+Fitted parameters, standard errors, t/z-statistics, two-sided p-values, confidence intervals, log-likelihood, deviance, AIC/BIC/HQIC/FPE, residuals, diagnostics, survival curves, Kalman filter innovations, VAR impulse responses/FEVD, multi-step forecasts, GEE sandwich covariances, and MixedLM variance components/BLUP random effects compare under family tolerances. Structured design matrices (`add_intercept: bool`) and typed enums (`GlmFamily`, `GlmLink`, `GeeCovStruct`, `HcKind`, `ArTrend`, `VarTrend`, `IcKind`, `DecomposeMode`) replace formula strings. `CoxPHResults.baseline_cum_hazard` uses the standard right-continuous Breslow cumulative hazard `H_0(t_j) = sum_{l <= j} d_l / sum_{i in R(t_l)} exp(x_i^T beta)` at distinct observed event times (its increments match `PHReg(..., ties="breslow").baseline_cumulative_hazard` to `1e-13`). `MixedLmResults.bse_fe` uses the exact GLS expected Fisher covariance `scale * (X^T V*^{-1} X)^{-1}` (guaranteed symmetric positive definite; `aic`/`bic` are finite under MLE and `NaN` under REML matching statsmodels).
 
 ## API families
 
-| API family | Status | Implementation | Oracle evidence (32 cassettes) |
+| API family | Status | Implementation | Oracle evidence (34 cassettes) |
 | --- | --- | --- | --- |
 | OLS, WLS, GLS (`Ols`, `Wls`, `Gls`, `OlsResults`) | parity | built (Householder QR OLS, weighted whitening WLS, Cholesky whitening GLS with whitened-intercept-projected TSS/`R^2`/`F`; params, bse, t/p, CI, loglik, AIC/BIC) | 4 cassettes pass (`ols_intercept_true`, `ols_intercept_false`, `wls_intercept_true`, `gls_ar1_sigma`) + `Sigma`-scaling & WLS/GLS equivalence unit tests |
 | General `Glm` with families, links, offsets, and exposure | adapted | built (`GlmFamily`: Gaussian, Binomial, Poisson, Gamma, InverseGaussian, NegativeBinomial; `GlmLink`: Identity, Logit, Probit, Log, Inverse; `fit`, `fit_offset`, `nb_moment_alpha`) | 8 cassettes pass (`glm_gaussian_identity`, `glm_binomial_logit`, `glm_binomial_probit`, `glm_poisson_log`, `glm_poisson_offset_exposure`, `glm_gamma_log`, `glm_inverse_gaussian`, `glm_negative_binomial_log`) |
@@ -24,7 +24,8 @@ Fitted parameters, standard errors, t/z-statistics, two-sided p-values, confiden
 | Sealed model persistence (`OlsResults.to_bytes`/`from_bytes`, `GlmResults.to_bytes`/`from_bytes`, magic `BMSM` v1 inside `BML1`) | adapted | built (pickle-free CRC-32 envelope) | `codec_tests.blood` round-trip/corruption tests + `bml.examples` reload check |
 | Vector autoregression (`Var` with `VarTrend` `n`/`c`/`ct`/`ctt`, Luetkepohl AIC/BIC/HQIC/FPE `select_order`, multi-step forecasts and Gaussian forecast intervals, companion matrix/stability/root moduli, non-orthogonal + Cholesky-orthogonal IRF/cumulative IRF, FEVD) | parity | built (`Var`, `VarTrend`, `VarResults`, `VarOrderSelection`, `VarForecastInterval`, `VarIrf`, `VarFevd`) | 5 cassettes pass (`var_fit_two_lags_forecast`, `var_irf_fevd`, `var_select_order_trend_c`, `var_select_order_trend_n`, `var_trend_ct_and_ctt`) + 3 unit tests |
 | Patsy / R-style formula strings and summary ASCII art | excluded | replaced by typed design matrices and result accessors | intentional exclusion |
-| GEE, mixed linear models | pending | not started | none yet |
+| Generalized Estimating Equations (`Gee` with `GeeCovStruct`: `Independence`, `Exchangeable`, `Ar1`; Gaussian/Identity, Binomial/Logit, Poisson/Log; Liang-Zeger sandwich `cov_params`/`bse` and model-based `cov_naive`/`naive_bse`) | parity | built (`Gee`, `GeeCovStruct`, `GeeResults`, O(m_g) Sherman-Morrison and tridiagonal working-correlation inverses) | `gee_exchangeable_gaussian` cassette + 5 unit tests (Gaussian/Binomial/Poisson across all 3 correlation structures, interleaved/unbalanced clusters, typed errors) |
+| Linear mixed-effects models (`MixedLm` with random intercept `fit` and general random slopes `fit_with_re`, exact profiled REML and MLE via Woodbury/Sylvester sufficient statistics, empirical-Bayes BLUP `random_effects`) | parity | built (`MixedLm`, `MixedLmResults`, 1D global golden-section and multi-start BFGS + Nelder-Mead Cholesky optimization) | `mixedlm_random_intercept_reml` cassette + 5 unit tests (random-intercept REML/MLE, random-slope REML/MLE, boundary zero variance, row-permutation invariance, typed errors) |
 
 ## Explicit exclusions
 

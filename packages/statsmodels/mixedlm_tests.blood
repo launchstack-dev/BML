@@ -1,0 +1,278 @@
+namespace bml.statsmodels
+
+priv fn mlm_test_x_and_groups() -> (bml.array.Array, bml.array.Vector) fails { bml.core.Error } {
+    let x = bml.array.Array.from_f64(32, 2, [
+        -1.1, 0.0,  0.4, 1.0,  1.2, 2.0, -0.5, 3.0,
+         0.8, 0.0, -0.9, 1.0, -0.3, 2.0,  0.4, 3.0,
+        -0.6, 0.0,  1.3, 1.0, -0.2, 2.0, -0.5, 3.0,
+         1.0, 0.0, -0.4, 1.0, -1.2, 2.0,  0.6, 3.0,
+        -0.7, 0.0, -0.3, 1.0,  1.4, 2.0, -0.4, 3.0,
+         0.5, 0.0,  1.1, 1.0, -0.8, 2.0, -0.8, 3.0,
+        -1.3, 0.0,  0.2, 1.0,  0.7, 2.0,  0.4, 3.0,
+         0.9, 0.0, -1.0, 1.0,  0.3, 2.0, -0.2, 3.0,
+    ])?
+    let groups = bml.array.Vector.from_f64([
+        0.0, 0.0, 0.0, 0.0,
+        1.0, 1.0, 1.0, 1.0,
+        2.0, 2.0, 2.0, 2.0,
+        3.0, 3.0, 3.0, 3.0,
+        4.0, 4.0, 4.0, 4.0,
+        5.0, 5.0, 5.0, 5.0,
+        6.0, 6.0, 6.0, 6.0,
+        7.0, 7.0, 7.0, 7.0,
+    ])
+    (x, groups)
+}
+
+priv fn mlm_test_y_ri() -> bml.array.Vector {
+    bml.array.Vector.from_f64([
+        1.915, 3.020, 3.960, 1.065,
+        1.950, -0.245, -0.265, 0.370,
+        2.090, 3.685, 1.580, 0.455,
+        1.950, 0.010, -1.800, 0.370,
+        2.055, 1.785, 3.800, 0.870,
+        1.865, 2.485, -0.270, -1.030,
+        0.865, 2.040, 2.595, 1.400,
+        2.655, 0.150, 1.015, 0.190,
+    ])
+}
+
+priv fn mlm_test_y_rs_and_z() -> (bml.array.Vector, bml.array.Array) fails { bml.core.Error } {
+    // y_rs = y_ri + u1[g] * t with u1 = [-0.35, -0.40, 0.50, 0.30, -0.45, 0.35, 0.25, -0.20].
+    let u1: Vec<f64> = [-0.35, -0.40, 0.50, 0.30, -0.45, 0.35, 0.25, -0.20]
+    let y0 = mlm_test_y_ri().to_f64_vec()
+    let yv: Vec<f64> = []
+    let zv: Vec<f64> = []
+    for i in 0..32u64 {
+        let g = i / 4
+        let t = (i % 4).to_f64()
+        yv.push(y0[i] + u1[g] * t)
+        zv.push(1.0)
+        zv.push(t)
+    }
+    (bml.array.Vector.from_f64(yv), bml.array.Array.from_f64(32, 2, zv)?)
+}
+
+test "MixedLm random-intercept REML matches statsmodels 0.15.0" {
+    let (x, groups) = mlm_test_x_and_groups()?
+    let y = mlm_test_y_ri()
+
+    let res = MixedLm { add_intercept: true, reml: true }.fit(x, y, groups)?
+    assert res.converged()
+    assert res.reml()
+    assert res.nobs() == 32
+    assert res.n_groups() == 8
+    assert std.f64.is_nan(res.aic())
+    assert std.f64.is_nan(res.bic())
+
+    // Fixed effects, SEs, z-values, p-values, and 95% confidence intervals
+    // (verified against statsmodels 0.15.0 MixedLM REML with method="powell").
+    assert (res.fe_params().get(0)? - 2.011205339119904).abs() < 1.0e-7
+    assert (res.fe_params().get(1)? - 1.2279773920064594).abs() < 1.0e-7
+    assert (res.fe_params().get(2)? - (-0.45372022607993534)).abs() < 1.0e-7
+    assert (res.bse_fe().get(0)? - 0.306770509631).abs() < 1.0e-6
+    assert (res.bse_fe().get(1)? - 0.042278433138).abs() < 1.0e-6
+    assert (res.bse_fe().get(2)? - 0.029760533559).abs() < 1.0e-6
+    assert (res.zvalues().get(0)? - (2.011205339119904 / 0.306770509631)).abs() < 1.0e-5
+    assert res.pvalues().get(0)? > 0.0 && res.pvalues().get(0)? < 1.0e-9
+    let (lo, hi) = res.conf_int(0.05)?
+    assert (lo.get(0)? - (2.011205339119904 - 1.959963984540054 * 0.306770509631)).abs() < 1.0e-6
+    assert (hi.get(0)? - (2.011205339119904 + 1.959963984540054 * 0.306770509631)).abs() < 1.0e-6
+
+    // Variance components, log-likelihood, and BLUP random effects.
+    assert (res.cov_re().get(0, 0)? - 0.728067650084).abs() < 1.0e-6
+    assert (res.scale() - 0.035420424445).abs() < 1.0e-7
+    assert (res.llf() - (-13.25821425054083)).abs() < 1.0e-7
+
+    let re = res.random_effects()
+    assert re.shape() == (8, 1)
+    assert (re.get(0, 0)? - 1.145443568584).abs() < 1.0e-6
+    assert (re.get(1, 0)? - (-0.867573161071)).abs() < 1.0e-5
+    assert (re.get(3, 0)? - (-1.183727935720)).abs() < 1.0e-5
+    assert (re.get(7, 0)? - (-0.324182141982)).abs() < 1.0e-5
+
+    let gids = res.group_ids()
+    for g in 0..8u64 {
+        assert (gids.get(g)? - g.to_f64()).abs() < 1.0e-15
+    }
+
+    // Marginal fixed-effect predictions.
+    let x_new = bml.array.Array.from_f64(3, 2, [-0.5, 0.0, 0.25, 1.5, 1.0, 3.0])?
+    let pred = res.predict(x_new)?
+    assert (pred.get(0)? - 1.3972166431166744).abs() < 1.0e-7
+    assert (pred.get(1)? - 1.6376193480016157).abs() < 1.0e-7
+    assert (pred.get(2)? - 1.8780220528865574).abs() < 1.0e-7
+}
+
+test "MixedLm random-intercept MLE matches statsmodels 0.15.0 including AIC and BIC" {
+    let (x, groups) = mlm_test_x_and_groups()?
+    let y = mlm_test_y_ri()
+
+    let res = MixedLm { add_intercept: true, reml: false }.fit(x, y, groups)?
+    assert res.converged()
+    assert !res.reml()
+    assert (res.fe_params().get(0)? - 2.011205339119905).abs() < 1.0e-7
+    assert (res.fe_params().get(1)? - 1.2279773920064596).abs() < 1.0e-7
+    assert (res.fe_params().get(2)? - (-0.45372022607993545)).abs() < 1.0e-7
+    assert (res.bse_fe().get(0)? - 0.287102179332).abs() < 1.0e-6
+    assert (res.bse_fe().get(1)? - 0.040478517912).abs() < 1.0e-6
+    assert (res.bse_fe().get(2)? - 0.028493541538).abs() < 1.0e-6
+    assert (res.cov_re().get(0, 0)? - 0.636690236068).abs() < 1.0e-6
+    assert (res.scale() - 0.032468722332).abs() < 1.0e-7
+    assert (res.llf() - (-8.06625965082501)).abs() < 1.0e-7
+    assert (res.aic() - 26.13251930165002).abs() < 1.0e-6
+    assert (res.bic() - 33.46119881564866).abs() < 1.0e-6
+    assert (res.random_effects().get(0, 0)? - 1.144780168).abs() < 1.0e-6
+}
+
+test "MixedLm random-slope REML and MLE match statsmodels 0.15.0" {
+    let (x, groups) = mlm_test_x_and_groups()?
+    let (y_rs, z) = mlm_test_y_rs_and_z()?
+
+    // REML random intercept + random slope.
+    let r_reml = MixedLm { add_intercept: true, reml: true }.fit_with_re(x, y_rs, groups, z)?
+    assert r_reml.converged()
+    assert r_reml.cov_re().shape() == (2, 2)
+    assert r_reml.random_effects().shape() == (8, 2)
+    assert (r_reml.fe_params().get(0)? - 2.0111603372625004).abs() < 1.0e-5
+    assert (r_reml.fe_params().get(1)? - 1.2309775158351535).abs() < 1.0e-5
+    assert (r_reml.fe_params().get(2)? - (-0.453690224841643)).abs() < 1.0e-5
+    assert (r_reml.bse_fe().get(0)? - 0.325775984685903).abs() < 5.0e-3
+    assert (r_reml.bse_fe().get(1)? - 0.0544120379495743).abs() < 5.0e-3
+    assert (r_reml.bse_fe().get(2)? - 0.13249305560582944).abs() < 5.0e-3
+    assert (r_reml.cov_re().get(0, 0)? - 0.8171142190744326).abs() < 1.0e-4
+    assert (r_reml.cov_re().get(0, 1)? - (-0.08740598901462526)).abs() < 1.0e-4
+    assert (r_reml.cov_re().get(1, 0)? - r_reml.cov_re().get(0, 1)?).abs() < 1.0e-12
+    assert (r_reml.cov_re().get(1, 1)? - 0.13131279850444313).abs() < 1.0e-4
+    assert (r_reml.scale() - 0.0456005561490668).abs() < 1.0e-5
+    assert (r_reml.llf() - (-25.673379152292256)).abs() < 1.0e-5
+    assert (r_reml.random_effects().get(0, 0)? - 1.1372503255465107).abs() < 1.0e-4
+    assert (r_reml.random_effects().get(0, 1)? - (-0.3443435251651484)).abs() < 1.0e-4
+    assert (r_reml.random_effects().get(2, 0)? - 0.7801428201535686).abs() < 1.0e-4
+    assert (r_reml.random_effects().get(2, 1)? - 0.38411522256333197).abs() < 1.0e-4
+
+    // MLE random intercept + random slope.
+    let r_mle = MixedLm { add_intercept: true, reml: false }.fit_with_re(x, y_rs, groups, z)?
+    assert r_mle.converged()
+    assert (r_mle.fe_params().get(0)? - 2.011173185885726).abs() < 1.0e-5
+    assert (r_mle.fe_params().get(1)? - 1.2301209409510392).abs() < 1.0e-5
+    assert (r_mle.fe_params().get(2)? - (-0.45369879059049084)).abs() < 1.0e-5
+    assert (r_mle.cov_re().get(0, 0)? - 0.7118074213789287).abs() < 1.0e-4
+    assert (r_mle.cov_re().get(0, 1)? - (-0.07491553498582133)).abs() < 1.0e-4
+    assert (r_mle.cov_re().get(1, 1)? - 0.11391179359134443).abs() < 1.0e-4
+    assert (r_mle.scale() - 0.04282631381420865).abs() < 1.0e-5
+    assert (r_mle.llf() - (-22.23567302414388)).abs() < 1.0e-5
+    assert (r_mle.aic() - 58.47134604828776).abs() < 1.0e-4
+    assert (r_mle.bic() - 68.73149736788585).abs() < 1.0e-4
+    assert (r_mle.random_effects().get(0, 0)? - 1.1320628397797188).abs() < 1.0e-4
+    assert (r_mle.random_effects().get(0, 1)? - (-0.3415678638010666)).abs() < 1.0e-4
+}
+
+test "MixedLm boundary zero random variance and row-permutation invariance" {
+    // 1. Pure within-group noise with exact zero group-mean spread -> cov_re == 0, matches OLS.
+    let x_b = bml.array.Array.from_f64(12, 1, [
+        -1.0, 0.0, 1.0,
+        -1.0, 0.0, 1.0,
+        -1.0, 0.0, 1.0,
+        -1.0, 0.0, 1.0,
+    ])?
+    let y_b = bml.array.Vector.from_f64([
+        0.5, 2.0, 3.5,
+        0.6, 1.8, 3.6,
+        0.4, 2.2, 3.4,
+        0.5, 2.0, 3.5,
+    ])
+    let g_b = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0])
+    let r_b = MixedLm { reml: true }.fit(x_b, y_b, g_b)?
+    let ols_b = Ols.fit(Ols {}, x_b, y_b)?
+    assert r_b.cov_re().get(0, 0)? < 1.0e-8
+    for j in 0..2 {
+        assert (r_b.fe_params().get(j)? - ols_b.params().get(j)?).abs() < 1.0e-8
+    }
+
+    // 2. Permuting input rows yields identical sorted group_ids, fe_params, and random_effects.
+    let (x, groups) = mlm_test_x_and_groups()?
+    let y = mlm_test_y_ri()
+    let r_orig = MixedLm { reml: true }.fit(x, y, groups)?
+
+    let xv = x.to_f64_vec()
+    let yv = y.to_f64_vec()
+    let gv = groups.to_f64_vec()
+    let xp: Vec<f64> = []
+    let yp: Vec<f64> = []
+    let gp: Vec<f64> = []
+    for step in 0..32u64 {
+        let idx = (step * 7 + 3) % 32
+        xp.push(xv[idx * 2])
+        xp.push(xv[idx * 2 + 1])
+        yp.push(yv[idx])
+        gp.push(gv[idx])
+    }
+    let r_perm = MixedLm { reml: true }.fit(
+        bml.array.Array.from_f64(32, 2, xp)?,
+        bml.array.Vector.from_f64(yp),
+        bml.array.Vector.from_f64(gp),
+    )?
+    for j in 0..3 {
+        assert (r_orig.fe_params().get(j)? - r_perm.fe_params().get(j)?).abs() < 1.0e-7
+    }
+    for g in 0..8u64 {
+        assert (r_orig.random_effects().get(g, 0)? - r_perm.random_effects().get(g, 0)?).abs() < 1.0e-7
+    }
+    assert (r_orig.llf() - r_perm.llf()).abs() < 1.0e-9
+}
+
+test "MixedLm input validation returns typed bml.core.Error" {
+    let (x, groups) = mlm_test_x_and_groups()?
+    let y = mlm_test_y_ri()
+
+    let bad_cfg = try {
+        MixedLm { max_iter: 0 }.fit(x, y, groups)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_CONFIG } => true, err => fail err }
+    assert bad_cfg
+
+    let bad_glen = try {
+        MixedLm {}.fit(x, y, bml.array.Vector.from_f64([0.0, 1.0]))?
+        false
+    } catch { bml.core.Error.DimensionMismatch { lhs: 32, rhs: 2 } => true, err => fail err }
+    assert bad_glen
+
+    let bad_g_vals: Vec<f64> = []
+    for i in 0..32u64 {
+        bad_g_vals.push(if i == 5 { std.f64.INFINITY } else { (i / 4).to_f64() })
+    }
+    let bad_gnan = try {
+        MixedLm {}.fit(x, y, bml.array.Vector.from_f64(bad_g_vals))?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_GROUPS } => true, err => fail err }
+    assert bad_gnan
+
+    // Wrong row count for exog_re.
+    let bad_zrows = try {
+        MixedLm {}.fit_with_re(x, y, groups, bml.array.Array.from_f64(4, 1, [1.0, 1.0, 1.0, 1.0])?)?
+        false
+    } catch { bml.core.Error.DimensionMismatch { lhs: 32, rhs: 4 } => true, err => fail err }
+    assert bad_zrows
+
+    // Empty exog_re.
+    let bad_zempty = try {
+        MixedLm {}.fit_with_re(x, y, groups, bml.array.Array.from_f64(0, 0, [])?)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_EXOG_RE } => true, err => fail err }
+    assert bad_zempty
+
+    // Bad alpha on conf_int and bad column count on predict.
+    let r = MixedLm {}.fit(x, y, groups)?
+    let bad_alpha = try {
+        r.conf_int(0.0)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA } => true, err => fail err }
+    assert bad_alpha
+
+    let bad_pred = try {
+        r.predict(bml.array.Array.from_f64(2, 1, [0.0, 1.0])?)?
+        false
+    } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true, err => fail err }
+    assert bad_pred
+}

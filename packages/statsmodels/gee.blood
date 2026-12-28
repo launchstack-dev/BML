@@ -1,0 +1,634 @@
+namespace bml.statsmodels
+
+// Generalized Estimating Equations (GEE) for clustered and longitudinal data.
+//
+// Matches `statsmodels.genmod.generalized_estimating_equations.GEE` for:
+// - Families/links: Gaussian/Identity, Binomial/Logit, Poisson/Log
+// - Working correlation structures (`GeeCovStruct`): Independence, Exchangeable, Ar1
+// - Liang-Zeger sandwich robust covariance (`cov_params`, `bse`) and
+//   model-based naive covariance (`cov_naive`, `naive_bse`).
+//
+// Cluster observations are grouped by unique IDs in `groups`, preserving
+// within-cluster row order. Working correlation inverses for Exchangeable
+// (Sherman-Morrison) and Ar1 (exact tridiagonal inverse) are applied in O(m_g)
+// per cluster without dense cluster matrix inversion.
+
+/// Invalid cluster/group labels (non-finite or mismatched length).
+pub const ERR_BAD_GROUPS: u64 = 70
+/// Unsupported GEE family/link combination (only Gaussian/Identity,
+/// Binomial/Logit, and Poisson/Log are supported).
+pub const ERR_GEE_FAMILY: u64 = 71
+
+/// Working correlation structure for `Gee`.
+@derive(Copy, Eq, Show)
+pub enum GeeCovStruct {
+    Independence
+    Exchangeable
+    Ar1
+}
+
+/// Generalized Estimating Equations model configuration.
+@derive(Copy)
+pub struct Gee {
+    pub family: GlmFamily = .Gaussian
+    pub link: GlmLink = .Identity
+    pub cov_struct: GeeCovStruct = .Independence
+    pub add_intercept: bool = true
+    pub max_iter: u64 = 100
+    pub tol: f64 = 1.0e-8
+}
+
+/// Fitted GEE results with Liang-Zeger sandwich robust inference and
+/// model-based naive standard errors.
+pub struct GeeResults {
+    priv params: bml.array.Vector
+    priv bse: bml.array.Vector
+    priv naive_bse: bml.array.Vector
+    priv zvalues: bml.array.Vector
+    priv pvalues: bml.array.Vector
+    priv cov_robust: bml.array.Array
+    priv cov_naive: bml.array.Array
+    priv fitted: bml.array.Vector
+    priv scale: f64
+    priv dep_param: f64
+    priv family: GlmFamily
+    priv link: GlmLink
+    priv cov_struct: GeeCovStruct
+    priv add_intercept: bool
+    priv nobs: u64
+    priv n_groups: u64
+    priv converged: bool
+    priv iterations: u64
+}
+
+/// Estimated regression parameters (intercept first when `add_intercept` is true).
+pub fn GeeResults.params(r: GeeResults) -> bml.array.Vector { r.params.clone() }
+/// Liang-Zeger sandwich robust standard errors.
+pub fn GeeResults.bse(r: GeeResults) -> bml.array.Vector { r.bse.clone() }
+/// Model-based (naive) standard errors.
+pub fn GeeResults.naive_bse(r: GeeResults) -> bml.array.Vector { r.naive_bse.clone() }
+/// Robust Wald z-statistics (`params / bse`).
+pub fn GeeResults.zvalues(r: GeeResults) -> bml.array.Vector { r.zvalues.clone() }
+/// Two-sided normal p-values from the robust Wald z-statistics.
+pub fn GeeResults.pvalues(r: GeeResults) -> bml.array.Vector { r.pvalues.clone() }
+/// Liang-Zeger sandwich robust parameter covariance matrix (`k x k`).
+pub fn GeeResults.cov_params(r: GeeResults) -> bml.array.Array { r.cov_robust.clone() }
+/// Model-based naive parameter covariance matrix (`k x k`).
+pub fn GeeResults.cov_naive(r: GeeResults) -> bml.array.Array { r.cov_naive.clone() }
+/// In-sample fitted mean responses.
+pub fn GeeResults.fitted(r: GeeResults) -> bml.array.Vector { r.fitted.clone() }
+/// Scale (dispersion) parameter: Pearson chi2 / (n - k) for Gaussian, 1.0 for Binomial/Poisson.
+pub fn GeeResults.scale(r: GeeResults) -> f64 { r.scale }
+/// Estimated working correlation parameter (0.0 for Independence, alpha for Exchangeable, rho for Ar1).
+pub fn GeeResults.dep_param(r: GeeResults) -> f64 { r.dep_param }
+/// Number of observations.
+pub fn GeeResults.nobs(r: GeeResults) -> u64 { r.nobs }
+/// Number of distinct clusters.
+pub fn GeeResults.n_groups(r: GeeResults) -> u64 { r.n_groups }
+/// Whether the estimating-equation solver converged within `max_iter`.
+pub fn GeeResults.converged(r: GeeResults) -> bool { r.converged }
+/// Number of estimating-equation iterations executed.
+pub fn GeeResults.iterations(r: GeeResults) -> u64 { r.iterations }
+
+/// Two-sided Wald confidence intervals `(lower, upper)` at level `1 - alpha`
+/// using robust standard errors `bse`.
+pub fn GeeResults.conf_int(r: GeeResults, alpha: f64) -> (bml.array.Vector, bml.array.Vector) fails { bml.core.Error } {
+    if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA }
+    }
+    let zcrit = bml.sci.normal_ppf(1.0 - 0.5 * alpha)?
+    let k = r.params.len()
+    let lo: Vec<f64> = []
+    let hi: Vec<f64> = []
+    for j in 0..k {
+        let bj = r.params.get(j)?
+        let sej = r.bse.get(j)?
+        lo.push(bj - zcrit * sej)
+        hi.push(bj + zcrit * sej)
+    }
+    (bml.array.Vector.from_f64(lo), bml.array.Vector.from_f64(hi))
+}
+
+/// Predict mean responses `g^{-1}(X_new @ params)` for new covariates `x_new`.
+/// Expects `x_new` without an intercept column when `add_intercept` is true.
+pub fn GeeResults.predict(r: GeeResults, x_new: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    if x_new.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let k = r.params.len()
+    let expected_cols = if r.add_intercept { k - 1 } else { k }
+    if x_new.cols() != expected_cols {
+        fail bml.core.Error.DimensionMismatch { lhs: expected_cols, rhs: x_new.cols() }
+    }
+    x_new.require_finite()?
+    let design = build_design(x_new, r.add_intercept)?
+    let n = design.rows()
+    let beta = r.params.to_f64_vec()
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let eta: f64 = 0.0
+        for j in 0..k {
+            eta += design.get(i, j)? * beta[j]
+        }
+        let mu = gee_inv_link(r.family, eta)
+        if !std.f64.is_finite(mu) {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        out.push(mu)
+    }
+    bml.array.Vector.from_f64(out)
+}
+
+// ---------------------------------------------------------------------------
+// Internal GEE helpers
+
+priv fn gee_validate_family(family: GlmFamily, link: GlmLink) -> () fails { bml.core.Error } {
+    let ok = match family {
+        .Gaussian => link == .Identity
+        .Binomial => link == .Logit
+        .Poisson => link == .Log
+        _ => false
+    }
+    if !ok {
+        fail bml.core.Error.InvalidConfig { code: ERR_GEE_FAMILY }
+    }
+}
+
+priv fn gee_inv_link(family: GlmFamily, eta: f64) -> f64 {
+    match family {
+        .Gaussian => eta
+        .Binomial => stable_sigmoid(eta)
+        .Poisson => {
+            let ec = if eta > 30.0 { 30.0 } else if eta < -700.0 { -700.0 } else { eta }
+            ec.exp()
+        }
+        _ => eta
+    }
+}
+
+/// Mean `mu`, derivative `dmu/deta`, and variance function `V(mu)`.
+priv fn gee_mu_dmu_var(family: GlmFamily, eta: f64) -> (f64, f64, f64) {
+    match family {
+        .Gaussian => (eta, 1.0, 1.0)
+        .Binomial => {
+            let raw = stable_sigmoid(eta)
+            let mu = if raw < 1.0e-12 { 1.0e-12 } else if raw > 1.0 - 1.0e-12 { 1.0 - 1.0e-12 } else { raw }
+            let dmu = mu * (1.0 - mu)
+            (mu, dmu, dmu)
+        }
+        .Poisson => {
+            let ec = if eta > 30.0 { 30.0 } else if eta < -700.0 { -700.0 } else { eta }
+            let mu = ec.exp()
+            (mu, mu, mu)
+        }
+        _ => (eta, 1.0, 1.0)
+    }
+}
+
+/// Group row indices by unique finite group ID in order of first appearance,
+/// preserving within-group observation order.
+priv fn gee_partition_groups(groups: bml.array.Vector, n: u64) -> Vec<Vec<u64>> fails { bml.core.Error } {
+    if groups.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: groups.len() }
+    }
+    let gv = groups.to_f64_vec()
+    for i in 0..n {
+        if !std.f64.is_finite(gv[i]) {
+            fail bml.core.Error.InvalidConfig { code: ERR_BAD_GROUPS }
+        }
+    }
+    let ids: Vec<f64> = []
+    let clusters: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let g = gv[i]
+        let found = for idx in 0..ids.len() {
+            if ids[idx] == g {
+                clusters[idx].push(i)
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            ids.push(g)
+            let rows: Vec<u64> = [i]
+            clusters.push(rows)
+        }
+    }
+    clusters
+}
+
+/// Apply `R^{-1}` to a length-`m` vector `v` in O(m) time.
+priv fn gee_apply_rinv(cov_struct: GeeCovStruct, dep: f64, v: [f64]) -> Vec<f64> {
+    let m = v.len()
+    if m <= 1 {
+        let out: Vec<f64> = []
+        for x in v { out.push(x) }
+        return out
+    }
+    match cov_struct {
+        .Independence => {
+            let out: Vec<f64> = []
+            for x in v { out.push(x) }
+            out
+        }
+        .Exchangeable => {
+            let denom1 = 1.0 - dep
+            let denom2 = 1.0 + (m - 1).to_f64() * dep
+            let sum_v: f64 = 0.0
+            for x in v { sum_v += x }
+            let c = dep / denom2
+            let shift = c * sum_v
+            let out: Vec<f64> = []
+            for i in 0..m {
+                out.push((v[i] - shift) / denom1)
+            }
+            out
+        }
+        .Ar1 => {
+            let r2 = dep * dep
+            let inv_scale = 1.0 / (1.0 - r2)
+            let out: Vec<f64> = []
+            for i in 0..m {
+                let acc: f64 = if i == 0 || i == m - 1 {
+                    v[i]
+                } else {
+                    (1.0 + r2) * v[i]
+                }
+                if i > 0 {
+                    acc -= dep * v[i - 1]
+                }
+                if i + 1 < m {
+                    acc -= dep * v[i + 1]
+                }
+                out.push(acc * inv_scale)
+            }
+            out
+        }
+    }
+}
+
+/// Compute Pearson residuals and moment-estimated working correlation parameter.
+priv fn gee_estimate_dep_and_phi(
+    cov_struct: GeeCovStruct,
+    clusters: Vec<Vec<u64>>,
+    yv: [f64],
+    mus: [f64],
+    vars: [f64],
+    k: u64,
+) -> (f64, f64) {
+    let n = yv.len()
+    let rp: Vec<f64> = []
+    let sum_rp2: f64 = 0.0
+    for i in 0..n {
+        let r = (yv[i] - mus[i]) / vars[i].sqrt()
+        rp.push(r)
+        sum_rp2 += r * r
+    }
+    let df_f = (n - k).to_f64()
+    let phi_pearson = if df_f > 0.0 { sum_rp2 / df_f } else { 1.0 }
+    if phi_pearson <= 1.0e-18 {
+        return (0.0, phi_pearson)
+    }
+    match cov_struct {
+        .Independence => (0.0, phi_pearson)
+        .Exchangeable => {
+            let pair_sum: f64 = 0.0
+            let pair_cnt: u64 = 0
+            let max_m: u64 = 1
+            for g in 0..clusters.len() {
+                let rows = clusters[g].clone()
+                let mg = rows.len()
+                if mg > max_m { max_m = mg }
+                if mg >= 2 {
+                    let s1: f64 = 0.0
+                    let s2: f64 = 0.0
+                    for idx in 0..mg {
+                        let r = rp[rows[idx]]
+                        s1 += r
+                        s2 += r * r
+                    }
+                    pair_sum += 0.5 * (s1 * s1 - s2)
+                    pair_cnt += (mg * (mg - 1)) / 2
+                }
+            }
+            if pair_cnt == 0 {
+                return (0.0, phi_pearson)
+            }
+            let denom_pairs = if pair_cnt > k { (pair_cnt - k).to_f64() } else { pair_cnt.to_f64() }
+            let raw = pair_sum / (phi_pearson * denom_pairs)
+            let lo = -1.0 / (max_m - 1).to_f64() + 1.0e-6
+            let hi = 0.999999
+            let clamped = if raw < lo { lo } else if raw > hi { hi } else { raw }
+            (clamped, phi_pearson)
+        }
+        .Ar1 => {
+            let lag_sum: f64 = 0.0
+            let lag_cnt: u64 = 0
+            for g in 0..clusters.len() {
+                let rows = clusters[g].clone()
+                let mg = rows.len()
+                if mg >= 2 {
+                    for t in 0..(mg - 1) {
+                        lag_sum += rp[rows[t]] * rp[rows[t + 1]]
+                    }
+                    lag_cnt += mg - 1
+                }
+            }
+            if lag_cnt == 0 {
+                return (0.0, phi_pearson)
+            }
+            let r2_mean = sum_rp2 / n.to_f64()
+            if r2_mean <= 1.0e-18 {
+                return (0.0, phi_pearson)
+            }
+            let raw = (lag_sum / lag_cnt.to_f64()) / r2_mean
+            let clamped = if raw < -0.999999 { -0.999999 } else if raw > 0.999999 { 0.999999 } else { raw }
+            (clamped, phi_pearson)
+        }
+    }
+}
+
+/// Assemble unscaled bread `B = sum_g D_g^T V_g^{-1} D_g`, score `sum_g D_g^T V_g^{-1} e_g`,
+/// and Liang-Zeger meat `M = sum_g s_g s_g^T`.
+priv fn gee_assemble_system(
+    design: bml.array.Array,
+    yv: [f64],
+    mus: [f64],
+    dmus: [f64],
+    vars: [f64],
+    clusters: Vec<Vec<u64>>,
+    cov_struct: GeeCovStruct,
+    dep: f64,
+    k: u64,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    let bread: Vec<f64> = []
+    let meat: Vec<f64> = []
+    for _ in 0..(k * k) {
+        bread.push(0.0)
+        meat.push(0.0)
+    }
+    let score: Vec<f64> = []
+    for _ in 0..k { score.push(0.0) }
+
+    for g in 0..clusters.len() {
+        let rows = clusters[g].clone()
+        let mg = rows.len()
+        let inv_sqv: Vec<f64> = []
+        let e_std: Vec<f64> = []
+        for a in 0..mg {
+            let r_idx = rows[a]
+            let isv = 1.0 / vars[r_idx].sqrt()
+            inv_sqv.push(isv)
+            e_std.push((yv[r_idx] - mus[r_idx]) * isv)
+        }
+        // V_g^{-1} e_g = A_g^{-1/2} R_g^{-1} A_g^{-1/2} e_g.
+        let rinv_e = gee_apply_rinv(cov_struct, dep, e_std)
+        let vinve: Vec<f64> = []
+        for a in 0..mg {
+            vinve.push(rinv_e[a] * inv_sqv[a])
+        }
+
+        // Precompute D_g columns and V_g^{-1} D_g columns.
+        // Store d_cols[j][a] = dmu[row_a] * X[row_a, j].
+        let d_cols: Vec<Vec<f64>> = []
+        let vinv_d_cols: Vec<Vec<f64>> = []
+        let score_g: Vec<f64> = []
+        for j in 0..k {
+            let dj: Vec<f64> = []
+            let dj_std: Vec<f64> = []
+            let sg_j: f64 = 0.0
+            for a in 0..mg {
+                let r_idx = rows[a]
+                let dij = dmus[r_idx] * design.get(r_idx, j)?
+                dj.push(dij)
+                dj_std.push(dij * inv_sqv[a])
+                sg_j += dij * vinve[a]
+            }
+            let rinv_dj = gee_apply_rinv(cov_struct, dep, dj_std)
+            let vdj: Vec<f64> = []
+            for a in 0..mg {
+                vdj.push(rinv_dj[a] * inv_sqv[a])
+            }
+            d_cols.push(dj)
+            vinv_d_cols.push(vdj)
+            score_g.push(sg_j)
+            score[j] += sg_j
+        }
+
+        for j in 0..k {
+            for l in 0..k {
+                let acc: f64 = 0.0
+                for a in 0..mg {
+                    acc += d_cols[j][a] * vinv_d_cols[l][a]
+                }
+                bread[j * k + l] += acc
+                meat[j * k + l] += score_g[j] * score_g[l]
+            }
+        }
+    }
+    (bread, score, meat)
+}
+
+priv fn gee_eval_state(
+    design: bml.array.Array,
+    beta: [f64],
+    family: GlmFamily,
+    n: u64,
+    k: u64,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    let mus: Vec<f64> = []
+    let dmus: Vec<f64> = []
+    let vars: Vec<f64> = []
+    for i in 0..n {
+        let eta: f64 = 0.0
+        for j in 0..k {
+            eta += design.get(i, j)? * beta[j]
+        }
+        if !std.f64.is_finite(eta) {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        if family == .Poisson && eta > 30.0 {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        let parts = gee_mu_dmu_var(family, eta)
+        if !std.f64.is_finite(parts.0) || !std.f64.is_finite(parts.1) || !std.f64.is_finite(parts.2) || parts.2 <= 0.0 {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        mus.push(parts.0)
+        dmus.push(parts.1)
+        vars.push(parts.2)
+    }
+    (mus, dmus, vars)
+}
+
+/// Fit a Generalized Estimating Equations model to clustered data.
+pub fn Gee.fit(
+    model: Gee,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+    groups: bml.array.Vector,
+) -> GeeResults fails { bml.core.Error } {
+    validate_design_inputs(x, y, model.add_intercept)?
+    if model.max_iter == 0 || !std.f64.is_finite(model.tol) || model.tol <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_CONFIG }
+    }
+    gee_validate_family(model.family, model.link)?
+    let n = x.rows()
+    let yv = y.to_f64_vec()
+    match model.family {
+        .Gaussian => {}
+        .Binomial => {
+            for i in 0..n {
+                if yv[i] < 0.0 || yv[i] > 1.0 {
+                    fail bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE }
+                }
+            }
+        }
+        .Poisson => {
+            for i in 0..n {
+                if yv[i] < 0.0 {
+                    fail bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE }
+                }
+            }
+        }
+        _ => { fail bml.core.Error.InvalidConfig { code: ERR_GEE_FAMILY } }
+    }
+    let clusters = gee_partition_groups(groups, n)?
+    let design = build_design(x, model.add_intercept)?
+    let k = design.cols()
+
+    // Initialize beta with the Independence GLM fit (exact solution for Independence GEE).
+    let init_glm = Glm {
+        family: model.family
+        link: model.link
+        add_intercept: model.add_intercept
+        max_iter: model.max_iter
+        tol: if model.tol < 1.0e-10 { model.tol } else { 1.0e-10 }
+        alpha_nb: 0.0
+    }
+    let glm_res = init_glm.fit(x, y)?
+    let beta: Vec<f64> = glm_res.params().to_f64_vec()
+    let dep: f64 = 0.0
+    let converged: bool = true
+    let iters: u64 = glm_res.iterations()
+
+    if model.cov_struct != .Independence {
+        converged = false
+        iters = 0
+        for iter in 1..=model.max_iter {
+            iters = iter
+            let (mus, dmus, vars) = gee_eval_state(design, beta, model.family, n, k)?
+            let (new_dep, _) = gee_estimate_dep_and_phi(model.cov_struct, clusters, yv, mus, vars, k)
+            let (bread_v, score_v, _) = gee_assemble_system(
+                design,
+                yv,
+                mus,
+                dmus,
+                vars,
+                clusters,
+                model.cov_struct,
+                new_dep,
+                k,
+            )?
+            let bread_m = bml.array.Array.from_f64(k, k, bread_v)?
+            let score_vec = bml.array.Vector.from_f64(score_v)
+            let delta = bml.linalg.solve(bread_m, score_vec)?
+            let max_step: f64 = 0.0
+            let next_beta: Vec<f64> = []
+            for j in 0..k {
+                let dj = delta.get(j)?
+                if !std.f64.is_finite(dj) {
+                    fail bml.core.Error.NonFinite { index: j }
+                }
+                if dj.abs() > max_step { max_step = dj.abs() }
+                next_beta.push(beta[j] + dj)
+            }
+            let dep_diff = (new_dep - dep).abs()
+            beta = next_beta
+            dep = new_dep
+            if max_step <= model.tol && dep_diff <= model.tol {
+                converged = true
+                break
+            }
+        }
+        if !converged {
+            fail bml.core.Error.NoConvergence { iterations: iters }
+        }
+    }
+
+    // Recompute final fitted means, correlation parameter, scale, and sandwich/naive covariances.
+    let (mus_f, dmus_f, vars_f) = gee_eval_state(design, beta, model.family, n, k)?
+    let (dep_f, phi_pearson) = gee_estimate_dep_and_phi(model.cov_struct, clusters, yv, mus_f, vars_f, k)
+    let scale_out = match model.family {
+        .Gaussian => phi_pearson
+        _ => 1.0
+    }
+    let (bread_v, _, meat_v) = gee_assemble_system(
+        design,
+        yv,
+        mus_f,
+        dmus_f,
+        vars_f,
+        clusters,
+        model.cov_struct,
+        dep_f,
+        k,
+    )?
+    let bread_m = bml.array.Array.from_f64(k, k, bread_v)?
+    let bread_inv = bml.linalg.inv(bread_m)?
+    let meat_m = bml.array.Array.from_f64(k, k, meat_v)?
+    let tmp_bm = bread_inv.matmul(meat_m)?
+    let cov_rob_raw = tmp_bm.matmul(bread_inv)?
+
+    // Symmetrize covariances and extract SEs, z-values, and p-values.
+    let cov_rob_vals: Vec<f64> = []
+    let cov_nai_vals: Vec<f64> = []
+    for i in 0..k {
+        for j in 0..k {
+            let rsym = 0.5 * (cov_rob_raw.get(i, j)? + cov_rob_raw.get(j, i)?)
+            let nsym = 0.5 * scale_out * (bread_inv.get(i, j)? + bread_inv.get(j, i)?)
+            cov_rob_vals.push(rsym)
+            cov_nai_vals.push(nsym)
+        }
+    }
+    let cov_robust = bml.array.Array.from_f64(k, k, cov_rob_vals)?
+    let cov_naive = bml.array.Array.from_f64(k, k, cov_nai_vals)?
+
+    let bse_vals: Vec<f64> = []
+    let nbse_vals: Vec<f64> = []
+    let z_vals: Vec<f64> = []
+    let p_vals: Vec<f64> = []
+    for j in 0..k {
+        let vr = cov_robust.get(j, j)?
+        let vn = cov_naive.get(j, j)?
+        let se = if vr > 0.0 { vr.sqrt() } else { 0.0 }
+        let nse = if vn > 0.0 { vn.sqrt() } else { 0.0 }
+        bse_vals.push(se)
+        nbse_vals.push(nse)
+        let z = safe_ratio(beta[j], se)
+        z_vals.push(z)
+        p_vals.push(normal_two_sided_pvalue(z))
+    }
+
+    GeeResults {
+        params: bml.array.Vector.from_f64(beta)
+        bse: bml.array.Vector.from_f64(bse_vals)
+        naive_bse: bml.array.Vector.from_f64(nbse_vals)
+        zvalues: bml.array.Vector.from_f64(z_vals)
+        pvalues: bml.array.Vector.from_f64(p_vals)
+        cov_robust
+        cov_naive
+        fitted: bml.array.Vector.from_f64(mus_f)
+        scale: scale_out
+        dep_param: dep_f
+        family: model.family
+        link: model.link
+        cov_struct: model.cov_struct
+        add_intercept: model.add_intercept
+        nobs: n
+        n_groups: clusters.len()
+        converged
+        iterations: iters
+    }
+}

@@ -1,0 +1,319 @@
+namespace bml.statsmodels
+
+priv fn gee_test_x_and_groups() -> (bml.array.Array, bml.array.Vector) fails { bml.core.Error } {
+    let x = bml.array.Array.from_f64(32, 2, [
+        -1.1, 0.0,  0.4, 1.0,  1.2, 2.0, -0.5, 3.0,
+         0.8, 0.0, -0.9, 1.0, -0.3, 2.0,  0.4, 3.0,
+        -0.6, 0.0,  1.3, 1.0, -0.2, 2.0, -0.5, 3.0,
+         1.0, 0.0, -0.4, 1.0, -1.2, 2.0,  0.6, 3.0,
+        -0.7, 0.0, -0.3, 1.0,  1.4, 2.0, -0.4, 3.0,
+         0.5, 0.0,  1.1, 1.0, -0.8, 2.0, -0.8, 3.0,
+        -1.3, 0.0,  0.2, 1.0,  0.7, 2.0,  0.4, 3.0,
+         0.9, 0.0, -1.0, 1.0,  0.3, 2.0, -0.2, 3.0,
+    ])?
+    let groups = bml.array.Vector.from_f64([
+        0.0, 0.0, 0.0, 0.0,
+        1.0, 1.0, 1.0, 1.0,
+        2.0, 2.0, 2.0, 2.0,
+        3.0, 3.0, 3.0, 3.0,
+        4.0, 4.0, 4.0, 4.0,
+        5.0, 5.0, 5.0, 5.0,
+        6.0, 6.0, 6.0, 6.0,
+        7.0, 7.0, 7.0, 7.0,
+    ])
+    (x, groups)
+}
+
+priv fn gee_test_y_gaussian() -> bml.array.Vector {
+    // y = 2.0 + 1.25 * x1 - 0.45 * t + u0[g] + eps (exact fixture dataset).
+    bml.array.Vector.from_f64([
+        1.915, 3.020, 3.960, 1.065,
+        1.950, -0.245, -0.265, 0.370,
+        2.090, 3.685, 1.580, 0.455,
+        1.950, 0.010, -1.800, 0.370,
+        2.055, 1.785, 3.800, 0.870,
+        1.865, 2.485, -0.270, -1.030,
+        0.865, 2.040, 2.595, 1.400,
+        2.655, 0.150, 1.015, 0.190,
+    ])
+}
+
+test "GEE Gaussian matches statsmodels across Independence, Exchangeable, and Ar1" {
+    let (x, groups) = gee_test_x_and_groups()?
+    let y = gee_test_y_gaussian()
+
+    // 1. Exchangeable working correlation (exact oracle match).
+    let r_ex = Gee {
+        family: .Gaussian
+        link: .Identity
+        cov_struct: .Exchangeable
+        add_intercept: true
+        max_iter: 200
+        tol: 1.0e-12
+    }.fit(x, y, groups)?
+    assert r_ex.converged()
+    assert r_ex.nobs() == 32
+    assert r_ex.n_groups() == 8
+    assert (r_ex.params().get(0)? - 2.0112053391199023).abs() < 1.0e-9
+    assert (r_ex.params().get(1)? - 1.2279773920064594).abs() < 1.0e-9
+    assert (r_ex.params().get(2)? - (-0.4537202260799354)).abs() < 1.0e-9
+    assert (r_ex.bse().get(0)? - 0.3041688429546885).abs() < 1.0e-9
+    assert (r_ex.bse().get(1)? - 0.02914342491786906).abs() < 1.0e-9
+    assert (r_ex.bse().get(2)? - 0.017030801966181796).abs() < 1.0e-9
+    assert (r_ex.naive_bse().get(0)? - 0.3001278627742037).abs() < 1.0e-9
+    assert (r_ex.naive_bse().get(1)? - 0.05467914227436759).abs() < 1.0e-9
+    assert (r_ex.naive_bse().get(2)? - 0.038489611081834726).abs() < 1.0e-9
+    assert (r_ex.zvalues().get(0)? - 6.612134627541415).abs() < 1.0e-8
+    assert (r_ex.pvalues().get(0)? - 3.7881723889474016e-11).abs() < 1.0e-12
+    assert (r_ex.scale() - 0.7383823046162626).abs() < 1.0e-10
+    assert (r_ex.dep_param() - 0.9197623685664752).abs() < 1.0e-9
+    assert (r_ex.cov_params().get(0, 0)? - 0.09251868502439393).abs() < 1.0e-10
+    assert (r_ex.cov_params().get(0, 2)? - (-0.00419012192504807)).abs() < 1.0e-10
+    let (lo, hi) = r_ex.conf_int(0.05)?
+    assert (lo.get(0)? - 1.4150453617094931).abs() < 1.0e-9
+    assert (hi.get(0)? - 2.6073653165303114).abs() < 1.0e-9
+    let x_new = bml.array.Array.from_f64(3, 2, [-0.5, 0.0, 0.25, 1.5, 1.0, 3.0])?
+    let pred = r_ex.predict(x_new)?
+    assert (pred.get(0)? - 1.3972166431166726).abs() < 1.0e-9
+    assert (pred.get(1)? - 1.637619348001614).abs() < 1.0e-9
+    assert (pred.get(2)? - 1.8780220528865554).abs() < 1.0e-9
+
+    // 2. Independence working correlation.
+    let r_in = Gee {
+        family: .Gaussian
+        link: .Identity
+        cov_struct: .Independence
+        add_intercept: true
+    }.fit(x, y, groups)?
+    assert (r_in.dep_param() - 0.0).abs() < 1.0e-15
+    assert (r_in.params().get(0)? - 2.011205339119903).abs() < 1.0e-9
+    assert (r_in.bse().get(0)? - 0.3041688429546879).abs() < 1.0e-9
+    assert (r_in.naive_bse().get(0)? - 0.2541984177508479).abs() < 1.0e-9
+    assert (r_in.naive_bse().get(1)? - 0.19303348139704565).abs() < 1.0e-9
+
+    // 3. Ar1 working correlation.
+    let r_ar = Gee {
+        family: .Gaussian
+        link: .Identity
+        cov_struct: .Ar1
+        add_intercept: true
+        max_iter: 200
+        tol: 1.0e-12
+    }.fit(x, y, groups)?
+    assert r_ar.converged()
+    assert (r_ar.params().get(0)? - 1.9974200903494954).abs() < 1.0e-8
+    assert (r_ar.params().get(1)? - 1.2156825491782786).abs() < 1.0e-8
+    assert (r_ar.params().get(2)? - (-0.46025163678976955)).abs() < 1.0e-8
+    assert (r_ar.bse().get(0)? - 0.32266728732478617).abs() < 1.0e-8
+    assert (r_ar.naive_bse().get(0)? - 0.3039340692061172).abs() < 1.0e-8
+    assert (r_ar.scale() - 0.739155900427762).abs() < 1.0e-8
+    assert (r_ar.dep_param() - 0.9330381556246803).abs() < 1.0e-8
+}
+
+test "GEE Binomial Logit matches statsmodels across all 3 correlation structures" {
+    let (x, groups) = gee_test_x_and_groups()?
+    let y_b = bml.array.Vector.from_f64([
+        0.0, 1.0, 1.0, 1.0,
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+        1.0, 1.0, 1.0, 0.0,
+        1.0, 1.0, 0.0, 1.0,
+        0.0, 0.0, 1.0, 1.0,
+        1.0, 0.0, 1.0, 0.0,
+    ])
+
+    let r_in = Gee {
+        family: .Binomial
+        link: .Logit
+        cov_struct: .Independence
+        max_iter: 200
+        tol: 1.0e-12
+    }.fit(x, y_b, groups)?
+    assert (r_in.scale() - 1.0).abs() < 1.0e-15
+    assert (r_in.params().get(0)? - 0.05203064308266355).abs() < 1.0e-8
+    assert (r_in.params().get(1)? - 1.8691474684107834).abs() < 1.0e-8
+    assert (r_in.params().get(2)? - 0.09928280257168981).abs() < 1.0e-8
+    assert (r_in.bse().get(0)? - 1.0376553205508117).abs() < 1.0e-8
+    assert (r_in.naive_bse().get(1)? - 0.6653393740385235).abs() < 1.0e-8
+
+    let r_ex = Gee {
+        family: .Binomial
+        link: .Logit
+        cov_struct: .Exchangeable
+        max_iter: 200
+        tol: 1.0e-12
+    }.fit(x, y_b, groups)?
+    assert (r_ex.scale() - 1.0).abs() < 1.0e-15
+    assert (r_ex.params().get(0)? - 0.05253550552684595).abs() < 1.0e-8
+    assert (r_ex.params().get(1)? - 1.8822513652782364).abs() < 1.0e-8
+    assert (r_ex.bse().get(1)? - 0.40965852663888924).abs() < 1.0e-8
+    assert (r_ex.dep_param() - 0.023836759961694792).abs() < 1.0e-8
+
+    let r_ar = Gee {
+        family: .Binomial
+        link: .Logit
+        cov_struct: .Ar1
+        max_iter: 200
+        tol: 1.0e-12
+    }.fit(x, y_b, groups)?
+    assert (r_ar.scale() - 1.0).abs() < 1.0e-15
+    assert (r_ar.params().get(0)? - 0.07799036755594685).abs() < 1.0e-8
+    assert (r_ar.params().get(1)? - 1.936242508466438).abs() < 1.0e-8
+    assert (r_ar.bse().get(0)? - 1.0586119324877787).abs() < 1.0e-8
+    assert (r_ar.dep_param() - 0.16887720647512722).abs() < 1.0e-8
+
+    // Predictions lie strictly in (0, 1).
+    let probs = r_ex.predict(bml.array.Array.from_f64(2, 2, [-1.0, 0.0, 1.0, 2.0])?)?
+    assert probs.get(0)? > 0.0 && probs.get(0)? < 0.5
+    assert probs.get(1)? > 0.5 && probs.get(1)? < 1.0
+}
+
+test "GEE Poisson Log matches statsmodels across all 3 correlation structures" {
+    let (x, groups) = gee_test_x_and_groups()?
+    let y_p = bml.array.Vector.from_f64([
+        2.0, 5.0, 8.0, 3.0,
+        4.0, 1.0, 2.0, 3.0,
+        2.0, 7.0, 3.0, 2.0,
+        6.0, 2.0, 1.0, 4.0,
+        2.0, 3.0, 9.0, 3.0,
+        5.0, 8.0, 2.0, 2.0,
+        1.0, 4.0, 6.0, 5.0,
+        5.0, 2.0, 4.0, 3.0,
+    ])
+
+    let r_in = Gee {
+        family: .Poisson
+        link: .Log
+        cov_struct: .Independence
+        max_iter: 200
+        tol: 1.0e-12
+    }.fit(x, y_p, groups)?
+    assert (r_in.scale() - 1.0).abs() < 1.0e-15
+    assert (r_in.params().get(0)? - 1.1244022589058829).abs() < 1.0e-8
+    assert (r_in.params().get(1)? - 0.6914973608654776).abs() < 1.0e-8
+    assert (r_in.params().get(2)? - 0.028312105615121347).abs() < 1.0e-8
+    assert (r_in.bse().get(0)? - 0.06010355478487507).abs() < 1.0e-8
+    assert (r_in.naive_bse().get(0)? - 0.17057795611258925).abs() < 1.0e-8
+
+    let r_ex = Gee {
+        family: .Poisson
+        link: .Log
+        cov_struct: .Exchangeable
+        max_iter: 200
+        tol: 1.0e-12
+    }.fit(x, y_p, groups)?
+    assert (r_ex.scale() - 1.0).abs() < 1.0e-15
+    assert (r_ex.params().get(0)? - 1.1392766815849722).abs() < 1.0e-8
+    assert (r_ex.params().get(1)? - 0.683093187116784).abs() < 1.0e-8
+    assert (r_ex.bse().get(1)? - 0.029073253335845383).abs() < 1.0e-8
+    assert (r_ex.dep_param() - 0.6623790531752476).abs() < 1.0e-8
+
+    let r_ar = Gee {
+        family: .Poisson
+        link: .Log
+        cov_struct: .Ar1
+        max_iter: 200
+        tol: 1.0e-12
+    }.fit(x, y_p, groups)?
+    assert (r_ar.scale() - 1.0).abs() < 1.0e-15
+    assert (r_ar.params().get(0)? - 1.124065439403424).abs() < 1.0e-8
+    assert (r_ar.params().get(1)? - 0.6609731862996058).abs() < 1.0e-8
+    assert (r_ar.bse().get(2)? - 0.020209619303601437).abs() < 1.0e-8
+    assert (r_ar.dep_param() - 0.7474771068999293).abs() < 1.0e-8
+
+    let rates = r_ex.predict(bml.array.Array.from_f64(2, 2, [0.0, 0.0, 1.0, 1.0])?)?
+    assert rates.get(0)? > 0.0 && rates.get(1)? > rates.get(0)?
+}
+
+test "GEE handles interleaved cluster rows and unbalanced cluster sizes" {
+    // Interleave observations from 3 clusters with sizes 3, 2, 1 (6 obs, 1 feature + intercept).
+    let x = bml.array.Array.from_f64(6, 1, [0.0, 1.0, 2.0, 0.5, 1.5, 2.5])?
+    let y = bml.array.Vector.from_f64([1.1, 3.8, 5.2, 1.9, 4.7, 6.0])
+    let g_inter = bml.array.Vector.from_f64([10.0, 20.0, 10.0, 30.0, 20.0, 10.0])
+
+    // Same data sorted by group preserving within-group order.
+    let x_blk = bml.array.Array.from_f64(6, 1, [0.0, 2.0, 2.5, 1.0, 1.5, 0.5])?
+    let y_blk = bml.array.Vector.from_f64([1.1, 5.2, 6.0, 3.8, 4.7, 1.9])
+    let g_blk = bml.array.Vector.from_f64([10.0, 10.0, 10.0, 20.0, 20.0, 30.0])
+
+    let m = Gee { family: .Gaussian, link: .Identity, cov_struct: .Exchangeable }
+    let r1 = m.fit(x, y, g_inter)?
+    let r2 = m.fit(x_blk, y_blk, g_blk)?
+    assert r1.n_groups() == 3 && r2.n_groups() == 3
+    for j in 0..2 {
+        assert (r1.params().get(j)? - r2.params().get(j)?).abs() < 1.0e-12
+        assert (r1.bse().get(j)? - r2.bse().get(j)?).abs() < 1.0e-12
+    }
+    assert (r1.dep_param() - r2.dep_param()).abs() < 1.0e-12
+}
+
+test "GEE input validation returns typed bml.core.Error" {
+    let (x, groups) = gee_test_x_and_groups()?
+    let y = gee_test_y_gaussian()
+
+    // Unsupported family/link pair.
+    let bad_fam = try {
+        Gee { family: .Gamma, link: .Log, cov_struct: .Exchangeable }.fit(x, y, groups)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_GEE_FAMILY } => true, err => fail err }
+    assert bad_fam
+
+    let bad_link = try {
+        Gee { family: .Binomial, link: .Probit, cov_struct: .Independence }.fit(x, y, groups)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_GEE_FAMILY } => true, err => fail err }
+    assert bad_link
+
+    // Invalid config (max_iter == 0).
+    let bad_cfg = try {
+        Gee { max_iter: 0 }.fit(x, y, groups)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_CONFIG } => true, err => fail err }
+    assert bad_cfg
+
+    // Mismatched group length.
+    let bad_glen = try {
+        Gee {}.fit(x, y, bml.array.Vector.from_f64([0.0, 1.0]))?
+        false
+    } catch { bml.core.Error.DimensionMismatch { lhs: 32, rhs: 2 } => true, err => fail err }
+    assert bad_glen
+
+    // Non-finite group ID.
+    let bad_g_vals: Vec<f64> = []
+    for i in 0..32u64 {
+        bad_g_vals.push(if i == 3 { std.f64.NAN } else { (i / 4).to_f64() })
+    }
+    let bad_gnan = try {
+        Gee {}.fit(x, y, bml.array.Vector.from_f64(bad_g_vals))?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_GROUPS } => true, err => fail err }
+    assert bad_gnan
+
+    // Out-of-domain response for Binomial and Poisson.
+    let bad_bin = try {
+        Gee { family: .Binomial, link: .Logit }.fit(x, y, groups)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } => true, err => fail err }
+    assert bad_bin
+
+    let bad_pois = try {
+        Gee { family: .Poisson, link: .Log }.fit(x, y, groups)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_RESPONSE } => true, err => fail err }
+    assert bad_pois
+
+    // Invalid alpha on conf_int and wrong column count on predict.
+    let r = Gee { cov_struct: .Exchangeable }.fit(x, y, groups)?
+    let bad_alpha = try {
+        r.conf_int(1.5)?
+        false
+    } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA } => true, err => fail err }
+    assert bad_alpha
+
+    let bad_pred = try {
+        r.predict(bml.array.Array.from_f64(2, 1, [0.0, 1.0])?)?
+        false
+    } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true, err => fail err }
+    assert bad_pred
+}
