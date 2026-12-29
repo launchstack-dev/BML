@@ -1,0 +1,803 @@
+namespace bml.linalg
+
+/// Real Schur decomposition `A = Z T Z^T` of a real square matrix `A`.
+/// `z` is orthogonal (`Z^T Z = I`) and `t` is real upper quasi-triangular with
+/// `1x1` diagonal blocks for real eigenvalues and canonical `2x2` diagonal blocks
+/// `[[alpha, beta], [gamma, alpha]]` (`beta * gamma < 0`) for complex conjugate pairs.
+pub struct Schur {
+    pub t: bml.array.Array
+    pub z: bml.array.Array
+}
+
+/// Apply Givens rotation `G = [[cs, -sn], [sn, cs]]` as `H <- G^T H G` and `Z <- Z G`
+/// on indices `(r0, r1)` of `n x n` row-major matrices `h` and `z`.
+priv fn mf_apply_givens_2x2(
+    mut h: Vec<f64>,
+    mut z: Vec<f64>,
+    n: u64,
+    r0: u64,
+    r1: u64,
+    cs: f64,
+    sn: f64,
+) {
+    // Left apply G^T = [[cs, sn], [-sn, cs]] to rows r0, r1 across cols r0..n
+    for j in r0..n {
+        let a = h[r0 * n + j]
+        let b = h[r1 * n + j]
+        h[r0 * n + j] = cs * a + sn * b
+        h[r1 * n + j] = -sn * a + cs * b
+    }
+    // Right apply G = [[cs, -sn], [sn, cs]] to cols r0, r1 across rows 0..(r1 + 1)
+    let r_end = r1 + 1
+    for i in 0..r_end {
+        let a = h[i * n + r0]
+        let b = h[i * n + r1]
+        h[i * n + r0] = cs * a + sn * b
+        h[i * n + r1] = -sn * a + cs * b
+    }
+    // Right apply G to Z across all rows 0..n
+    for i in 0..n {
+        let a = z[i * n + r0]
+        let b = z[i * n + r1]
+        z[i * n + r0] = cs * a + sn * b
+        z[i * n + r1] = -sn * a + cs * b
+    }
+}
+
+/// Reduce `h` in-place to upper Hessenberg form `Z^T A Z` using Householder reflections
+/// while accumulating orthogonal `z` (`Z <- Z P`).
+priv fn mf_hessenberg_with_z(mut h: Vec<f64>, mut z: Vec<f64>, n: u64) {
+    if n < 3 {
+        return
+    }
+    for k in 0..(n - 2) {
+        let m = n - k - 1
+        let colmax: f64 = 0.0
+        for i in (k + 1)..n {
+            let ax = h[i * n + k].abs()
+            if ax > colmax {
+                colmax = ax
+            }
+        }
+        if colmax > 0.0 {
+            let ssq: f64 = 0.0
+            for i in (k + 1)..n {
+                let q = h[i * n + k] / colmax
+                ssq += q * q
+            }
+            let norm = colmax * ssq.sqrt()
+            let x0 = h[(k + 1) * n + k]
+            let alpha = if x0 >= 0.0 { -norm } else { norm }
+            let w: Vec<f64> = []
+            w.push(x0 - alpha)
+            for t in 1..m {
+                w.push(h[(k + 1 + t) * n + k])
+            }
+            let wmax: f64 = 0.0
+            for t in 0..m {
+                let aw = w[t].abs()
+                if aw > wmax {
+                    wmax = aw
+                }
+            }
+            if wmax > 0.0 {
+                let wssq: f64 = 0.0
+                for t in 0..m {
+                    let qw = w[t] / wmax
+                    wssq += qw * qw
+                }
+                let wnorm = wmax * wssq.sqrt()
+                for t in 0..m {
+                    w[t] = w[t] / wnorm
+                }
+                // Left apply P = I - 2 w w^T to H[(k+1)..n, k..n]
+                for j in k..n {
+                    let dot: f64 = 0.0
+                    for t in 0..m {
+                        dot += w[t] * h[(k + 1 + t) * n + j]
+                    }
+                    let scale = 2.0 * dot
+                    for t in 0..m {
+                        let idx = (k + 1 + t) * n + j
+                        h[idx] = h[idx] - scale * w[t]
+                    }
+                }
+                h[(k + 1) * n + k] = alpha
+                for i in (k + 2)..n {
+                    h[i * n + k] = 0.0
+                }
+                // Right apply P to H[0..n, (k+1)..n]
+                for i in 0..n {
+                    let dot: f64 = 0.0
+                    for t in 0..m {
+                        dot += h[i * n + (k + 1 + t)] * w[t]
+                    }
+                    let scale = 2.0 * dot
+                    for t in 0..m {
+                        let idx = i * n + (k + 1 + t)
+                        h[idx] = h[idx] - scale * w[t]
+                    }
+                }
+                // Right apply P to Z[0..n, (k+1)..n]
+                for i in 0..n {
+                    let dot: f64 = 0.0
+                    for t in 0..m {
+                        dot += z[i * n + (k + 1 + t)] * w[t]
+                    }
+                    let scale = 2.0 * dot
+                    for t in 0..m {
+                        let idx = i * n + (k + 1 + t)
+                        z[idx] = z[idx] - scale * w[t]
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Compute real Schur decomposition `A = Z T Z^T` on row-major `av` (`n x n`).
+/// Returns `(t_vec, z_vec)`.
+priv fn mf_schur_core(av: [f64], n: u64) -> (Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    check_finite(av)?
+    let z = std.Vec.filled<f64>(n * n, 0.0)
+    for i in 0..n {
+        z[i * n + i] = 1.0
+    }
+    if n == 1 {
+        return ([av[0]], move z)
+    }
+    let amax = max_abs(av)
+    if amax == 0.0 {
+        return (std.Vec.filled<f64>(n * n, 0.0), move z)
+    }
+
+    let inv_scale = 1.0 / amax
+    let h: Vec<f64> = []
+    for i in 0..(n * n) {
+        h.push(av[i] * inv_scale)
+    }
+    mf_hessenberg_with_z(mut h, mut z, n)
+
+    let eps = 2.220446049250313e-16
+    let hi = n
+    let iter_since_deflate: u64 = 0
+    let total_iters: u64 = 0
+    let max_iters: u64 = 300 * n
+
+    while hi > 2 {
+        // Deflate negligible subdiagonal entries in 1..hi
+        for i in 1..hi {
+            let diag_scale = h[(i - 1) * n + (i - 1)].abs() + h[i * n + i].abs()
+            let ref_scale = if diag_scale > 0.0 { diag_scale } else { 1.0 }
+            if h[i * n + (i - 1)].abs() <= eps * ref_scale {
+                h[i * n + (i - 1)] = 0.0
+            }
+        }
+
+        if h[(hi - 1) * n + (hi - 2)] == 0.0 {
+            hi -= 1
+            iter_since_deflate = 0
+        } else if h[(hi - 2) * n + (hi - 3)] == 0.0 {
+            hi -= 2
+            iter_since_deflate = 0
+        } else {
+            if total_iters >= max_iters {
+                fail bml.core.Error.NoConvergence { iterations: max_iters }
+            }
+            // Active unreduced subblock lo..hi (hi - lo >= 3)
+            let lo: u64 = 0
+            let scan = hi - 1
+            while scan >= 1 {
+                if h[scan * n + (scan - 1)] == 0.0 {
+                    lo = scan
+                    scan = 0
+                } else {
+                    scan -= 1
+                }
+            }
+
+            let m1 = hi - 2
+            let m2 = hi - 1
+            let s_tr: f64 = 0.0
+            let t_det: f64 = 0.0
+            if iter_since_deflate > 0 && iter_since_deflate % 20 == 10 {
+                let w_raw = h[m2 * n + m1].abs() + h[m1 * n + (hi - 3)].abs()
+                let w = if w_raw > 0.0 { w_raw } else { 1.0 }
+                let h11 = h[m2 * n + m2] + 0.75 * w
+                s_tr = 2.0 * h11
+                t_det = h11 * h11 + 0.4375 * w * w
+            } else if iter_since_deflate > 0 && iter_since_deflate % 20 == 0 {
+                let w_raw = h[(lo + 1) * n + lo].abs() + h[(lo + 2) * n + (lo + 1)].abs()
+                let w = if w_raw > 0.0 { w_raw } else { 1.0 }
+                let h11 = h[lo * n + lo] + 0.75 * w
+                s_tr = 2.0 * h11
+                t_det = h11 * h11 + 0.4375 * w * w
+            } else {
+                let a11 = h[m1 * n + m1]
+                let a12 = h[m1 * n + m2]
+                let a21 = h[m2 * n + m1]
+                let a22 = h[m2 * n + m2]
+                s_tr = a11 + a22
+                t_det = a11 * a22 - a12 * a21
+            }
+
+            let h00 = h[lo * n + lo]
+            let h01 = h[lo * n + (lo + 1)]
+            let h10 = h[(lo + 1) * n + lo]
+            let h11 = h[(lo + 1) * n + (lo + 1)]
+            let h21 = h[(lo + 2) * n + (lo + 1)]
+            let bx = h00 * h00 + h01 * h10 - s_tr * h00 + t_det
+            let by = h10 * (h00 + h11 - s_tr)
+            let bz = h10 * h21
+
+            for k in lo..(hi - 1) {
+                let has3 = (k + 2) < hi
+                let x = if k == lo { bx } else { h[k * n + (k - 1)] }
+                let y = if k == lo { by } else { h[(k + 1) * n + (k - 1)] }
+                let z0 = if !has3 {
+                    0.0
+                } else if k == lo {
+                    bz
+                } else {
+                    h[(k + 2) * n + (k - 1)]
+                }
+                let scale = x.abs() + y.abs() + z0.abs()
+                if scale > 0.0 {
+                    let nx = x / scale
+                    let ny = y / scale
+                    let nz = z0 / scale
+                    let nrm = (nx * nx + ny * ny + nz * nz).sqrt()
+                    let alpha = if nx >= 0.0 { -nrm } else { nrm }
+                    let v0 = nx - alpha
+                    let v1 = ny
+                    let v2 = nz
+                    let vnrm = (v0 * v0 + v1 * v1 + v2 * v2).sqrt()
+                    if vnrm > 0.0 {
+                        let w0 = v0 / vnrm
+                        let w1 = v1 / vnrm
+                        let w2 = v2 / vnrm
+                        let c_start = if k > lo { k - 1 } else { lo }
+                        // Left apply P to H[k..k+r, c_start..n]
+                        for j in c_start..n {
+                            let dot = w0 * h[k * n + j]
+                                + w1 * h[(k + 1) * n + j]
+                                + (if has3 { w2 * h[(k + 2) * n + j] } else { 0.0 })
+                            let two_dot = 2.0 * dot
+                            h[k * n + j] = h[k * n + j] - two_dot * w0
+                            h[(k + 1) * n + j] = h[(k + 1) * n + j] - two_dot * w1
+                            if has3 {
+                                h[(k + 2) * n + j] = h[(k + 2) * n + j] - two_dot * w2
+                            }
+                        }
+                        if k > lo {
+                            h[(k + 1) * n + (k - 1)] = 0.0
+                            if has3 {
+                                h[(k + 2) * n + (k - 1)] = 0.0
+                            }
+                        }
+                        // Right apply P to H[0..r_end, k..k+r]
+                        let r_end = if k + 3 < hi { k + 4 } else { hi }
+                        for i in 0..r_end {
+                            let dot = h[i * n + k] * w0
+                                + h[i * n + (k + 1)] * w1
+                                + (if has3 { h[i * n + (k + 2)] * w2 } else { 0.0 })
+                            let two_dot = 2.0 * dot
+                            h[i * n + k] = h[i * n + k] - two_dot * w0
+                            h[i * n + (k + 1)] = h[i * n + (k + 1)] - two_dot * w1
+                            if has3 {
+                                h[i * n + (k + 2)] = h[i * n + (k + 2)] - two_dot * w2
+                            }
+                        }
+                        // Right apply P to Z[0..n, k..k+r]
+                        for i in 0..n {
+                            let dot = z[i * n + k] * w0
+                                + z[i * n + (k + 1)] * w1
+                                + (if has3 { z[i * n + (k + 2)] * w2 } else { 0.0 })
+                            let two_dot = 2.0 * dot
+                            z[i * n + k] = z[i * n + k] - two_dot * w0
+                            z[i * n + (k + 1)] = z[i * n + (k + 1)] - two_dot * w1
+                            if has3 {
+                                z[i * n + (k + 2)] = z[i * n + (k + 2)] - two_dot * w2
+                            }
+                        }
+                    }
+                }
+            }
+            iter_since_deflate += 1
+            total_iters += 1
+        }
+    }
+
+    // Standardize every 2x2 diagonal block (LAPACK DLANV2 convention):
+    // - real eigenvalues -> upper triangularize into two 1x1 blocks
+    // - complex conjugate eigenvalues -> canonical [[alpha, beta], [gamma, alpha]] with beta * gamma < 0
+    let bi: u64 = 0
+    while bi < n {
+        if bi + 1 < n && h[(bi + 1) * n + bi] != 0.0 {
+            let a = h[bi * n + bi]
+            let b = h[bi * n + (bi + 1)]
+            let c = h[(bi + 1) * n + bi]
+            let d = h[(bi + 1) * n + (bi + 1)]
+            let diag_scale = a.abs() + d.abs()
+            let ref_scale = if diag_scale > 0.0 { diag_scale } else { 1.0 }
+            if c.abs() <= eps * ref_scale {
+                h[(bi + 1) * n + bi] = 0.0
+                bi += 1
+            } else {
+                let half_diff = 0.5 * (a - d)
+                let disc = half_diff * half_diff + b * c
+                if disc >= 0.0 {
+                    let cs: f64 = 1.0
+                    let sn: f64 = 0.0
+                    if b == 0.0 {
+                        cs = 0.0
+                        sn = 1.0
+                    } else {
+                        let r = disc.sqrt()
+                        let lam = 0.5 * (a + d) + (if half_diff >= 0.0 { r } else { -r })
+                        let d_sub = d - lam
+                        let a_sub = a - lam
+                        let (v0, v1) = if d_sub.abs() + c.abs() >= a_sub.abs() + b.abs() {
+                            (-d_sub, c)
+                        } else {
+                            (b, -a_sub)
+                        }
+                        let vn = std.f64.hypot(v0, v1)
+                        if vn > 0.0 {
+                            cs = v0 / vn
+                            sn = v1 / vn
+                        }
+                    }
+                    mf_apply_givens_2x2(mut h, mut z, n, bi, bi + 1, cs, sn)
+                    h[(bi + 1) * n + bi] = 0.0
+                    bi += 2
+                } else {
+                    let u = d - a
+                    let v = b + c
+                    if u != 0.0 {
+                        let theta = 0.5 * std.f64.atan2(u, v)
+                        let cs = theta.cos()
+                        let sn = theta.sin()
+                        mf_apply_givens_2x2(mut h, mut z, n, bi, bi + 1, cs, sn)
+                    }
+                    let avg = 0.5 * (h[bi * n + bi] + h[(bi + 1) * n + (bi + 1)])
+                    h[bi * n + bi] = avg
+                    h[(bi + 1) * n + (bi + 1)] = avg
+                    if h[(bi + 1) * n + bi] * h[bi * n + (bi + 1)] >= 0.0 {
+                        h[(bi + 1) * n + bi] = 0.0
+                    }
+                    bi += 2
+                }
+            }
+        } else {
+            bi += 1
+        }
+    }
+
+    // Rescale T back by amax
+    for idx in 0..(n * n) {
+        h[idx] = h[idx] * amax
+    }
+    (move h, move z)
+}
+
+/// Real Schur decomposition `A = Z T Z^T` of a real square matrix `a`.
+pub fn schur(a: bml.array.Array) -> Schur fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    let (tv, zv) = mf_schur_core(av, n)?
+    let t = bml.array.Array.from_vec_f64(n, n, move tv)?
+    let z = bml.array.Array.from_vec_f64(n, n, move zv)?
+    Schur { t, z }
+}
+
+/// Partition an `n x n` real quasi-triangular Schur matrix `t` into `(starts, sizes)`
+/// of its `1x1` and `2x2` diagonal blocks.
+priv fn mf_schur_blocks(t: [f64], n: u64) -> (Vec<u64>, Vec<u64>) {
+    let starts: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && t[(i + 1) * n + i] != 0.0 {
+            starts.push(i)
+            sizes.push(2)
+            i += 2
+        } else {
+            starts.push(i)
+            sizes.push(1)
+            i += 1
+        }
+    }
+    (move starts, move sizes)
+}
+
+/// Solve small `(r_sz x s_sz)` Sylvester block `R Y + Y S = F` where `r_sz, s_sz in {1, 2}`.
+priv fn mf_solve_small_sylvester(
+    r_blk: [f64],
+    r_sz: u64,
+    s_blk: [f64],
+    s_sz: u64,
+    rhs_blk: [f64],
+) -> Vec<f64> fails { bml.core.Error } {
+    if r_sz == 1 && s_sz == 1 {
+        let denom = r_blk[0] + s_blk[0]
+        let scale = r_blk[0].abs() + s_blk[0].abs()
+        if denom == 0.0 || (scale > 0.0 && denom.abs() <= SINGULAR_TOL * scale) {
+            fail bml.core.Error.Singular { pivot: 0 }
+        }
+        return [rhs_blk[0] / denom]
+    }
+    let d = r_sz * s_sz
+    let mat = std.Vec.filled<f64>(d * d, 0.0)
+    for u in 0..r_sz {
+        for v in 0..s_sz {
+            let row = u * s_sz + v
+            for a in 0..r_sz {
+                let col = a * s_sz + v
+                mat[row * d + col] = mat[row * d + col] + r_blk[u * r_sz + a]
+            }
+            for b in 0..s_sz {
+                let col = u * s_sz + b
+                mat[row * d + col] = mat[row * d + col] + s_blk[b * s_sz + v]
+            }
+        }
+    }
+    solve_core_slices(mat.view_of(), rhs_blk, d, 1)?
+}
+
+/// Principal real square root of an `n x n` real quasi-triangular Schur matrix `t`.
+/// Fails `InvalidConfig { code: 2001 }` if `t` has a negative real eigenvalue.
+priv fn mf_sqrtm_quasi_tri(t: [f64], n: u64) -> Vec<f64> fails { bml.core.Error } {
+    let (starts, sizes) = mf_schur_blocks(t, n)
+    let nb = starts.len()
+    let u = std.Vec.filled<f64>(n * n, 0.0)
+
+    // 1. Diagonal blocks
+    for p in 0..nb {
+        let i = starts[p]
+        let sz = sizes[p]
+        if sz == 1 {
+            let lam = t[i * n + i]
+            if lam < 0.0 {
+                fail bml.core.Error.InvalidConfig { code: 2001 }
+            }
+            u[i * n + i] = lam.sqrt()
+        } else {
+            let alpha = 0.5 * (t[i * n + i] + t[(i + 1) * n + (i + 1)])
+            let beta = t[i * n + (i + 1)]
+            let gamma = t[(i + 1) * n + i]
+            let prod = -(beta * gamma)
+            if prod <= 0.0 {
+                fail bml.core.Error.InvalidConfig { code: 2001 }
+            }
+            let mu = prod.sqrt()
+            let r = std.f64.hypot(alpha, mu)
+            let (re_s, im_s) = if alpha >= 0.0 {
+                let re_v = (0.5 * (r + alpha)).sqrt()
+                (re_v, mu / (2.0 * re_v))
+            } else {
+                let im_v = (0.5 * (r - alpha)).sqrt()
+                (mu / (2.0 * im_v), im_v)
+            }
+            u[i * n + i] = re_s
+            u[i * n + (i + 1)] = im_s * beta / mu
+            u[(i + 1) * n + i] = im_s * gamma / mu
+            u[(i + 1) * n + (i + 1)] = re_s
+        }
+    }
+
+    // 2. Superdiagonal blocks via Bjorck-Hammarling Sylvester recursion:
+    // U_pp U_pq + U_pq U_qq = T_pq - sum_{k = pe..qs} U_{p, k} U_{k, q}
+    for q in 1..nb {
+        let qs = starts[q]
+        let qsz = sizes[q]
+        let u_qq: Vec<f64> = []
+        for a in 0..qsz {
+            for b in 0..qsz {
+                u_qq.push(u[(qs + a) * n + (qs + b)])
+            }
+        }
+        for step in 0..q {
+            let p = q - 1 - step
+            let ps = starts[p]
+            let psz = sizes[p]
+            let pe = ps + psz
+            let u_pp: Vec<f64> = []
+            for a in 0..psz {
+                for b in 0..psz {
+                    u_pp.push(u[(ps + a) * n + (ps + b)])
+                }
+            }
+            let rhs: Vec<f64> = []
+            for a in 0..psz {
+                for b in 0..qsz {
+                    let val = t[(ps + a) * n + (qs + b)]
+                    for k in pe..qs {
+                        val -= u[(ps + a) * n + k] * u[k * n + (qs + b)]
+                    }
+                    rhs.push(val)
+                }
+            }
+            let sol = mf_solve_small_sylvester(u_pp, psz, u_qq, qsz, rhs)?
+            for a in 0..psz {
+                for b in 0..qsz {
+                    u[(ps + a) * n + (qs + b)] = sol[a * qsz + b]
+                }
+            }
+        }
+    }
+    u
+}
+
+/// Matrix 1-norm of `s - I` for an `n x n` row-major vector `s`.
+priv fn mf_norm1_minus_eye(s: [f64], n: u64) -> f64 {
+    let best: f64 = 0.0
+    for j in 0..n {
+        let col_sum: f64 = 0.0
+        for i in 0..n {
+            let v = s[i * n + j] - (if i == j { 1.0 } else { 0.0 })
+            col_sum += v.abs()
+        }
+        if col_sum > best {
+            best = col_sum
+        }
+    }
+    best
+}
+
+/// Principal real matrix square root `X = sqrtm(A)` satisfying `X^2 = A`, computed via
+/// real Schur decomposition and the Bjorck-Hammarling triangular Sylvester recursion.
+/// Fails `InvalidShape` for non-square `a`, `EmptyInput` for `0 x 0`, `NonFinite` for
+/// non-finite entries, and `InvalidConfig { code: 2001 }` when `a` has a negative real
+/// eigenvalue (where no real principal square root exists).
+pub fn sqrtm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    let (tv, zv) = mf_schur_core(av, n)?
+    let uv = mf_sqrtm_quasi_tri(tv, n)?
+    let z = bml.array.Array.from_vec_f64(n, n, move zv)?
+    let u = bml.array.Array.from_vec_f64(n, n, move uv)?
+    let zu = z.matmul(u)?
+    zu.matmul(z.transpose())?
+}
+
+/// Principal real matrix logarithm `L = logm(A)` satisfying `expm(L) = A`, computed via
+/// real Schur decomposition, inverse scaling-and-squaring (repeated Schur square roots),
+/// and the exact `[8/8]` diagonal Pade approximant evaluated in Gauss-Legendre partial
+/// fraction form `sum_j w_j X (I + t_j X)^{-1}` with exact diagonal-block refresh.
+/// Fails `InvalidShape` for non-square `a`, `EmptyInput` for `0 x 0`, `NonFinite` for
+/// non-finite entries, `Singular` for a zero eigenvalue, and `InvalidConfig { code: 2002 }`
+/// when `a` has a negative real eigenvalue (where no real principal logarithm exists).
+pub fn logm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    let (tv, zv) = mf_schur_core(av, n)?
+    let (starts, sizes) = mf_schur_blocks(tv, n)
+    let nb = starts.len()
+
+    // Reject eigenvalues on (-inf, 0]
+    for p in 0..nb {
+        let i = starts[p]
+        if sizes[p] == 1 {
+            let lam = tv[i * n + i]
+            if lam == 0.0 {
+                fail bml.core.Error.Singular { pivot: i }
+            }
+            if lam < 0.0 {
+                fail bml.core.Error.InvalidConfig { code: 2002 }
+            }
+        }
+    }
+
+    // Inverse scaling: repeated quasi-triangular square roots until ||S - I||_1 <= 0.15
+    let s = tv.clone()
+    let sqrts: u64 = 0
+    let theta = 0.15
+    while sqrts < 64 && mf_norm1_minus_eye(s, n) > theta {
+        s = mf_sqrtm_quasi_tri(s, n)?
+        sqrts += 1
+    }
+
+    // X = S - I
+    let x = std.Vec.filled<f64>(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            let idx = i * n + j
+            x[idx] = s[idx] - (if i == j { 1.0 } else { 0.0 })
+        }
+    }
+
+    // Exact [8/8] diagonal Pade approximant to log(I + X) via 8-point Gauss-Legendre on [0, 1]
+    let nodes: [f64; 8] = [
+        0.019855071751231912,
+        0.10166676129318664,
+        0.2372337950418355,
+        0.4082826787521751,
+        0.5917173212478248,
+        0.7627662049581645,
+        0.8983332387068134,
+        0.9801449282487681,
+    ]
+    let weights: [f64; 8] = [
+        0.05061426814518853,
+        0.11119051722668721,
+        0.15685332293894344,
+        0.18134189168918083,
+        0.18134189168918083,
+        0.15685332293894344,
+        0.11119051722668721,
+        0.05061426814518853,
+    ]
+
+    let acc = std.Vec.filled<f64>(n * n, 0.0)
+    for q in 0..8 {
+        let tj = nodes[q]
+        let wj = weights[q]
+        let denom = std.Vec.filled<f64>(n * n, 0.0)
+        for i in 0..n {
+            for j in 0..n {
+                let idx = i * n + j
+                denom[idx] = (if i == j { 1.0 } else { 0.0 }) + tj * x[idx]
+            }
+        }
+        let yj = solve_core_slices(denom.view_of(), x.view_of(), n, n)?
+        for idx in 0..(n * n) {
+            acc[idx] = acc[idx] + wj * yj[idx]
+        }
+    }
+
+    // Rescale by 2^sqrts
+    let scale: f64 = 1.0
+    for _ in 0..sqrts {
+        scale *= 2.0
+    }
+    for idx in 0..(n * n) {
+        acc[idx] = acc[idx] * scale
+    }
+
+    // Refresh exact diagonal blocks directly from original Schur factor T
+    for p in 0..nb {
+        let i = starts[p]
+        if sizes[p] == 1 {
+            acc[i * n + i] = tv[i * n + i].ln()
+        } else {
+            let alpha = 0.5 * (tv[i * n + i] + tv[(i + 1) * n + (i + 1)])
+            let beta = tv[i * n + (i + 1)]
+            let gamma = tv[(i + 1) * n + i]
+            let mu = (-(beta * gamma)).sqrt()
+            let u = std.f64.hypot(alpha, mu).ln()
+            let v = std.f64.atan2(mu, alpha)
+            acc[i * n + i] = u
+            acc[i * n + (i + 1)] = v * beta / mu
+            acc[(i + 1) * n + i] = v * gamma / mu
+            acc[(i + 1) * n + (i + 1)] = u
+        }
+    }
+
+    let z = bml.array.Array.from_vec_f64(n, n, move zv)?
+    let lt = bml.array.Array.from_vec_f64(n, n, move acc)?
+    let zl = z.matmul(lt)?
+    zl.matmul(z.transpose())?
+}
+
+/// Solve the continuous-time Sylvester equation `A X + X B = Q` for rectangular `X` (`m x n`),
+/// where `A` is `m x m`, `B` is `n x n`, and `Q` is `m x n`, via the Bartels-Stewart
+/// algorithm using real Schur decompositions of `A` and `B`.
+/// Fails `InvalidShape` if `a` or `b` is non-square, `EmptyInput` if any dimension is 0,
+/// `DimensionMismatch` if `q.shape() != (a.rows(), b.rows())`, `NonFinite` for non-finite
+/// entries, and `Singular` when `A` and `-B` share an eigenvalue.
+pub fn solve_sylvester(
+    a: bml.array.Array,
+    b: bml.array.Array,
+    q: bml.array.Array,
+) -> bml.array.Array fails { bml.core.Error } {
+    let m = a.rows()
+    if a.cols() != m {
+        fail bml.core.Error.InvalidShape { rows: m, cols: a.cols() }
+    }
+    let n = b.rows()
+    if b.cols() != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: b.cols() }
+    }
+    if m == 0 || n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if q.rows() != m {
+        fail bml.core.Error.DimensionMismatch { lhs: m, rhs: q.rows() }
+    }
+    if q.cols() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: q.cols() }
+    }
+    let av = a.to_f64_vec()
+    let bv = b.to_f64_vec()
+    let qv = q.to_f64_vec()
+    check_finite(av)?
+    check_finite(bv)?
+    check_finite(qv)?
+
+    // Real Schur decompositions A = U R U^T and B = V S V^T
+    let (rv, uv) = mf_schur_core(av, m)?
+    let (sv, vv) = mf_schur_core(bv, n)?
+    let u_mat = bml.array.Array.from_vec_f64(m, m, move uv)?
+    let v_mat = bml.array.Array.from_vec_f64(n, n, move vv)?
+    let q_f64 = bml.array.Array.from_vec_f64(m, n, move qv)?
+
+    // C = U^T Q V
+    let c_mat = u_mat.transpose().matmul(q_f64)?.matmul(v_mat)?
+    let cv = c_mat.to_f64_vec()
+
+    let (r_starts, r_sizes) = mf_schur_blocks(rv, m)
+    let (s_starts, s_sizes) = mf_schur_blocks(sv, n)
+    let nr = r_starts.len()
+    let ns = s_starts.len()
+
+    // Solve R Y + Y S = C: column blocks l = 0..ns (left to right),
+    // row blocks p = nr-1 down to 0 (bottom to top).
+    let yv = std.Vec.filled<f64>(m * n, 0.0)
+    for l in 0..ns {
+        let ls = s_starts[l]
+        let lsz = s_sizes[l]
+        let s_ll: Vec<f64> = []
+        for ii in 0..lsz {
+            for jj in 0..lsz {
+                s_ll.push(sv[(ls + ii) * n + (ls + jj)])
+            }
+        }
+        for step in 0..nr {
+            let p = nr - 1 - step
+            let ps = r_starts[p]
+            let psz = r_sizes[p]
+            let pe = ps + psz
+            let r_pp: Vec<f64> = []
+            for ii in 0..psz {
+                for jj in 0..psz {
+                    r_pp.push(rv[(ps + ii) * m + (ps + jj)])
+                }
+            }
+            let rhs: Vec<f64> = []
+            for ii in 0..psz {
+                for jj in 0..lsz {
+                    let val = cv[(ps + ii) * n + (ls + jj)]
+                    for k in pe..m {
+                        val -= rv[(ps + ii) * m + k] * yv[k * n + (ls + jj)]
+                    }
+                    for j in 0..ls {
+                        val -= yv[(ps + ii) * n + j] * sv[j * n + (ls + jj)]
+                    }
+                    rhs.push(val)
+                }
+            }
+            let sol = mf_solve_small_sylvester(r_pp, psz, s_ll, lsz, rhs)?
+            for ii in 0..psz {
+                for jj in 0..lsz {
+                    yv[(ps + ii) * n + (ls + jj)] = sol[ii * lsz + jj]
+                }
+            }
+        }
+    }
+
+    // Back-transform X = U Y V^T
+    let y_mat = bml.array.Array.from_vec_f64(m, n, move yv)?
+    u_mat.matmul(y_mat)?.matmul(v_mat.transpose())?
+}

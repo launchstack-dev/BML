@@ -1,0 +1,184 @@
+namespace bml.linalg
+
+priv fn mf_t_max_diff(a: bml.array.Array, b: bml.array.Array) -> f64 fails { bml.core.Error } {
+    let av = a.to_f64_vec()
+    let bv = b.to_f64_vec()
+    if av.len() != bv.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: av.len(), rhs: bv.len() }
+    }
+    let worst: f64 = 0.0
+    for i in 0..av.len() {
+        let d = (av[i] - bv[i]).abs()
+        if d > worst {
+            worst = d
+        }
+    }
+    worst
+}
+
+test "schur reconstructs A = Z T Z^T with orthogonal Z on real and complex spectra" {
+    let a = bml.array.Array.from_f64(
+        4,
+        4,
+        [
+            2.0, -1.5, 0.8, 0.3,
+            1.2, 0.5, -2.0, 0.7,
+            -0.6, 1.8, 1.5, -1.1,
+            0.4, -0.9, 0.5, 3.0,
+        ],
+    )?
+    let sc = schur(a)?
+    let recon = sc.z.matmul(sc.t)?.matmul(sc.z.transpose())?
+    assert mf_t_max_diff(recon, a)? < 1e-12
+    let orth = sc.z.transpose().matmul(sc.z)?
+    assert mf_t_max_diff(orth, bml.array.Array.identity(4))? < 1e-12
+    // Strict lower triangle below subdiagonal must be zero
+    for i in 2..4 {
+        for j in 0..(i - 1) {
+            assert sc.t.get(i, j)?.abs() < 1e-13
+        }
+    }
+}
+
+test "sqrtm satisfies X^2 = A on SPD, non-normal, and 2D rotation matrices" {
+    // 1. 4x4 SPD matrix
+    let spd = bml.array.Array.from_f64(
+        4,
+        4,
+        [
+            4.5, 1.0, -0.5, 0.25,
+            1.0, 3.5, 0.75, -0.5,
+            -0.5, 0.75, 3.0, 0.5,
+            0.25, -0.5, 0.5, 5.0,
+        ],
+    )?
+    let s_spd = sqrtm(spd)?
+    assert mf_t_max_diff(s_spd.matmul(s_spd)?, spd)? < 1e-12
+    // SPD square root is also symmetric
+    assert mf_t_max_diff(s_spd, s_spd.transpose())? < 1e-12
+
+    // 2. Non-normal upper triangular matrix with repeated eigenvalue
+    let tri = bml.array.Array.from_f64(
+        3,
+        3,
+        [4.0, 4.0, 1.0, 0.0, 4.0, 2.0, 0.0, 0.0, 9.0],
+    )?
+    let s_tri = sqrtm(tri)?
+    assert mf_t_max_diff(s_tri.matmul(s_tri)?, tri)? < 1e-12
+
+    // 3. Rotation by theta = 2.0 rad (complex conjugate eigenvalues in left half-plane!)
+    let theta: f64 = 2.0
+    let rot = bml.array.Array.from_f64(2, 2, [theta.cos(), -theta.sin(), theta.sin(), theta.cos()])?
+    let half_rot = sqrtm(rot)?
+    let exp_half = bml.array.Array.from_f64(
+        2,
+        2,
+        [(0.5 * theta).cos(), -(0.5 * theta).sin(), (0.5 * theta).sin(), (0.5 * theta).cos()],
+    )?
+    assert mf_t_max_diff(half_rot, exp_half)? < 1e-12
+    assert mf_t_max_diff(half_rot.matmul(half_rot)?, rot)? < 1e-12
+}
+
+test "logm satisfies expm(logm(A)) = A on SPD, non-normal, scaled, and rotation matrices" {
+    // 1. Identity -> Zero
+    let eye = bml.array.Array.identity(3)
+    assert mf_t_max_diff(logm(eye)?, bml.array.Array.zeros(.F64, 3, 3)?)? < 1e-14
+
+    // 2. 4x4 SPD matrix
+    let spd = bml.array.Array.from_f64(
+        4,
+        4,
+        [
+            4.5, 1.0, -0.5, 0.25,
+            1.0, 3.5, 0.75, -0.5,
+            -0.5, 0.75, 3.0, 0.5,
+            0.25, -0.5, 0.5, 5.0,
+        ],
+    )?
+    let l_spd = logm(spd)?
+    assert mf_t_max_diff(expm(l_spd)?, spd)? < 1e-11
+    assert mf_t_max_diff(l_spd, l_spd.transpose())? < 1e-12
+
+    // 3. Large-norm non-normal matrix exercising repeated inverse scaling square roots
+    let big = bml.array.Array.from_f64(
+        3,
+        3,
+        [20.0, 8.0, -3.0, 0.0, 12.0, 5.0, 0.0, 0.0, 4.0],
+    )?
+    let l_big = logm(big)?
+    assert mf_t_max_diff(expm(l_big)?, big)? < 1e-10
+
+    // 4. Rotation by theta = 2.0 rad -> skew-symmetric [[0, -2], [2, 0]]
+    let theta: f64 = 2.0
+    let rot = bml.array.Array.from_f64(2, 2, [theta.cos(), -theta.sin(), theta.sin(), theta.cos()])?
+    let l_rot = logm(rot)?
+    let expected_skew = bml.array.Array.from_f64(2, 2, [0.0, -theta, theta, 0.0])?
+    assert mf_t_max_diff(l_rot, expected_skew)? < 1e-12
+}
+
+test "solve_sylvester solves rectangular A X + X B = Q across 1x1 and 2x2 Schur blocks" {
+    // Tall 3x2: A (3x3 with complex conjugate pair + real), B (2x2 non-symmetric)
+    let a3 = bml.array.Array.from_f64(
+        3,
+        3,
+        [
+            1.0, -2.0, 0.5,
+            2.0, 1.0, -0.7,
+            0.3, -0.4, 3.5,
+        ],
+    )?
+    let b2 = bml.array.Array.from_f64(2, 2, [2.0, 1.5, -0.5, 4.0])?
+    let q32 = bml.array.Array.from_f64(3, 2, [1.0, -2.0, 3.5, 0.5, -1.5, 2.5])?
+    let x32 = solve_sylvester(a3, b2, q32)?
+    assert x32.shape() == (3, 2)
+    let res32 = a3.matmul(x32)?.add(x32.matmul(b2)?)?
+    assert mf_t_max_diff(res32, q32)? < 1e-12
+
+    // Wide 2x4: A (2x2 complex pair), B (4x4 with two complex pairs)
+    let a2 = bml.array.Array.from_f64(2, 2, [0.5, -1.8, 1.8, 0.5])?
+    let b4 = bml.array.Array.from_f64(
+        4,
+        4,
+        [
+            1.5, -1.0, 0.4, -0.2,
+            1.0, 1.5, 0.3, 0.5,
+            -0.2, 0.6, 2.5, -2.0,
+            0.1, -0.3, 2.0, 2.5,
+        ],
+    )?
+    let q24 = bml.array.Array.from_f64(2, 4, [2.0, -1.0, 0.5, 3.0, -0.5, 4.0, -2.0, 1.5])?
+    let x24 = solve_sylvester(a2, b4, q24)?
+    assert x24.shape() == (2, 4)
+    let res24 = a2.matmul(x24)?.add(x24.matmul(b4)?)?
+    assert mf_t_max_diff(res24, q24)? < 1e-12
+}
+
+test "matfun reports typed errors for invalid shapes, negative real eigenvalues, and singular Sylvester" {
+    let rect = bml.array.Array.from_f64(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?
+    let bad_sq = try { sqrtm(rect)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, err => fail err }
+    assert bad_sq
+    let bad_lg = try { logm(rect)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, err => fail err }
+    assert bad_lg
+
+    let neg_eig = bml.array.Array.from_f64(2, 2, [-2.0, 0.0, 0.0, 3.0])?
+    let bad_neg_sqrt = try { sqrtm(neg_eig)?; false } catch { bml.core.Error.InvalidConfig { code: 2001 } => true, err => fail err }
+    assert bad_neg_sqrt
+    let bad_neg_log = try { logm(neg_eig)?; false } catch { bml.core.Error.InvalidConfig { code: 2002 } => true, err => fail err }
+    assert bad_neg_log
+
+    let zero_eig = bml.array.Array.from_f64(2, 2, [0.0, 1.0, 0.0, 2.0])?
+    let bad_zero_log = try { logm(zero_eig)?; false } catch { bml.core.Error.Singular { pivot: _ } => true, err => fail err }
+    assert bad_zero_log
+
+    // Singular Sylvester: A and -B share eigenvalue 2.0 (2.0 + (-2.0) == 0.0)
+    let sa = bml.array.Array.from_f64(2, 2, [2.0, 0.0, 0.0, 3.0])?
+    let sb = bml.array.Array.from_f64(2, 2, [-2.0, 0.0, 0.0, 5.0])?
+    let sq = bml.array.Array.from_f64(2, 2, [1.0, 1.0, 1.0, 1.0])?
+    let bad_sylv = try { solve_sylvester(sa, sb, sq)?; false } catch { bml.core.Error.Singular { pivot: _ } => true, err => fail err }
+    assert bad_sylv
+
+    // Dimension mismatch in solve_sylvester
+    let bad_q = bml.array.Array.from_f64(3, 2, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])?
+    let bad_sylv_dim = try { solve_sylvester(sa, sb, bad_q)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true, err => fail err }
+    assert bad_sylv_dim
+}

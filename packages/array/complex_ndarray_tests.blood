@@ -1,0 +1,188 @@
+namespace bml.array
+
+priv fn cnd_t_close(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+test "complex ndarray constructors, metadata, real/imag, get/set" {
+    let z = ComplexNdArray.zeros([2, 3])?
+    assert z.ndim() == 2
+    assert z.len() == 6
+    assert !z.is_empty()
+    assert z.is_contiguous()
+    assert z.shape() == [2u64, 3]
+    assert z.strides() == [3u64, 1]
+    assert z.offset() == 0
+    assert z.sum_all() == (0.0, 0.0)
+
+    let o = ComplexNdArray.ones([2, 2])?
+    assert o.sum_all() == (4.0, 0.0)
+
+    let f = ComplexNdArray.full([2, 3], 1.5, -2.5)?
+    assert f.get([1, 2])? == (1.5, -2.5)
+    f.set([0, 1], 4.0, 3.0)?
+    assert f.get([0, 1])? == (4.0, 3.0)
+
+    let re_nd = NdArray.from_f64([2, 2], [1.0, -2.0, 3.0, -4.0])?
+    let im_nd = NdArray.from_f64([2, 2], [0.5, 1.5, -2.5, -3.5])?
+    let c = ComplexNdArray.from_ndarrays(re_nd, im_nd)?
+    assert c.real().to_f64_vec() == [1.0, -2.0, 3.0, -4.0]
+    assert c.imag().to_f64_vec() == [0.5, 1.5, -2.5, -3.5]
+
+    let r_only = ComplexNdArray.from_real(re_nd)
+    assert r_only.to_re_vec() == [1.0, -2.0, 3.0, -4.0]
+    assert r_only.to_im_vec() == [0.0, 0.0, 0.0, 0.0]
+
+    let p = ComplexNdArray.from_pairs([2], [(3.0, 4.0), (-1.0, 0.0)])?
+    assert p.get([0])? == (3.0, 4.0)
+    assert p.get([1])? == (-1.0, 0.0)
+
+    let empty = ComplexNdArray.zeros([2, 0, 3])?
+    assert empty.is_empty()
+    assert empty.sum_all() == (0.0, 0.0)
+}
+
+test "complex ndarray conj, abs, angle across all four quadrants" {
+    let c = ComplexNdArray.from_re_im(
+        [2, 2],
+        [3.0, -1.0, -1.0, 0.0],
+        [4.0, 1.0, -1.0, -2.0],
+    )?
+    let cj = c.conj()
+    assert cj.to_re_vec() == [3.0, -1.0, -1.0, 0.0]
+    assert cj.to_im_vec() == [-4.0, -1.0, 1.0, 2.0]
+
+    let mag = c.abs()
+    assert cnd_t_close(mag.get([0, 0])?, 5.0, 1e-14)
+    assert cnd_t_close(mag.get([0, 1])?, 2.0f64.sqrt(), 1e-14)
+    assert cnd_t_close(mag.get([1, 0])?, 2.0f64.sqrt(), 1e-14)
+    assert cnd_t_close(mag.get([1, 1])?, 2.0, 1e-14)
+
+    let ang = c.angle()
+    let pi = std.f64.PI
+    assert cnd_t_close(ang.get([0, 0])?, std.f64.atan2(4.0, 3.0), 1e-14)
+    assert cnd_t_close(ang.get([0, 1])?, 0.75 * pi, 1e-14)
+    assert cnd_t_close(ang.get([1, 0])?, -0.75 * pi, 1e-14)
+    assert cnd_t_close(ang.get([1, 1])?, -0.5 * pi, 1e-14)
+
+    // Smith's division handles extreme magnitudes without overflow in c^2 + d^2
+    let huge = ComplexNdArray.from_re_im([2], [1e200, 3e200], [2e200, -4e200])?
+    let div_self = huge.div(huge)?
+    assert cnd_t_close(div_self.get([0])?.0, 1.0, 1e-14)
+    assert cnd_t_close(div_self.get([0])?.1, 0.0, 1e-14)
+    assert cnd_t_close(div_self.get([1])?.0, 1.0, 1e-14)
+    assert cnd_t_close(div_self.get([1])?.1, 0.0, 1e-14)
+}
+
+test "complex ndarray broadcasting add, sub, mul, div" {
+    // Shape [2, 1, 2] broadcast with [3, 2] -> [2, 3, 2]
+    let a = ComplexNdArray.from_re_im(
+        [2, 1, 2],
+        [1.0, 2.0, 3.0, 4.0],
+        [0.5, -1.0, 1.5, -2.0],
+    )?
+    let b = ComplexNdArray.from_re_im(
+        [3, 2],
+        [2.0, -1.0, 0.5, 3.0, -2.0, 1.0],
+        [1.0, 2.0, -1.5, 0.5, 1.0, -1.0],
+    )?
+    let s = a.add(b)?
+    assert s.shape() == [2u64, 3, 2]
+    assert s.get([0, 0, 0])? == (3.0, 1.5)
+    assert s.get([1, 2, 1])? == (5.0, -3.0)
+
+    let diff = s.sub(b)?
+    assert cnd_t_close(diff.get([1, 2, 1])?.0, 4.0, 1e-14)
+    assert cnd_t_close(diff.get([1, 2, 1])?.1, -2.0, 1e-14)
+
+    let prod = a.mul(b)?
+    // a[0,0,0] = 1 + 0.5i, b[0,0] = 2 + 1i -> (2 - 0.5) + (1 + 1)i = 1.5 + 2.0i
+    assert cnd_t_close(prod.get([0, 0, 0])?.0, 1.5, 1e-14)
+    assert cnd_t_close(prod.get([0, 0, 0])?.1, 2.0, 1e-14)
+
+    let quot = prod.div(b)?
+    assert cnd_t_close(quot.get([0, 0, 0])?.0, 1.0, 1e-13)
+    assert cnd_t_close(quot.get([0, 0, 0])?.1, 0.5, 1e-13)
+    assert cnd_t_close(quot.get([1, 1, 1])?.0, 4.0, 1e-13)
+    assert cnd_t_close(quot.get([1, 1, 1])?.1, -2.0, 1e-13)
+}
+
+test "complex ndarray transpose, permute, reshape, matmul_2d, and reductions" {
+    let m1 = ComplexNdArray.from_re_im(
+        [2, 3],
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        [0.5, -0.5, 1.0, -1.0, 2.0, 0.0],
+    )?
+    let m1_t = m1.transpose()
+    assert m1_t.shape() == [3u64, 2]
+    assert !m1_t.is_contiguous()
+    assert m1_t.get([2, 1])? == (6.0, 0.0)
+    assert m1_t.get([1, 0])? == (2.0, -0.5)
+
+    let m1_tc = m1_t.to_contiguous()
+    assert m1_tc.is_contiguous()
+    assert m1_tc.get([1, 0])? == (2.0, -0.5)
+
+    let r = m1_t.reshape([6])?
+    assert r.shape() == [6u64]
+    assert r.get([0])? == (1.0, 0.5)
+    assert r.get([1])? == (4.0, -1.0)
+
+    // 3D permute
+    let t3 = ComplexNdArray.from_re_im(
+        [2, 2, 3],
+        [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+        [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2],
+    )?
+    let p3 = t3.permute([2, 0, 1])?
+    assert p3.shape() == [3u64, 2, 2]
+    assert p3.get([2, 1, 1])? == (12.0, 1.2)
+
+    // matmul_2d: (M1 @ M1^H) is Hermitian positive semi-definite with real diagonal
+    let m1_h = m1.transpose().conj()
+    let gram = m1.matmul_2d(m1_h)?
+    assert gram.shape() == [2u64, 2]
+    assert cnd_t_close(gram.get([0, 0])?.1, 0.0, 1e-14)
+    assert cnd_t_close(gram.get([1, 1])?.1, 0.0, 1e-14)
+    // Off-diagonal entries are complex conjugates
+    assert cnd_t_close(gram.get([0, 1])?.0, gram.get([1, 0])?.0, 1e-14)
+    assert cnd_t_close(gram.get([0, 1])?.1, -gram.get([1, 0])?.1, 1e-14)
+
+    // Reductions: sum_all and sum_axis (keepdims false/true, plus 1-D -> 0-D)
+    let sa = t3.sum_all()
+    assert cnd_t_close(sa.0, 78.0, 1e-13)
+    assert cnd_t_close(sa.1, 7.8, 1e-13)
+
+    let sax0 = t3.sum_axis(0, false)?
+    assert sax0.shape() == [2u64, 3]
+    assert cnd_t_close(sax0.get([0, 0])?.0, 8.0, 1e-14)
+    assert cnd_t_close(sax0.get([0, 0])?.1, 0.8, 1e-14)
+
+    let sax2k = t3.sum_axis(2, true)?
+    assert sax2k.shape() == [2u64, 2, 1]
+    assert cnd_t_close(sax2k.get([1, 1, 0])?.0, 33.0, 1e-14)
+    assert cnd_t_close(sax2k.get([1, 1, 0])?.1, 3.3, 1e-14)
+
+    let v1 = ComplexNdArray.from_re_im([3], [1.0, 2.0, 3.0], [-1.0, 4.0, 0.5])?
+    let s0d = v1.sum_axis(0, false)?
+    assert s0d.ndim() == 0
+    assert s0d.get([])? == (6.0, 3.5)
+}
+
+test "complex ndarray typed error handling" {
+    let bad_len = try { ComplexNdArray.from_re_im([2, 2], [1.0, 2.0, 3.0, 4.0], [1.0, 2.0])?; false } catch { bml.core.Error.ShapeMismatch { rows: _, cols: _, len: _ } => true, err => fail err }
+    assert bad_len
+
+    let a = ComplexNdArray.zeros([2, 3])?
+    let bad_bcast = try { a.add(ComplexNdArray.zeros([2, 2])?)?; false } catch { bml.core.Error.BroadcastMismatch { lhs_rows: _, lhs_cols: _, rhs_rows: _, rhs_cols: _ } => true, err => fail err }
+    assert bad_bcast
+
+    let bad_mm_rank = try { ComplexNdArray.zeros([2, 2, 2])?.matmul_2d(a)?; false } catch { bml.core.Error.InvalidShape { rows: 3, cols: 2 } => true, err => fail err }
+    assert bad_mm_rank
+
+    let bad_mm_dim = try { a.matmul_2d(a)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 3, rhs: 2 } => true, err => fail err }
+    assert bad_mm_dim
+
+    let bad_ax = try { a.sum_axis(2, false)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 2, len: 2 } => true, err => fail err }
+    assert bad_ax
+}
