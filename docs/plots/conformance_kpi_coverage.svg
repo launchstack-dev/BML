@@ -1,17 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 628" width="1040" height="628" role="img" aria-label="BML Verification KPIs and Oracle Conformance Cassette Coverage">
 <title>BML Verification KPIs and Oracle Conformance Cassette Coverage</title>
-<desc>Executive KPI tiles plus horizontal bar chart of all 318 passing oracle conformance cassettes across 15 API families.</desc>
+<desc>Executive KPI tiles plus horizontal bar chart of all 324 passing oracle conformance cassettes across 15 API families.</desc>
 <rect x="0" y="0" width="1040" height="628" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
 <text x="28.0" y="34.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a" text-anchor="start">BML Verification KPIs &amp; Oracle Conformance Coverage</text>
 <text x="28.0" y="55.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="400" fill="#475569" text-anchor="start">Verified via tools/stage1-e2e.sh and tools/run-kaggle-benchmarks.sh (all pure-Blood default runtime checks green).</text>
 <rect x="28.0" y="72.0" width="152.0" height="74.0" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
 <rect x="28.0" y="72.0" width="4" height="74.0" rx="2" fill="#c81e1e"/>
-<text x="42.0" y="101.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="20" font-weight="700" fill="#c81e1e" text-anchor="start">462 / 462</text>
+<text x="42.0" y="101.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="20" font-weight="700" fill="#c81e1e" text-anchor="start">496 / 496</text>
 <text x="42.0" y="120.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">Unit tests</text>
-<text x="42.0" y="135.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="10.2" font-weight="400" fill="#64748b" text-anchor="start">443 pure + 19 bml.gpu</text>
+<text x="42.0" y="135.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="10.2" font-weight="400" fill="#64748b" text-anchor="start">477 pure + 19 bml.gpu</text>
 <rect x="194.0" y="72.0" width="152.0" height="74.0" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
 <rect x="194.0" y="72.0" width="4" height="74.0" rx="2" fill="#2563eb"/>
-<text x="208.0" y="101.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="20" font-weight="700" fill="#2563eb" text-anchor="start">318 / 318</text>
+<text x="208.0" y="101.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="20" font-weight="700" fill="#2563eb" text-anchor="start">324 / 324</text>
 <text x="208.0" y="120.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">Oracle cassettes</text>
 <text x="208.0" y="135.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="10.2" font-weight="400" fill="#64748b" text-anchor="start">15 API families</text>
 <rect x="360.0" y="72.0" width="152.0" height="74.0" rx="8" fill="#f8fafc" stroke="#cbd5e1"/>
@@ -34,7 +34,7 @@
 <text x="872.0" y="101.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="20" font-weight="700" fill="#2563eb" text-anchor="start">4 / 4</text>
 <text x="872.0" y="120.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0f172a" text-anchor="start">Thread invariant</text>
 <text x="872.0" y="135.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="10.2" font-weight="400" fill="#64748b" text-anchor="start">1, 2, 4, 16 threads</text>
-<text x="28.0" y="174.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="start">Passing oracle conformance cassettes by API family (318 total, 100% pass rate)</text>
+<text x="28.0" y="174.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#0f172a" text-anchor="start">Passing oracle conformance cassettes by API family (324 total, 100% pass rate)</text>
 <rect x="180" y="186" width="670" height="396" fill="#f8fafc" stroke="#e2e8f0"/>
 <line x1="180.0" y1="186" x2="180.0" y2="582" stroke="#e2e8f0" stroke-dasharray="3,3"/>
 <text x="180.0" y="600.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">0</text>
@@ -52,28 +52,28 @@
 <text x="761.6" y="600.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="11" font-weight="400" fill="#64748b" text-anchor="middle">60</text>
 <text x="168.0" y="206.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">torch</text>
 <rect x="180" y="194.0" width="620.4" height="16" rx="2.5" fill="#991b1b"/>
-<text x="862.0" y="206.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">64 cassettes (20.1%)</text>
+<text x="862.0" y="206.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">64 cassettes (19.8%)</text>
 <rect x="28" y="215" width="984" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
 <text x="168.0" y="232.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">array</text>
-<rect x="180" y="220.0" width="581.6" height="16" rx="2.5" fill="#991b1b"/>
-<text x="862.0" y="232.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">60 cassettes (18.9%)</text>
+<rect x="180" y="220.0" width="591.3" height="16" rx="2.5" fill="#991b1b"/>
+<text x="862.0" y="232.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">61 cassettes (18.8%)</text>
 <text x="168.0" y="258.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">sci</text>
-<rect x="180" y="246.0" width="465.3" height="16" rx="2.5" fill="#991b1b"/>
-<text x="862.0" y="258.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">48 cassettes (15.1%)</text>
+<rect x="180" y="246.0" width="494.4" height="16" rx="2.5" fill="#991b1b"/>
+<text x="862.0" y="258.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">51 cassettes (15.7%)</text>
 <rect x="28" y="267" width="984" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
 <text x="168.0" y="284.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">ml</text>
 <rect x="180" y="272.0" width="397.4" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="284.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">41 cassettes (12.9%)</text>
+<text x="862.0" y="284.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">41 cassettes (12.7%)</text>
 <text x="168.0" y="310.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">statsmodels</text>
 <rect x="180" y="298.0" width="329.6" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="310.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">34 cassettes (10.7%)</text>
+<text x="862.0" y="310.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">34 cassettes (10.5%)</text>
 <rect x="28" y="319" width="984" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
 <text x="168.0" y="336.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">frame</text>
 <rect x="180" y="324.0" width="174.5" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="336.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">18 cassettes ( 5.7%)</text>
+<text x="862.0" y="336.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">18 cassettes ( 5.6%)</text>
 <text x="168.0" y="362.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">linalg</text>
-<rect x="180" y="350.0" width="145.4" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="362.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">15 cassettes ( 4.7%)</text>
+<rect x="180" y="350.0" width="164.8" height="16" rx="2.5" fill="#c81e1e"/>
+<text x="862.0" y="362.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start">17 cassettes ( 5.2%)</text>
 <rect x="28" y="371" width="984" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
 <text x="168.0" y="388.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">vision</text>
 <rect x="180" y="376.0" width="77.5" height="16" rx="2.5" fill="#c81e1e"/>
@@ -91,7 +91,7 @@
 <rect x="28" y="475" width="984" height="26" fill="#f1f5f9" fill-opacity="0.4"/>
 <text x="168.0" y="492.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">metrics</text>
 <rect x="180" y="480.0" width="48.5" height="16" rx="2.5" fill="#c81e1e"/>
-<text x="862.0" y="492.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start"> 5 cassettes ( 1.6%)</text>
+<text x="862.0" y="492.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start"> 5 cassettes ( 1.5%)</text>
 <text x="168.0" y="518.0" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif" font-size="12" font-weight="600" fill="#0f172a" text-anchor="end">logistic</text>
 <rect x="180" y="506.0" width="19.4" height="16" rx="2.5" fill="#c81e1e"/>
 <text x="862.0" y="518.0" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="500" fill="#475569" text-anchor="start"> 2 cassettes ( 0.6%)</text>

@@ -58,6 +58,13 @@ def ndarray_expr(desc: dict[str, Any]) -> str:
     return f"bml.array.NdArray.from_f64([{shape_lit}], [{flat}])?"
 
 
+def complex_ndarray_expr(re_desc: dict[str, Any], im_desc: dict[str, Any]) -> str:
+    shape_lit = ", ".join(f"{int(d)}u64" for d in re_desc["shape"])
+    re_flat = ", ".join(flit(float(v), "f64") for v in flatten_nested(re_desc["data"]))
+    im_flat = ", ".join(flit(float(v), "f64") for v in flatten_nested(im_desc["data"]))
+    return f"bml.array.ComplexNdArray.from_re_im([{shape_lit}], [{re_flat}], [{im_flat}])?"
+
+
 def image_expr(desc: dict[str, Any]) -> str:
     c, h, w = [int(d) for d in desc["shape"]]
     flat = ", ".join(flit(float(v), "f64") for v in flatten_nested(desc["data"]))
@@ -271,6 +278,60 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("take_flat", "take_flat", "jvec_f64"),
                 ("take_axis1", "take_axis1", "jndarray"),
                 ("argsort_stable", "argsort_stable", "jvec_i64"),
+            ]
+        elif op == "complex_ndarray_ops_and_matmul":
+            rs_lit = ", ".join(f"{int(d)}u64" for d in opts["reshape_dims"])
+            sum_ax = int(opts["sum_axis"])
+            kd_lit = "true" if opts["keepdims"] else "false"
+            lines.append(f"let ca = {complex_ndarray_expr(inputs['a_re'], inputs['a_im'])}")
+            lines.append(f"let cb = {complex_ndarray_expr(inputs['b_re'], inputs['b_im'])}")
+            lines.append(f"let cm1 = {complex_ndarray_expr(inputs['m1_re'], inputs['m1_im'])}")
+            lines.append(f"let cm2 = {complex_ndarray_expr(inputs['m2_re'], inputs['m2_im'])}")
+            lines.append("let add_c = ca.add(cb)?")
+            lines.append("let sub_c = ca.sub(cb)?")
+            lines.append("let mul_c = ca.mul(cb)?")
+            lines.append("let div_c = ca.div(cb)?")
+            lines.append("let conj_a = ca.conj()")
+            lines.append("let abs_a = ca.abs()")
+            lines.append("let angle_a = ca.angle()")
+            lines.append("let tr_m1 = cm1.transpose()")
+            lines.append(f"let rs_add = add_c.reshape([{rs_lit}])?")
+            lines.append("let mm_c = cm1.matmul_2d(cm2)?")
+            lines.append("let sa = add_c.sum_all()")
+            lines.append(f"let sax1 = add_c.sum_axis({sum_ax}u64, {kd_lit})?")
+            lines.append("let add_re = add_c.real(); let add_im = add_c.imag()")
+            lines.append("let sub_re = sub_c.real(); let sub_im = sub_c.imag()")
+            lines.append("let mul_re = mul_c.real(); let mul_im = mul_c.imag()")
+            lines.append("let div_re = div_c.real(); let div_im = div_c.imag()")
+            lines.append("let conj_re = conj_a.real(); let conj_im = conj_a.imag()")
+            lines.append("let transpose_re = tr_m1.real(); let transpose_im = tr_m1.imag()")
+            lines.append("let reshape_re = rs_add.real(); let reshape_im = rs_add.imag()")
+            lines.append("let matmul_re = mm_c.real(); let matmul_im = mm_c.imag()")
+            lines.append("let sum_all_re = sa.0; let sum_all_im = sa.1")
+            lines.append("let sum_axis1_re = sax1.real(); let sum_axis1_im = sax1.imag()")
+            outputs += [
+                ("add_re", "add_re", "jndarray"),
+                ("add_im", "add_im", "jndarray"),
+                ("sub_re", "sub_re", "jndarray"),
+                ("sub_im", "sub_im", "jndarray"),
+                ("mul_re", "mul_re", "jndarray"),
+                ("mul_im", "mul_im", "jndarray"),
+                ("div_re", "div_re", "jndarray"),
+                ("div_im", "div_im", "jndarray"),
+                ("conj_re", "conj_re", "jndarray"),
+                ("conj_im", "conj_im", "jndarray"),
+                ("abs_a", "abs_a", "jndarray"),
+                ("angle_a", "angle_a", "jndarray"),
+                ("transpose_re", "transpose_re", "jndarray"),
+                ("transpose_im", "transpose_im", "jndarray"),
+                ("reshape_re", "reshape_re", "jndarray"),
+                ("reshape_im", "reshape_im", "jndarray"),
+                ("matmul_re", "matmul_re", "jndarray"),
+                ("matmul_im", "matmul_im", "jndarray"),
+                ("sum_all_re", "sum_all_re", "jf64"),
+                ("sum_all_im", "sum_all_im", "jf64"),
+                ("sum_axis1_re", "sum_axis1_re", "jndarray"),
+                ("sum_axis1_im", "sum_axis1_im", "jndarray"),
             ]
         else:
             a = v["a"]
@@ -578,6 +639,24 @@ def emit_case(fx: dict[str, Any]) -> str:
             outputs += [
                 ("expm_small", "expm_small", "jarray"),
                 ("expm_large", "expm_large", "jarray"),
+            ]
+        elif op == "sqrtm_and_logm":
+            lines.append(f"let sqrtm_spd = bml.linalg.sqrtm({v['a_spd']})?")
+            lines.append(f"let logm_spd = bml.linalg.logm({v['a_spd']})?")
+            lines.append(f"let sqrtm_nonsym = bml.linalg.sqrtm({v['a_nonsym']})?")
+            lines.append(f"let logm_nonsym = bml.linalg.logm({v['a_nonsym']})?")
+            outputs += [
+                ("sqrtm_spd", "sqrtm_spd", "jarray"),
+                ("logm_spd", "logm_spd", "jarray"),
+                ("sqrtm_nonsym", "sqrtm_nonsym", "jarray"),
+                ("logm_nonsym", "logm_nonsym", "jarray"),
+            ]
+        elif op == "solve_sylvester":
+            lines.append(f"let x_tall = bml.linalg.solve_sylvester({v['a_3x3']}, {v['b_2x2']}, {v['q_3x2']})?")
+            lines.append(f"let x_wide = bml.linalg.solve_sylvester({v['a_2x2']}, {v['b_4x4']}, {v['q_2x4']})?")
+            outputs += [
+                ("x_tall", "x_tall", "jarray"),
+                ("x_wide", "x_wide", "jarray"),
             ]
         else:
             raise ValueError(f"unsupported linalg operation {op}")
@@ -1180,6 +1259,76 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("ho_final", "ho_final", "jvec_f64"),
                 ("lv_mid", "lv_mid", "jvec_f64"),
                 ("lv_final", "lv_final", "jvec_f64"),
+            ]
+        elif op == "ndimage_filters_2d":
+            sr = flit(float(opts["sigma_r"]), "f64")
+            sc = flit(float(opts["sigma_c"]), "f64")
+            tr = flit(float(opts["truncate"]), "f64")
+            ur = int(opts["uniform_r"])
+            uc = int(opts["uniform_c"])
+            mr = int(opts["median_r"])
+            mc = int(opts["median_c"])
+            cv = flit(float(opts["cval"]), "f64")
+            lines.append(f"let gauss_reflect = bml.sci.gaussian_filter_2d({v['img']}, {sr}, {sc}, {tr}, .Reflect)?")
+            lines.append(f"let gauss_constant = bml.sci.gaussian_filter_2d({v['img']}, {sr}, {sc}, {tr}, .Constant {{ cval: {cv} }})?")
+            lines.append(f"let uniform_nearest = bml.sci.uniform_filter_2d({v['img']}, {ur}u64, {uc}u64, .Nearest)?")
+            lines.append(f"let uniform_wrap = bml.sci.uniform_filter_2d({v['img']}, {ur}u64, {uc}u64, .Wrap)?")
+            lines.append(f"let sobel_axis0_reflect = bml.sci.sobel_2d({v['img']}, 0u64, .Reflect)?")
+            lines.append(f"let sobel_axis1_constant = bml.sci.sobel_2d({v['img']}, 1u64, .Constant {{ cval: {cv} }})?")
+            lines.append(f"let median_reflect = bml.sci.median_filter_2d({v['img']}, {mr}u64, {mc}u64, .Reflect)?")
+            lines.append(f"let median_nearest = bml.sci.median_filter_2d({v['img']}, {mr}u64, {mc}u64, .Nearest)?")
+            outputs += [
+                ("gauss_reflect", "gauss_reflect", "jarray"),
+                ("gauss_constant", "gauss_constant", "jarray"),
+                ("uniform_nearest", "uniform_nearest", "jarray"),
+                ("uniform_wrap", "uniform_wrap", "jarray"),
+                ("sobel_axis0_reflect", "sobel_axis0_reflect", "jarray"),
+                ("sobel_axis1_constant", "sobel_axis1_constant", "jarray"),
+                ("median_reflect", "median_reflect", "jarray"),
+                ("median_nearest", "median_nearest", "jarray"),
+            ]
+        elif op == "linprog_ub_eq_bounds":
+            mi = int(opts["max_iter"])
+            mn = int(opts["max_nodes"])
+            is_int = "[" + ", ".join("true" if b else "false" for b in opts["mip_is_integer"]) + "]"
+            lines.append(
+                f"let r_lp = bml.sci.linprog({v['lp_c']}, .Some({v['lp_a_ub']}), .Some({v['lp_b_ub']}), .Some({v['lp_a_eq']}), .Some({v['lp_b_eq']}), .Some({v['lp_lb']}), .Some({v['lp_ub']}), {mi}u64)?"
+            )
+            lines.append(
+                f"let r_def = bml.sci.linprog({v['def_c']}, .Some({v['def_a_ub']}), .Some({v['def_b_ub']}), .Some({v['def_a_eq']}), .Some({v['def_b_eq']}), .None, .None, {mi}u64)?"
+            )
+            lines.append(
+                f"let r_mip = bml.sci.linprog_mip({v['mip_c']}, .Some({v['mip_a_ub']}), .Some({v['mip_b_ub']}), .None, .None, .Some({v['mip_lb']}), .Some({v['mip_ub']}), {is_int}, {mn}u64, {mi}u64)?"
+            )
+            outputs += [
+                ("lp_x", "r_lp.x", "jvec_f64"),
+                ("lp_fun", "r_lp.fun", "jf64"),
+                ("def_x", "r_def.x", "jvec_f64"),
+                ("def_fun", "r_def.fun", "jf64"),
+                ("mip_x", "r_mip.x", "jvec_f64"),
+                ("mip_fun", "r_mip.fun", "jf64"),
+            ]
+        elif op == "solve_ivp_bdf":
+            rt = flit(float(opts["rtol"]), "f64")
+            at = flit(float(opts["atol"]), "f64")
+            ms = int(opts["max_steps"])
+            k1 = flit(float(opts["rob_k1"]), "f64")
+            k2 = flit(float(opts["rob_k2"]), "f64")
+            k3 = flit(float(opts["rob_k3"]), "f64")
+            mu = flit(float(opts["vdp_mu"]), "f64")
+            lines.append(
+                f"let s_lin = bml.sci.solve_ivp_bdf_eval(bml.sci.OdeSystem.LinearMatrix {{ a: {v['lin_a']} }}, 0.0f64, {v['lin_t_eval']}, {v['lin_y0']}, {rt}, {at}, {ms}u64)?"
+            )
+            lines.append(
+                f"let s_rob = bml.sci.solve_ivp_bdf_eval(bml.sci.OdeSystem.Robertson {{ k1: {k1}, k2: {k2}, k3: {k3} }}, 0.0f64, {v['rob_t_eval']}, {v['rob_y0']}, {rt}, {at}, {ms}u64)?"
+            )
+            lines.append(
+                f"let s_vdp = bml.sci.solve_ivp_bdf_eval(bml.sci.OdeSystem.VanDerPol {{ mu: {mu} }}, 0.0f64, {v['vdp_t_eval']}, {v['vdp_y0']}, {rt}, {at}, {ms}u64)?"
+            )
+            outputs += [
+                ("lin_y", "s_lin.y", "jarray"),
+                ("rob_y", "s_rob.y", "jarray"),
+                ("vdp_y", "s_vdp.y", "jarray"),
             ]
         else:
             raise ValueError(f"unsupported sci operation {op}")

@@ -46,24 +46,26 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     import gen_array
+    import gen_linalg_array_ext
     import gen_linear
     import gen_logistic
     import gen_metrics
     import gen_numeric_core
     import gen_pipeline
     import gen_preprocessing
+    import gen_sci_ext
     import gen_selection
 
     builders = {
-        "array": lambda: gen_array.build() + gen_numeric_core.array_fancy_fixtures(),
+        "array": lambda: gen_array.build() + gen_numeric_core.array_fancy_fixtures() + gen_linalg_array_ext.array_ext_fixtures(),
         "preprocessing": gen_preprocessing.build,
         "linear": gen_linear.build,
         "logistic": gen_logistic.build,
         "metrics": gen_metrics.build,
         "selection": gen_selection.build,
         "pipeline": gen_pipeline.build,
-        "linalg": gen_numeric_core.linalg_fixtures,
-        "sci": gen_numeric_core.sci_fixtures,
+        "linalg": lambda: gen_numeric_core.linalg_fixtures() + gen_linalg_array_ext.linalg_ext_fixtures(),
+        "sci": lambda: gen_numeric_core.sci_fixtures() + gen_sci_ext.sci_ext_fixtures(),
     }
     if list(builders) != MODULES:
         raise SystemExit("module order mismatch")

@@ -234,6 +234,7 @@ pub fn case_ids() -> Vec<str> {
     ids.push("array/add_f64_bcast_row")
     ids.push("array/add_f64_same")
     ids.push("array/add_mixed_f64_f32")
+    ids.push("array/complex_ndarray_ops_and_matmul")
     ids.push("array/div_f32_bcast_col")
     ids.push("array/div_f32_bcast_row")
     ids.push("array/div_f32_same")
@@ -324,6 +325,8 @@ pub fn case_ids() -> Vec<str> {
     ids.push("linalg/norms_3x2")
     ids.push("linalg/solve_3x3")
     ids.push("linalg/solve_matrix_3x2")
+    ids.push("linalg/solve_sylvester_rect")
+    ids.push("linalg/sqrtm_and_logm_4x4")
     ids.push("linalg/svd_singular_values_3x2")
     ids.push("sci/brentq_roots")
     ids.push("sci/convolve_full")
@@ -352,9 +355,11 @@ pub fn case_ids() -> Vec<str> {
     ids.push("sci/interp_linear_interior")
     ids.push("sci/least_squares_overdetermined")
     ids.push("sci/least_squares_underdetermined")
+    ids.push("sci/linprog_ub_eq_bounds")
     ids.push("sci/log_softmax_basic")
     ids.push("sci/logsumexp_basic")
     ids.push("sci/minimize_scalar_golden_quartic")
+    ids.push("sci/ndimage_gaussian_uniform_2d")
     ids.push("sci/nelder_mead_quadratic_2d")
     ids.push("sci/normal_cdf_basic")
     ids.push("sci/normal_logcdf_basic")
@@ -369,6 +374,7 @@ pub fn case_ids() -> Vec<str> {
     ids.push("sci/signal_windows_hann_hamming_blackman")
     ids.push("sci/softmax_basic")
     ids.push("sci/softplus_basic")
+    ids.push("sci/solve_ivp_bdf_stiff")
     ids.push("sci/solve_ivp_rk4_systems")
     ids.push("sci/spatial_knn_euclidean_manhattan")
     ids.push("sci/spatial_pdist_cdist_metrics")
@@ -644,6 +650,112 @@ priv fn case_e9631b5b_array_add_mixed_f64_f32() -> str fails { bml.core.Error } 
 }
 priv fn safe_case_e9631b5b_array_add_mixed_f64_f32() -> str {
     try { case_e9631b5b_array_add_mixed_f64_f32()? } catch { _ => case_error("array/add_mixed_f64_f32", "Error") }
+}
+
+priv fn case_56d7982a_array_complex_ndarray_ops_and_matmul() -> str fails { bml.core.Error } {
+    let in_2_b_re = bml.array.Array.from_f64(2u64, 3u64, [2.0f64, -1.0f64, 0.5f64, -1.5f64, 2.5f64, 1.0f64])?
+    let in_3_b_im = bml.array.Array.from_f64(2u64, 3u64, [0.5f64, 2.0f64, -1.5f64, 1.0f64, -0.5f64, 2.0f64])?
+    let in_4_m1_re = bml.array.Array.from_f64(2u64, 3u64, [1.0f64, -2.0f64, 0.5f64, 3.0f64, 1.5f64, -1.0f64])?
+    let in_5_m1_im = bml.array.Array.from_f64(2u64, 3u64, [0.5f64, 1.0f64, -1.5f64, -0.5f64, 2.0f64, 0.25f64])?
+    let in_6_m2_re = bml.array.Array.from_f64(3u64, 2u64, [2.0f64, -0.5f64, 1.0f64, 3.0f64, -1.5f64, 0.5f64])?
+    let in_7_m2_im = bml.array.Array.from_f64(3u64, 2u64, [-1.0f64, 1.5f64, 0.5f64, -2.0f64, 2.0f64, 1.0f64])?
+    let ca = bml.array.ComplexNdArray.from_re_im([2u64, 1u64, 3u64], [1.5f64, -2.0f64, -1.0f64, 0.5f64, 3.0f64, -2.5f64], [2.0f64, 1.5f64, -3.0f64, -1.5f64, 0.0f64, 0.5f64])?
+    let cb = bml.array.ComplexNdArray.from_re_im([2u64, 3u64], [2.0f64, -1.0f64, 0.5f64, -1.5f64, 2.5f64, 1.0f64], [0.5f64, 2.0f64, -1.5f64, 1.0f64, -0.5f64, 2.0f64])?
+    let cm1 = bml.array.ComplexNdArray.from_re_im([2u64, 3u64], [1.0f64, -2.0f64, 0.5f64, 3.0f64, 1.5f64, -1.0f64], [0.5f64, 1.0f64, -1.5f64, -0.5f64, 2.0f64, 0.25f64])?
+    let cm2 = bml.array.ComplexNdArray.from_re_im([3u64, 2u64], [2.0f64, -0.5f64, 1.0f64, 3.0f64, -1.5f64, 0.5f64], [-1.0f64, 1.5f64, 0.5f64, -2.0f64, 2.0f64, 1.0f64])?
+    let add_c = ca.add(cb)?
+    let sub_c = ca.sub(cb)?
+    let mul_c = ca.mul(cb)?
+    let div_c = ca.div(cb)?
+    let conj_a = ca.conj()
+    let abs_a = ca.abs()
+    let angle_a = ca.angle()
+    let tr_m1 = cm1.transpose()
+    let rs_add = add_c.reshape([4u64, 3u64])?
+    let mm_c = cm1.matmul_2d(cm2)?
+    let sa = add_c.sum_all()
+    let sax1 = add_c.sum_axis(1u64, true)?
+    let add_re = add_c.real(); let add_im = add_c.imag()
+    let sub_re = sub_c.real(); let sub_im = sub_c.imag()
+    let mul_re = mul_c.real(); let mul_im = mul_c.imag()
+    let div_re = div_c.real(); let div_im = div_c.imag()
+    let conj_re = conj_a.real(); let conj_im = conj_a.imag()
+    let transpose_re = tr_m1.real(); let transpose_im = tr_m1.imag()
+    let reshape_re = rs_add.real(); let reshape_im = rs_add.imag()
+    let matmul_re = mm_c.real(); let matmul_im = mm_c.imag()
+    let sum_all_re = sa.0; let sum_all_im = sa.1
+    let sum_axis1_re = sax1.real(); let sum_axis1_im = sax1.imag()
+    let out_json = "{"
+    out_json.push("\"add_re\":")
+    out_json.push(jndarray(add_re))
+    out_json.push(",")
+    out_json.push("\"add_im\":")
+    out_json.push(jndarray(add_im))
+    out_json.push(",")
+    out_json.push("\"sub_re\":")
+    out_json.push(jndarray(sub_re))
+    out_json.push(",")
+    out_json.push("\"sub_im\":")
+    out_json.push(jndarray(sub_im))
+    out_json.push(",")
+    out_json.push("\"mul_re\":")
+    out_json.push(jndarray(mul_re))
+    out_json.push(",")
+    out_json.push("\"mul_im\":")
+    out_json.push(jndarray(mul_im))
+    out_json.push(",")
+    out_json.push("\"div_re\":")
+    out_json.push(jndarray(div_re))
+    out_json.push(",")
+    out_json.push("\"div_im\":")
+    out_json.push(jndarray(div_im))
+    out_json.push(",")
+    out_json.push("\"conj_re\":")
+    out_json.push(jndarray(conj_re))
+    out_json.push(",")
+    out_json.push("\"conj_im\":")
+    out_json.push(jndarray(conj_im))
+    out_json.push(",")
+    out_json.push("\"abs_a\":")
+    out_json.push(jndarray(abs_a))
+    out_json.push(",")
+    out_json.push("\"angle_a\":")
+    out_json.push(jndarray(angle_a))
+    out_json.push(",")
+    out_json.push("\"transpose_re\":")
+    out_json.push(jndarray(transpose_re))
+    out_json.push(",")
+    out_json.push("\"transpose_im\":")
+    out_json.push(jndarray(transpose_im))
+    out_json.push(",")
+    out_json.push("\"reshape_re\":")
+    out_json.push(jndarray(reshape_re))
+    out_json.push(",")
+    out_json.push("\"reshape_im\":")
+    out_json.push(jndarray(reshape_im))
+    out_json.push(",")
+    out_json.push("\"matmul_re\":")
+    out_json.push(jndarray(matmul_re))
+    out_json.push(",")
+    out_json.push("\"matmul_im\":")
+    out_json.push(jndarray(matmul_im))
+    out_json.push(",")
+    out_json.push("\"sum_all_re\":")
+    out_json.push(jf64(sum_all_re))
+    out_json.push(",")
+    out_json.push("\"sum_all_im\":")
+    out_json.push(jf64(sum_all_im))
+    out_json.push(",")
+    out_json.push("\"sum_axis1_re\":")
+    out_json.push(jndarray(sum_axis1_re))
+    out_json.push(",")
+    out_json.push("\"sum_axis1_im\":")
+    out_json.push(jndarray(sum_axis1_im))
+    out_json.push("}")
+    case_ok("array/complex_ndarray_ops_and_matmul", out_json)
+}
+priv fn safe_case_56d7982a_array_complex_ndarray_ops_and_matmul() -> str {
+    try { case_56d7982a_array_complex_ndarray_ops_and_matmul()? } catch { _ => case_error("array/complex_ndarray_ops_and_matmul", "Error") }
 }
 
 priv fn case_17f025bc_array_div_f32_bcast_col() -> str fails { bml.core.Error } {
@@ -2502,6 +2614,54 @@ priv fn safe_case_5349499c_linalg_solve_matrix_3x2() -> str {
     try { case_5349499c_linalg_solve_matrix_3x2()? } catch { _ => case_error("linalg/solve_matrix_3x2", "Error") }
 }
 
+priv fn case_3510ea36_linalg_solve_sylvester_rect() -> str fails { bml.core.Error } {
+    let in_0_a_3x3 = bml.array.Array.from_f64(3u64, 3u64, [1.0f64, -2.0f64, 0.5f64, 2.0f64, 1.0f64, -0.7f64, 0.3f64, -0.4f64, 3.5f64])?
+    let in_1_b_2x2 = bml.array.Array.from_f64(2u64, 2u64, [2.0f64, 1.5f64, -0.5f64, 4.0f64])?
+    let in_2_q_3x2 = bml.array.Array.from_f64(3u64, 2u64, [1.0f64, -2.0f64, 3.5f64, 0.5f64, -1.5f64, 2.5f64])?
+    let in_3_a_2x2 = bml.array.Array.from_f64(2u64, 2u64, [0.5f64, -1.8f64, 1.8f64, 0.5f64])?
+    let in_4_b_4x4 = bml.array.Array.from_f64(4u64, 4u64, [1.5f64, -1.0f64, 0.4f64, -0.2f64, 1.0f64, 1.5f64, 0.3f64, 0.5f64, -0.2f64, 0.6f64, 2.5f64, -2.0f64, 0.1f64, -0.3f64, 2.0f64, 2.5f64])?
+    let in_5_q_2x4 = bml.array.Array.from_f64(2u64, 4u64, [2.0f64, -1.0f64, 0.5f64, 3.0f64, -0.5f64, 4.0f64, -2.0f64, 1.5f64])?
+    let x_tall = bml.linalg.solve_sylvester(in_0_a_3x3, in_1_b_2x2, in_2_q_3x2)?
+    let x_wide = bml.linalg.solve_sylvester(in_3_a_2x2, in_4_b_4x4, in_5_q_2x4)?
+    let out_json = "{"
+    out_json.push("\"x_tall\":")
+    out_json.push(jarray(x_tall))
+    out_json.push(",")
+    out_json.push("\"x_wide\":")
+    out_json.push(jarray(x_wide))
+    out_json.push("}")
+    case_ok("linalg/solve_sylvester_rect", out_json)
+}
+priv fn safe_case_3510ea36_linalg_solve_sylvester_rect() -> str {
+    try { case_3510ea36_linalg_solve_sylvester_rect()? } catch { _ => case_error("linalg/solve_sylvester_rect", "Error") }
+}
+
+priv fn case_74b66ba5_linalg_sqrtm_and_logm_4x4() -> str fails { bml.core.Error } {
+    let in_0_a_spd = bml.array.Array.from_f64(4u64, 4u64, [4.5f64, 1.0f64, -0.5f64, 0.25f64, 1.0f64, 3.5f64, 0.75f64, -0.5f64, -0.5f64, 0.75f64, 3.0f64, 0.5f64, 0.25f64, -0.5f64, 0.5f64, 5.0f64])?
+    let in_1_a_nonsym = bml.array.Array.from_f64(4u64, 4u64, [27.699999999999996f64, -16.6f64, 8.4f64, -5.800000000000002f64, 54.3f64, -32.3f64, 18.1f64, -12.1f64, -2.9999999999999982f64, 3.0f64, 1.5f64, 1.8000000000000007f64, -40.5f64, 25.799999999999997f64, -13.5f64, 12.6f64])?
+    let sqrtm_spd = bml.linalg.sqrtm(in_0_a_spd)?
+    let logm_spd = bml.linalg.logm(in_0_a_spd)?
+    let sqrtm_nonsym = bml.linalg.sqrtm(in_1_a_nonsym)?
+    let logm_nonsym = bml.linalg.logm(in_1_a_nonsym)?
+    let out_json = "{"
+    out_json.push("\"sqrtm_spd\":")
+    out_json.push(jarray(sqrtm_spd))
+    out_json.push(",")
+    out_json.push("\"logm_spd\":")
+    out_json.push(jarray(logm_spd))
+    out_json.push(",")
+    out_json.push("\"sqrtm_nonsym\":")
+    out_json.push(jarray(sqrtm_nonsym))
+    out_json.push(",")
+    out_json.push("\"logm_nonsym\":")
+    out_json.push(jarray(logm_nonsym))
+    out_json.push("}")
+    case_ok("linalg/sqrtm_and_logm_4x4", out_json)
+}
+priv fn safe_case_74b66ba5_linalg_sqrtm_and_logm_4x4() -> str {
+    try { case_74b66ba5_linalg_sqrtm_and_logm_4x4()? } catch { _ => case_error("linalg/sqrtm_and_logm_4x4", "Error") }
+}
+
 priv fn case_a5e010eb_linalg_svd_singular_values_3x2() -> str fails { bml.core.Error } {
     let in_0_a = bml.array.Array.from_f64(3u64, 2u64, [1.0f64, 2.0f64, 3.0f64, 4.0f64, 5.0f64, 6.0f64])?
     let fact = bml.linalg.svd(in_0_a)?
@@ -3388,6 +3548,52 @@ priv fn safe_case_fb9c1cf8_sci_least_squares_underdetermined() -> str {
     try { case_fb9c1cf8_sci_least_squares_underdetermined()? } catch { _ => case_error("sci/least_squares_underdetermined", "Error") }
 }
 
+priv fn case_0291f959_sci_linprog_ub_eq_bounds() -> str fails { bml.core.Error } {
+    let in_0_lp_c = bml.array.Vector.from_f64([2.0f64, -3.0f64, 1.5f64, -1.0f64])
+    let in_1_lp_a_ub = bml.array.Array.from_f64(2u64, 4u64, [1.0f64, 2.0f64, 1.0f64, 0.5f64, -1.0f64, 1.0f64, 2.0f64, -1.0f64])?
+    let in_2_lp_b_ub = bml.array.Vector.from_f64([7.0f64, 4.0f64])
+    let in_3_lp_a_eq = bml.array.Array.from_f64(1u64, 4u64, [1.0f64, 1.0f64, 1.0f64, 1.0f64])?
+    let in_4_lp_b_eq = bml.array.Vector.from_f64([5.0f64])
+    let in_5_lp_lb = bml.array.Vector.from_f64([-2.0f64, -1.0f64, 0.0f64, 0.5f64])
+    let in_6_lp_ub = bml.array.Vector.from_f64([3.0f64, 4.0f64, 5.0f64, 2.5f64])
+    let in_7_def_c = bml.array.Vector.from_f64([-4.0f64, -5.0f64, -2.0f64])
+    let in_8_def_a_ub = bml.array.Array.from_f64(2u64, 3u64, [2.0f64, 1.0f64, 1.0f64, 1.0f64, 3.0f64, 2.0f64])?
+    let in_9_def_b_ub = bml.array.Vector.from_f64([10.0f64, 15.0f64])
+    let in_10_def_a_eq = bml.array.Array.from_f64(1u64, 3u64, [1.0f64, 1.0f64, 2.0f64])?
+    let in_11_def_b_eq = bml.array.Vector.from_f64([8.0f64])
+    let in_12_mip_c = bml.array.Vector.from_f64([-10.0f64, -13.0f64, -5.5f64, -19.0f64])
+    let in_13_mip_a_ub = bml.array.Array.from_f64(2u64, 4u64, [2.0f64, 3.0f64, 1.5f64, 4.0f64, 1.0f64, 0.0f64, 2.0f64, 1.0f64])?
+    let in_14_mip_b_ub = bml.array.Vector.from_f64([8.0f64, 3.5f64])
+    let in_15_mip_lb = bml.array.Vector.from_f64([0.0f64, 0.0f64, 0.0f64, 0.0f64])
+    let in_16_mip_ub = bml.array.Vector.from_f64([1.0f64, 2.0f64, 2.0f64, 1.0f64])
+    let r_lp = bml.sci.linprog(in_0_lp_c, .Some(in_1_lp_a_ub), .Some(in_2_lp_b_ub), .Some(in_3_lp_a_eq), .Some(in_4_lp_b_eq), .Some(in_5_lp_lb), .Some(in_6_lp_ub), 500u64)?
+    let r_def = bml.sci.linprog(in_7_def_c, .Some(in_8_def_a_ub), .Some(in_9_def_b_ub), .Some(in_10_def_a_eq), .Some(in_11_def_b_eq), .None, .None, 500u64)?
+    let r_mip = bml.sci.linprog_mip(in_12_mip_c, .Some(in_13_mip_a_ub), .Some(in_14_mip_b_ub), .None, .None, .Some(in_15_mip_lb), .Some(in_16_mip_ub), [true, true, false, true], 500u64, 500u64)?
+    let out_json = "{"
+    out_json.push("\"lp_x\":")
+    out_json.push(jvec_f64(r_lp.x))
+    out_json.push(",")
+    out_json.push("\"lp_fun\":")
+    out_json.push(jf64(r_lp.fun))
+    out_json.push(",")
+    out_json.push("\"def_x\":")
+    out_json.push(jvec_f64(r_def.x))
+    out_json.push(",")
+    out_json.push("\"def_fun\":")
+    out_json.push(jf64(r_def.fun))
+    out_json.push(",")
+    out_json.push("\"mip_x\":")
+    out_json.push(jvec_f64(r_mip.x))
+    out_json.push(",")
+    out_json.push("\"mip_fun\":")
+    out_json.push(jf64(r_mip.fun))
+    out_json.push("}")
+    case_ok("sci/linprog_ub_eq_bounds", out_json)
+}
+priv fn safe_case_0291f959_sci_linprog_ub_eq_bounds() -> str {
+    try { case_0291f959_sci_linprog_ub_eq_bounds()? } catch { _ => case_error("sci/linprog_ub_eq_bounds", "Error") }
+}
+
 priv fn case_ec3c1630_sci_log_softmax_basic() -> str fails { bml.core.Error } {
     let in_0_v = bml.array.Vector.from_f64([1.0f64, 2.0f64, 3.0f64])
     let out = bml.sci.log_softmax(in_0_v)?
@@ -3430,6 +3636,47 @@ priv fn case_564adb91_sci_minimize_scalar_golden_quartic() -> str fails { bml.co
 }
 priv fn safe_case_564adb91_sci_minimize_scalar_golden_quartic() -> str {
     try { case_564adb91_sci_minimize_scalar_golden_quartic()? } catch { _ => case_error("sci/minimize_scalar_golden_quartic", "Error") }
+}
+
+priv fn case_ff94ec0b_sci_ndimage_gaussian_uniform_2d() -> str fails { bml.core.Error } {
+    let in_0_img = bml.array.Array.from_f64(5u64, 6u64, [1.0f64, 2.5f64, 4.0f64, 3.2f64, 1.8f64, 0.5f64, 3.1f64, 6.4f64, 2.0f64, 5.5f64, 7.2f64, 2.9f64, 0.8f64, 4.2f64, 25.0f64, 6.1f64, 3.3f64, 4.7f64, 2.4f64, 5.8f64, 7.1f64, 4.4f64, 2.6f64, 8.0f64, 6.0f64, 3.7f64, 1.9f64, 5.2f64, 9.1f64, 3.5f64])?
+    let gauss_reflect = bml.sci.gaussian_filter_2d(in_0_img, 1.0f64, 1.5f64, 4.0f64, .Reflect)?
+    let gauss_constant = bml.sci.gaussian_filter_2d(in_0_img, 1.0f64, 1.5f64, 4.0f64, .Constant { cval: -1.5f64 })?
+    let uniform_nearest = bml.sci.uniform_filter_2d(in_0_img, 3u64, 2u64, .Nearest)?
+    let uniform_wrap = bml.sci.uniform_filter_2d(in_0_img, 3u64, 2u64, .Wrap)?
+    let sobel_axis0_reflect = bml.sci.sobel_2d(in_0_img, 0u64, .Reflect)?
+    let sobel_axis1_constant = bml.sci.sobel_2d(in_0_img, 1u64, .Constant { cval: -1.5f64 })?
+    let median_reflect = bml.sci.median_filter_2d(in_0_img, 3u64, 3u64, .Reflect)?
+    let median_nearest = bml.sci.median_filter_2d(in_0_img, 3u64, 3u64, .Nearest)?
+    let out_json = "{"
+    out_json.push("\"gauss_reflect\":")
+    out_json.push(jarray(gauss_reflect))
+    out_json.push(",")
+    out_json.push("\"gauss_constant\":")
+    out_json.push(jarray(gauss_constant))
+    out_json.push(",")
+    out_json.push("\"uniform_nearest\":")
+    out_json.push(jarray(uniform_nearest))
+    out_json.push(",")
+    out_json.push("\"uniform_wrap\":")
+    out_json.push(jarray(uniform_wrap))
+    out_json.push(",")
+    out_json.push("\"sobel_axis0_reflect\":")
+    out_json.push(jarray(sobel_axis0_reflect))
+    out_json.push(",")
+    out_json.push("\"sobel_axis1_constant\":")
+    out_json.push(jarray(sobel_axis1_constant))
+    out_json.push(",")
+    out_json.push("\"median_reflect\":")
+    out_json.push(jarray(median_reflect))
+    out_json.push(",")
+    out_json.push("\"median_nearest\":")
+    out_json.push(jarray(median_nearest))
+    out_json.push("}")
+    case_ok("sci/ndimage_gaussian_uniform_2d", out_json)
+}
+priv fn safe_case_ff94ec0b_sci_ndimage_gaussian_uniform_2d() -> str {
+    try { case_ff94ec0b_sci_ndimage_gaussian_uniform_2d()? } catch { _ => case_error("sci/ndimage_gaussian_uniform_2d", "Error") }
 }
 
 priv fn case_cd500ae0_sci_nelder_mead_quadratic_2d() -> str fails { bml.core.Error } {
@@ -3709,6 +3956,33 @@ priv fn case_c831b6c0_sci_softplus_basic() -> str fails { bml.core.Error } {
 }
 priv fn safe_case_c831b6c0_sci_softplus_basic() -> str {
     try { case_c831b6c0_sci_softplus_basic()? } catch { _ => case_error("sci/softplus_basic", "Error") }
+}
+
+priv fn case_8b51f91e_sci_solve_ivp_bdf_stiff() -> str fails { bml.core.Error } {
+    let in_0_lin_a = bml.array.Array.from_f64(2u64, 2u64, [-500.5f64, 499.5f64, 499.5f64, -500.5f64])?
+    let in_1_lin_y0 = bml.array.Vector.from_f64([2.0f64, 0.0f64])
+    let in_2_lin_t_eval = bml.array.Vector.from_f64([0.002f64, 0.1f64, 1.0f64, 2.0f64])
+    let in_3_rob_y0 = bml.array.Vector.from_f64([1.0f64, 0.0f64, 0.0f64])
+    let in_4_rob_t_eval = bml.array.Vector.from_f64([0.01f64, 0.4f64, 2.0f64])
+    let in_5_vdp_y0 = bml.array.Vector.from_f64([2.0f64, 0.0f64])
+    let in_6_vdp_t_eval = bml.array.Vector.from_f64([1.0f64, 5.0f64])
+    let s_lin = bml.sci.solve_ivp_bdf_eval(bml.sci.OdeSystem.LinearMatrix { a: in_0_lin_a }, 0.0f64, in_2_lin_t_eval, in_1_lin_y0, 1e-07f64, 1e-10f64, 10000u64)?
+    let s_rob = bml.sci.solve_ivp_bdf_eval(bml.sci.OdeSystem.Robertson { k1: 0.04f64, k2: 30000000.0f64, k3: 10000.0f64 }, 0.0f64, in_4_rob_t_eval, in_3_rob_y0, 1e-07f64, 1e-10f64, 10000u64)?
+    let s_vdp = bml.sci.solve_ivp_bdf_eval(bml.sci.OdeSystem.VanDerPol { mu: 20.0f64 }, 0.0f64, in_6_vdp_t_eval, in_5_vdp_y0, 1e-07f64, 1e-10f64, 10000u64)?
+    let out_json = "{"
+    out_json.push("\"lin_y\":")
+    out_json.push(jarray(s_lin.y))
+    out_json.push(",")
+    out_json.push("\"rob_y\":")
+    out_json.push(jarray(s_rob.y))
+    out_json.push(",")
+    out_json.push("\"vdp_y\":")
+    out_json.push(jarray(s_vdp.y))
+    out_json.push("}")
+    case_ok("sci/solve_ivp_bdf_stiff", out_json)
+}
+priv fn safe_case_8b51f91e_sci_solve_ivp_bdf_stiff() -> str {
+    try { case_8b51f91e_sci_solve_ivp_bdf_stiff()? } catch { _ => case_error("sci/solve_ivp_bdf_stiff", "Error") }
 }
 
 priv fn case_b3a000ff_sci_solve_ivp_rk4_systems() -> str fails { bml.core.Error } {
@@ -9597,6 +9871,7 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_59da1a19_array_add_f64_bcast_row())
     cases.push(safe_case_9f0f145e_array_add_f64_same())
     cases.push(safe_case_e9631b5b_array_add_mixed_f64_f32())
+    cases.push(safe_case_56d7982a_array_complex_ndarray_ops_and_matmul())
     cases.push(safe_case_17f025bc_array_div_f32_bcast_col())
     cases.push(safe_case_48d03749_array_div_f32_bcast_row())
     cases.push(safe_case_78a0de7e_array_div_f32_same())
@@ -9687,6 +9962,8 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_94cc6187_linalg_norms_3x2())
     cases.push(safe_case_8232f425_linalg_solve_3x3())
     cases.push(safe_case_5349499c_linalg_solve_matrix_3x2())
+    cases.push(safe_case_3510ea36_linalg_solve_sylvester_rect())
+    cases.push(safe_case_74b66ba5_linalg_sqrtm_and_logm_4x4())
     cases.push(safe_case_a5e010eb_linalg_svd_singular_values_3x2())
     cases.push(safe_case_fd2929f4_sci_brentq_roots())
     cases.push(safe_case_a31061d0_sci_convolve_full())
@@ -9715,9 +9992,11 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_aa3b9bfe_sci_interp_linear_interior())
     cases.push(safe_case_2aff9678_sci_least_squares_overdetermined())
     cases.push(safe_case_fb9c1cf8_sci_least_squares_underdetermined())
+    cases.push(safe_case_0291f959_sci_linprog_ub_eq_bounds())
     cases.push(safe_case_ec3c1630_sci_log_softmax_basic())
     cases.push(safe_case_20988262_sci_logsumexp_basic())
     cases.push(safe_case_564adb91_sci_minimize_scalar_golden_quartic())
+    cases.push(safe_case_ff94ec0b_sci_ndimage_gaussian_uniform_2d())
     cases.push(safe_case_cd500ae0_sci_nelder_mead_quadratic_2d())
     cases.push(safe_case_810e22ab_sci_normal_cdf_basic())
     cases.push(safe_case_ef168030_sci_normal_logcdf_basic())
@@ -9732,6 +10011,7 @@ pub fn all_cases_json() -> str {
     cases.push(safe_case_5707a78f_sci_signal_windows_hann_hamming_blackman())
     cases.push(safe_case_21603b4f_sci_softmax_basic())
     cases.push(safe_case_c831b6c0_sci_softplus_basic())
+    cases.push(safe_case_8b51f91e_sci_solve_ivp_bdf_stiff())
     cases.push(safe_case_b3a000ff_sci_solve_ivp_rk4_systems())
     cases.push(safe_case_f3c045b8_sci_spatial_knn_euclidean_manhattan())
     cases.push(safe_case_b03a9742_sci_spatial_pdist_cdist_metrics())

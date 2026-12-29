@@ -335,6 +335,12 @@ NUMERIC_CORE_IDS = {
     "sci/brentq_roots",
     "sci/quad_adaptive_simpson",
     "sci/solve_ivp_rk4_systems",
+    "array/complex_ndarray_ops_and_matmul",
+    "linalg/sqrtm_and_logm_4x4",
+    "linalg/solve_sylvester_rect",
+    "sci/ndimage_gaussian_uniform_2d",
+    "sci/linprog_ub_eq_bounds",
+    "sci/solve_ivp_bdf_stiff",
 }
 PIPELINE_OUTPUT_KEYS = {
     "pipeline/scaler_logistic": {
@@ -595,7 +601,7 @@ def validate_fixture(fixture: Any, rel_path: str, versions: dict[str, Any], erro
                     errors.append(f"{where}: int_exact comparator requires int scalar or i64 descriptor")
         out_keys = set(outputs.keys())
         expected_keys = OUTPUT_KEYS.get(module)
-        if module == "array" and fid.startswith("array/ndarray_"):
+        if module == "array" and (fid.startswith("array/ndarray_") or fid.startswith("array/complex_ndarray_")):
             expected_keys = None
         if module == "pipeline":
             expected_keys = PIPELINE_OUTPUT_KEYS.get(fid)

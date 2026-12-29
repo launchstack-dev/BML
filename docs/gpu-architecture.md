@@ -89,7 +89,25 @@ To keep the local gaming PC idle by default while supporting remote GPU developm
 - When `WSL_DISTRO_NAME` or `WSL_INTEROP` is set without `COLAB_RELEASE_TAG` / `COLAB_GPU`, `cuda_shim.c` skips `libcuda.so.1` and `/usr/lib/wsl/lib/libcuda.so.1` so `bml.gpu` falls back cleanly to pure-Blood CPU, `tools/compile-blood-nvptx.py` skips `cuModuleLoadDataEx`, and `tools/run-gpu-benchmarks.sh` exits with code `2`.
 - Setting `BML_CUDA_DISABLE=1` (or `true`) forces CPU fallback on any host; setting `BML_ALLOW_LOCAL_CUDA=1` explicitly opts back into local WSL2 CUDA execution.
 - Remote execution lives in [tools/bml_colab.ipynb](../tools/bml_colab.ipynb) (CPU runtime for full `check`, `test`, `lint`, `conformance`, and `examples`; GPU runtime for optional CUDA benchmarks).
-- Remote Colab verification (`2026-12-28`, isolated CPU Colab VM `Ubuntu 24.04.5 LTS`, `blood 0.0.25`, Clang `18.1.3`): `Verified:` `cc -std=c11 -O2 -Wall -Wextra -c packages/gpu/cuda_shim.c` compiles with zero warnings, `packages/ptx` + `packages/gpu` pass `23/23` tests on CPU fallback, simulated WSL2 lockout (`WSL_DISTRO_NAME=Ubuntu`) and `BML_CUDA_DISABLE=1` pass `19/19` `bml.gpu` CPU-fallback tests and cause `tools/run-gpu-benchmarks.sh` to exit with code `2`. `Not run:` live Colab CUDA hardware timings on `tools/run-gpu-benchmarks.sh` were deferred because the account's single Colab GPU slot was occupied by an unrelated active session; the RTX 4070 Ti SUPER baselines above remain the verified hardware record.
+- Remote Colab CPU-fallback verification (`2026-12-28`, isolated CPU Colab VM `Ubuntu 24.04.5 LTS`, `blood 0.0.25`, Clang `18.1.3`): `Verified:` `cc -std=c11 -O2 -Wall -Wextra -c packages/gpu/cuda_shim.c` compiles with zero warnings, `packages/ptx` + `packages/gpu` pass `23/23` tests on CPU fallback, and simulated WSL2 lockout (`WSL_DISTRO_NAME=Ubuntu`) and `BML_CUDA_DISABLE=1` pass `19/19` `bml.gpu` CPU-fallback tests and make `tools/run-gpu-benchmarks.sh` exit with code `2`. Live Colab CUDA GPU verification ran on `2026-12-29` (see below).
+
+### Verified Colab GPU results (NVIDIA Tesla T4, `sm_75`)
+
+Live Colab GPU verification ran on `2026-12-29` on an `Ubuntu 24.04.5 LTS` Colab GPU VM (`blood 0.0.25 (store vintage #e480e909)`, Clang `18.1.3`, LLD `18.1.3`, `Intel Xeon @ 2.00 GHz` 2-vCPU host). Colab `--gpu L4` returned HTTP `503 Service Unavailable`, so the session ran on `NVIDIA Tesla T4` (Turing `sm_75`, compute capability `7.5`, `40` SMs, `15,360 MiB` VRAM, driver `580.82.07`, CUDA Driver API `13000`).
+
+- `Verified:` `BLOOD_NO_VERDICT_CACHE=1 blood --db /tmp/bml-ship-db test` passed all `496/496` workspace unit tests (`477` pure-Blood + `19` `bml.gpu`, `23/23` across `packages/ptx` + `packages/gpu`) with the live CUDA backend active (`COLAB_GPU=1`, `cuInit(0) == 0`, `probe_cuda()` reporting `Tesla T4`).
+- `Verified:` `bash tools/run-gpu-benchmarks.sh` exited `0` (`51` result rows, `warmup=5, samples=30` resident loops, `full_matrix_verified: true`). Because `sm_75` is below compute capability `8.9`, the harness cleanly skipped `sm_89`-only Tensor Core (`f16`/`bf16`/`fp8`) and `blood_nvptx_gen.blood` sections while executing and verifying all `sm_70` `f32`, `f32_exact`, and `f64` GEMM and 3-layer MLP workloads. Observed `nvidia-smi` during the run: `Tesla T4`, driver `580.82.07`, `1590 MHz` SM, `5000 MHz` mem, `63 C`, `43.30 W`, `15360 MiB`.
+
+| Kernel / Workload | Size | Resident median | Throughput | `rel_l2_err` vs exact `f64` |
+| --- | --- | ---: | ---: | ---: |
+| `matmul_f64` (`sm_70` `32x32x16`) | `2048x2048` | `69.658 ms` | `246.6 GFLOP/s` (`18.9x` vs CPU `1T`) | `1.58e-15` |
+| `matmul_f32_f64acc` (`sm_70` hoisted) | `2048x2048` | `73.330 ms` | `234.3 GFLOP/s` (`18.2x` vs CPU `1T`) | `0.0` |
+| `matmul_f32` (`sm_70` `128x128x8`) | `1024x1024` | `0.681 ms` | `3.15 TFLOP/s` (`258.0x` vs CPU `1T`) | `5.75e-7` |
+| `matmul_f32` (`sm_70` `128x128x8`) | `2048x2048` | `6.297 ms` | `2.73 TFLOP/s` (`min 3.904 ms = 4.40 TF/s`, `210.3x`) | `8.10e-7` |
+| `matmul_f32` (`sm_70` `128x128x8`) | `4096x4096` | `33.258 ms` | `4.13 TFLOP/s` (`min 32.685 ms = 4.20 TF/s`) | `1.15e-6` |
+| 3-layer MLP `f32` (resident) | `256x512->512->256->10` | `0.121 ms` compute | `1.68 TFLOP/s` (`0.247 ms` e2e, `137.8x` vs CPU `1T`) | `2.70e-7` |
+| 3-layer MLP `f32` (resident) | `2048x2048->2048->2048->64` | `8.564 ms` compute | `4.07 TFLOP/s` (`13.292 ms` e2e, `326.5x` vs CPU `1T`) | `8.88e-7` |
+| 3-layer MLP `f64` (resident) | `2048x2048->2048->2048->64` | `142.714 ms` compute | `244.5 GFLOP/s` (`152.543 ms` e2e, `21.9x` vs CPU `1T`) | `1.58e-15` |
 
 ## 4. Upstream Anomaly gap spec (no fork required today)
 

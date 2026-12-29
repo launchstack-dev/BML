@@ -11,9 +11,9 @@ Blood AI is an independent project. It is not affiliated with or endorsed by the
 
 ## Highlights
 
-- **462/462 unit tests passing** (`443` pure-Blood incl. `141` `bml.ml`, `62` `bml.statsmodels`, `22` `bml.array`, `4` `bml.ptx` + `19` opt-in `bml.gpu`) in a fresh isolated store (`BLOOD_NO_VERDICT_CACHE=1`), **0 lint findings** across all 11 CI-gated hand-written packages (`core`, `array`, `linalg`, `sci`, `statsmodels`, `ml`, `vision`, `audio`, `ptx`, `gpu`, `examples`).
+- **496/496 unit tests passing** (`477` pure-Blood incl. `141` `bml.ml`, `62` `bml.statsmodels`, `56` `bml.torch`, `55` `bml.sci`, `46` `bml.linalg`, `27` `bml.array`, `17` `bml.vision`, `15` `bml.audio`, `4` `bml.ptx`, plus `19` opt-in `bml.gpu` verified on live Colab NVIDIA Tesla T4 GPU) in a fresh isolated store (`BLOOD_NO_VERDICT_CACHE=1`), **0 lint findings** across all 11 CI-gated hand-written packages (`core`, `array`, `linalg`, `sci`, `statsmodels`, `ml`, `vision`, `audio`, `ptx`, `gpu`, `examples`).
 - **Official `anomalyco/blood@v0.0.25` `.Blood` dependencies**: locks 10 verified entries in `package.lock` via Blood's native package manager (`source: .Blood`): 7 zero-FFI `caps: []` default packages (`blas`, `arrow`, `parquet`, `csv`, `gguf`, `image`, `flac`) plus transitive `lz4` and `snappy`, and opt-in `gpu` for `bml.gpu`. (`blas.cblas` and `kmeans` remain excluded from default deps so callers keep `DT_NEEDED` = `libc.so.6`.)
-- **318/318 oracle parity cassettes passing** (`0 failed, 0 missing, 0 unknown_actual`) across **15 modules** verified against pinned NumPy `2.5.5`, SciPy `1.18.1`, pandas `3.1.2`, statsmodels `0.15.0`, scikit-learn `1.10.0`, PyTorch `2.16.0+cpu`, torchvision `0.29.2+cpu`, and torchaudio `2.11.1+cpu`.
+- **324/324 oracle parity cassettes passing** (`0 failed, 0 missing, 0 unknown_actual`) across **15 modules** verified against pinned NumPy `2.5.5`, SciPy `1.18.1`, pandas `3.1.2`, statsmodels `0.15.0`, scikit-learn `1.10.0`, PyTorch `2.16.0+cpu`, torchvision `0.29.2+cpu`, and torchaudio `2.11.1+cpu`.
 - **Real classic datasets bundled offline** under [datasets/](datasets/README.md) (`<100 KB`): Fisher's Iris, Diabetes progression, UCI Wine, Box-Jenkins Air Passengers, UCI Digits (8x8 PGM), and 3-class PCM16 WAV clips.
 - **Pickle-free sealed persistence**: CRC-32 checksummed binary formats (`BML1` envelope with `BMML`, `BMS4`, `BMW3`, `BMDF`, `BMSM`, `BMTP`, `BMT2`, `BMV1`, `BMA1`) with strict validation and corruption tests.
 - **Standalone pure-Blood PTX compiler, zero-fork NVPTX64, and optional CUDA Tensor Cores**: `bml.ptx` (`caps: []`, `deps: []`, zero FFI) compiles typed IR into verified PTX ISA 7.0 (`sm_70`) and PTX ISA 8.7 (`sm_89` `ldmatrix` + `mma.sync` Tensor Cores for `f16`, `bf16`, `fp8 e4m3/e5m2`), and `tools/compile-blood-nvptx.py` compiles freestanding safe-slice Blood kernels in `packages/ptx/blood_kernels.blood` via stock unforked `blood 0.0.25 --emit ir` + LLVM 18 to `sm_89` PTX (`0B` spills). Optional `bml.gpu` (off by default) dynamically loads `libcuda.so.1` via `dlopen`/`dlsym` with zero `-lcuda` link dependency and transparent CPU fallback. Local WSL2 CUDA is disabled by default so remote Google Colab (`tools/bml_colab.ipynb`) is the default execution target (set `BML_ALLOW_LOCAL_CUDA=1` only when explicitly opting into local WSL2 GPU execution).
@@ -78,7 +78,7 @@ blood --version
 # Fetch verified official .Blood dependencies (run on native ext4; on WSL /mnt/*, tools/stage1-e2e.sh stages to /tmp)
 blood pkg fetch
 
-# Typecheck and run all 462 unit tests (443 pure-Blood + 19 opt-in bml.gpu)
+# Typecheck and run all 496 unit tests (477 pure-Blood + 19 opt-in bml.gpu)
 BLOOD_NO_VERDICT_CACHE=1 blood --db /tmp/bml-dev-db check
 BLOOD_NO_VERDICT_CACHE=1 blood --db /tmp/bml-dev-db test
 
@@ -87,7 +87,7 @@ blood --db /tmp/bml-dev-db build bml.examples.main -o artifacts/bml-examples
 ./artifacts/bml-examples
 ```
 
-Full end-to-end oracle proof (regenerates all 318 fixtures across dev venvs, emits `packages/conformance/generated_cases.blood`, runs fresh `check`/`test`, judges `bml-conformance`, and runs `bml-examples`):
+Full end-to-end oracle proof (regenerates all 324 fixtures across dev venvs, emits `packages/conformance/generated_cases.blood`, runs fresh `check`/`test`, judges `bml-conformance`, and runs `bml-examples`):
 
 ```sh
 bash tools/stage1-e2e.sh
@@ -146,23 +146,23 @@ Per-call `bml.gpu.matmul` timings include host slice borrowing, H2D/D2H PCIe tra
 | Path | Package / Role | Tests | Parity cassettes |
 | --- | --- | ---: | ---: |
 | `packages/core` | `bml.core`: typed `Error`, `SplitMix64`, CRC-32, `BML1` sealed envelope | 4 | indirect |
-| `packages/array` | `bml.array`: 1D `Vector`, 2D `Array`, strided N-D `NdArray`, `BoolNdArray`/`I64NdArray` fancy indexing & `argsort_f64`, BLIS `6x8` SIMD GEMM, zero-alloc general `SimdBlas` / `blas.Blas` service bridge | 22 | 60 (NumPy 2.5.5) |
-| `packages/linalg` | `bml.linalg`: row-equilibrated `solve`, `inv`, `slogdet`, `det`, `lu`, `cholesky`, `qr`, `eigh`, `eigh_generalized`, `eig`, `svd`, `lstsq`, `pinv`, `expm` | 41 | 15 (NumPy / SciPy) |
-| `packages/sci` | `bml.sci`: special, 8 distributions, 5 tests, `quad`/`solve_ivp_rk4`, `brentq`/opt, spline, radix-2 + Bluestein `O(n log n)` FFT, signal, spatial, CSR CG | 42 | 48 (SciPy 1.18.1) |
+| `packages/array` | `bml.array`: 1D `Vector`, 2D `Array`, strided N-D `NdArray`, `ComplexNdArray`, `BoolNdArray`/`I64NdArray` fancy indexing & `argsort_f64`, BLIS `6x8` SIMD GEMM, zero-alloc general `SimdBlas` / `blas.Blas` service bridge | 27 | 61 (NumPy 2.5.5) |
+| `packages/linalg` | `bml.linalg`: row-equilibrated `solve`, `inv`, `slogdet`, `det`, `lu`, `cholesky`, `qr`, `eigh`, `eigh_generalized`, `eig`, `schur`, `svd`, `lstsq`, `pinv`, `expm`, `sqrtm`, `logm`, `solve_sylvester` | 46 | 17 (NumPy / SciPy) |
+| `packages/sci` | `bml.sci`: special, 8 distributions, 5 tests, `quad`/`solve_ivp_rk4`/`solve_ivp_bdf`, `brentq`/opt/`linprog`/`linprog_mip`, spline, radix-2 + Bluestein `O(n log n)` FFT, signal, 2D `ndimage`, spatial, CSR CG | 55 | 51 (SciPy 1.18.1) |
 | `packages/frame` | `bml.frame`: masked typed `DataFrame`, arithmetic, joins, groupby, windows, reshape, strings/dates, CSV/TSV + official `csv`/`arrow` IPC/`parquet` metadata, `BMDF` | 31 | 18 (pandas 3.1.2) |
 | `packages/statsmodels` | `bml.statsmodels`: OLS/WLS/GLS, 6-family GLM, GEE, MixedLM (REML/MLE), Huber RLM, whitened diagnostics/HC0-3, AutoReg/VAR(p)/ETS/decompose/ADF/KalmanFilter/Sarimax, KM/CoxPH, `BMSM` | 62 | 34 (statsmodels 0.15.0) |
 | `packages/ml` | `bml.ml`: scalers, imputer, feature selection, QR/SVD linear, sparse/SGD/MAD Huber, Logistic, KNN, NB, calibrated CART/RF/Bagging/SAMME AdaBoost/GBR, WSS3 SMO SVM, GP, KMeans, DBSCAN, SpectralClustering, TSNE, UMAP, PCA, GMM, Isotonic, OneVsRest{Logistic,Svm}, CountVectorizer/TfidfTransformer/TfidfVectorizer, CV/GridSearch, `BMML`/`BMS4`/`BMW3` | 141 | 64 (scikit-learn 1.10.0) |
 | `packages/torch` | `bml.torch`: N-D (`1D`..`5D`) `Session`/`Tape`, Kaiming/Glorot init, MLP/Conv1d/Conv2d/Conv3d/ConvTranspose1d/ConvTranspose2d/Pool/Norm/Dropout/Embedding/RNN/GRU/LSTM/MHA/Transformer, Adam/AdamW/optim, schedulers, `DataLoader`, official `gguf` loader, `BMTP`/`BMT2` | 56 | 64 (PyTorch 2.16.0+cpu) |
-| `packages/vision` | `bml.vision`: `ImageTensor`, PPM/PGM + official `image` PNG/JPEG/WebP/BMP/QOI/GIF/Lanczos codecs, transforms, `box_iou`/`nms`, `ImageDataset`, `SmallConvNet` (`BMV1`) | 11 | 8 (torchvision 0.29.2+cpu) |
-| `packages/audio` | `bml.audio`: `Waveform`, WAV PCM16 + official `flac` RFC 9639 codec, STFT/ISTFT, Mel/MFCC, sinc `resample`, SpecAugment, `AudioClassifier` (`BMA1`) | 10 | 7 (torchaudio 2.11.1+cpu) |
+| `packages/vision` | `bml.vision`: `ImageTensor`, PPM/PGM + official `image` PNG/JPEG/WebP/BMP/QOI/GIF/Lanczos codecs, transforms, `box_iou`/`nms`, `ImageDataset`, `SmallConvNet` (`BMV1`), `ResNet` (`resnet18`/`resnet34`), `VisionTransformer` (`vit_b_16`) (`BMT2`) | 17 | 8 (torchvision 0.29.2+cpu) |
+| `packages/audio` | `bml.audio`: `Waveform`, WAV PCM16 + official `flac` RFC 9639 codec, STFT/ISTFT, Mel/MFCC, sinc `resample`, SpecAugment, `AudioClassifier` (`BMA1`), `ConformerEncoder`, `ctc_loss`/`ctc_greedy_decode`, `RnntModel` (`BMT2`) | 15 | 7 (torchaudio 2.11.1+cpu) |
 | `packages/ptx` | `bml.ptx`: standalone pure-Blood (`caps: []`, `deps: []`, zero FFI) typed PTX IR, verifier, emitter, `f16`/`bf16`/`fp8` codecs, `sm_70` `64x64x16` & `sm_89` PTX 8.7 Tensor Core generators, warp-cooperative NVPTX64 kernels (`blood_kernels.blood`) | 4 | pure-Blood |
-| `packages/gpu` | `bml.gpu`: opt-in runtime `dlopen("libcuda.so.1")` backend integrating `pkg/gpu` + `bml.ptx` + warp-cooperative Blood->NVPTX64 `sm_89` kernels + `GpuAutograd` tape (`BMT2` interop) with CPU fallback | 19 | CPU/CUDA hardware parity |
-| `packages/conformance` | `bml.conformance`: pure-Blood replay binary for all 318 fixtures | replay | **318/318 passing** |
+| `packages/gpu` | `bml.gpu`: opt-in runtime `dlopen("libcuda.so.1")` backend integrating `pkg/gpu` + `bml.ptx` + warp-cooperative Blood->NVPTX64 `sm_89` kernels + `GpuAutograd` tape (`BMT2` interop) with CPU fallback (verified on RTX 4070 Ti SUPER `sm_89` and Colab Tesla T4 `sm_75`) | 19 | CPU/CUDA hardware parity |
+| `packages/conformance` | `bml.conformance`: pure-Blood replay binary for all 324 fixtures | replay | **324/324 passing** |
 | `packages/examples` | `bml.examples`: pure-Blood synthetic + 6 real-dataset + official `.Blood` pkg demos (0 lint findings) | 19 | - |
 | `datasets/` | Compact offline classic datasets + attribution | - | `<100 KB` |
-| `reference/` | Dev-only Python oracle generators, 318 JSON fixtures, `check_fixtures.py`, `judge.py` | - | 5 pinned venvs |
+| `reference/` | Dev-only Python oracle generators, 324 JSON fixtures, `check_fixtures.py`, `judge.py` | - | 5 pinned venvs |
 | `tools/` | `bootstrap-blood.sh`, `bml_colab.ipynb`, `stage1-e2e.sh`, `compile-blood-nvptx.py`, `run-benchmarks.sh`, `run-gpu-benchmarks.sh`, `run-kaggle-benchmarks.sh` | - | - |
-| **Total** | **14 workspace packages, 10 locked `.Blood` deps (`v0.0.25`), 15 conformance modules** | **462/462** | **318/318** |
+| **Total** | **14 workspace packages, 10 locked `.Blood` deps (`v0.0.25`), 15 conformance modules** | **496/496** | **324/324** |
 
 ## Documentation
 

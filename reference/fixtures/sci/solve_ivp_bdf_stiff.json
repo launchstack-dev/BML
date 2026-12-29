@@ -1,0 +1,201 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "sci/solve_ivp_bdf_stiff",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.integrate.solve_ivp"
+  },
+  "operation": "solve_ivp_bdf",
+  "inputs": {
+    "lin_a": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          -500.5,
+          499.5
+        ],
+        [
+          499.5,
+          -500.5
+        ]
+      ]
+    },
+    "lin_y0": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        2.0,
+        0.0
+      ]
+    },
+    "lin_t_eval": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0.002,
+        0.1,
+        1.0,
+        2.0
+      ]
+    },
+    "rob_y0": {
+      "dtype": "f64",
+      "shape": [
+        3
+      ],
+      "data": [
+        1.0,
+        0.0,
+        0.0
+      ]
+    },
+    "rob_t_eval": {
+      "dtype": "f64",
+      "shape": [
+        3
+      ],
+      "data": [
+        0.01,
+        0.4,
+        2.0
+      ]
+    },
+    "vdp_y0": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        2.0,
+        0.0
+      ]
+    },
+    "vdp_t_eval": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        1.0,
+        5.0
+      ]
+    }
+  },
+  "options": {
+    "rtol": 1e-07,
+    "atol": 1e-10,
+    "max_steps": 10000,
+    "rob_k1": 0.04,
+    "rob_k2": 30000000.0,
+    "rob_k3": 10000.0,
+    "vdp_mu": 20.0
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "lin_y": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          2
+        ],
+        "data": [
+          [
+            1.1333372820004624,
+            0.8626667153342028
+          ],
+          [
+            0.904837418023507,
+            0.9048374180236408
+          ],
+          [
+            0.36787944122771504,
+            0.3678794412277151
+          ],
+          [
+            0.1353352832817004,
+            0.13533528328170044
+          ]
+        ]
+      },
+      "rob_y": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          3
+        ],
+        "data": [
+          [
+            0.9996006826882947,
+            3.645047887121735e-05,
+            0.00036286683283381406
+          ],
+          [
+            0.9851721138621292,
+            3.386395378994985e-05,
+            0.014794022184080644
+          ],
+          [
+            0.9416094947677734,
+            2.7017838714289703e-05,
+            0.05836348739351203
+          ]
+        ]
+      },
+      "vdp_y": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          2
+        ],
+        "data": [
+          [
+            1.9667770814119234,
+            -0.03426813648206464
+          ],
+          [
+            1.8203774305830172,
+            -0.03930376241222195
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "lin_y": {
+      "kind": "close",
+      "rtol": 0.0001,
+      "atol": 1e-06
+    },
+    "rob_y": {
+      "kind": "close",
+      "rtol": 0.0001,
+      "atol": 1e-06
+    },
+    "vdp_y": {
+      "kind": "close",
+      "rtol": 0.0001,
+      "atol": 1e-06
+    }
+  },
+  "tolerance": {
+    "rtol": 0.0001,
+    "atol": 1e-06
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_sci_ext.py",
+    "recipe": "scipy.integrate.solve_ivp(..., method='BDF', rtol=1e-11, atol=1e-13) on coupled stiff linear (lambda=-1,-1000), Robertson kinetics, and Van der Pol (mu=20).",
+    "notes": "adaptive BDF1/BDF2 implicit ODE trajectories on stiff linear and nonlinear systems",
+    "generated_on": "2026-12-23"
+  }
+}

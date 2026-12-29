@@ -1,0 +1,216 @@
+{
+  "schema": "bml.conformance.v1",
+  "id": "linalg/solve_sylvester_rect",
+  "module": "linalg",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.linalg.solve_sylvester"
+  },
+  "operation": "solve_sylvester",
+  "inputs": {
+    "a_3x3": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          -2.0,
+          0.5
+        ],
+        [
+          2.0,
+          1.0,
+          -0.7
+        ],
+        [
+          0.3,
+          -0.4,
+          3.5
+        ]
+      ]
+    },
+    "b_2x2": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          2.0,
+          1.5
+        ],
+        [
+          -0.5,
+          4.0
+        ]
+      ]
+    },
+    "q_3x2": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          -2.0
+        ],
+        [
+          3.5,
+          0.5
+        ],
+        [
+          -1.5,
+          2.5
+        ]
+      ]
+    },
+    "a_2x2": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          0.5,
+          -1.8
+        ],
+        [
+          1.8,
+          0.5
+        ]
+      ]
+    },
+    "b_4x4": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        4
+      ],
+      "data": [
+        [
+          1.5,
+          -1.0,
+          0.4,
+          -0.2
+        ],
+        [
+          1.0,
+          1.5,
+          0.3,
+          0.5
+        ],
+        [
+          -0.2,
+          0.6,
+          2.5,
+          -2.0
+        ],
+        [
+          0.1,
+          -0.3,
+          2.0,
+          2.5
+        ]
+      ]
+    },
+    "q_2x4": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        4
+      ],
+      "data": [
+        [
+          2.0,
+          -1.0,
+          0.5,
+          3.0
+        ],
+        [
+          -0.5,
+          4.0,
+          -2.0,
+          1.5
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "x_tall": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          2
+        ],
+        "data": [
+          [
+            0.7185741605462255,
+            -0.5807602361561994
+          ],
+          [
+            0.6665511601666381,
+            0.19000438545852974
+          ],
+          [
+            -0.22600055876699882,
+            0.4118974217574359
+          ]
+        ]
+      },
+      "x_wide": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          4
+        ],
+        "data": [
+          [
+            -0.06656615998435586,
+            0.644586110327362,
+            -0.3922969975780435,
+            0.49280278224528823
+          ],
+          [
+            -0.7560036288340068,
+            1.0958440818992612,
+            -0.29140892174393807,
+            -0.22299520608194262
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "x_tall": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "x_wide": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_linalg_array_ext.py",
+    "recipe": "scipy.linalg.solve_sylvester on tall (3x3, 2x2 -> 3x2) and wide (2x2, 4x4 -> 2x4) non-symmetric systems with mixed real and complex-conjugate Schur blocks.",
+    "notes": "Bartels-Stewart continuous-time Sylvester solver A X + X B = Q",
+    "generated_on": "2026-12-23"
+  }
+}
