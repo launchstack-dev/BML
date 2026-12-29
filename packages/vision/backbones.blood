@@ -1,0 +1,1380 @@
+namespace bml.vision
+
+// Pure-Blood vision backbones (`BatchNorm2d`, `ResidualBasicBlock`, `ResNet`,
+// and `VisionTransformer`) built over `bml.torch` autograd primitives with
+// structured `"BMT2"` (`bml.torch.ParamMap`) checkpoint serialization.
+
+priv fn push_u64_str(mut out: str, v: u64) {
+    std.text.push_u64(mut out, v)
+}
+
+priv fn named_key(prefix: str, suffix: str) -> str {
+    let out = prefix.clone()
+    out.push(".")
+    out.push(suffix)
+    out
+}
+
+priv fn indexed_prefix(base: str, idx: u64) -> str {
+    let out = base.clone()
+    out.push(".")
+    push_u64_str(mut out, idx)
+    out
+}
+
+priv fn param_entry_for_id(s: bml.torch.Session, name: str, id: u64) -> bml.torch.ParamEntry fails { bml.core.Error } {
+    let sh = bml.torch.Session.shape_nd(s, id)?
+    let vals = bml.torch.Session.tensor_vec(s, id)?
+    bml.torch.ParamEntry {
+        name: name.clone(),
+        shape: sh,
+        values: vals,
+    }
+}
+
+priv fn row_entry(name: str, values: [f64]) -> bml.torch.ParamEntry fails { bml.core.Error } {
+    let sh = bml.torch.TensorShape.d2(1, values.len())?
+    let copied = std.Vec.with_capacity<f64>(values.len())
+    for i in 0..values.len() {
+        copied.push(values[i])
+    }
+    bml.torch.ParamEntry {
+        name: name.clone(),
+        shape: sh,
+        values: copied,
+    }
+}
+
+// Argmax prediction helper shared by ResNet and VisionTransformer.
+@overflow(wrap)
+priv fn argmax_logits(s: bml.torch.Session, logits_id: u64) -> Vec<u64> fails { bml.core.Error } {
+    let (rows, cols) = bml.torch.Session.value_shape(s, logits_id)?
+    let preds = std.Vec.with_capacity<u64>(rows)
+    match bml.torch.Session.value_f64_slice(s, logits_id)? {
+        .Some(xs) => {
+            for r in 0..rows {
+                let base = r * cols
+                let best: u64 = 0
+                let best_val = xs[base]
+                for c in 1..cols {
+                    let v = xs[base + c]
+                    if v > best_val {
+                        best = c
+                        best_val = v
+                    }
+                }
+                preds.push(best)
+            }
+        }
+        .None => {
+            let logits = bml.torch.Session.tensor(s, logits_id)?
+            for r in 0..rows {
+                preds.push(logits.row(r)?.argmax()?)
+            }
+        }
+    }
+    preds
+}
+
+// ============================================================================
+// BatchNorm2d (channel-wise 4D NCHW batch normalization over bml.torch ops)
+// ============================================================================
+
+/// 2D channel-wise batch normalization over NCHW tensors `(N, C, H, W)`.
+/// Normalizes each channel across `(N, H, W)` using `bml.torch.batch_norm_train`
+/// in training mode (updating exponential moving average running statistics) and
+/// `bml.torch.batch_norm_infer` in inference mode.
+pub struct BatchNorm2d {
+    pub gamma: u64
+    pub beta: u64
+    pub channels: u64
+    pub momentum: f64
+    pub eps: f64
+    pub running_mean: Vec<f64>
+    pub running_var: Vec<f64>
+}
+
+/// Create a `BatchNorm2d` layer with `gamma = 1`, `beta = 0`, `running_mean = 0`,
+/// `running_var = 1`, `momentum = 0.1`, and `eps = 1e-5`.
+pub fn BatchNorm2d.new(mut s: bml.torch.Session, channels: u64) -> BatchNorm2d fails { bml.core.Error } {
+    if channels == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let gamma_id = bml.torch.Session.param(mut s, bml.array.Array.filled(.F64, 1, channels, 1.0)?)?
+    let beta_id = bml.torch.Session.param(mut s, bml.array.Array.zeros(.F64, 1, channels)?)?
+    BatchNorm2d {
+        gamma: gamma_id,
+        beta: beta_id,
+        channels,
+        momentum: 0.1,
+        eps: 1.0e-5,
+        running_mean: std.Vec.filled<f64>(channels, 0.0),
+        running_var: std.Vec.filled<f64>(channels, 1.0),
+    }
+}
+
+/// Trainable parameter IDs `[gamma, beta]`.
+pub fn BatchNorm2d.parameters(bn: BatchNorm2d) -> Vec<u64> {
+    [bn.gamma, bn.beta]
+}
+
+priv fn nchw_to_nhw_c(mut s: bml.torch.Session, x_id: u64) -> (u64, u64, u64, u64, u64) fails { bml.core.Error } {
+    let sh = bml.torch.Session.shape_4d(s, x_id)?
+    let n = sh.0
+    let c = sh.1
+    let h = sh.2
+    let w = sh.3
+    let hw = h * w
+    let x4 = bml.torch.reshape_4d(mut s, x_id, n, c, hw, 1)?
+    let x3 = bml.torch.merge_heads(mut s, x4)?
+    let x2 = bml.torch.reshape(mut s, x3, n * hw, c)?
+    (x2, n, c, h, w)
+}
+
+priv fn nhw_c_to_nchw(
+    mut s: bml.torch.Session,
+    y2_id: u64,
+    n: u64,
+    c: u64,
+    h: u64,
+    w: u64,
+) -> u64 fails { bml.core.Error } {
+    let hw = h * w
+    let y3 = bml.torch.reshape_3d(mut s, y2_id, n, hw, c)?
+    let y4 = bml.torch.split_heads(mut s, y3, c)?
+    bml.torch.reshape_4d(mut s, y4, n, c, h, w)?
+}
+
+@overflow(wrap)
+priv fn update_bn2d_running_stats(
+    mut bn: BatchNorm2d,
+    s: bml.torch.Session,
+    x2_id: u64,
+    rows: u64,
+    cols: u64,
+) -> () fails { bml.core.Error } {
+    if bn.running_mean.len() != cols || bn.running_var.len() != cols {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let vals = bml.torch.Session.tensor_vec(s, x2_id)?
+    let xv = vals.view_of()
+    let inv_r = 1.0 / rows.to_f64()
+    let keep = 1.0 - bn.momentum
+    for j in 0..cols {
+        let sum: f64 = 0.0
+        for i in 0..rows {
+            sum += xv[i * cols + j]
+        }
+        let mu = sum * inv_r
+        let var_sum: f64 = 0.0
+        for i in 0..rows {
+            let d = xv[i * cols + j] - mu
+            var_sum += d * d
+        }
+        let var = var_sum * inv_r
+        bn.running_mean[j] = keep * bn.running_mean[j] + bn.momentum * mu
+        bn.running_var[j] = keep * bn.running_var[j] + bn.momentum * var
+    }
+}
+
+/// Training-mode 2D batch normalization over 4D `(N, C, H, W)` input `x_id`.
+/// Updates EMA `running_mean` and `running_var` and records differentiable ops.
+pub fn BatchNorm2d.forward_train(
+    mut bn: BatchNorm2d,
+    mut s: bml.torch.Session,
+    x_id: u64,
+) -> u64 fails { bml.core.Error } {
+    if !bn.momentum.is_finite() || bn.momentum < 0.0 || bn.momentum > 1.0
+        || !bn.eps.is_finite() || bn.eps <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let conv = nchw_to_nhw_c(mut s, x_id)?
+    let x2 = conv.0
+    let n = conv.1
+    let c = conv.2
+    let h = conv.3
+    let w = conv.4
+    if c != bn.channels {
+        fail bml.core.Error.DimensionMismatch { lhs: c, rhs: bn.channels }
+    }
+    update_bn2d_running_stats(mut bn, s, x2, n * h * w, c)?
+    let y2 = bml.torch.batch_norm_train(mut s, x2, bn.gamma, bn.beta, bn.eps)?
+    nhw_c_to_nchw(mut s, y2, n, c, h, w)?
+}
+
+/// Inference-mode 2D batch normalization over 4D `(N, C, H, W)` input `x_id`
+/// using stored `running_mean` and `running_var`.
+pub fn BatchNorm2d.forward_infer(
+    bn: BatchNorm2d,
+    mut s: bml.torch.Session,
+    x_id: u64,
+) -> u64 fails { bml.core.Error } {
+    if !bn.eps.is_finite() || bn.eps <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let conv = nchw_to_nhw_c(mut s, x_id)?
+    let x2 = conv.0
+    let n = conv.1
+    let c = conv.2
+    let h = conv.3
+    let w = conv.4
+    if c != bn.channels {
+        fail bml.core.Error.DimensionMismatch { lhs: c, rhs: bn.channels }
+    }
+    if bn.running_mean.len() != c || bn.running_var.len() != c {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let mean_id = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(1, c, bn.running_mean)?)?
+    let var_id = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(1, c, bn.running_var)?)?
+    let y2 = bml.torch.batch_norm_infer(mut s, x2, bn.gamma, bn.beta, mean_id, var_id, bn.eps)?
+    nhw_c_to_nchw(mut s, y2, n, c, h, w)?
+}
+
+/// Dispatch `BatchNorm2d` forward pass according to `training`.
+pub fn BatchNorm2d.forward(
+    mut bn: BatchNorm2d,
+    mut s: bml.torch.Session,
+    x_id: u64,
+    training: bool,
+) -> u64 fails { bml.core.Error } {
+    if training {
+        BatchNorm2d.forward_train(mut bn, mut s, x_id)?
+    } else {
+        BatchNorm2d.forward_infer(bn, mut s, x_id)?
+    }
+}
+
+priv fn append_bn2d_param_names(mut names: Vec<str>, prefix: str) {
+    names.push(named_key(prefix, "gamma"))
+    names.push(named_key(prefix, "beta"))
+}
+
+priv fn append_bn2d_entries(
+    mut entries: Vec<bml.torch.ParamEntry>,
+    bn: BatchNorm2d,
+    s: bml.torch.Session,
+    prefix: str,
+) -> () fails { bml.core.Error } {
+    entries.push(param_entry_for_id(s, named_key(prefix, "gamma"), bn.gamma)?)
+    entries.push(param_entry_for_id(s, named_key(prefix, "beta"), bn.beta)?)
+    entries.push(row_entry(named_key(prefix, "running_mean"), bn.running_mean)?)
+    entries.push(row_entry(named_key(prefix, "running_var"), bn.running_var)?)
+}
+
+priv struct StateSpec {
+    names: Vec<str>
+    is_param: Vec<bool>
+    is_var: Vec<bool>
+    channels: Vec<u64>
+    param_names: Vec<str>
+    param_ids: Vec<u64>
+}
+
+priv fn StateSpec.new() -> StateSpec {
+    StateSpec {
+        names: [],
+        is_param: [],
+        is_var: [],
+        channels: [],
+        param_names: [],
+        param_ids: [],
+    }
+}
+
+priv fn StateSpec.push_param(mut spec: StateSpec, name: str, id: u64) {
+    spec.names.push(name.clone())
+    spec.is_param.push(true)
+    spec.is_var.push(false)
+    spec.channels.push(0)
+    spec.param_names.push(name.clone())
+    spec.param_ids.push(id)
+}
+
+priv fn StateSpec.push_bn2d(mut spec: StateSpec, bn: BatchNorm2d, prefix: str) {
+    spec.push_param(named_key(prefix, "gamma"), bn.gamma)
+    spec.push_param(named_key(prefix, "beta"), bn.beta)
+    spec.names.push(named_key(prefix, "running_mean"))
+    spec.is_param.push(false)
+    spec.is_var.push(false)
+    spec.channels.push(bn.channels)
+    spec.names.push(named_key(prefix, "running_var"))
+    spec.is_param.push(false)
+    spec.is_var.push(true)
+    spec.channels.push(bn.channels)
+}
+
+priv fn validate_and_split_bmt2(
+    spec: StateSpec,
+    map: bml.torch.ParamMap,
+) -> (bml.torch.ParamMap, Vec<Vec<f64>>) fails { bml.core.Error } {
+    let total = spec.names.len()
+    if map.entries.len() != total {
+        fail bml.core.Error.DimensionMismatch { lhs: total, rhs: map.entries.len() }
+    }
+    let param_entries: Vec<bml.torch.ParamEntry> = []
+    let buf_values: Vec<Vec<f64>> = []
+    for k in 0..total {
+        let entry = map.entries[k].clone()
+        if entry.name != spec.names[k] {
+            fail bml.core.Error.InvalidFormat
+        }
+        if spec.is_param[k] {
+            param_entries.push(entry)
+        } else {
+            let ch = spec.channels[k]
+            let expected_shape = bml.torch.TensorShape.d2(1, ch)?
+            if entry.shape != expected_shape {
+                fail bml.core.Error.ShapeMismatch { rows: 1, cols: ch, len: entry.values.len() }
+            }
+            if entry.values.len() != ch {
+                fail bml.core.Error.ShapeMismatch { rows: 1, cols: ch, len: entry.values.len() }
+            }
+            for i in 0..ch {
+                let v = entry.values[i]
+                if !v.is_finite() {
+                    fail bml.core.Error.NonFinite { index: i }
+                }
+                if spec.is_var[k] && v < 0.0 {
+                    fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+                }
+            }
+            buf_values.push(entry.values)
+        }
+    }
+    (bml.torch.ParamMap { entries: param_entries }, buf_values)
+}
+
+// ============================================================================
+// ResidualBasicBlock and ResNet
+// ============================================================================
+
+/// ResNet BasicBlock:
+/// `Conv3x3(stride) -> BatchNorm2d -> ReLU -> Conv3x3(1) -> BatchNorm2d + Skip -> ReLU`.
+/// Uses an identity skip connection when `stride == 1 && in_channels == out_channels`,
+/// and a `1x1 Conv2d(stride) -> BatchNorm2d` projection shortcut otherwise.
+pub struct ResidualBasicBlock {
+    pub conv1: bml.torch.Conv2d
+    pub bn1: BatchNorm2d
+    pub conv2: bml.torch.Conv2d
+    pub bn2: BatchNorm2d
+    pub downsample_conv: Option<bml.torch.Conv2d>
+    pub downsample_bn: Option<BatchNorm2d>
+    pub in_channels: u64
+    pub out_channels: u64
+    pub stride: u64
+}
+
+/// Construct a `ResidualBasicBlock` on `s` with Kaiming-uniform convolution weights
+/// seeded deterministically from `SplitMix64(seed)`.
+pub fn ResidualBasicBlock.new(
+    mut s: bml.torch.Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    stride: u64,
+) -> ResidualBasicBlock fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || stride == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let s1 = rng.next_u64()
+    let s2 = rng.next_u64()
+    let s_ds = rng.next_u64()
+
+    let conv1 = bml.torch.Conv2d.new_kaiming(mut s, s1, in_channels, out_channels, 3, stride, 1, false)?
+    let bn1 = BatchNorm2d.new(mut s, out_channels)?
+    let conv2 = bml.torch.Conv2d.new_kaiming(mut s, s2, out_channels, out_channels, 3, 1, 1, false)?
+    let bn2 = BatchNorm2d.new(mut s, out_channels)?
+
+    let needs_proj = stride != 1 || in_channels != out_channels
+    let downsample_conv: Option<bml.torch.Conv2d> = if needs_proj {
+        .Some(bml.torch.Conv2d.new_kaiming(mut s, s_ds, in_channels, out_channels, 1, stride, 0, false)?)
+    } else {
+        .None
+    }
+    let downsample_bn: Option<BatchNorm2d> = if needs_proj {
+        .Some(BatchNorm2d.new(mut s, out_channels)?)
+    } else {
+        .None
+    }
+
+    ResidualBasicBlock {
+        conv1,
+        bn1,
+        conv2,
+        bn2,
+        downsample_conv,
+        downsample_bn,
+        in_channels,
+        out_channels,
+        stride,
+    }
+}
+
+/// Whether this block uses a 1x1 projection skip connection instead of an identity skip.
+pub fn ResidualBasicBlock.has_projection(blk: ResidualBasicBlock) -> bool {
+    blk.downsample_conv.is_some()
+}
+
+/// All trainable parameter IDs of `ResidualBasicBlock` in creation order.
+pub fn ResidualBasicBlock.parameters(blk: ResidualBasicBlock) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for id in bml.torch.Conv2d.parameters(blk.conv1) { ids.push(id) }
+    for id in BatchNorm2d.parameters(blk.bn1) { ids.push(id) }
+    for id in bml.torch.Conv2d.parameters(blk.conv2) { ids.push(id) }
+    for id in BatchNorm2d.parameters(blk.bn2) { ids.push(id) }
+    if blk.downsample_conv is .Some(dconv) {
+        for id in bml.torch.Conv2d.parameters(dconv) { ids.push(id) }
+    }
+    if blk.downsample_bn is .Some(dbn) {
+        for id in BatchNorm2d.parameters(dbn) { ids.push(id) }
+    }
+    ids
+}
+
+priv fn append_block_param_names(mut names: Vec<str>, blk: ResidualBasicBlock, prefix: str) {
+    names.push(named_key(prefix, "conv1.weight"))
+    append_bn2d_param_names(mut names, named_key(prefix, "bn1"))
+    names.push(named_key(prefix, "conv2.weight"))
+    append_bn2d_param_names(mut names, named_key(prefix, "bn2"))
+    if blk.downsample_conv.is_some() {
+        names.push(named_key(prefix, "downsample.conv.weight"))
+        append_bn2d_param_names(mut names, named_key(prefix, "downsample.bn"))
+    }
+}
+
+priv fn append_block_spec(mut spec: StateSpec, blk: ResidualBasicBlock, prefix: str) -> () fails { bml.core.Error } {
+    spec.push_param(named_key(prefix, "conv1.weight"), blk.conv1.weight)
+    spec.push_bn2d(blk.bn1, named_key(prefix, "bn1"))
+    spec.push_param(named_key(prefix, "conv2.weight"), blk.conv2.weight)
+    spec.push_bn2d(blk.bn2, named_key(prefix, "bn2"))
+    match blk.downsample_conv {
+        .Some(dconv) => {
+            spec.push_param(named_key(prefix, "downsample.conv.weight"), dconv.weight)
+            match blk.downsample_bn {
+                .Some(dbn) => spec.push_bn2d(dbn, named_key(prefix, "downsample.bn")),
+                .None => fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG },
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn append_block_entries(
+    mut entries: Vec<bml.torch.ParamEntry>,
+    blk: ResidualBasicBlock,
+    s: bml.torch.Session,
+    prefix: str,
+) -> () fails { bml.core.Error } {
+    entries.push(param_entry_for_id(s, named_key(prefix, "conv1.weight"), blk.conv1.weight)?)
+    append_bn2d_entries(mut entries, blk.bn1, s, named_key(prefix, "bn1"))?
+    entries.push(param_entry_for_id(s, named_key(prefix, "conv2.weight"), blk.conv2.weight)?)
+    append_bn2d_entries(mut entries, blk.bn2, s, named_key(prefix, "bn2"))?
+    match blk.downsample_conv {
+        .Some(dconv) => {
+            entries.push(param_entry_for_id(s, named_key(prefix, "downsample.conv.weight"), dconv.weight)?)
+            match blk.downsample_bn {
+                .Some(dbn) => append_bn2d_entries(mut entries, dbn, s, named_key(prefix, "downsample.bn"))?,
+                .None => fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG },
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn apply_block_buffers(
+    mut blk: ResidualBasicBlock,
+    buf_values: Vec<Vec<f64>>,
+    start_idx: u64,
+) -> u64 fails { bml.core.Error } {
+    let idx = start_idx
+    blk.bn1.running_mean = buf_values[idx].clone()
+    blk.bn1.running_var = buf_values[idx + 1].clone()
+    idx += 2
+    blk.bn2.running_mean = buf_values[idx].clone()
+    blk.bn2.running_var = buf_values[idx + 1].clone()
+    idx += 2
+    if blk.downsample_conv.is_some() {
+        let dbn_opt = std.mem.replace(mut blk.downsample_bn, .None)
+        match dbn_opt {
+            .Some(dbn) => {
+                dbn.running_mean = buf_values[idx].clone()
+                dbn.running_var = buf_values[idx + 1].clone()
+                blk.downsample_bn = .Some(dbn)
+                idx += 2
+            }
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG },
+        }
+    }
+    idx
+}
+
+/// Forward pass of `ResidualBasicBlock` in training mode (updating BN running stats).
+pub fn ResidualBasicBlock.forward_train(
+    mut blk: ResidualBasicBlock,
+    mut s: bml.torch.Session,
+    x_id: u64,
+) -> u64 fails { bml.core.Error } {
+    let x_sh = bml.torch.Session.shape_4d(s, x_id)?
+    if x_sh.1 != blk.in_channels {
+        fail bml.core.Error.DimensionMismatch { lhs: x_sh.1, rhs: blk.in_channels }
+    }
+    let h1 = bml.torch.Conv2d.forward(blk.conv1, mut s, x_id)?
+    let h2 = BatchNorm2d.forward_train(mut blk.bn1, mut s, h1)?
+    let h3 = bml.torch.relu(mut s, h2)?
+    let h4 = bml.torch.Conv2d.forward(blk.conv2, mut s, h3)?
+    let h5 = BatchNorm2d.forward_train(mut blk.bn2, mut s, h4)?
+
+    let skip = match blk.downsample_conv {
+        .Some(dconv) => {
+            let sc1 = bml.torch.Conv2d.forward(dconv, mut s, x_id)?
+            let dbn_opt = std.mem.replace(mut blk.downsample_bn, .None)
+            match dbn_opt {
+                .Some(dbn) => {
+                    let res = try BatchNorm2d.forward_train(mut dbn, mut s, sc1)
+                    blk.downsample_bn = .Some(dbn)
+                    res?
+                }
+                .None => fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG },
+            }
+        }
+        .None => x_id,
+    }
+    let summed = bml.torch.add(mut s, h5, skip)?
+    bml.torch.relu(mut s, summed)?
+}
+
+/// Forward pass of `ResidualBasicBlock` in inference mode (using stored BN running stats).
+pub fn ResidualBasicBlock.forward_infer(
+    blk: ResidualBasicBlock,
+    mut s: bml.torch.Session,
+    x_id: u64,
+) -> u64 fails { bml.core.Error } {
+    let x_sh = bml.torch.Session.shape_4d(s, x_id)?
+    if x_sh.1 != blk.in_channels {
+        fail bml.core.Error.DimensionMismatch { lhs: x_sh.1, rhs: blk.in_channels }
+    }
+    let h1 = bml.torch.Conv2d.forward(blk.conv1, mut s, x_id)?
+    let h2 = BatchNorm2d.forward_infer(blk.bn1, mut s, h1)?
+    let h3 = bml.torch.relu(mut s, h2)?
+    let h4 = bml.torch.Conv2d.forward(blk.conv2, mut s, h3)?
+    let h5 = BatchNorm2d.forward_infer(blk.bn2, mut s, h4)?
+
+    let skip = match blk.downsample_conv {
+        .Some(dconv) => {
+            let sc1 = bml.torch.Conv2d.forward(dconv, mut s, x_id)?
+            match blk.downsample_bn {
+                .Some(dbn) => BatchNorm2d.forward_infer(dbn, mut s, sc1)?,
+                .None => fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG },
+            }
+        }
+        .None => x_id,
+    }
+    let summed = bml.torch.add(mut s, h5, skip)?
+    bml.torch.relu(mut s, summed)?
+}
+
+/// Dispatch `ResidualBasicBlock` forward pass according to `training`.
+pub fn ResidualBasicBlock.forward(
+    mut blk: ResidualBasicBlock,
+    mut s: bml.torch.Session,
+    x_id: u64,
+    training: bool,
+) -> u64 fails { bml.core.Error } {
+    if training {
+        ResidualBasicBlock.forward_train(mut blk, mut s, x_id)?
+    } else {
+        ResidualBasicBlock.forward_infer(blk, mut s, x_id)?
+    }
+}
+
+/// Export structured `"BMT2"` `ParamMap` for a single `ResidualBasicBlock`
+/// (trainable weights and BatchNorm running statistics).
+pub fn ResidualBasicBlock.param_map(
+    blk: ResidualBasicBlock,
+    s: bml.torch.Session,
+) -> bml.torch.ParamMap fails { bml.core.Error } {
+    let entries: Vec<bml.torch.ParamEntry> = []
+    append_block_entries(mut entries, blk, s, "block")?
+    bml.torch.ParamMap { entries }
+}
+
+/// Encode a `ResidualBasicBlock` into a CRC-32 sealed `"BMT2"` buffer.
+pub fn ResidualBasicBlock.encode(
+    blk: ResidualBasicBlock,
+    s: bml.torch.Session,
+) -> Vec<u8> fails { bml.core.Error } {
+    bml.torch.encode_param_map(ResidualBasicBlock.param_map(blk, s)?)?
+}
+
+/// Atomically decode and load a `"BMT2"` buffer into `blk` and `s`.
+pub fn ResidualBasicBlock.load(
+    mut blk: ResidualBasicBlock,
+    mut s: bml.torch.Session,
+    bytes: [u8],
+) -> () fails { bml.core.Error } {
+    let map = bml.torch.decode_param_map(bytes)?
+    let spec = StateSpec.new()
+    append_block_spec(mut spec, blk, "block")?
+    let split = validate_and_split_bmt2(spec, map)?
+    bml.torch.Session.load_param_map(mut s, spec.param_names, spec.param_ids, split.0)?
+    let _ = apply_block_buffers(mut blk, split.1, 0)?
+}
+
+/// Architecture configuration for `ResNet`.
+pub struct ResNetConfig {
+    pub in_channels: u64
+    pub num_classes: u64
+    pub stem_channels: u64
+    pub stem_kernel: u64
+    pub stem_stride: u64
+    pub stem_padding: u64
+    pub use_stem_maxpool: bool
+    pub stage_channels: Vec<u64>
+    pub stage_blocks: Vec<u64>
+    pub stage_strides: Vec<u64>
+}
+
+/// Compact 2-stage ResNet configuration suited for small-image classification and tests
+/// (contains both identity and strided projection residual blocks).
+pub fn ResNetConfig.tiny(in_channels: u64, num_classes: u64) -> ResNetConfig {
+    ResNetConfig {
+        in_channels,
+        num_classes,
+        stem_channels: 8,
+        stem_kernel: 3,
+        stem_stride: 1,
+        stem_padding: 1,
+        use_stem_maxpool: false,
+        stage_channels: [8, 16],
+        stage_blocks: [2, 2],
+        stage_strides: [1, 2],
+    }
+}
+
+/// Standard ResNet-18 configuration (`[2, 2, 2, 2]` basic blocks, channels `[64, 128, 256, 512]`).
+pub fn ResNetConfig.resnet18(in_channels: u64, num_classes: u64) -> ResNetConfig {
+    ResNetConfig {
+        in_channels,
+        num_classes,
+        stem_channels: 64,
+        stem_kernel: 7,
+        stem_stride: 2,
+        stem_padding: 3,
+        use_stem_maxpool: true,
+        stage_channels: [64, 128, 256, 512],
+        stage_blocks: [2, 2, 2, 2],
+        stage_strides: [1, 2, 2, 2],
+    }
+}
+
+/// Standard ResNet-34 configuration (`[3, 4, 6, 3]` basic blocks, channels `[64, 128, 256, 512]`).
+pub fn ResNetConfig.resnet34(in_channels: u64, num_classes: u64) -> ResNetConfig {
+    ResNetConfig {
+        in_channels,
+        num_classes,
+        stem_channels: 64,
+        stem_kernel: 7,
+        stem_stride: 2,
+        stem_padding: 3,
+        use_stem_maxpool: true,
+        stage_channels: [64, 128, 256, 512],
+        stage_blocks: [3, 4, 6, 3],
+        stage_strides: [1, 2, 2, 2],
+    }
+}
+
+/// Pure-Blood ResNet image classifier:
+/// `Stem(Conv2d -> BatchNorm2d -> ReLU -> optional MaxPool2d) -> ResidualBasicBlock* -> AdaptiveAvgPool2d(1, 1) -> Flatten -> Linear`.
+pub struct ResNet {
+    pub stem_conv: bml.torch.Conv2d
+    pub stem_bn: BatchNorm2d
+    pub stem_pool: Option<bml.torch.MaxPool2d>
+    pub blocks: Vec<ResidualBasicBlock>
+    pub gap: bml.torch.AdaptiveAvgPool2d
+    pub flat: bml.torch.Flatten
+    pub head: bml.torch.Linear
+    pub in_channels: u64
+    pub final_channels: u64
+    pub num_classes: u64
+}
+
+priv fn validate_resnet_config(cfg: ResNetConfig) -> () fails { bml.core.Error } {
+    if cfg.in_channels == 0 || cfg.num_classes == 0 || cfg.stem_channels == 0
+        || cfg.stem_kernel == 0 || cfg.stem_stride == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let n_stages = cfg.stage_channels.len()
+    if n_stages == 0 || cfg.stage_blocks.len() != n_stages || cfg.stage_strides.len() != n_stages {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    for i in 0..n_stages {
+        if cfg.stage_channels[i] == 0 || cfg.stage_blocks[i] == 0 || cfg.stage_strides[i] == 0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+        }
+    }
+}
+
+/// Construct a `ResNet` on `s` from `cfg` with deterministic `SplitMix64(seed)` initialization.
+pub fn ResNet.new(
+    mut s: bml.torch.Session,
+    seed: u64,
+    cfg: ResNetConfig,
+) -> ResNet fails { bml.core.Error } {
+    validate_resnet_config(cfg)?
+    let rng = bml.core.SplitMix64.new(seed)
+    let stem_seed = rng.next_u64()
+    let stem_conv = bml.torch.Conv2d.new_kaiming(
+        mut s,
+        stem_seed,
+        cfg.in_channels,
+        cfg.stem_channels,
+        cfg.stem_kernel,
+        cfg.stem_stride,
+        cfg.stem_padding,
+        false,
+    )?
+    let stem_bn = BatchNorm2d.new(mut s, cfg.stem_channels)?
+    let stem_pool: Option<bml.torch.MaxPool2d> = if cfg.use_stem_maxpool {
+        .Some(bml.torch.MaxPool2d.new(3, 2, 1)?)
+    } else {
+        .None
+    }
+
+    let blocks: Vec<ResidualBasicBlock> = []
+    let cur_c = cfg.stem_channels
+    for st in 0..cfg.stage_channels.len() {
+        let out_c = cfg.stage_channels[st]
+        let n_blk = cfg.stage_blocks[st]
+        let first_stride = cfg.stage_strides[st]
+        for bi in 0..n_blk {
+            let stride = if bi == 0 { first_stride } else { 1 }
+            let blk_seed = rng.next_u64()
+            let blk = ResidualBasicBlock.new(mut s, blk_seed, cur_c, out_c, stride)?
+            blocks.push(blk)
+            cur_c = out_c
+        }
+    }
+
+    let gap = bml.torch.AdaptiveAvgPool2d.new(1, 1)?
+    let flat = bml.torch.Flatten.new()
+    let head_seed = rng.next_u64()
+    let head = bml.torch.Linear.new_kaiming(mut s, head_seed, cur_c, cfg.num_classes)?
+
+    ResNet {
+        stem_conv,
+        stem_bn,
+        stem_pool,
+        blocks,
+        gap,
+        flat,
+        head,
+        in_channels: cfg.in_channels,
+        final_channels: cur_c,
+        num_classes: cfg.num_classes,
+    }
+}
+
+/// Construct a standard ResNet-18 classifier on `s`.
+pub fn ResNet.resnet18(
+    mut s: bml.torch.Session,
+    seed: u64,
+    in_channels: u64,
+    num_classes: u64,
+) -> ResNet fails { bml.core.Error } {
+    ResNet.new(mut s, seed, ResNetConfig.resnet18(in_channels, num_classes))?
+}
+
+/// Construct a standard ResNet-34 classifier on `s`.
+pub fn ResNet.resnet34(
+    mut s: bml.torch.Session,
+    seed: u64,
+    in_channels: u64,
+    num_classes: u64,
+) -> ResNet fails { bml.core.Error } {
+    ResNet.new(mut s, seed, ResNetConfig.resnet34(in_channels, num_classes))?
+}
+
+/// All trainable parameter IDs of `ResNet` in creation order.
+pub fn ResNet.parameters(net: ResNet) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for id in bml.torch.Conv2d.parameters(net.stem_conv) { ids.push(id) }
+    for id in BatchNorm2d.parameters(net.stem_bn) { ids.push(id) }
+    for i in 0..net.blocks.len() {
+        for id in ResidualBasicBlock.parameters(net.blocks[i]) {
+            ids.push(id)
+        }
+    }
+    ids.push(net.head.weight)
+    ids.push(net.head.bias)
+    ids
+}
+
+/// Canonical trainable parameter names aligned with `ResNet.parameters`.
+pub fn ResNet.param_names(net: ResNet) -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("stem.conv.weight")
+    append_bn2d_param_names(mut names, "stem.bn")
+    for i in 0..net.blocks.len() {
+        append_block_param_names(mut names, net.blocks[i], indexed_prefix("blocks", i))
+    }
+    names.push("head.weight")
+    names.push("head.bias")
+    names
+}
+
+/// Training-mode forward pass returning raw logits `(N, num_classes)` for a 4D
+/// `(N, in_channels, H, W)` input node `x_id`.
+pub fn ResNet.forward_train(
+    mut net: ResNet,
+    mut s: bml.torch.Session,
+    x_id: u64,
+) -> u64 fails { bml.core.Error } {
+    let x_sh = bml.torch.Session.shape_4d(s, x_id)?
+    if x_sh.1 != net.in_channels {
+        fail bml.core.Error.DimensionMismatch { lhs: x_sh.1, rhs: net.in_channels }
+    }
+    let h = bml.torch.Conv2d.forward(net.stem_conv, mut s, x_id)?
+    h = BatchNorm2d.forward_train(mut net.stem_bn, mut s, h)?
+    h = bml.torch.relu(mut s, h)?
+    if net.stem_pool is .Some(pool) {
+        h = bml.torch.MaxPool2d.forward(pool, mut s, h)?
+    }
+    for i in 0..net.blocks.len() {
+        h = ResidualBasicBlock.forward_train(mut net.blocks[i], mut s, h)?
+    }
+    h = bml.torch.AdaptiveAvgPool2d.forward(net.gap, mut s, h)?
+    h = bml.torch.Flatten.forward(net.flat, mut s, h)?
+    bml.torch.Linear.forward(net.head, mut s, h)?
+}
+
+/// Inference-mode forward pass returning raw logits `(N, num_classes)` using
+/// stored BatchNorm running statistics.
+pub fn ResNet.forward_infer(
+    net: ResNet,
+    mut s: bml.torch.Session,
+    x_id: u64,
+) -> u64 fails { bml.core.Error } {
+    let x_sh = bml.torch.Session.shape_4d(s, x_id)?
+    if x_sh.1 != net.in_channels {
+        fail bml.core.Error.DimensionMismatch { lhs: x_sh.1, rhs: net.in_channels }
+    }
+    let h = bml.torch.Conv2d.forward(net.stem_conv, mut s, x_id)?
+    h = BatchNorm2d.forward_infer(net.stem_bn, mut s, h)?
+    h = bml.torch.relu(mut s, h)?
+    if net.stem_pool is .Some(pool) {
+        h = bml.torch.MaxPool2d.forward(pool, mut s, h)?
+    }
+    for i in 0..net.blocks.len() {
+        h = ResidualBasicBlock.forward_infer(net.blocks[i], mut s, h)?
+    }
+    h = bml.torch.AdaptiveAvgPool2d.forward(net.gap, mut s, h)?
+    h = bml.torch.Flatten.forward(net.flat, mut s, h)?
+    bml.torch.Linear.forward(net.head, mut s, h)?
+}
+
+/// Dispatch `ResNet` forward pass according to `training`.
+pub fn ResNet.forward(
+    mut net: ResNet,
+    mut s: bml.torch.Session,
+    x_id: u64,
+    training: bool,
+) -> u64 fails { bml.core.Error } {
+    if training {
+        ResNet.forward_train(mut net, mut s, x_id)?
+    } else {
+        ResNet.forward_infer(net, mut s, x_id)?
+    }
+}
+
+/// Predict argmax class labels in inference mode without recording autograd edges.
+pub fn ResNet.predict_classes(
+    net: ResNet,
+    mut s: bml.torch.Session,
+    x_id: u64,
+) -> Vec<u64> fails { bml.core.Error } {
+    let mark = bml.torch.Session.node_count(s)
+    let guard = bml.torch.no_grad_enter(mut s)
+    let logits_res = try ResNet.forward_infer(net, mut s, x_id)
+    bml.torch.no_grad_exit(mut s, guard)
+    let logits_id = match logits_res {
+        .Ok(id) => id
+        .Err(e) => {
+            let _ = try { bml.torch.Session.truncate(mut s, mark)?; () } catch { _ => fail e }
+            fail e
+        }
+    }
+    let preds = argmax_logits(s, logits_id)?
+    bml.torch.Session.truncate(mut s, mark)?
+    preds
+}
+
+/// Run one Adam training step on `batch` and compact the tape, returning scalar loss.
+pub fn ResNet.train_step(
+    mut net: ResNet,
+    mut s: bml.torch.Session,
+    batch: ImageBatch,
+    opt: bml.torch.Adam,
+    mut opt_state: bml.torch.AdamState,
+) -> f64 fails { bml.core.Error } {
+    bml.torch.Session.zero_grad(mut s)
+    let leaves = ImageBatch.to_leaves(batch, mut s)?
+    let logits_id = ResNet.forward_train(mut net, mut s, leaves.0)?
+    let loss_id = bml.torch.cross_entropy_logits(mut s, logits_id, leaves.1)?
+    let loss_val = bml.torch.Session.tensor(s, loss_id)?.get(0, 0)?
+    bml.torch.Session.backward(mut s, loss_id)?
+    bml.torch.Adam.step(opt, mut s, ResNet.parameters(net), mut opt_state)?
+    bml.torch.compact_tape(mut s)
+    loss_val
+}
+
+priv fn build_resnet_spec(net: ResNet) -> StateSpec fails { bml.core.Error } {
+    let spec = StateSpec.new()
+    spec.push_param("stem.conv.weight", net.stem_conv.weight)
+    spec.push_bn2d(net.stem_bn, "stem.bn")
+    for i in 0..net.blocks.len() {
+        append_block_spec(mut spec, net.blocks[i], indexed_prefix("blocks", i))?
+    }
+    spec.push_param("head.weight", net.head.weight)
+    spec.push_param("head.bias", net.head.bias)
+    spec
+}
+
+/// Export structured named `bml.torch.ParamMap` (weights and BatchNorm running
+/// statistics) for `"BMT2"` serialization.
+pub fn ResNet.param_map(net: ResNet, s: bml.torch.Session) -> bml.torch.ParamMap fails { bml.core.Error } {
+    let entries: Vec<bml.torch.ParamEntry> = []
+    entries.push(param_entry_for_id(s, "stem.conv.weight", net.stem_conv.weight)?)
+    append_bn2d_entries(mut entries, net.stem_bn, s, "stem.bn")?
+    for i in 0..net.blocks.len() {
+        append_block_entries(mut entries, net.blocks[i], s, indexed_prefix("blocks", i))?
+    }
+    entries.push(param_entry_for_id(s, "head.weight", net.head.weight)?)
+    entries.push(param_entry_for_id(s, "head.bias", net.head.bias)?)
+    bml.torch.ParamMap { entries }
+}
+
+/// Encode `ResNet` parameters and BatchNorm running statistics into a CRC-32
+/// sealed `"BMT2"` buffer via `bml.torch.encode_param_map`.
+pub fn ResNet.encode(net: ResNet, s: bml.torch.Session) -> Vec<u8> fails { bml.core.Error } {
+    bml.torch.encode_param_map(ResNet.param_map(net, s)?)?
+}
+
+/// Atomically unseal, validate, and load a `"BMT2"` checkpoint into `net` and `s`.
+/// Neither session parameters nor BatchNorm running statistics are modified on error.
+pub fn ResNet.load(
+    mut net: ResNet,
+    mut s: bml.torch.Session,
+    bytes: [u8],
+) -> () fails { bml.core.Error } {
+    let map = bml.torch.decode_param_map(bytes)?
+    let spec = build_resnet_spec(net)?
+    let split = validate_and_split_bmt2(spec, map)?
+    bml.torch.Session.load_param_map(mut s, spec.param_names, spec.param_ids, split.0)?
+
+    let bufs = split.1
+    let idx: u64 = 0
+    net.stem_bn.running_mean = bufs[idx].clone()
+    net.stem_bn.running_var = bufs[idx + 1].clone()
+    idx += 2
+    for i in 0..net.blocks.len() {
+        idx = apply_block_buffers(mut net.blocks[i], bufs, idx)?
+    }
+}
+
+// ============================================================================
+// VisionTransformer (ViT)
+// ============================================================================
+
+/// Architecture configuration for `VisionTransformer`.
+@derive(Eq)
+pub struct ViTConfig {
+    pub in_channels: u64
+    pub image_height: u64
+    pub image_width: u64
+    pub patch_size: u64
+    pub embed_dim: u64
+    pub depth: u64
+    pub num_heads: u64
+    pub mlp_dim: u64
+    pub num_classes: u64
+}
+
+/// Compact Vision Transformer configuration for small images and tests.
+pub fn ViTConfig.tiny(
+    in_channels: u64,
+    image_height: u64,
+    image_width: u64,
+    patch_size: u64,
+    num_classes: u64,
+) -> ViTConfig {
+    ViTConfig {
+        in_channels,
+        image_height,
+        image_width,
+        patch_size,
+        embed_dim: 16,
+        depth: 2,
+        num_heads: 4,
+        mlp_dim: 32,
+        num_classes,
+    }
+}
+
+/// Standard ViT-B/16 configuration (`224x224`, patch `16`, embed `768`, depth `12`,
+/// heads `12`, MLP `3072`).
+pub fn ViTConfig.vit_b_16(in_channels: u64, num_classes: u64) -> ViTConfig {
+    ViTConfig {
+        in_channels,
+        image_height: 224,
+        image_width: 224,
+        patch_size: 16,
+        embed_dim: 768,
+        depth: 12,
+        num_heads: 12,
+        mlp_dim: 3072,
+        num_classes,
+    }
+}
+
+/// Pure-Blood Vision Transformer (`ViT`) image classifier:
+/// `Conv2d patch embedding -> prepend [CLS] token + positional embeddings -> TransformerEncoderLayer* -> [CLS] LayerNorm -> Linear head`.
+pub struct VisionTransformer {
+    pub patch_embed: bml.torch.Conv2d
+    pub cls_token: u64
+    pub pos_embed: u64
+    pub blocks: Vec<bml.torch.TransformerEncoderLayer>
+    pub norm_gamma: u64
+    pub norm_beta: u64
+    pub norm_eps: f64
+    pub head: bml.torch.Linear
+    pub in_channels: u64
+    pub image_height: u64
+    pub image_width: u64
+    pub patch_size: u64
+    pub num_patches: u64
+    pub embed_dim: u64
+    pub depth: u64
+    pub num_heads: u64
+    pub mlp_dim: u64
+    pub num_classes: u64
+}
+
+priv fn validate_vit_config(cfg: ViTConfig) -> u64 fails { bml.core.Error } {
+    if cfg.in_channels == 0 || cfg.image_height == 0 || cfg.image_width == 0
+        || cfg.patch_size == 0 || cfg.embed_dim == 0 || cfg.depth == 0
+        || cfg.num_heads == 0 || cfg.mlp_dim == 0 || cfg.num_classes == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    if cfg.image_height % cfg.patch_size != 0 || cfg.image_width % cfg.patch_size != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    if cfg.embed_dim % cfg.num_heads != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let gh = cfg.image_height / cfg.patch_size
+    let gw = cfg.image_width / cfg.patch_size
+    let num_patches = gh.checked_mul(gw) ?? 0
+    if num_patches == 0 || num_patches / gh != gw {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    num_patches
+}
+
+/// Construct a `VisionTransformer` on `s` from `cfg` with deterministic
+/// `SplitMix64(seed)` parameter initialization.
+pub fn VisionTransformer.new(
+    mut s: bml.torch.Session,
+    seed: u64,
+    cfg: ViTConfig,
+) -> VisionTransformer fails { bml.core.Error } {
+    let num_patches = validate_vit_config(cfg)?
+    let seq_len = num_patches + 1
+    let rng = bml.core.SplitMix64.new(seed)
+
+    let patch_seed = rng.next_u64()
+    let patch_embed = bml.torch.Conv2d.new(
+        mut s,
+        patch_seed,
+        cfg.in_channels,
+        cfg.embed_dim,
+        cfg.patch_size,
+        cfg.patch_size,
+        0,
+        true,
+    )?
+
+    let cls_vals = std.Vec.with_capacity<f64>(cfg.embed_dim)
+    for _ in 0..cfg.embed_dim {
+        cls_vals.push((2.0 * rng.next_f64() - 1.0) * 0.02)
+    }
+    let cls_token = bml.torch.Session.param(
+        mut s,
+        bml.array.Array.from_vec_f64(1, cfg.embed_dim, move cls_vals)?,
+    )?
+
+    let pos_count = seq_len * cfg.embed_dim
+    let pos_vals = std.Vec.with_capacity<f64>(pos_count)
+    for _ in 0..pos_count {
+        pos_vals.push((2.0 * rng.next_f64() - 1.0) * 0.02)
+    }
+    let pos_embed = bml.torch.Session.param(
+        mut s,
+        bml.array.Array.from_vec_f64(seq_len, cfg.embed_dim, move pos_vals)?,
+    )?
+
+    let blocks: Vec<bml.torch.TransformerEncoderLayer> = []
+    for _ in 0..cfg.depth {
+        let blk_seed = rng.next_u64()
+        let blk = bml.torch.TransformerEncoderLayer.new(
+            mut s,
+            blk_seed,
+            cfg.embed_dim,
+            cfg.num_heads,
+            cfg.mlp_dim,
+        )?
+        blocks.push(blk)
+    }
+
+    let norm_gamma = bml.torch.Session.param(
+        mut s,
+        bml.array.Array.filled(.F64, 1, cfg.embed_dim, 1.0)?,
+    )?
+    let norm_beta = bml.torch.Session.param(
+        mut s,
+        bml.array.Array.zeros(.F64, 1, cfg.embed_dim)?,
+    )?
+
+    let head_seed = rng.next_u64()
+    let head = bml.torch.Linear.new(mut s, head_seed, cfg.embed_dim, cfg.num_classes)?
+
+    VisionTransformer {
+        patch_embed,
+        cls_token,
+        pos_embed,
+        blocks,
+        norm_gamma,
+        norm_beta,
+        norm_eps: 1.0e-5,
+        head,
+        in_channels: cfg.in_channels,
+        image_height: cfg.image_height,
+        image_width: cfg.image_width,
+        patch_size: cfg.patch_size,
+        num_patches,
+        embed_dim: cfg.embed_dim,
+        depth: cfg.depth,
+        num_heads: cfg.num_heads,
+        mlp_dim: cfg.mlp_dim,
+        num_classes: cfg.num_classes,
+    }
+}
+
+/// All trainable parameter IDs of `VisionTransformer` in creation order.
+pub fn VisionTransformer.parameters(vit: VisionTransformer) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for id in bml.torch.Conv2d.parameters(vit.patch_embed) { ids.push(id) }
+    ids.push(vit.cls_token)
+    ids.push(vit.pos_embed)
+    for i in 0..vit.blocks.len() {
+        for id in bml.torch.TransformerEncoderLayer.parameters(vit.blocks[i]) {
+            ids.push(id)
+        }
+    }
+    ids.push(vit.norm_gamma)
+    ids.push(vit.norm_beta)
+    ids.push(vit.head.weight)
+    ids.push(vit.head.bias)
+    ids
+}
+
+priv fn append_encoder_param_names(mut names: Vec<str>, prefix: str) {
+    names.push(named_key(prefix, "self_attn.q_proj.weight"))
+    names.push(named_key(prefix, "self_attn.q_proj.bias"))
+    names.push(named_key(prefix, "self_attn.k_proj.weight"))
+    names.push(named_key(prefix, "self_attn.k_proj.bias"))
+    names.push(named_key(prefix, "self_attn.v_proj.weight"))
+    names.push(named_key(prefix, "self_attn.v_proj.bias"))
+    names.push(named_key(prefix, "self_attn.out_proj.weight"))
+    names.push(named_key(prefix, "self_attn.out_proj.bias"))
+    names.push(named_key(prefix, "norm1.gamma"))
+    names.push(named_key(prefix, "norm1.beta"))
+    names.push(named_key(prefix, "ffn1.weight"))
+    names.push(named_key(prefix, "ffn1.bias"))
+    names.push(named_key(prefix, "ffn2.weight"))
+    names.push(named_key(prefix, "ffn2.bias"))
+    names.push(named_key(prefix, "norm2.gamma"))
+    names.push(named_key(prefix, "norm2.beta"))
+}
+
+/// Canonical parameter names for `"BMT2"` serialization aligned with
+/// `VisionTransformer.parameters`.
+pub fn VisionTransformer.param_names(vit: VisionTransformer) -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("patch_embed.weight")
+    if vit.patch_embed.bias.is_some() {
+        names.push("patch_embed.bias")
+    }
+    names.push("cls_token")
+    names.push("pos_embed")
+    for i in 0..vit.blocks.len() {
+        append_encoder_param_names(mut names, indexed_prefix("blocks", i))
+    }
+    names.push("norm.gamma")
+    names.push("norm.beta")
+    names.push("head.weight")
+    names.push("head.bias")
+    names
+}
+
+/// Forward pass returning raw class logits `(N, num_classes)` for a 4D
+/// `(N, in_channels, image_height, image_width)` input node `x_id`.
+pub fn VisionTransformer.forward(
+    vit: VisionTransformer,
+    mut s: bml.torch.Session,
+    x_id: u64,
+) -> u64 fails { bml.core.Error } {
+    let x_sh = bml.torch.Session.shape_4d(s, x_id)?
+    let n_batch = x_sh.0
+    if x_sh.1 != vit.in_channels || x_sh.2 != vit.image_height || x_sh.3 != vit.image_width {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+
+    // Patch embedding: (N, C, H, W) -> (N, embed_dim, gH, gW) -> (N, num_patches, embed_dim).
+    let p4 = bml.torch.Conv2d.forward(vit.patch_embed, mut s, x_id)?
+    let p_flat4 = bml.torch.reshape_4d(mut s, p4, n_batch, vit.embed_dim, vit.num_patches, 1)?
+    let patches_3d = bml.torch.merge_heads(mut s, p_flat4)?
+    let patches_2d = bml.torch.reshape(mut s, patches_3d, n_batch * vit.num_patches, vit.embed_dim)?
+
+    // Prepend learnable [CLS] token and add learnable positional embeddings per sample.
+    let seq_len = vit.num_patches + 1
+    let tokens_2d: u64 = 0
+    for bi in 0..n_batch {
+        let p_bi = bml.torch.slice_rows(
+            mut s,
+            patches_2d,
+            bi * vit.num_patches,
+            (bi + 1) * vit.num_patches,
+        )?
+        let with_cls = bml.torch.concat_rows(mut s, vit.cls_token, p_bi)?
+        let with_pos = bml.torch.add(mut s, with_cls, vit.pos_embed)?
+        tokens_2d = if bi == 0 {
+            with_pos
+        } else {
+            bml.torch.concat_rows(mut s, tokens_2d, with_pos)?
+        }
+    }
+
+    // Transformer encoder stack over (N, seq_len, embed_dim).
+    let h = bml.torch.reshape_3d(mut s, tokens_2d, n_batch, seq_len, vit.embed_dim)?
+    for i in 0..vit.blocks.len() {
+        h = bml.torch.TransformerEncoderLayer.forward(
+            vit.blocks[i],
+            mut s,
+            h,
+            bml.torch.AttentionMask.None,
+        )?
+    }
+
+    // Extract [CLS] token (position 0) for each batch sample -> (N, embed_dim).
+    let h_2d = bml.torch.reshape(mut s, h, n_batch * seq_len, vit.embed_dim)?
+    let cls_out: u64 = 0
+    for bi in 0..n_batch {
+        let row_start = bi * seq_len
+        let cls_bi = bml.torch.slice_rows(mut s, h_2d, row_start, row_start + 1)?
+        cls_out = if bi == 0 {
+            cls_bi
+        } else {
+            bml.torch.concat_rows(mut s, cls_out, cls_bi)?
+        }
+    }
+
+    // Final LayerNorm + linear classification head -> (N, num_classes).
+    let norm_cls = bml.torch.layer_norm_affine(
+        mut s,
+        cls_out,
+        vit.norm_gamma,
+        vit.norm_beta,
+        vit.norm_eps,
+    )?
+    bml.torch.Linear.forward(vit.head, mut s, norm_cls)?
+}
+
+/// Predict argmax class labels without recording autograd edges.
+pub fn VisionTransformer.predict_classes(
+    vit: VisionTransformer,
+    mut s: bml.torch.Session,
+    x_id: u64,
+) -> Vec<u64> fails { bml.core.Error } {
+    let mark = bml.torch.Session.node_count(s)
+    let guard = bml.torch.no_grad_enter(mut s)
+    let logits_res = try VisionTransformer.forward(vit, mut s, x_id)
+    bml.torch.no_grad_exit(mut s, guard)
+    let logits_id = match logits_res {
+        .Ok(id) => id
+        .Err(e) => {
+            let _ = try { bml.torch.Session.truncate(mut s, mark)?; () } catch { _ => fail e }
+            fail e
+        }
+    }
+    let preds = argmax_logits(s, logits_id)?
+    bml.torch.Session.truncate(mut s, mark)?
+    preds
+}
+
+/// Run one Adam training step on `batch` and compact the tape, returning scalar loss.
+pub fn VisionTransformer.train_step(
+    vit: VisionTransformer,
+    mut s: bml.torch.Session,
+    batch: ImageBatch,
+    opt: bml.torch.Adam,
+    mut opt_state: bml.torch.AdamState,
+) -> f64 fails { bml.core.Error } {
+    bml.torch.Session.zero_grad(mut s)
+    let leaves = ImageBatch.to_leaves(batch, mut s)?
+    let logits_id = VisionTransformer.forward(vit, mut s, leaves.0)?
+    let loss_id = bml.torch.cross_entropy_logits(mut s, logits_id, leaves.1)?
+    let loss_val = bml.torch.Session.tensor(s, loss_id)?.get(0, 0)?
+    bml.torch.Session.backward(mut s, loss_id)?
+    bml.torch.Adam.step(opt, mut s, VisionTransformer.parameters(vit), mut opt_state)?
+    bml.torch.compact_tape(mut s)
+    loss_val
+}
+
+/// Export structured named `bml.torch.ParamMap` for `"BMT2"` serialization.
+pub fn VisionTransformer.param_map(
+    vit: VisionTransformer,
+    s: bml.torch.Session,
+) -> bml.torch.ParamMap fails { bml.core.Error } {
+    let names = VisionTransformer.param_names(vit)
+    let ids = VisionTransformer.parameters(vit)
+    if names.len() != ids.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: names.len(), rhs: ids.len() }
+    }
+    let entries: Vec<bml.torch.ParamEntry> = []
+    for i in 0..ids.len() {
+        entries.push(param_entry_for_id(s, names[i].clone(), ids[i])?)
+    }
+    bml.torch.ParamMap { entries }
+}
+
+/// Encode `VisionTransformer` parameters into a CRC-32 sealed `"BMT2"` buffer
+/// via `bml.torch.encode_param_map`.
+pub fn VisionTransformer.encode(vit: VisionTransformer, s: bml.torch.Session) -> Vec<u8> fails { bml.core.Error } {
+    bml.torch.encode_param_map(VisionTransformer.param_map(vit, s)?)?
+}
+
+/// Atomically unseal, validate, and load a `"BMT2"` checkpoint into `vit` and `s`.
+pub fn VisionTransformer.load(
+    vit: VisionTransformer,
+    mut s: bml.torch.Session,
+    bytes: [u8],
+) -> () fails { bml.core.Error } {
+    let map = bml.torch.decode_param_map(bytes)?
+    bml.torch.Session.load_param_map(
+        mut s,
+        VisionTransformer.param_names(vit),
+        VisionTransformer.parameters(vit),
+        map,
+    )?
+}

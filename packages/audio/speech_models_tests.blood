@@ -1,0 +1,498 @@
+namespace bml.audio
+
+priv fn speech_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn make_normalized_log_probs(n_rows: u64, vocab: u64, seed: u64) -> Vec<f64> {
+    let rng = bml.core.SplitMix64.new(seed)
+    let out = std.Vec.with_capacity<f64>(n_rows * vocab)
+    for _ in 0..n_rows {
+        let row = std.Vec.with_capacity<f64>(vocab)
+        let mx: f64 = -1.0e300
+        for _ in 0..vocab {
+            let z = (rng.next_f64() * 2.0 - 1.0) * 1.5
+            if z > mx {
+                mx = z
+            }
+            row.push(z)
+        }
+        let sum_e: f64 = 0.0
+        for v in 0..vocab {
+            sum_e += (row[v] - mx).exp()
+        }
+        let lse = mx + sum_e.ln()
+        for v in 0..vocab {
+            out.push(row[v] - lse)
+        }
+    }
+    out
+}
+
+priv fn make_speech_features(n_elems: u64, seed: u64) -> Vec<f64> {
+    let rng = bml.core.SplitMix64.new(seed)
+    let out = std.Vec.with_capacity<f64>(n_elems)
+    for _ in 0..n_elems {
+        out.push((rng.next_f64() * 2.0 - 1.0) * 0.6)
+    }
+    out
+}
+
+test "ctc_loss exact log-space forward and finite-difference gradient verification" {
+    // Batch of 2 with different active lengths (6 and 5 out of max_time = 6),
+    // including repeated consecutive target symbol [1, 1, 2] and single target [2].
+    let batch: u64 = 2
+    let max_t: u64 = 6
+    let vocab: u64 = 4
+    let blank: u64 = 0
+    let lp = make_normalized_log_probs(batch * max_t, vocab, 12345)
+    let lengths: Vec<u64> = [6, 5]
+    let targets: Vec<Vec<u64>> = [[1, 1, 2], [2]]
+
+    let out = ctc_loss(
+        lp.view_of(),
+        batch,
+        max_t,
+        vocab,
+        lengths.view_of(),
+        targets,
+        blank,
+        .Mean,
+    )?
+    assert out.loss > 0.0 && out.loss.is_finite()
+    assert out.per_sample_losses.len() == 2
+    assert speech_approx_eq(out.loss, 0.5 * (out.per_sample_losses[0] + out.per_sample_losses[1]), 1e-12)
+
+    // Padded frame t = 5 for batch item 1 must have identically zero gradient.
+    let pad_base = (1 * max_t + 5) * vocab
+    for v in 0..vocab {
+        assert out.grad_log_probs[pad_base + v] == 0.0
+    }
+
+    // Central finite-difference verification of every entry of grad_log_probs.
+    let h: f64 = 1.0e-6
+    for idx in 0..lp.len() {
+        let lp_plus = lp.clone()
+        lp_plus[idx] += h
+        let lp_minus = lp.clone()
+        lp_minus[idx] -= h
+        let l_plus = ctc_loss(
+            lp_plus.view_of(),
+            batch,
+            max_t,
+            vocab,
+            lengths.view_of(),
+            targets,
+            blank,
+            .Mean,
+        )?.loss
+        let l_minus = ctc_loss(
+            lp_minus.view_of(),
+            batch,
+            max_t,
+            vocab,
+            lengths.view_of(),
+            targets,
+            blank,
+            .Mean,
+        )?.loss
+        let fd = (l_plus - l_minus) / (2.0 * h)
+        assert speech_approx_eq(out.grad_log_probs[idx], fd, 1e-6)
+    }
+
+    // Empty target sequence has exact analytical loss = -sum_t log_probs[t, blank].
+    let lp_empty = make_normalized_log_probs(4, 3, 999)
+    let out_empty = ctc_loss(lp_empty.view_of(), 1, 4, 3, [4], [[]], 0, .Sum)?
+    let expected_empty: f64 = 0.0
+    for t in 0..4 {
+        expected_empty -= lp_empty[t * 3]
+    }
+    assert speech_approx_eq(out_empty.loss, expected_empty, 1e-12)
+    for t in 0..4 {
+        assert speech_approx_eq(out_empty.grad_log_probs[t * 3], -1.0, 1e-12)
+        assert speech_approx_eq(out_empty.grad_log_probs[t * 3 + 1], 0.0, 1e-12)
+        assert speech_approx_eq(out_empty.grad_log_probs[t * 3 + 2], 0.0, 1e-12)
+    }
+
+    // Verify end-to-end autograd bridge `ctc_loss_logits` against finite differences w.r.t. logits.
+    let s = bml.torch.Session.new()
+    let raw_logits = make_speech_features(4 * 3, 777)
+    let logits_id = bml.torch.Session.param_3d(mut s, 1, 4, 3, raw_logits.view_of())?
+    let loss_id = ctc_loss_logits(mut s, logits_id, [4], [[1, 2]], 0, .Sum)?
+    bml.torch.Session.backward(mut s, loss_id)?
+    let g_logits = bml.torch.Session.grad_vec(s, logits_id)?
+    for idx in 0..raw_logits.len() {
+        let s_p = bml.torch.Session.new()
+        let p_vec = raw_logits.clone()
+        p_vec[idx] += h
+        let p_id = bml.torch.Session.leaf_3d(mut s_p, 1, 4, 3, p_vec.view_of())?
+        let lp_id = ctc_loss_logits(mut s_p, p_id, [4], [[1, 2]], 0, .Sum)?
+        let v_plus = bml.torch.Session.tensor(s_p, lp_id)?.get(0, 0)?
+
+        let s_m = bml.torch.Session.new()
+        let m_vec = raw_logits.clone()
+        m_vec[idx] -= h
+        let m_id = bml.torch.Session.leaf_3d(mut s_m, 1, 4, 3, m_vec.view_of())?
+        let lm_id = ctc_loss_logits(mut s_m, m_id, [4], [[1, 2]], 0, .Sum)?
+        let v_minus = bml.torch.Session.tensor(s_m, lm_id)?.get(0, 0)?
+
+        let fd = (v_plus - v_minus) / (2.0 * h)
+        assert speech_approx_eq(g_logits[idx], fd, 1e-6)
+    }
+}
+
+test "ctc_greedy_decode collapse, blank separator, and batched length rules" {
+    let vocab: u64 = 4
+    let blank: u64 = 0
+    // Helper: build one-hot-like score rows for raw token path.
+    // Path: [0, 1, 1, 0, 1, 2, 2, 0, 3, 3] -> decoded [1, 1, 2, 3].
+    let path: Vec<u64> = [0, 1, 1, 0, 1, 2, 2, 0, 3, 3]
+    let scores: Vec<f64> = []
+    for t in 0..path.len() {
+        for v in 0..vocab {
+            scores.push(if v == path[t] { 2.0 } else { -2.0 })
+        }
+    }
+    let decoded = ctc_greedy_decode(scores.view_of(), path.len(), vocab, blank)?
+    assert decoded == [1, 1, 2, 3]
+
+    // All-blank path collapses to empty sequence.
+    let blank_scores: Vec<f64> = [
+        3.0, -1.0, -1.0, -1.0,
+        3.0, -1.0, -1.0, -1.0,
+        3.0, -1.0, -1.0, -1.0,
+    ]
+    let decoded_blank = ctc_greedy_decode(blank_scores.view_of(), 3, vocab, blank)?
+    assert decoded_blank.is_empty()
+
+    // Batched decode respects input_lengths and ignores padded frames.
+    // Item 0 (len 4): [2, 2, 0, 2] -> [2, 2] (padded frame 4 has token 3, ignored).
+    // Item 1 (len 3): [1, 3, 3] -> [1, 3] (padded frames 3, 4 ignored).
+    let b_paths: Vec<u64> = [
+        2, 2, 0, 2, 3,
+        1, 3, 3, 2, 1,
+    ]
+    let b_scores: Vec<f64> = []
+    for i in 0..b_paths.len() {
+        for v in 0..vocab {
+            b_scores.push(if v == b_paths[i] { 5.0 } else { -5.0 })
+        }
+    }
+    let batch_dec = ctc_greedy_decode_batch(b_scores.view_of(), 2, 5, vocab, [4, 3], blank)?
+    assert batch_dec.len() == 2
+    assert batch_dec[0] == [2, 2]
+    assert batch_dec[1] == [1, 3]
+
+    // Infeasible CTC input length (target [1, 1] needs >= 3 frames) must fail cleanly.
+    let tiny_lp = make_normalized_log_probs(2, 3, 42)
+    let bad_len = try {
+        let _ = ctc_loss(tiny_lp.view_of(), 1, 2, 3, [2], [[1, 1]], 0, .Sum)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        err => fail err
+    }
+    assert bad_len
+}
+
+test "ConformerEncoder forward shapes, CTC training loss decrease, and bit-exact BMT2 reload" {
+    let s = bml.torch.Session.new()
+    let batch: u64 = 2
+    let seq_len: u64 = 6
+    let input_dim: u64 = 6
+    let d_model: u64 = 8
+    let num_heads: u64 = 2
+    let ffn_dim: u64 = 16
+    let kernel_size: u64 = 3
+    let num_layers: u64 = 2
+    let vocab_size: u64 = 4
+    let blank: u64 = 0
+
+    let enc = ConformerEncoder.new(mut s, 2026, input_dim, d_model, num_heads, ffn_dim, kernel_size, num_layers)?
+    let ctc_head = bml.torch.Linear.new(mut s, 3030, d_model, vocab_size)?
+
+    // Check 3D `(B, T, input_dim)` and 2D `(T, input_dim)` forward shapes.
+    let x_vals = make_speech_features(batch * seq_len * input_dim, 5150)
+    let x_3d = bml.torch.Session.leaf_3d(mut s, batch, seq_len, input_dim, x_vals.view_of())?
+    let out_3d = ConformerEncoder.forward(enc, mut s, x_3d, .None)?
+    assert bml.torch.Session.shape_3d(s, out_3d)? == (batch, seq_len, d_model)
+
+    let x_2d_vals = make_speech_features(seq_len * input_dim, 6160)
+    let x_2d = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(seq_len, input_dim, x_2d_vals)?)?
+    let out_2d = ConformerEncoder.forward(enc, mut s, x_2d, .Causal)?
+    assert bml.torch.Session.value_shape(s, out_2d)? == (seq_len, d_model)
+
+    // Train ConformerEncoder + CTC head for 18 Adam steps and verify loss decreases cleanly.
+    let all_params = ConformerEncoder.parameters(enc)
+    all_params.push(ctc_head.weight)
+    all_params.push(ctc_head.bias)
+
+    let opt = bml.torch.Adam { lr: 0.02, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+    let opt_state = bml.torch.Adam.init(opt, s, all_params)
+    let targets: Vec<Vec<u64>> = [[1, 2], [2, 3]]
+    let lengths: Vec<u64> = [seq_len, seq_len]
+
+    let first_loss: f64 = 0.0
+    let last_loss: f64 = 0.0
+    for step in 0..18 {
+        bml.torch.Session.zero_grad(mut s)
+        let x_leaf = bml.torch.Session.leaf_3d(mut s, batch, seq_len, input_dim, x_vals.view_of())?
+        let h_3d = ConformerEncoder.forward(enc, mut s, x_leaf, .None)?
+        let h_2d = bml.torch.reshape(mut s, h_3d, batch * seq_len, d_model)?
+        let logits_2d = bml.torch.Linear.forward(ctc_head, mut s, h_2d)?
+        let logits_3d = bml.torch.reshape_3d(mut s, logits_2d, batch, seq_len, vocab_size)?
+        let loss_id = ctc_loss_logits(mut s, logits_3d, lengths.view_of(), targets, blank, .Mean)?
+        let lval = bml.torch.Session.tensor(s, loss_id)?.get(0, 0)?
+        assert lval.is_finite()
+        if step == 0 {
+            first_loss = lval
+        }
+        last_loss = lval
+        bml.torch.Session.backward(mut s, loss_id)?
+        // Verify gradient flowed into input projection and conv depthwise weights on step 0.
+        if step == 0 {
+            let g_in = bml.torch.Session.grad_vec(s, enc.input_proj.weight)?
+            let g_dw = bml.torch.Session.grad_vec(s, enc.blocks[0].conv_module.dw_weight)?
+            let sum_in: f64 = 0.0
+            for v in g_in {
+                sum_in += v.abs()
+            }
+            let sum_dw: f64 = 0.0
+            for v in g_dw {
+                sum_dw += v.abs()
+            }
+            assert sum_in > 1e-8
+            assert sum_dw > 1e-8
+        }
+        bml.torch.Adam.step(opt, mut s, all_params, mut opt_state)?
+        bml.torch.Session.compact_tape(mut s)
+    }
+    assert last_loss < first_loss * 0.4
+
+    // Compute reference output from trained ConformerEncoder.
+    let x_ref = bml.torch.Session.leaf_3d(mut s, batch, seq_len, input_dim, x_vals.view_of())?
+    let ref_out = bml.torch.Session.tensor_vec(s, ConformerEncoder.forward(enc, mut s, x_ref, .None)?)?
+
+    // BMT2 save/load round-trip on ConformerEncoder + standalone ConformerBlock.
+    let blob = ConformerEncoder.encode(enc, s)?
+    let s2 = bml.torch.Session.new()
+    let enc2 = ConformerEncoder.new(mut s2, 9999, input_dim, d_model, num_heads, ffn_dim, kernel_size, num_layers)?
+    ConformerEncoder.load(enc2, mut s2, blob.view_of())?
+
+    let orig_ids = ConformerEncoder.parameters(enc)
+    let load_ids = ConformerEncoder.parameters(enc2)
+    assert orig_ids.len() == load_ids.len()
+    for p_idx in 0..orig_ids.len() {
+        let vo = bml.torch.Session.tensor_vec(s, orig_ids[p_idx])?
+        let vl = bml.torch.Session.tensor_vec(s2, load_ids[p_idx])?
+        assert vo.len() == vl.len()
+        for k in 0..vo.len() {
+            assert std.f64.to_bits(vo[k]) == std.f64.to_bits(vl[k])
+        }
+    }
+
+    let x_ref2 = bml.torch.Session.leaf_3d(mut s2, batch, seq_len, input_dim, x_vals.view_of())?
+    let reload_out = bml.torch.Session.tensor_vec(s2, ConformerEncoder.forward(enc2, mut s2, x_ref2, .None)?)?
+    assert reload_out.len() == ref_out.len()
+    for k in 0..ref_out.len() {
+        assert std.f64.to_bits(reload_out[k]) == std.f64.to_bits(ref_out[k])
+    }
+
+    // Standalone ConformerBlock BMT2 encode/load round-trip.
+    let blk_blob = ConformerBlock.encode(enc.blocks[0], s)?
+    let s_blk = bml.torch.Session.new()
+    let blk2 = ConformerBlock.new(mut s_blk, 4242, d_model, num_heads, ffn_dim, kernel_size)?
+    ConformerBlock.load(blk2, mut s_blk, blk_blob.view_of())?
+    let b_in = make_speech_features(seq_len * d_model, 7171)
+    let bx1 = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(seq_len, d_model, b_in.clone())?)?
+    let bx2 = bml.torch.Session.leaf(mut s_blk, bml.array.Array.from_f64(seq_len, d_model, b_in)?)?
+    let by1 = bml.torch.Session.tensor_vec(s, ConformerBlock.forward(enc.blocks[0], mut s, bx1, .None)?)?
+    let by2 = bml.torch.Session.tensor_vec(s_blk, ConformerBlock.forward(blk2, mut s_blk, bx2, .None)?)?
+    assert by1.len() == by2.len()
+    for k in 0..by1.len() {
+        assert std.f64.to_bits(by1[k]) == std.f64.to_bits(by2[k])
+    }
+
+    // CRC-32 corruption detection leaves reloaded weights untouched.
+    let corrupt = blob.clone()
+    corrupt[blob.len() - 1] ^= 1u8
+    let bad_crc = try {
+        ConformerEncoder.load(enc2, mut s2, corrupt.view_of())?
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch {} => true
+        err => fail err
+    }
+    assert bad_crc
+}
+
+test "rnnt_loss exact log-space finite-difference gradient verification" {
+    let batch: u64 = 2
+    let max_t: u64 = 3
+    let max_u_p1: u64 = 3
+    let vocab: u64 = 4
+    let blank: u64 = 0
+    let lp = make_normalized_log_probs(batch * max_t * max_u_p1, vocab, 8080)
+    let lengths: Vec<u64> = [3, 2]
+    let targets: Vec<Vec<u64>> = [[1, 2], [3]]
+
+    let out = rnnt_loss(
+        lp.view_of(),
+        batch,
+        max_t,
+        max_u_p1,
+        vocab,
+        lengths.view_of(),
+        targets,
+        blank,
+        .Mean,
+    )?
+    assert out.loss > 0.0 && out.loss.is_finite()
+
+    let h: f64 = 1.0e-6
+    for idx in 0..lp.len() {
+        let lp_p = lp.clone()
+        lp_p[idx] += h
+        let lp_m = lp.clone()
+        lp_m[idx] -= h
+        let l_p = rnnt_loss(
+            lp_p.view_of(),
+            batch,
+            max_t,
+            max_u_p1,
+            vocab,
+            lengths.view_of(),
+            targets,
+            blank,
+            .Mean,
+        )?.loss
+        let l_m = rnnt_loss(
+            lp_m.view_of(),
+            batch,
+            max_t,
+            max_u_p1,
+            vocab,
+            lengths.view_of(),
+            targets,
+            blank,
+            .Mean,
+        )?.loss
+        let fd = (l_p - l_m) / (2.0 * h)
+        assert speech_approx_eq(out.grad_log_probs[idx], fd, 1e-6)
+    }
+}
+
+test "RnntModel forward shapes, training step, greedy decode, and bit-exact BMT2 reload" {
+    let s = bml.torch.Session.new()
+    let batch: u64 = 2
+    let seq_len: u64 = 4
+    let input_dim: u64 = 5
+    let enc_dim: u64 = 6
+    let pred_embed_dim: u64 = 4
+    let pred_dim: u64 = 6
+    let joint_dim: u64 = 6
+    let vocab_size: u64 = 4
+    let blank: u64 = 0
+
+    let model = RnntModel.new(
+        mut s,
+        424242,
+        input_dim,
+        enc_dim,
+        pred_embed_dim,
+        pred_dim,
+        joint_dim,
+        vocab_size,
+        blank,
+    )?
+
+    let x_vals = make_speech_features(batch * seq_len * input_dim, 9090)
+    let targets: Vec<Vec<u64>> = [[1, 2], [3]]
+    let lengths: Vec<u64> = [seq_len, seq_len]
+
+    // Verify 4D joint logits shape `(B, T, max_u + 1, vocab_size)`.
+    let x_chk = bml.torch.Session.leaf_3d(mut s, batch, seq_len, input_dim, x_vals.view_of())?
+    let logits_4d = RnntModel.forward(model, mut s, x_chk, targets)?
+    assert bml.torch.Session.shape_4d(s, logits_4d)? == (batch, seq_len, 3, vocab_size)
+
+    // Train RnntModel with Adam and verify RNN-T loss decreases and greedy_decode converges.
+    let params = RnntModel.parameters(model)
+    let opt = bml.torch.Adam { lr: 0.05, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+    let opt_state = bml.torch.Adam.init(opt, s, params)
+
+    let first_loss: f64 = 0.0
+    let last_loss: f64 = 0.0
+    for step in 0..80 {
+        bml.torch.Session.zero_grad(mut s)
+        let x_leaf = bml.torch.Session.leaf_3d(mut s, batch, seq_len, input_dim, x_vals.view_of())?
+        let loss_id = RnntModel.loss(model, mut s, x_leaf, lengths.view_of(), targets, .Mean)?
+        let lval = bml.torch.Session.tensor(s, loss_id)?.get(0, 0)?
+        assert lval.is_finite()
+        if step == 0 {
+            first_loss = lval
+        }
+        last_loss = lval
+        bml.torch.Session.backward(mut s, loss_id)?
+        bml.torch.Adam.step(opt, mut s, params, mut opt_state)?
+        bml.torch.Session.compact_tape(mut s)
+    }
+    assert last_loss < first_loss * 0.1
+    assert last_loss < 0.25
+
+    let x_dec = bml.torch.Session.leaf_3d(mut s, batch, seq_len, input_dim, x_vals.view_of())?
+    let decoded = RnntModel.greedy_decode(model, mut s, x_dec, 6)?
+    assert decoded.len() == 2
+    assert decoded[0] == [1, 2]
+    assert decoded[1] == [3]
+
+    let ref_logits = bml.torch.Session.tensor_vec(s, RnntModel.forward(model, mut s, x_dec, targets)?)?
+
+    // BMT2 save/load round-trip parity (weights, forward logits, and greedy decode).
+    let blob = RnntModel.encode(model, s)?
+    let s2 = bml.torch.Session.new()
+    let model2 = RnntModel.new(
+        mut s2,
+        111111,
+        input_dim,
+        enc_dim,
+        pred_embed_dim,
+        pred_dim,
+        joint_dim,
+        vocab_size,
+        blank,
+    )?
+    RnntModel.load(model2, mut s2, blob.view_of())?
+
+    let orig_ids = RnntModel.parameters(model)
+    let load_ids = RnntModel.parameters(model2)
+    assert orig_ids.len() == load_ids.len()
+    for p_idx in 0..orig_ids.len() {
+        let vo = bml.torch.Session.tensor_vec(s, orig_ids[p_idx])?
+        let vl = bml.torch.Session.tensor_vec(s2, load_ids[p_idx])?
+        assert vo.len() == vl.len()
+        for k in 0..vo.len() {
+            assert std.f64.to_bits(vo[k]) == std.f64.to_bits(vl[k])
+        }
+    }
+
+    let x_dec2 = bml.torch.Session.leaf_3d(mut s2, batch, seq_len, input_dim, x_vals.view_of())?
+    let reload_logits = bml.torch.Session.tensor_vec(s2, RnntModel.forward(model2, mut s2, x_dec2, targets)?)?
+    assert reload_logits.len() == ref_logits.len()
+    for k in 0..ref_logits.len() {
+        assert std.f64.to_bits(reload_logits[k]) == std.f64.to_bits(ref_logits[k])
+    }
+    let decoded2 = RnntModel.greedy_decode(model2, mut s2, x_dec2, 6)?
+    assert decoded2 == decoded
+
+    // Corruption detection leaves loaded model intact.
+    let corrupt = blob.clone()
+    corrupt[blob.len() - 1] ^= 1u8
+    let bad_crc = try {
+        RnntModel.load(model2, mut s2, corrupt.view_of())?
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch {} => true
+        err => fail err
+    }
+    assert bad_crc
+}

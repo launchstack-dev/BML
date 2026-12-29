@@ -1,26 +1,30 @@
 # `bml.vision` scorecard
 
-- Upstream reference: `torchvision` (`torchvision.transforms.functional`, `torchvision.ops`).
+- Upstream reference: `torchvision` (`torchvision.transforms.functional`, `torchvision.ops`, `torchvision.models`).
 - Pinned oracle version: `torchvision==0.29.2+cpu` (paired with `torch==2.16.0+cpu` and `pillow==13.0.0` in `reference/.venv-vision-audio`).
-- Blood package state: built with **11 passing unit tests** and **8 passing torchvision 0.29.2+cpu cassettes** (`vision/*`).
+- Blood package state: built with **17 passing unit tests** and **8 passing torchvision 0.29.2+cpu cassettes** (`vision/*`), pure Blood (`caps: []`, zero FFI).
 - Comparator and cassettes: [parity README](README.md).
 
 ## Comparator notes
 
 `ImageTensor` stores floating pixel planes in planar `CHW` order (`f64` in `[0, 1]` for standard image conversion from `u8` HWC buffers). Deterministic spatial and color transforms compare directly against `torchvision.transforms.functional` tensor paths (`antialias=False` on bilinear/nearest resize). Stochastic transforms expose deterministic parameter/draw entry points (`random_crop_at`, `random_horizontal_flip_draw`, `color_jitter_factors`) alongside `SplitMix64`-seeded wrappers. Detection NMS breaks score ties deterministically by lowest box index.
 
+Vision backbones in `packages/vision/backbones.blood` build directly on `bml.torch` autograd primitives (`Conv2d`, `MaxPool2d`, `AdaptiveAvgPool2d`, `Flatten`, `Linear`, `TransformerEncoderLayer`, `batch_norm_train`, `batch_norm_infer`, `layer_norm_affine`) and serialize checkpoints with the CRC-32 sealed `BMT2` named parameter map codec (`bml.torch.encode_param_map` and `bml.torch.decode_param_map`).
+
 ## API families
 
-| API family | Status | Implementation | Oracle evidence (8 cassettes) |
+| API family | Status | Implementation | Oracle evidence (8 cassettes + unit tests) |
 | --- | --- | --- | --- |
 | `ImageTensor` (`CHW` planar f64, `u8` HWC conversion, pure-Blood binary/ASCII `PPM` P6/P3 and `PGM` P5/P2 encode/decode, `to_nchw_leaf` `bml.torch` bridge) | adapted | built (zero Pillow/libpng runtime dependency) | `vision_tests.blood` round-trip/corruption tests + `bml.examples` exact PPM round-trip |
 | Deterministic spatial transforms (`resize_nearest`, `resize_bilinear`, `crop`, `center_crop`, `pad_constant`, `horizontal_flip`, `vertical_flip`) | parity | built (matches torchvision tensor `align_corners=False`, `antialias=False`) | 4 cassettes pass (`resize_nearest_up_and_down`, `resize_bilinear_up_and_down`, `crop_center_crop_and_pad`, `normalize_and_flips`) |
-| Photometric & channel transforms (`normalize`, `to_grayscale`, `to_grayscale_channels`, `adjust_brightness`, `adjust_contrast`, `adjust_saturation`, `color_jitter_factors`) | parity | built (ITU-R BT.601 luminance weights `0.2989, 0.5870, 0.1140`) | 3 cassettes pass (`normalize_and_flips`, `to_grayscale_1ch_and_3ch`, `color_jitter_factors`) |
+| Photometric and channel transforms (`normalize`, `to_grayscale`, `to_grayscale_channels`, `adjust_brightness`, `adjust_contrast`, `adjust_saturation`, `color_jitter_factors`) | parity | built (ITU-R BT.601 luminance weights `0.2989, 0.5870, 0.1140`) | 3 cassettes pass (`normalize_and_flips`, `to_grayscale_1ch_and_3ch`, `color_jitter_factors`) |
 | Seeded random augmentations (`random_crop`, `random_horizontal_flip`, `color_jitter`) | adapted | built (`SplitMix64` draws delegating to parity-checked deterministic kernels) | unit tests + deterministic draw helpers covered by cassettes |
 | Detection ops (`Box`, `box_area`, pairwise `box_iou`, `nms` with lowest-index tie-break) | parity | built | 2 cassettes pass (`box_iou_pairwise`, `nms_with_score_ties`) |
-| Local dataset batching & CNN model (`ImageDataset`, `ImageBatch`, `SmallConvNet` over `bml.torch` `Conv2d` + `MaxPool2d` + `Linear`, sealed `BMV1` weights) | adapted | built | `vision_tests.blood` end-to-end training & bit-exact `BMV1` reload test |
-| Official `image` codecs & Lanczos resize (`decode_image`, `decode_image_rgb`, `encode_png`, `encode_jpeg`, `resize_lanczos`) | adapted | built (`source: .Blood` official `image@v0.0.25`: PNG, JPEG, GIF, WebP, BMP, QOI, PPM + Lanczos, zero FFI) | `codecs_tests.blood` PNG RGB/RGBA lossless, JPEG MAE, Lanczos, corruption tests pass |
-| Large ResNet/ViT backbones, video decoding | pending | not started | none yet |
+| Local dataset batching and CNN model (`ImageDataset`, `ImageBatch`, `SmallConvNet` over `bml.torch` `Conv2d` + `MaxPool2d` + `Linear`, sealed `BMV1` weights) | adapted | built | `vision_tests.blood` end-to-end training and bit-exact `BMV1` reload test |
+| Official `image` codecs and Lanczos resize (`decode_image`, `decode_image_rgb`, `encode_png`, `encode_jpeg`, `resize_lanczos`) | adapted | built (`source: .Blood` official `image@v0.0.25`: PNG, JPEG, GIF, WebP, BMP, QOI, PPM + Lanczos, zero FFI) | `codecs_tests.blood` PNG RGB/RGBA lossless, JPEG MAE, Lanczos, corruption tests pass |
+| `ResNet` backbone (`BatchNorm2d`, `ResidualBasicBlock` with identity and 1x1 projection skips, `ResNetConfig` with `tiny`/`resnet18`/`resnet34` presets, `ResNet` with global average pooling, linear head, autograd, and `BMT2` save/load including BN running stats) | adapted | built (`packages/vision/backbones.blood`, pure Blood over `bml.torch`) | `backbones_tests.blood` forward shape, finite-difference autograd, training loss reduction, and bit-exact `BMT2` round-trip/corruption tests pass |
+| `VisionTransformer` backbone (`ViTConfig` with `tiny`/`vit_b_16` presets, `VisionTransformer` with `Conv2d` patch embedding, learnable `[CLS]` token and positional embeddings, stacked `TransformerEncoderLayer` blocks, final LayerNorm, linear head, autograd, and `BMT2` save/load) | adapted | built (`packages/vision/backbones.blood`, pure Blood over `bml.torch`) | `backbones_tests.blood` forward shape, finite-difference autograd, training loss reduction, and bit-exact `BMT2` round-trip/corruption tests pass |
+| Video decoding | pending | not started | none yet |
 
 ## Explicit exclusions
 

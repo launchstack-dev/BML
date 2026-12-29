@@ -1,0 +1,511 @@
+namespace bml.vision
+
+priv fn make_synthetic_pattern_batch(height: u64, width: u64) -> ImageBatch fails { bml.core.Error } {
+    let images: Vec<ImageTensor> = []
+    let labels: Vec<u64> = []
+    for k in 0..6u64 {
+        let is_cls1 = k % 2 == 1
+        let pixels: Vec<f64> = []
+        for y in 0..height {
+            for x in 0..width {
+                let jitter = ((k * 5 + x * 3 + y) % 7).to_f64() * 0.015
+                let val = if !is_cls1 {
+                    if y < height / 2 { 0.85 + jitter } else { 0.05 + jitter }
+                } else {
+                    if y >= height / 2 { 0.85 + jitter } else { 0.05 + jitter }
+                }
+                pixels.push(val)
+            }
+        }
+        images.push(ImageTensor.new(1, height, width, pixels)?)
+        labels.push(if is_cls1 { 1 } else { 0 })
+    }
+    let ds = ImageDataset.from_samples(images, labels, 2)?
+    ds.batch_at(6, 0, false)?
+}
+
+priv fn grad_l2_norm(s: bml.torch.Session, id: u64) -> f64 fails { bml.core.Error } {
+    let gv = bml.torch.Session.grad_vec(s, id)?
+    let acc: f64 = 0.0
+    for v in gv {
+        acc += v * v
+    }
+    acc.sqrt()
+}
+
+test "BatchNorm2d train/infer forward shapes, gradient flow, and running stats update" {
+    let s = bml.torch.Session.new()
+    let bn = BatchNorm2d.new(mut s, 2)?
+    assert BatchNorm2d.parameters(bn).len() == 2
+
+    // (N=2, C=2, H=2, W=2): channel 0 around 1.0..4.0, channel 1 around -2.0..1.0.
+    let vals: Vec<f64> = [
+        1.0, 2.0, 3.0, 4.0,
+        -2.0, -1.0, 0.0, 1.0,
+        2.0, 3.0, 4.0, 5.0,
+        -1.0, 0.0, 1.0, 2.0,
+    ]
+    let x = bml.torch.Session.leaf_4d(mut s, 2, 2, 2, 2, vals)?
+    let y_tr = BatchNorm2d.forward_train(mut bn, mut s, x)?
+    assert bml.torch.Session.shape_4d(s, y_tr)? == (2, 2, 2, 2)
+
+    // Mean of channel 0 is 3.0; running_mean = 0.9 * 0 + 0.1 * 3.0 = 0.3.
+    assert (bn.running_mean[0] - 0.3).abs() <= 1.0e-12
+    assert (bn.running_mean[1] - 0.0).abs() <= 1.0e-12
+    assert bn.running_var[0] > 0.0 && bn.running_var[1] > 0.0
+
+    let loss = bml.torch.sum_all(mut s, bml.torch.mul(mut s, y_tr, y_tr)?)?
+    bml.torch.Session.backward(mut s, loss)?
+    assert grad_l2_norm(s, bn.gamma)? > 0.0
+    assert grad_l2_norm(s, x)? >= 0.0
+
+    let y_inf = BatchNorm2d.forward_infer(bn, mut s, x)?
+    assert bml.torch.Session.shape_4d(s, y_inf)? == (2, 2, 2, 2)
+}
+
+test "ResidualBasicBlock identity and projection skip connections, autograd, and BMT2 codec" {
+    let s = bml.torch.Session.new()
+    let id_blk = ResidualBasicBlock.new(mut s, 101, 4, 4, 1)?
+    assert !ResidualBasicBlock.has_projection(id_blk)
+    // conv1.w, bn1.(g,b), conv2.w, bn2.(g,b) = 6 params.
+    assert ResidualBasicBlock.parameters(id_blk).len() == 6
+
+    let proj_blk = ResidualBasicBlock.new(mut s, 202, 4, 6, 2)?
+    assert ResidualBasicBlock.has_projection(proj_blk)
+    // 6 + downsample_conv.w + downsample_bn.(g,b) = 9 params.
+    assert ResidualBasicBlock.parameters(proj_blk).len() == 9
+
+    let x_vals: Vec<f64> = []
+    for i in 0..(2 * 4 * 4 * 4) {
+        x_vals.push(((i % 13).to_f64() - 6.0) * 0.1)
+    }
+    let x = bml.torch.Session.leaf_4d(mut s, 2, 4, 4, 4, x_vals)?
+    let y_id = ResidualBasicBlock.forward_train(mut id_blk, mut s, x)?
+    assert bml.torch.Session.shape_4d(s, y_id)? == (2, 4, 4, 4)
+
+    let y_proj = ResidualBasicBlock.forward_train(mut proj_blk, mut s, y_id)?
+    assert bml.torch.Session.shape_4d(s, y_proj)? == (2, 6, 2, 2)
+
+    let loss = bml.torch.mean_all(mut s, bml.torch.mul(mut s, y_proj, y_proj)?)?
+    bml.torch.Session.backward(mut s, loss)?
+    // Verify gradient reaches both main branch and projection skip weights.
+    assert grad_l2_norm(s, proj_blk.conv1.weight)? > 0.0
+    assert grad_l2_norm(s, proj_blk.conv2.weight)? > 0.0
+    if proj_blk.downsample_conv is .Some(dconv) {
+        assert grad_l2_norm(s, dconv.weight)? > 0.0
+    } else {
+        assert false
+    }
+    assert grad_l2_norm(s, id_blk.conv1.weight)? > 0.0
+
+    // BMT2 round-trip parity for projection block (weights + BN running stats).
+    let ref_out = bml.torch.Session.tensor_vec(s, ResidualBasicBlock.forward_infer(proj_blk, mut s, y_id)?)?
+    let blob = ResidualBasicBlock.encode(proj_blk, s)?
+    let decoded_map = bml.torch.decode_param_map(blob)?
+    assert decoded_map.entries.len() == 15
+
+    let s2 = bml.torch.Session.new()
+    let proj2 = ResidualBasicBlock.new(mut s2, 999, 4, 6, 2)?
+    ResidualBasicBlock.load(mut proj2, mut s2, blob)?
+    let y_id2 = bml.torch.Session.leaf_4d(mut s2, 2, 4, 4, 4, bml.torch.Session.tensor_vec(s, y_id)?)?
+    let got_out = bml.torch.Session.tensor_vec(s2, ResidualBasicBlock.forward_infer(proj2, mut s2, y_id2)?)?
+    assert got_out.len() == ref_out.len()
+    for i in 0..ref_out.len() {
+        assert std.f64.to_bits(got_out[i]) == std.f64.to_bits(ref_out[i])
+    }
+}
+
+test "ResNet forward shapes, training loss reduction, and bit-exact BMT2 round-trip" {
+    let batch = make_synthetic_pattern_batch(8, 8)?
+    let cfg = ResNetConfig {
+        in_channels: 1,
+        num_classes: 2,
+        stem_channels: 4,
+        stem_kernel: 3,
+        stem_stride: 1,
+        stem_padding: 1,
+        use_stem_maxpool: false,
+        stage_channels: [4, 8],
+        stage_blocks: [1, 1],
+        stage_strides: [1, 2],
+    }
+
+    let s = bml.torch.Session.new()
+    let net = ResNet.new(mut s, 2026, cfg)?
+    assert net.blocks.len() == 2
+    assert !ResidualBasicBlock.has_projection(net.blocks[0])
+    assert ResidualBasicBlock.has_projection(net.blocks[1])
+    // stem (3) + block0 (6) + block1 (9) + head (2) = 20 trainable params.
+    assert ResNet.parameters(net).len() == 20
+    assert ResNet.param_names(net).len() == 20
+
+    // Verify forward output shape (N=6, num_classes=2).
+    let init_leaves = batch.to_leaves(mut s)?
+    let init_logits = ResNet.forward_train(mut net, mut s, init_leaves.0)?
+    assert bml.torch.Session.value_shape(s, init_logits)? == (6, 2)
+
+    // Train with Adam and confirm loss decreases cleanly.
+    let opt = bml.torch.Adam { lr: 0.03, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+    let opt_state = bml.torch.Adam.init(opt, s, ResNet.parameters(net))
+    let first_loss = ResNet.train_step(mut net, mut s, batch, opt, mut opt_state)?
+    let last_loss = first_loss
+    for _ in 0..14 {
+        last_loss = ResNet.train_step(mut net, mut s, batch, opt, mut opt_state)?
+    }
+    assert last_loss < first_loss * 0.5
+
+    // Capture eval logits and predictions before checkpoint save.
+    let eval_leaves = batch.to_leaves(mut s)?
+    let ref_logits = bml.torch.Session.tensor_vec(s, ResNet.forward_infer(net, mut s, eval_leaves.0)?)?
+    let ref_preds = ResNet.predict_classes(net, mut s, eval_leaves.0)?
+    assert ref_preds.len() == 6
+
+    // Encode to BMT2 and verify inner BMT2 magic via bml.core.unseal.
+    let blob = ResNet.encode(net, s)?
+    let inner = bml.core.unseal(blob)?
+    assert inner[0] == 'B' && inner[1] == 'M' && inner[2] == 'T' && inner[3] == '2'
+
+    // Load into a differently seeded ResNet in a fresh session.
+    let s2 = bml.torch.Session.new()
+    let net2 = ResNet.new(mut s2, 77777, cfg)?
+    ResNet.load(mut net2, mut s2, blob)?
+
+    let orig_ids = ResNet.parameters(net)
+    let load_ids = ResNet.parameters(net2)
+    for k in 0..orig_ids.len() {
+        let a = bml.torch.Session.tensor_vec(s, orig_ids[k])?
+        let b = bml.torch.Session.tensor_vec(s2, load_ids[k])?
+        assert a.len() == b.len()
+        for i in 0..a.len() {
+            assert std.f64.to_bits(a[i]) == std.f64.to_bits(b[i])
+        }
+    }
+
+    let eval_leaves2 = batch.to_leaves(mut s2)?
+    let got_logits = bml.torch.Session.tensor_vec(s2, ResNet.forward_infer(net2, mut s2, eval_leaves2.0)?)?
+    assert got_logits.len() == ref_logits.len()
+    for i in 0..ref_logits.len() {
+        assert std.f64.to_bits(got_logits[i]) == std.f64.to_bits(ref_logits[i])
+    }
+    assert ResNet.predict_classes(net2, mut s2, eval_leaves2.0)? == ref_preds
+
+    // Corruption rejection and atomic preservation check.
+    let corrupt = blob.clone()
+    corrupt[blob.len() - 1] ^= 1u8
+    let bad_crc = try {
+        ResNet.load(mut net2, mut s2, corrupt)?
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch {} => true
+        err => fail err
+    }
+    assert bad_crc
+    let w0_after = bml.torch.Session.tensor_vec(s2, load_ids[0])?
+    let w0_ref = bml.torch.Session.tensor_vec(s, orig_ids[0])?
+    assert std.f64.to_bits(w0_after[0]) == std.f64.to_bits(w0_ref[0])
+
+    // Mismatched architecture rejection.
+    let s3 = bml.torch.Session.new()
+    let wrong_cfg = ResNetConfig {
+        in_channels: 1,
+        num_classes: 3,
+        stem_channels: 4,
+        stem_kernel: 3,
+        stem_stride: 1,
+        stem_padding: 1,
+        use_stem_maxpool: false,
+        stage_channels: [4, 8],
+        stage_blocks: [1, 1],
+        stage_strides: [1, 2],
+    }
+    let wrong_net = ResNet.new(mut s3, 1, wrong_cfg)?
+    let bad_shape = try {
+        ResNet.load(mut wrong_net, mut s3, blob)?
+        false
+    } catch {
+        bml.core.Error.ShapeMismatch { .. } => true
+        err => fail err
+    }
+    assert bad_shape
+}
+
+test "ResNetConfig.resnet18 preset builds standard 8-block layout and validates bad configs" {
+    let cfg = ResNetConfig.resnet18(3, 10)
+    assert cfg.stage_blocks == [2, 2, 2, 2]
+    assert cfg.stage_channels == [64, 128, 256, 512]
+    assert cfg.use_stem_maxpool
+
+    let bad_cfg = ResNetConfig {
+        in_channels: 0,
+        num_classes: 2,
+        stem_channels: 4,
+        stem_kernel: 3,
+        stem_stride: 1,
+        stem_padding: 1,
+        use_stem_maxpool: false,
+        stage_channels: [4],
+        stage_blocks: [1],
+        stage_strides: [1],
+    }
+    let s = bml.torch.Session.new()
+    let failed = try {
+        let _ = ResNet.new(mut s, 1, bad_cfg)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        err => fail err
+    }
+    assert failed
+}
+
+test "VisionTransformer forward shapes, full autograd flow, training reduction, and bit-exact BMT2 round-trip" {
+    let batch = make_synthetic_pattern_batch(8, 8)?
+    let cfg = ViTConfig {
+        in_channels: 1,
+        image_height: 8,
+        image_width: 8,
+        patch_size: 4,
+        embed_dim: 8,
+        depth: 2,
+        num_heads: 2,
+        mlp_dim: 16,
+        num_classes: 2,
+    }
+
+    let s = bml.torch.Session.new()
+    let vit = VisionTransformer.new(mut s, 3030, cfg)?
+    assert vit.num_patches == 4
+    // 2 (patch_embed) + 1 (cls) + 1 (pos) + 2*16 (encoder layers) + 2 (norm) + 2 (head) = 40.
+    assert VisionTransformer.parameters(vit).len() == 40
+    assert VisionTransformer.param_names(vit).len() == 40
+
+    // Forward shape and full gradient flow verification (including cls_token and pos_embed).
+    let leaves = batch.to_leaves(mut s)?
+    let logits_id = VisionTransformer.forward(vit, mut s, leaves.0)?
+    assert bml.torch.Session.value_shape(s, logits_id)? == (6, 2)
+    let loss_id = bml.torch.cross_entropy_logits(mut s, logits_id, leaves.1)?
+    bml.torch.Session.zero_grad(mut s)
+    bml.torch.Session.backward(mut s, loss_id)?
+
+    assert grad_l2_norm(s, vit.patch_embed.weight)? > 0.0
+    assert grad_l2_norm(s, vit.cls_token)? > 0.0
+    assert grad_l2_norm(s, vit.pos_embed)? > 0.0
+    assert grad_l2_norm(s, vit.blocks[0].self_attn.q_proj.weight)? > 0.0
+    assert grad_l2_norm(s, vit.blocks[1].ffn2.weight)? > 0.0
+    assert grad_l2_norm(s, vit.norm_gamma)? > 0.0
+    assert grad_l2_norm(s, vit.head.weight)? > 0.0
+
+    // Train with Adam and confirm loss drops significantly (requires pos_embed to break
+    // top-vs-bottom patch permutation symmetry).
+    let opt = bml.torch.Adam { lr: 0.015, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+    let opt_state = bml.torch.Adam.init(opt, s, VisionTransformer.parameters(vit))
+    let first_loss = VisionTransformer.train_step(vit, mut s, batch, opt, mut opt_state)?
+    let last_loss = first_loss
+    for _ in 0..45 {
+        last_loss = VisionTransformer.train_step(vit, mut s, batch, opt, mut opt_state)?
+    }
+    assert last_loss < first_loss * 0.25
+
+    // Capture trained logits and predictions.
+    let eval_leaves = batch.to_leaves(mut s)?
+    let ref_logits = bml.torch.Session.tensor_vec(s, VisionTransformer.forward(vit, mut s, eval_leaves.0)?)?
+    let ref_preds = VisionTransformer.predict_classes(vit, mut s, eval_leaves.0)?
+    assert ref_preds.len() == 6
+
+    // Encode to BMT2 and verify magic header.
+    let blob = VisionTransformer.encode(vit, s)?
+    let inner = bml.core.unseal(blob)?
+    assert inner[0] == 'B' && inner[1] == 'M' && inner[2] == 'T' && inner[3] == '2'
+
+    // Reload into a fresh session with a different seed and verify bit-exact parity.
+    let s2 = bml.torch.Session.new()
+    let vit2 = VisionTransformer.new(mut s2, 88888, cfg)?
+    VisionTransformer.load(vit2, mut s2, blob)?
+
+    let orig_ids = VisionTransformer.parameters(vit)
+    let load_ids = VisionTransformer.parameters(vit2)
+    for k in 0..orig_ids.len() {
+        let a = bml.torch.Session.tensor_vec(s, orig_ids[k])?
+        let b = bml.torch.Session.tensor_vec(s2, load_ids[k])?
+        assert a.len() == b.len()
+        for i in 0..a.len() {
+            assert std.f64.to_bits(a[i]) == std.f64.to_bits(b[i])
+        }
+    }
+
+    let eval_leaves2 = batch.to_leaves(mut s2)?
+    let got_logits = bml.torch.Session.tensor_vec(s2, VisionTransformer.forward(vit2, mut s2, eval_leaves2.0)?)?
+    assert got_logits.len() == ref_logits.len()
+    for i in 0..ref_logits.len() {
+        assert std.f64.to_bits(got_logits[i]) == std.f64.to_bits(ref_logits[i])
+    }
+    assert VisionTransformer.predict_classes(vit2, mut s2, eval_leaves2.0)? == ref_preds
+
+    // Corruption rejection and atomic preservation.
+    let corrupt = blob.clone()
+    corrupt[blob.len() - 1] ^= 1u8
+    let bad_crc = try {
+        VisionTransformer.load(vit2, mut s2, corrupt)?
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch {} => true
+        err => fail err
+    }
+    assert bad_crc
+    let cls_after = bml.torch.Session.tensor_vec(s2, vit2.cls_token)?
+    let cls_ref = bml.torch.Session.tensor_vec(s, vit.cls_token)?
+    assert std.f64.to_bits(cls_after[0]) == std.f64.to_bits(cls_ref[0])
+
+    // Config validation: indivisible patch size and bad head count must fail.
+    let bad_patch_cfg = ViTConfig {
+        in_channels: 1,
+        image_height: 7,
+        image_width: 8,
+        patch_size: 4,
+        embed_dim: 8,
+        depth: 1,
+        num_heads: 2,
+        mlp_dim: 16,
+        num_classes: 2,
+    }
+    let bad_patch = try {
+        let _ = VisionTransformer.new(mut s2, 1, bad_patch_cfg)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        err => fail err
+    }
+    assert bad_patch
+
+    let bad_heads_cfg = ViTConfig {
+        in_channels: 1,
+        image_height: 8,
+        image_width: 8,
+        patch_size: 4,
+        embed_dim: 10,
+        depth: 1,
+        num_heads: 4,
+        mlp_dim: 16,
+        num_classes: 2,
+    }
+    let bad_heads = try {
+        let _ = VisionTransformer.new(mut s2, 1, bad_heads_cfg)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        err => fail err
+    }
+    assert bad_heads
+}
+
+priv fn perturb_param_entry(
+    mut s: bml.torch.Session,
+    id: u64,
+    base: [f64],
+    idx: u64,
+    delta: f64,
+) -> () fails { bml.core.Error } {
+    let sh = bml.torch.Session.shape_nd(s, id)?
+    let vals = std.Vec.with_capacity<f64>(base.len())
+    for i in 0..base.len() {
+        vals.push(if i == idx { base[i] + delta } else { base[i] })
+    }
+    bml.torch.Session.set_param_nd(mut s, id, sh, vals)?
+}
+
+test "VisionTransformer and ResidualBasicBlock analytical gradients match finite differences" {
+    let h = 1.0e-6
+
+    // 1. VisionTransformer finite-difference check on cls_token, pos_embed, and patch_embed.weight.
+    let s = bml.torch.Session.new()
+    let cfg = ViTConfig {
+        in_channels: 1,
+        image_height: 4,
+        image_width: 4,
+        patch_size: 2,
+        embed_dim: 4,
+        depth: 1,
+        num_heads: 2,
+        mlp_dim: 8,
+        num_classes: 2,
+    }
+    let vit = VisionTransformer.new(mut s, 4242, cfg)?
+    let x_vals: Vec<f64> = []
+    for i in 0..32u64 {
+        x_vals.push(((i * 7 + 3) % 19).to_f64() * 0.05)
+    }
+    let x = bml.torch.Session.leaf_4d(mut s, 2, 1, 4, 4, x_vals)?
+    let t = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(2, 2, [1.0, 0.0, 0.0, 1.0])?)?
+
+    bml.torch.Session.zero_grad(mut s)
+    let logits = VisionTransformer.forward(vit, mut s, x)?
+    let loss = bml.torch.cross_entropy_logits(mut s, logits, t)?
+    bml.torch.Session.backward(mut s, loss)?
+
+    let check_ids: Vec<u64> = [vit.cls_token, vit.pos_embed, vit.patch_embed.weight]
+    for ci in 0..check_ids.len() {
+        let pid = check_ids[ci]
+        let g = bml.torch.Session.grad_vec(s, pid)?
+        let base = bml.torch.Session.tensor_vec(s, pid)?
+        let sh = bml.torch.Session.shape_nd(s, pid)?
+        let limit = if base.len() < 4 { base.len() } else { 4 }
+        for k in 0..limit {
+            perturb_param_entry(mut s, pid, base, k, h)?
+            let lp = bml.torch.Session.tensor(
+                s,
+                bml.torch.cross_entropy_logits(mut s, VisionTransformer.forward(vit, mut s, x)?, t)?,
+            )?.get(0, 0)?
+            perturb_param_entry(mut s, pid, base, k, -h)?
+            let lm = bml.torch.Session.tensor(
+                s,
+                bml.torch.cross_entropy_logits(mut s, VisionTransformer.forward(vit, mut s, x)?, t)?,
+            )?.get(0, 0)?
+            bml.torch.Session.set_param_nd(mut s, pid, sh, base)?
+            let num_g = (lp - lm) / (2.0 * h)
+            assert (g[k] - num_g).abs() <= 1.0e-5
+        }
+    }
+
+    // 2. ResidualBasicBlock (with projection shortcut) finite-difference check in infer mode.
+    let sr = bml.torch.Session.new()
+    let blk = ResidualBasicBlock.new(mut sr, 5151, 2, 3, 2)?
+    let rx_vals: Vec<f64> = []
+    for i in 0..32u64 {
+        rx_vals.push(((i * 5 + 1) % 11).to_f64() * 0.1 - 0.5)
+    }
+    let rx = bml.torch.Session.leaf_4d(mut sr, 1, 2, 4, 4, rx_vals)?
+    sr.zero_grad()
+    let ry = ResidualBasicBlock.forward_infer(blk, mut sr, rx)?
+    let rloss = bml.torch.mean_all(mut sr, bml.torch.mul(mut sr, ry, ry)?)?
+    sr.backward(rloss)?
+
+    let ds_w: u64 = match blk.downsample_conv {
+        .Some(dc) => dc.weight,
+        .None => 0,
+    }
+    let r_ids: Vec<u64> = [blk.conv1.weight, ds_w]
+    for ci in 0..r_ids.len() {
+        let pid = r_ids[ci]
+        let g = bml.torch.Session.grad_vec(sr, pid)?
+        let base = bml.torch.Session.tensor_vec(sr, pid)?
+        let sh = bml.torch.Session.shape_nd(sr, pid)?
+        let limit = if base.len() < 4 { base.len() } else { 4 }
+        for k in 0..limit {
+            perturb_param_entry(mut sr, pid, base, k, h)?
+            let yp = ResidualBasicBlock.forward_infer(blk, mut sr, rx)?
+            let lp = bml.torch.Session.tensor(
+                sr,
+                bml.torch.mean_all(mut sr, bml.torch.mul(mut sr, yp, yp)?)?,
+            )?.get(0, 0)?
+            perturb_param_entry(mut sr, pid, base, k, -h)?
+            let ym = ResidualBasicBlock.forward_infer(blk, mut sr, rx)?
+            let lm = bml.torch.Session.tensor(
+                sr,
+                bml.torch.mean_all(mut sr, bml.torch.mul(mut sr, ym, ym)?)?,
+            )?.get(0, 0)?
+            bml.torch.Session.set_param_nd(mut sr, pid, sh, base)?
+            let num_g = (lp - lm) / (2.0 * h)
+            assert (g[k] - num_g).abs() <= 1.0e-5
+        }
+    }
+}
