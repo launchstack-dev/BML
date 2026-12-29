@@ -1,0 +1,887 @@
+namespace bml.sci
+
+/// Termination status of `linprog` and `linprog_mip` (matching `scipy.optimize.linprog`).
+@derive(Copy, Eq, Show)
+pub enum LinprogStatus {
+    /// Optimal solution found (`status == 0`).
+    Optimal
+    /// Iteration or branch-and-bound node limit reached (`status == 1`).
+    IterationLimit
+    /// Primal problem is infeasible (`status == 2`).
+    Infeasible
+    /// Objective is unbounded below (`status == 3`).
+    Unbounded
+}
+
+/// Solution returned by `linprog` and `linprog_mip`.
+pub struct LinprogResult {
+    /// Optimal (or best incumbent) primal decision vector `x` (empty if no feasible solution).
+    pub x: bml.array.Vector
+    /// Objective value `c^T x` (`NaN` if no feasible solution).
+    pub fun: f64
+    /// Termination status.
+    pub status: LinprogStatus
+    /// True iff `status == LinprogStatus.Optimal`.
+    pub success: bool
+    /// Total Simplex pivots (for `linprog`) or LP relaxations solved (for `linprog_mip`).
+    pub nit: u64
+}
+
+@derive(Copy, Eq)
+enum LpVarMap {
+    Fixed { val: f64 }
+    Shifted { col: u64, lb: f64 }
+    Reflected { col: u64, ub: f64 }
+    Split { pos_col: u64, neg_col: u64 }
+}
+
+@derive(Copy, Eq)
+enum SimplexOutcome {
+    Optimal
+    Unbounded
+    IterationLimit
+}
+
+struct MipNode {
+    lb: Vec<f64>
+    ub: Vec<f64>
+    lp_fun: f64
+    lp_x: Vec<f64>
+}
+
+priv fn lp_priv_empty_result(status: LinprogStatus, nit: u64) -> LinprogResult {
+    LinprogResult {
+        x: bml.array.Vector.from_f64([]),
+        fun: std.f64.NAN,
+        status,
+        success: false,
+        nit,
+    }
+}
+
+priv fn lp_priv_pivot(mut tab: Vec<f64>, m_rows: u64, stride: u64, leave: u64, enter: u64) {
+    let piv_row = leave * stride
+    let piv = tab[piv_row + enter]
+    let inv_piv = 1.0 / piv
+    for j in 0..stride {
+        tab[piv_row + j] = tab[piv_row + j] * inv_piv
+    }
+    tab[piv_row + enter] = 1.0
+    if tab[piv_row + stride - 1] < 0.0 && tab[piv_row + stride - 1] > -1e-12 {
+        tab[piv_row + stride - 1] = 0.0
+    }
+    for i in 0..(m_rows + 1) {
+        if i == leave {
+            continue
+        }
+        let r_off = i * stride
+        let factor = tab[r_off + enter]
+        if factor == 0.0 {
+            continue
+        }
+        for j in 0..stride {
+            tab[r_off + j] = tab[r_off + j] - factor * tab[piv_row + j]
+        }
+        tab[r_off + enter] = 0.0
+        if i < m_rows && tab[r_off + stride - 1] < 0.0 && tab[r_off + stride - 1] > -1e-12 {
+            tab[r_off + stride - 1] = 0.0
+        }
+    }
+}
+
+/// Primal Simplex with Bland's anti-cycling rule (smallest entering column index, smallest leaving basis index on ties).
+priv fn lp_priv_simplex_bland(
+    mut tab: Vec<f64>,
+    mut basis: Vec<u64>,
+    m_rows: u64,
+    n_cols: u64,
+    max_iter: u64,
+) -> (SimplexOutcome, u64) {
+    let stride = n_cols + 1
+    let obj_off = m_rows * stride
+    let rc_tol: f64 = 1e-9
+    let piv_tol: f64 = 1e-11
+    let ratio_tol: f64 = 1e-12
+    let iter: u64 = 0
+
+    while iter < max_iter {
+        // Bland's entering rule: smallest column index j with reduced cost < -rc_tol
+        let enter_opt: Option<u64> = .None
+        for j in 0..n_cols {
+            if tab[obj_off + j] < -rc_tol {
+                enter_opt = .Some(j)
+                break
+            }
+        }
+        let enter = match enter_opt {
+            .Some(j) => j,
+            .None => { return (.Optimal, iter) }
+        }
+
+        // Bland's leaving rule: minimum ratio rhs[i] / a[i, enter] for a[i, enter] > piv_tol,
+        // breaking ties by smallest basic variable index basis[i].
+        let leave_opt: Option<u64> = .None
+        let best_ratio: f64 = std.f64.INFINITY
+        let best_basis_var: u64 = 0
+        for i in 0..m_rows {
+            let a_ie = tab[i * stride + enter]
+            if a_ie > piv_tol {
+                let rhs_i = tab[i * stride + n_cols]
+                let safe_rhs = if rhs_i < 0.0 { 0.0 } else { rhs_i }
+                let ratio = safe_rhs / a_ie
+                let take = match leave_opt {
+                    .None => true,
+                    .Some(_) => {
+                        if ratio < best_ratio - ratio_tol {
+                            true
+                        } else if (ratio - best_ratio).abs() <= ratio_tol && basis[i] < best_basis_var {
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+                if take {
+                    leave_opt = .Some(i)
+                    best_ratio = ratio
+                    best_basis_var = basis[i]
+                }
+            }
+        }
+        let leave = match leave_opt {
+            .Some(r) => r,
+            .None => { return (.Unbounded, iter) }
+        }
+
+        lp_priv_pivot(mut tab, m_rows, stride, leave, enter)
+        basis[leave] = enter
+        iter += 1
+    }
+    (.IterationLimit, iter)
+}
+
+priv fn lp_priv_solve_raw(
+    cv: [f64],
+    ub_a: [f64],
+    ub_b: [f64],
+    m_ub: u64,
+    eq_a: [f64],
+    eq_b: [f64],
+    m_eq: u64,
+    lb: [f64],
+    ub: [f64],
+    max_iter: u64,
+) -> LinprogResult {
+    let n = cv.len()
+    for j in 0..n {
+        if lb[j] > ub[j] + 1e-12 {
+            return lp_priv_empty_result(.Infeasible, 0)
+        }
+    }
+
+    // Build standard-form variable mapping (z >= 0)
+    let maps: Vec<LpVarMap> = []
+    let c_z: Vec<f64> = []
+    let ub_bound_cols: Vec<u64> = []
+    let ub_bound_rhs: Vec<f64> = []
+    let const_obj: f64 = 0.0
+
+    let rhs_ub = std.Vec.filled<f64>(m_ub, 0.0)
+    for i in 0..m_ub {
+        rhs_ub[i] = ub_b[i]
+    }
+    let rhs_eq = std.Vec.filled<f64>(m_eq, 0.0)
+    for i in 0..m_eq {
+        rhs_eq[i] = eq_b[i]
+    }
+
+    let n_z: u64 = 0
+    for j in 0..n {
+        let l = lb[j]
+        let u = ub[j]
+        let l_fin = std.f64.is_finite(l)
+        let u_fin = std.f64.is_finite(u)
+        if l_fin && u_fin && (u - l).abs() <= 1e-12 {
+            let v = 0.5 * (l + u)
+            maps.push(.Fixed { val: v })
+            const_obj += cv[j] * v
+            for i in 0..m_ub {
+                rhs_ub[i] = rhs_ub[i] - ub_a[i * n + j] * v
+            }
+            for i in 0..m_eq {
+                rhs_eq[i] = rhs_eq[i] - eq_a[i * n + j] * v
+            }
+        } else if l_fin {
+            let col = n_z
+            n_z += 1
+            maps.push(.Shifted { col, lb: l })
+            c_z.push(cv[j])
+            const_obj += cv[j] * l
+            for i in 0..m_ub {
+                rhs_ub[i] = rhs_ub[i] - ub_a[i * n + j] * l
+            }
+            for i in 0..m_eq {
+                rhs_eq[i] = rhs_eq[i] - eq_a[i * n + j] * l
+            }
+            if u_fin {
+                ub_bound_cols.push(col)
+                ub_bound_rhs.push(u - l)
+            }
+        } else if u_fin {
+            let col = n_z
+            n_z += 1
+            maps.push(.Reflected { col, ub: u })
+            c_z.push(-cv[j])
+            const_obj += cv[j] * u
+            for i in 0..m_ub {
+                rhs_ub[i] = rhs_ub[i] - ub_a[i * n + j] * u
+            }
+            for i in 0..m_eq {
+                rhs_eq[i] = rhs_eq[i] - eq_a[i * n + j] * u
+            }
+        } else {
+            let pos_col = n_z
+            let neg_col = n_z + 1
+            n_z += 2
+            maps.push(.Split { pos_col, neg_col })
+            c_z.push(cv[j])
+            c_z.push(-cv[j])
+        }
+    }
+
+    // All variables fixed: verify constraints directly
+    if n_z == 0 {
+        for i in 0..m_ub {
+            if rhs_ub[i] < -1e-8 {
+                return lp_priv_empty_result(.Infeasible, 0)
+            }
+        }
+        for i in 0..m_eq {
+            if rhs_eq[i].abs() > 1e-8 {
+                return lp_priv_empty_result(.Infeasible, 0)
+            }
+        }
+        let x_out: Vec<f64> = []
+        for j in 0..n {
+            match maps[j] {
+                .Fixed { val } => { x_out.push(val) }
+                _ => { x_out.push(0.0) }
+            }
+        }
+        return LinprogResult {
+            x: bml.array.Vector.from_vec_f64(move x_out),
+            fun: const_obj,
+            status: .Optimal,
+            success: true,
+            nit: 0,
+        }
+    }
+
+    let n_ub_bounds = ub_bound_cols.len()
+    let m_ub_all = m_ub + n_ub_bounds
+    let m = m_ub_all + m_eq
+
+    // Unconstrained non-negative LP: z_k = 0 unless some c_z[k] < 0 (unbounded)
+    if m == 0 {
+        for k in 0..n_z {
+            if c_z[k] < -1e-9 {
+                return lp_priv_empty_result(.Unbounded, 0)
+            }
+        }
+        let x_out: Vec<f64> = []
+        for j in 0..n {
+            match maps[j] {
+                .Fixed { val } => { x_out.push(val) }
+                .Shifted { col: _, lb: l } => { x_out.push(l) }
+                .Reflected { col: _, ub: u } => { x_out.push(u) }
+                .Split { pos_col: _, neg_col: _ } => { x_out.push(0.0) }
+            }
+        }
+        return LinprogResult {
+            x: bml.array.Vector.from_vec_f64(move x_out),
+            fun: const_obj,
+            status: .Optimal,
+            success: true,
+            nit: 0,
+        }
+    }
+
+    let n_vars = n_z + m_ub_all
+    // Build raw standard-form constraint matrix A_std (m x n_vars) and b_std (m), flipping rows with rhs < 0
+    let a_std = std.Vec.filled<f64>(m * n_vars, 0.0)
+    let b_std = std.Vec.filled<f64>(m, 0.0)
+    let row_has_slack_basis = std.Vec.filled<bool>(m, false)
+
+    // Populate original inequality rows 0..m_ub
+    for i in 0..m_ub {
+        let r_off = i * n_vars
+        for j in 0..n {
+            let coef = ub_a[i * n + j]
+            if coef == 0.0 {
+                continue
+            }
+            match maps[j] {
+                .Fixed { val: _ } => {}
+                .Shifted { col, lb: _ } => { a_std[r_off + col] = a_std[r_off + col] + coef }
+                .Reflected { col, ub: _ } => { a_std[r_off + col] = a_std[r_off + col] - coef }
+                .Split { pos_col, neg_col } => {
+                    a_std[r_off + pos_col] = a_std[r_off + pos_col] + coef
+                    a_std[r_off + neg_col] = a_std[r_off + neg_col] - coef
+                }
+            }
+        }
+        a_std[r_off + n_z + i] = 1.0
+        b_std[i] = rhs_ub[i]
+    }
+
+    // Populate upper-bound inequality rows m_ub..m_ub_all: z[col] + slack = u - l
+    for k in 0..n_ub_bounds {
+        let r = m_ub + k
+        let r_off = r * n_vars
+        a_std[r_off + ub_bound_cols[k]] = 1.0
+        a_std[r_off + n_z + r] = 1.0
+        b_std[r] = ub_bound_rhs[k]
+    }
+
+    // Populate equality rows m_ub_all..m
+    for i in 0..m_eq {
+        let r = m_ub_all + i
+        let r_off = r * n_vars
+        for j in 0..n {
+            let coef = eq_a[i * n + j]
+            if coef == 0.0 {
+                continue
+            }
+            match maps[j] {
+                .Fixed { val: _ } => {}
+                .Shifted { col, lb: _ } => { a_std[r_off + col] = a_std[r_off + col] + coef }
+                .Reflected { col, ub: _ } => { a_std[r_off + col] = a_std[r_off + col] - coef }
+                .Split { pos_col, neg_col } => {
+                    a_std[r_off + pos_col] = a_std[r_off + pos_col] + coef
+                    a_std[r_off + neg_col] = a_std[r_off + neg_col] - coef
+                }
+            }
+        }
+        b_std[r] = rhs_eq[i]
+    }
+
+    // Ensure b_std[r] >= 0 and determine which rows need artificial variables
+    let n_art: u64 = 0
+    for r in 0..m {
+        if b_std[r] < -1e-12 {
+            let r_off = r * n_vars
+            for j in 0..n_vars {
+                a_std[r_off + j] = -a_std[r_off + j]
+            }
+            b_std[r] = -b_std[r]
+        } else if b_std[r] < 0.0 {
+            b_std[r] = 0.0
+        }
+        if r < m_ub_all && a_std[r * n_vars + n_z + r] == 1.0 {
+            row_has_slack_basis[r] = true
+        } else {
+            n_art += 1
+        }
+    }
+
+    let total_pivots: u64 = 0
+    let m2: u64 = m
+    let tab2: Vec<f64> = []
+    let basis2: Vec<u64> = []
+
+    if n_art > 0 {
+        let n_p1 = n_vars + n_art
+        let s1 = n_p1 + 1
+        let tab1 = std.Vec.filled<f64>((m + 1) * s1, 0.0)
+        let basis1 = std.Vec.filled<u64>(m, 0)
+        let art_idx: u64 = 0
+        for r in 0..m {
+            for j in 0..n_vars {
+                tab1[r * s1 + j] = a_std[r * n_vars + j]
+            }
+            tab1[r * s1 + n_p1] = b_std[r]
+            if row_has_slack_basis[r] {
+                basis1[r] = n_z + r
+            } else {
+                let acol = n_vars + art_idx
+                art_idx += 1
+                tab1[r * s1 + acol] = 1.0
+                basis1[r] = acol
+            }
+        }
+        // Phase I objective: minimize sum of artificial variables
+        let obj1 = m * s1
+        for a in 0..n_art {
+            tab1[obj1 + n_vars + a] = 1.0
+        }
+        for r in 0..m {
+            if basis1[r] >= n_vars {
+                for j in 0..s1 {
+                    tab1[obj1 + j] = tab1[obj1 + j] - tab1[r * s1 + j]
+                }
+            }
+        }
+
+        let (p1_out, p1_it) = lp_priv_simplex_bland(mut tab1, mut basis1, m, n_p1, max_iter)
+        total_pivots += p1_it
+        match p1_out {
+            .IterationLimit => { return lp_priv_empty_result(.IterationLimit, total_pivots) }
+            .Unbounded => { return lp_priv_empty_result(.Infeasible, total_pivots) }
+            .Optimal => {}
+        }
+        let w_opt = -tab1[obj1 + n_p1]
+        if w_opt > 1e-7 {
+            return lp_priv_empty_result(.Infeasible, total_pivots)
+        }
+
+        // Drive out any artificial variables remaining in basis at level 0
+        let alive = std.Vec.filled<bool>(m, true)
+        for r in 0..m {
+            if basis1[r] >= n_vars {
+                let best_j: u64 = 0
+                let best_mag: f64 = 0.0
+                for j in 0..n_vars {
+                    let mag = tab1[r * s1 + j].abs()
+                    if mag > best_mag {
+                        best_mag = mag
+                        best_j = j
+                    }
+                }
+                if best_mag > 1e-10 {
+                    lp_priv_pivot(mut tab1, m, s1, r, best_j)
+                    basis1[r] = best_j
+                } else {
+                    alive[r] = false
+                }
+            }
+        }
+
+        // Build compact Phase II tableau from surviving rows
+        let alive_count: u64 = 0
+        for r in 0..m {
+            if alive[r] {
+                alive_count += 1
+            }
+        }
+        m2 = alive_count
+        let s2 = n_vars + 1
+        tab2 = std.Vec.filled<f64>((m2 + 1) * s2, 0.0)
+        basis2 = std.Vec.filled<u64>(m2, 0)
+        let dst_r: u64 = 0
+        for r in 0..m {
+            if alive[r] {
+                for j in 0..n_vars {
+                    tab2[dst_r * s2 + j] = tab1[r * s1 + j]
+                }
+                tab2[dst_r * s2 + n_vars] = tab1[r * s1 + n_p1]
+                basis2[dst_r] = basis1[r]
+                dst_r += 1
+            }
+        }
+    } else {
+        // Every row already has a clean unit slack basis
+        let s2 = n_vars + 1
+        tab2 = std.Vec.filled<f64>((m + 1) * s2, 0.0)
+        basis2 = std.Vec.filled<u64>(m, 0)
+        for r in 0..m {
+            for j in 0..n_vars {
+                tab2[r * s2 + j] = a_std[r * n_vars + j]
+            }
+            tab2[r * s2 + n_vars] = b_std[r]
+            basis2[r] = n_z + r
+        }
+    }
+
+    // Phase II: optimize original objective c_z^T z
+    let s2 = n_vars + 1
+    let obj2 = m2 * s2
+    for j in 0..n_z {
+        tab2[obj2 + j] = c_z[j]
+    }
+    for r in 0..m2 {
+        let cb = tab2[obj2 + basis2[r]]
+        if cb != 0.0 {
+            for j in 0..s2 {
+                tab2[obj2 + j] = tab2[obj2 + j] - cb * tab2[r * s2 + j]
+            }
+        }
+    }
+
+    let rem_iter = if max_iter > total_pivots { max_iter - total_pivots } else { 1 }
+    let (p2_out, p2_it) = lp_priv_simplex_bland(mut tab2, mut basis2, m2, n_vars, rem_iter)
+    total_pivots += p2_it
+    match p2_out {
+        .Unbounded => { return lp_priv_empty_result(.Unbounded, total_pivots) }
+        .IterationLimit => { return lp_priv_empty_result(.IterationLimit, total_pivots) }
+        .Optimal => {}
+    }
+
+    // Extract z and reconstruct original x
+    let z_vals = std.Vec.filled<f64>(n_z, 0.0)
+    for r in 0..m2 {
+        let bcol = basis2[r]
+        if bcol < n_z {
+            let v = tab2[r * s2 + n_vars]
+            z_vals[bcol] = if v < 0.0 { 0.0 } else { v }
+        }
+    }
+    let x_out: Vec<f64> = []
+    let fun_val: f64 = 0.0
+    for j in 0..n {
+        let xj = match maps[j] {
+            .Fixed { val } => val,
+            .Shifted { col, lb: l } => l + z_vals[col],
+            .Reflected { col, ub: u } => u - z_vals[col],
+            .Split { pos_col, neg_col } => z_vals[pos_col] - z_vals[neg_col],
+        }
+        let clean_x = if xj.abs() < 1e-14 { 0.0 } else { xj }
+        x_out.push(clean_x)
+        fun_val += cv[j] * clean_x
+    }
+    LinprogResult {
+        x: bml.array.Vector.from_vec_f64(move x_out),
+        fun: fun_val,
+        status: .Optimal,
+        success: true,
+        nit: total_pivots,
+    }
+}
+
+priv fn lp_priv_validate_inputs(
+    c: bml.array.Vector,
+    a_ub: Option<bml.array.Array>,
+    b_ub: Option<bml.array.Vector>,
+    a_eq: Option<bml.array.Array>,
+    b_eq: Option<bml.array.Vector>,
+    lower: Option<bml.array.Vector>,
+    upper: Option<bml.array.Vector>,
+    max_iter: u64,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, u64, Vec<f64>, Vec<f64>, u64, Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    let n = c.len()
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if max_iter == 0 {
+        fail bml.core.Error.InvalidConfig { code: 940 }
+    }
+    c.require_finite()?
+    let cv = c.to_f64_vec()
+
+    let ub_a: Vec<f64> = []
+    let ub_b: Vec<f64> = []
+    let m_ub: u64 = 0
+    match (a_ub, b_ub) {
+        (.None, .None) => {}
+        (.Some(a), .Some(b)) => {
+            if a.cols() != n {
+                fail bml.core.Error.DimensionMismatch { lhs: a.cols(), rhs: n }
+            }
+            if a.rows() != b.len() {
+                fail bml.core.Error.DimensionMismatch { lhs: a.rows(), rhs: b.len() }
+            }
+            a.require_finite()?
+            b.require_finite()?
+            m_ub = a.rows()
+            ub_a = a.to_f64_vec()
+            ub_b = b.to_f64_vec()
+        }
+        _ => { fail bml.core.Error.InvalidConfig { code: 941 } }
+    }
+
+    let eq_a: Vec<f64> = []
+    let eq_b: Vec<f64> = []
+    let m_eq: u64 = 0
+    match (a_eq, b_eq) {
+        (.None, .None) => {}
+        (.Some(a), .Some(b)) => {
+            if a.cols() != n {
+                fail bml.core.Error.DimensionMismatch { lhs: a.cols(), rhs: n }
+            }
+            if a.rows() != b.len() {
+                fail bml.core.Error.DimensionMismatch { lhs: a.rows(), rhs: b.len() }
+            }
+            a.require_finite()?
+            b.require_finite()?
+            m_eq = a.rows()
+            eq_a = a.to_f64_vec()
+            eq_b = b.to_f64_vec()
+        }
+        _ => { fail bml.core.Error.InvalidConfig { code: 942 } }
+    }
+
+    let lb = std.Vec.filled<f64>(n, 0.0)
+    match lower {
+        .None => {}
+        .Some(lv) => {
+            if lv.len() != n {
+                fail bml.core.Error.DimensionMismatch { lhs: lv.len(), rhs: n }
+            }
+            for j in 0..n {
+                let v = lv.get(j)?
+                if std.f64.is_nan(v) || v == std.f64.INFINITY {
+                    fail bml.core.Error.InvalidConfig { code: 943 }
+                }
+                lb[j] = v
+            }
+        }
+    }
+
+    let ub = std.Vec.filled<f64>(n, std.f64.INFINITY)
+    match upper {
+        .None => {}
+        .Some(uv) => {
+            if uv.len() != n {
+                fail bml.core.Error.DimensionMismatch { lhs: uv.len(), rhs: n }
+            }
+            for j in 0..n {
+                let v = uv.get(j)?
+                if std.f64.is_nan(v) || v == std.f64.NEG_INFINITY {
+                    fail bml.core.Error.InvalidConfig { code: 944 }
+                }
+                ub[j] = v
+            }
+        }
+    }
+
+    (cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub)
+}
+
+/// Solve a linear program via two-phase primal Simplex with Bland's anti-cycling rule:
+/// minimize `c^T x` subject to `A_ub x <= b_ub`, `A_eq x == b_eq`, `lower <= x <= upper`.
+/// Omitted `lower` defaults to `0.0`; omitted `upper` defaults to `+inf` (matching `scipy.optimize.linprog`).
+pub fn linprog(
+    c: bml.array.Vector,
+    a_ub: Option<bml.array.Array>,
+    b_ub: Option<bml.array.Vector>,
+    a_eq: Option<bml.array.Array>,
+    b_eq: Option<bml.array.Vector>,
+    lower: Option<bml.array.Vector>,
+    upper: Option<bml.array.Vector>,
+    max_iter: u64,
+) -> LinprogResult fails { bml.core.Error } {
+    let (cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub) = lp_priv_validate_inputs(
+        c, a_ub, b_ub, a_eq, b_eq, lower, upper, max_iter,
+    )?
+    lp_priv_solve_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter)
+}
+
+/// Solve a mixed-integer linear program (MILP) via best-bound-first branch-and-bound over
+/// two-phase Simplex LP relaxations (`is_integer[j] == true` restricts `x_j` to integers).
+pub fn linprog_mip(
+    c: bml.array.Vector,
+    a_ub: Option<bml.array.Array>,
+    b_ub: Option<bml.array.Vector>,
+    a_eq: Option<bml.array.Array>,
+    b_eq: Option<bml.array.Vector>,
+    lower: Option<bml.array.Vector>,
+    upper: Option<bml.array.Vector>,
+    is_integer: [bool],
+    max_nodes: u64,
+    max_lp_iter: u64,
+) -> LinprogResult fails { bml.core.Error } {
+    let n = c.len()
+    if is_integer.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: is_integer.len(), rhs: n }
+    }
+    if max_nodes == 0 {
+        fail bml.core.Error.InvalidConfig { code: 945 }
+    }
+    let (cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb0, ub0) = lp_priv_validate_inputs(
+        c, a_ub, b_ub, a_eq, b_eq, lower, upper, max_lp_iter,
+    )?
+
+    // Tighten integer variable bounds
+    for j in 0..n {
+        if is_integer[j] {
+            if std.f64.is_finite(lb0[j]) {
+                lb0[j] = (lb0[j] - 1e-9).ceil()
+            }
+            if std.f64.is_finite(ub0[j]) {
+                ub0[j] = (ub0[j] + 1e-9).floor()
+            }
+        }
+        if lb0[j] > ub0[j] + 1e-12 {
+            return lp_priv_empty_result(.Infeasible, 0)
+        }
+    }
+
+    // Solve root LP relaxation
+    let root = lp_priv_solve_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb0, ub0, max_lp_iter)
+    let lp_solves: u64 = 1
+    match root.status {
+        .Infeasible => { return lp_priv_empty_result(.Infeasible, lp_solves) }
+        .Unbounded => { return lp_priv_empty_result(.Unbounded, lp_solves) }
+        .IterationLimit => { return lp_priv_empty_result(.IterationLimit, lp_solves) }
+        .Optimal => {}
+    }
+
+    let open: Vec<MipNode> = [MipNode {
+        lb: lb0,
+        ub: ub0,
+        lp_fun: root.fun,
+        lp_x: root.x.to_f64_vec(),
+    }]
+    let has_incumbent = false
+    let incumbent_fun: f64 = std.f64.INFINITY
+    let incumbent_x: Vec<f64> = []
+    let hit_limit = false
+    let int_tol: f64 = 1e-7
+    let gap_tol: f64 = 1e-9
+
+    while !open.is_empty() {
+        // Select best-bound node (lowest lp_fun)
+        let best_idx: u64 = 0
+        for idx in 1..open.len() {
+            if open[idx].lp_fun < open[best_idx].lp_fun {
+                best_idx = idx
+            }
+        }
+        let last_idx = open.len() - 1
+        if best_idx != last_idx {
+            let tmp_lb = open[best_idx].lb.clone()
+            let tmp_ub = open[best_idx].ub.clone()
+            let tmp_fun = open[best_idx].lp_fun
+            let tmp_x = open[best_idx].lp_x.clone()
+            open[best_idx] = MipNode {
+                lb: open[last_idx].lb.clone(),
+                ub: open[last_idx].ub.clone(),
+                lp_fun: open[last_idx].lp_fun,
+                lp_x: open[last_idx].lp_x.clone(),
+            }
+            open[last_idx] = MipNode {
+                lb: move tmp_lb,
+                ub: move tmp_ub,
+                lp_fun: tmp_fun,
+                lp_x: move tmp_x,
+            }
+        }
+        let node = open.pop() ?? MipNode { lb: [], ub: [], lp_fun: std.f64.INFINITY, lp_x: [] }
+
+        if has_incumbent && node.lp_fun >= incumbent_fun - gap_tol {
+            continue
+        }
+
+        // Choose most fractional integer variable
+        let branch_opt: Option<u64> = .None
+        let max_frac: f64 = int_tol
+        for j in 0..n {
+            if is_integer[j] {
+                let v = node.lp_x[j]
+                let frac = (v - v.round()).abs()
+                if frac > max_frac {
+                    max_frac = frac
+                    branch_opt = .Some(j)
+                }
+            }
+        }
+
+        match branch_opt {
+            .None => {
+                // Integer-feasible solution found
+                let cand_x: Vec<f64> = []
+                let cand_fun: f64 = 0.0
+                for j in 0..n {
+                    let v = if is_integer[j] { node.lp_x[j].round() } else { node.lp_x[j] }
+                    let clean_v = if v.abs() < 1e-14 { 0.0 } else { v }
+                    cand_x.push(clean_v)
+                    cand_fun += cv[j] * clean_v
+                }
+                if !has_incumbent || cand_fun < incumbent_fun {
+                    has_incumbent = true
+                    incumbent_fun = cand_fun
+                    incumbent_x = move cand_x
+                }
+            }
+            .Some(bj) => {
+                let v = node.lp_x[bj]
+                let v_fl = v.floor()
+                let v_cl = v.ceil()
+
+                // Left branch: x[bj] <= floor(v)
+                let lb_l = node.lb.clone()
+                let ub_l = node.ub.clone()
+                if v_fl < ub_l[bj] {
+                    ub_l[bj] = v_fl
+                }
+                if lb_l[bj] <= ub_l[bj] + 1e-12 {
+                    if lp_solves >= max_nodes {
+                        hit_limit = true
+                        break
+                    }
+                    lp_solves += 1
+                    let res_l = lp_priv_solve_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb_l, ub_l, max_lp_iter)
+                    match res_l.status {
+                        .Optimal => {
+                            if !has_incumbent || res_l.fun < incumbent_fun - gap_tol {
+                                open.push(MipNode {
+                                    lb: move lb_l,
+                                    ub: move ub_l,
+                                    lp_fun: res_l.fun,
+                                    lp_x: res_l.x.to_f64_vec(),
+                                })
+                            }
+                        }
+                        .IterationLimit => { hit_limit = true }
+                        .Unbounded => { return lp_priv_empty_result(.Unbounded, lp_solves) }
+                        .Infeasible => {}
+                    }
+                }
+
+                // Right branch: x[bj] >= ceil(v)
+                let lb_r = node.lb.clone()
+                let ub_r = node.ub.clone()
+                if v_cl > lb_r[bj] {
+                    lb_r[bj] = v_cl
+                }
+                if lb_r[bj] <= ub_r[bj] + 1e-12 {
+                    if lp_solves >= max_nodes {
+                        hit_limit = true
+                        break
+                    }
+                    lp_solves += 1
+                    let res_r = lp_priv_solve_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb_r, ub_r, max_lp_iter)
+                    match res_r.status {
+                        .Optimal => {
+                            if !has_incumbent || res_r.fun < incumbent_fun - gap_tol {
+                                open.push(MipNode {
+                                    lb: move lb_r,
+                                    ub: move ub_r,
+                                    lp_fun: res_r.fun,
+                                    lp_x: res_r.x.to_f64_vec(),
+                                })
+                            }
+                        }
+                        .IterationLimit => { hit_limit = true }
+                        .Unbounded => { return lp_priv_empty_result(.Unbounded, lp_solves) }
+                        .Infeasible => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if hit_limit {
+        if has_incumbent {
+            return LinprogResult {
+                x: bml.array.Vector.from_vec_f64(move incumbent_x),
+                fun: incumbent_fun,
+                status: .IterationLimit,
+                success: false,
+                nit: lp_solves,
+            }
+        }
+        return lp_priv_empty_result(.IterationLimit, lp_solves)
+    }
+
+    if has_incumbent {
+        LinprogResult {
+            x: bml.array.Vector.from_vec_f64(move incumbent_x),
+            fun: incumbent_fun,
+            status: .Optimal,
+            success: true,
+            nit: lp_solves,
+        }
+    } else {
+        lp_priv_empty_result(.Infeasible, lp_solves)
+    }
+}

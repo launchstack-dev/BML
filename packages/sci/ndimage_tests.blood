@@ -1,0 +1,115 @@
+namespace bml.sci
+
+test "ndimage uniform_filter_2d matches SciPy across all four border modes and even/odd sizes" {
+    let a = bml.array.Array.from_f64(3, 4, [
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0,
+    ])?
+
+    // Even 2x2 constant=-2.0
+    let u_const = uniform_filter_2d(a, 2, 2, .Constant { cval: -2.0 })?
+    assert (u_const.get(0, 0)? - (-1.25)).abs() < 1e-14
+    assert (u_const.get(0, 1)? - (-0.25)).abs() < 1e-14
+    assert (u_const.get(0, 2)? - 0.25).abs() < 1e-14
+    assert (u_const.get(0, 3)? - 0.75).abs() < 1e-14
+
+    // Even 2x2 wrap
+    let u_wrap = uniform_filter_2d(a, 2, 2, .Wrap)?
+    assert (u_wrap.get(0, 0)? - 6.5).abs() < 1e-14
+    assert (u_wrap.get(0, 1)? - 5.5).abs() < 1e-14
+    assert (u_wrap.get(0, 2)? - 6.5).abs() < 1e-14
+    assert (u_wrap.get(0, 3)? - 7.5).abs() < 1e-14
+
+    // Even 2x2 reflect and nearest on top row
+    let u_ref = uniform_filter_2d(a, 2, 2, .Reflect)?
+    let u_near = uniform_filter_2d(a, 2, 2, .Nearest)?
+    assert (u_ref.get(0, 0)? - 1.0).abs() < 1e-14
+    assert (u_ref.get(0, 1)? - 1.5).abs() < 1e-14
+    assert (u_near.get(0, 2)? - 2.5).abs() < 1e-14
+    assert (u_near.get(0, 3)? - 3.5).abs() < 1e-14
+
+    // Constant field is preserved under Reflect, Nearest, Wrap
+    let cfield = bml.array.Array.filled(.F64, 4, 4, 3.5)?
+    let uc = uniform_filter_2d(cfield, 3, 3, .Reflect)?
+    assert (uc.get(0, 0)? - 3.5).abs() < 1e-14 && (uc.get(2, 2)? - 3.5).abs() < 1e-14
+}
+
+test "ndimage gaussian_filter_2d preserves constant fields and matches 1D impulse response" {
+    let impulse = bml.array.Array.from_f64(1, 5, [0.0, 0.0, 1.0, 0.0, 0.0])?
+    let g = gaussian_filter_2d(impulse, 0.0, 1.0, 4.0, .Constant { cval: 0.0 })?
+    assert (g.get(0, 0)? - 0.05399112742070441).abs() < 1e-14
+    assert (g.get(0, 1)? - 0.24197144565660073).abs() < 1e-14
+    assert (g.get(0, 2)? - 0.39894346935609776).abs() < 1e-14
+    assert (g.get(0, 3)? - 0.24197144565660073).abs() < 1e-14
+    assert (g.get(0, 4)? - 0.05399112742070441).abs() < 1e-14
+
+    // Zero sigma on both axes is exact identity
+    let img = bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let id = gaussian_filter_2d(img, 0.0, 0.0, 4.0, .Reflect)?
+    assert id.to_f64_vec() == img.to_f64_vec()
+}
+
+test "ndimage sobel_2d matches SciPy on linear ramps and constant cval borders" {
+    let a = bml.array.Array.from_f64(3, 4, [
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0,
+    ])?
+
+    let s0_c = sobel_2d(a, 0, .Constant { cval: -2.0 })?
+    assert (s0_c.get(0, 0)? - 20.0).abs() < 1e-13
+    assert (s0_c.get(0, 1)? - 32.0).abs() < 1e-13
+    assert (s0_c.get(0, 2)? - 36.0).abs() < 1e-13
+    assert (s0_c.get(0, 3)? - 27.0).abs() < 1e-13
+
+    let s1_c = sobel_2d(a, 1, .Constant { cval: -2.0 })?
+    assert (s1_c.get(0, 0)? - 14.0).abs() < 1e-13
+    assert (s1_c.get(0, 1)? - 4.0).abs() < 1e-13
+    assert (s1_c.get(0, 2)? - 4.0).abs() < 1e-13
+    assert (s1_c.get(0, 3)? - (-21.0)).abs() < 1e-13
+
+    let s0_w = sobel_2d(a, 0, .Wrap)?
+    assert (s0_w.get(0, 0)? - (-16.0)).abs() < 1e-13
+    let s1_r = sobel_2d(a, 1, .Reflect)?
+    assert (s1_r.get(0, 0)? - 4.0).abs() < 1e-13 && (s1_r.get(0, 1)? - 8.0).abs() < 1e-13
+}
+
+test "ndimage median_filter_2d removes salt-and-pepper impulses and matches SciPy even rank" {
+    // 3x3 impulse spike at center
+    let noisy = bml.array.Array.from_f64(3, 3, [
+        5.0, 5.0, 5.0,
+        5.0, 999.0, 5.0,
+        5.0, 5.0, 5.0,
+    ])?
+    let clean = median_filter_2d(noisy, 3, 3, .Reflect)?
+    assert (clean.get(1, 1)? - 5.0).abs() < 1e-15
+
+    // Even 2x2 footprint matches SciPy rank k // 2
+    let a = bml.array.Array.from_f64(3, 4, [
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0,
+    ])?
+    let m2_c = median_filter_2d(a, 2, 2, .Constant { cval: -2.0 })?
+    assert (m2_c.get(0, 0)? - (-2.0)).abs() < 1e-15
+    assert (m2_c.get(0, 1)? - 1.0).abs() < 1e-15
+    assert (m2_c.get(0, 2)? - 2.0).abs() < 1e-15
+    assert (m2_c.get(0, 3)? - 3.0).abs() < 1e-15
+
+    let m2_w = median_filter_2d(a, 2, 2, .Wrap)?
+    assert (m2_w.get(0, 0)? - 9.0).abs() < 1e-15
+    assert (m2_w.get(0, 3)? - 11.0).abs() < 1e-15
+}
+
+test "ndimage validates invalid parameters" {
+    let img = bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?
+    let bad_sigma = try { gaussian_filter_2d(img, -1.0, 1.0, 4.0, .Reflect)?; false } catch { bml.core.Error.InvalidConfig { code: 931 } => true, err => fail err }
+    assert bad_sigma
+    let bad_size = try { uniform_filter_2d(img, 0, 3, .Reflect)?; false } catch { bml.core.Error.InvalidConfig { code: 932 } => true, err => fail err }
+    assert bad_size
+    let bad_axis = try { sobel_2d(img, 2, .Reflect)?; false } catch { bml.core.Error.InvalidConfig { code: 933 } => true, err => fail err }
+    assert bad_axis
+    let bad_med = try { median_filter_2d(img, 3, 0, .Reflect)?; false } catch { bml.core.Error.InvalidConfig { code: 934 } => true, err => fail err }
+    assert bad_med
+}

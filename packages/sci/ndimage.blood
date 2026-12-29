@@ -1,0 +1,308 @@
+namespace bml.sci
+
+/// Border handling mode for 2-D `ndimage` filters (matching `scipy.ndimage`).
+@derive(Copy, Eq, Show)
+pub enum BorderMode {
+    /// Reflect across half-pixel boundary: `(d c b a | a b c d | d c b a)` (`scipy.ndimage` `mode="reflect"`).
+    Reflect
+    /// Repeat edge pixels: `(a a a a | a b c d | d d d d)` (`scipy.ndimage` `mode="nearest"`).
+    Nearest
+    /// Pad outside the image with `cval`: `(c c c c | a b c d | c c c c)` (`scipy.ndimage` `mode="constant"`).
+    Constant { cval: f64 }
+    /// Periodic wrap: `(a b c d | a b c d | a b c d)` (`scipy.ndimage` `mode="wrap"`).
+    Wrap
+}
+
+priv fn ndimage_priv_validate_mode(mode: BorderMode) -> () fails { bml.core.Error } {
+    match mode {
+        .Constant { cval } => {
+            if !std.f64.is_finite(cval) {
+                fail bml.core.Error.InvalidConfig { code: 930 }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn ndimage_priv_validate_input(input: bml.array.Array) -> (u64, u64, Vec<f64>) fails { bml.core.Error } {
+    let rows = input.rows()
+    let cols = input.cols()
+    if rows == 0 || cols == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    input.require_finite()?
+    (rows, cols, input.to_f64_vec())
+}
+
+/// Map a signed 1-D coordinate `idx` into `[0, len)` under `mode`, or return `.None` for `Constant` OOB.
+priv fn ndimage_priv_map_coord(idx: i64, len: u64, mode: BorderMode) -> Option<u64> {
+    let n = len.to_i64()
+    if idx >= 0 && idx < n {
+        return .Some(idx.to_u64())
+    }
+    match mode {
+        .Constant { cval: _ } => .None,
+        .Nearest => {
+            if idx < 0 {
+                .Some(0)
+            } else {
+                .Some(len - 1)
+            }
+        }
+        .Wrap => {
+            let m = ((idx % n) + n) % n
+            .Some(m.to_u64())
+        }
+        .Reflect => {
+            if len == 1 {
+                return .Some(0)
+            }
+            let p = 2 * n
+            let m = ((idx % p) + p) % p
+            if m < n {
+                .Some(m.to_u64())
+            } else {
+                .Some((p - 1 - m).to_u64())
+            }
+        }
+    }
+}
+
+priv fn ndimage_priv_cval(mode: BorderMode) -> f64 {
+    match mode {
+        .Constant { cval } => cval,
+        _ => 0.0,
+    }
+}
+
+/// Separable 1-D correlation along axis 0 (rows) with arbitrary weights and `origin = 0`
+/// (`before = weights.len() / 2`, matching `scipy.ndimage.correlate1d`).
+priv fn ndimage_priv_correlate_axis0(
+    data: [f64],
+    rows: u64,
+    cols: u64,
+    weights: [f64],
+    mode: BorderMode,
+) -> Vec<f64> {
+    let klen = weights.len()
+    let before = (klen / 2).to_i64()
+    let cval = ndimage_priv_cval(mode)
+    let out = std.Vec.filled<f64>(rows * cols, 0.0)
+    for r in 0..rows {
+        let r_i = r.to_i64()
+        let out_row = r * cols
+        for k in 0..klen {
+            let w = weights[k]
+            if w == 0.0 {
+                continue
+            }
+            let src_r = r_i + k.to_i64() - before
+            match ndimage_priv_map_coord(src_r, rows, mode) {
+                .Some(rr) => {
+                    let src_row = rr * cols
+                    for c in 0..cols {
+                        out[out_row + c] = out[out_row + c] + w * data[src_row + c]
+                    }
+                }
+                .None => {
+                    let wc = w * cval
+                    for c in 0..cols {
+                        out[out_row + c] = out[out_row + c] + wc
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Separable 1-D correlation along axis 1 (cols) with arbitrary weights and `origin = 0`
+/// (`before = weights.len() / 2`, matching `scipy.ndimage.correlate1d`).
+priv fn ndimage_priv_correlate_axis1(
+    data: [f64],
+    rows: u64,
+    cols: u64,
+    weights: [f64],
+    mode: BorderMode,
+) -> Vec<f64> {
+    let klen = weights.len()
+    let before = (klen / 2).to_i64()
+    let cval = ndimage_priv_cval(mode)
+    let out = std.Vec.filled<f64>(rows * cols, 0.0)
+    for r in 0..rows {
+        let row_off = r * cols
+        for c in 0..cols {
+            let c_i = c.to_i64()
+            let acc: f64 = 0.0
+            for k in 0..klen {
+                let w = weights[k]
+                if w == 0.0 {
+                    continue
+                }
+                let src_c = c_i + k.to_i64() - before
+                let val = match ndimage_priv_map_coord(src_c, cols, mode) {
+                    .Some(cc) => data[row_off + cc],
+                    .None => cval,
+                }
+                acc += w * val
+            }
+            out[row_off + c] = acc
+        }
+    }
+    out
+}
+
+priv fn ndimage_priv_gaussian_kernel1d(sigma: f64, truncate: f64) -> Vec<f64> {
+    let radius = (truncate * sigma + 0.5).floor().to_u64()
+    let sigma2 = sigma * sigma
+    let klen = 2 * radius + 1
+    let kernel: Vec<f64> = []
+    let sum: f64 = 0.0
+    let r_i = radius.to_i64()
+    for k in 0..klen {
+        let x = (k.to_i64() - r_i).to_f64()
+        let v = (-0.5 * x * x / sigma2).exp()
+        kernel.push(v)
+        sum += v
+    }
+    for k in 0..klen {
+        kernel[k] = kernel[k] / sum
+    }
+    kernel
+}
+
+/// 2-D separable Gaussian filter matching `scipy.ndimage.gaussian_filter(input, sigma=(sigma_r, sigma_c), mode=..., truncate=...)`.
+/// Passing `sigma == 0.0` along an axis leaves that axis unfiltered.
+pub fn gaussian_filter_2d(
+    input: bml.array.Array,
+    sigma_r: f64,
+    sigma_c: f64,
+    truncate: f64,
+    mode: BorderMode,
+) -> bml.array.Array fails { bml.core.Error } {
+    ndimage_priv_validate_mode(mode)?
+    if !std.f64.is_finite(sigma_r) || sigma_r < 0.0
+        || !std.f64.is_finite(sigma_c) || sigma_c < 0.0
+        || !std.f64.is_finite(truncate) || truncate < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 931 }
+    }
+    let (rows, cols, data) = ndimage_priv_validate_input(input)?
+    let cur = data
+    if sigma_r > 0.0 {
+        let kr = ndimage_priv_gaussian_kernel1d(sigma_r, truncate)
+        cur = ndimage_priv_correlate_axis0(cur, rows, cols, kr, mode)
+    }
+    if sigma_c > 0.0 {
+        let kc = ndimage_priv_gaussian_kernel1d(sigma_c, truncate)
+        cur = ndimage_priv_correlate_axis1(cur, rows, cols, kc, mode)
+    }
+    bml.array.Array.from_vec_f64(rows, cols, move cur)?
+}
+
+/// 2-D separable box/uniform filter matching `scipy.ndimage.uniform_filter(input, size=(size_r, size_c), mode=...)`.
+pub fn uniform_filter_2d(
+    input: bml.array.Array,
+    size_r: u64,
+    size_c: u64,
+    mode: BorderMode,
+) -> bml.array.Array fails { bml.core.Error } {
+    ndimage_priv_validate_mode(mode)?
+    if size_r == 0 || size_c == 0 {
+        fail bml.core.Error.InvalidConfig { code: 932 }
+    }
+    let (rows, cols, data) = ndimage_priv_validate_input(input)?
+    let cur = data
+    if size_r > 1 {
+        let wr = std.Vec.filled<f64>(size_r, 1.0 / size_r.to_f64())
+        cur = ndimage_priv_correlate_axis0(cur, rows, cols, wr, mode)
+    }
+    if size_c > 1 {
+        let wc = std.Vec.filled<f64>(size_c, 1.0 / size_c.to_f64())
+        cur = ndimage_priv_correlate_axis1(cur, rows, cols, wc, mode)
+    }
+    bml.array.Array.from_vec_f64(rows, cols, move cur)?
+}
+
+/// 2-D Sobel derivative filter along `axis` (`0` = rows, `1` = cols), matching `scipy.ndimage.sobel(input, axis=axis, mode=...)`.
+/// Applies `[-1, 0, 1]` correlation along `axis` first, then `[1, 2, 1]` smoothing along the orthogonal axis.
+pub fn sobel_2d(
+    input: bml.array.Array,
+    axis: u64,
+    mode: BorderMode,
+) -> bml.array.Array fails { bml.core.Error } {
+    ndimage_priv_validate_mode(mode)?
+    if axis > 1 {
+        fail bml.core.Error.InvalidConfig { code: 933 }
+    }
+    let (rows, cols, data) = ndimage_priv_validate_input(input)?
+    let diff_w: Vec<f64> = [-1.0, 0.0, 1.0]
+    let smooth_w: Vec<f64> = [1.0, 2.0, 1.0]
+    let out = if axis == 0 {
+        let pass1 = ndimage_priv_correlate_axis0(data, rows, cols, diff_w, mode)
+        ndimage_priv_correlate_axis1(pass1, rows, cols, smooth_w, mode)
+    } else {
+        let pass1 = ndimage_priv_correlate_axis1(data, rows, cols, diff_w, mode)
+        ndimage_priv_correlate_axis0(pass1, rows, cols, smooth_w, mode)
+    }
+    bml.array.Array.from_vec_f64(rows, cols, move out)?
+}
+
+/// 2-D median filter with footprint `size_r x size_c`, matching `scipy.ndimage.median_filter`.
+/// For even footprint sizes `k = size_r * size_c`, selects `sorted[k / 2]` (matching SciPy rank `k // 2`).
+pub fn median_filter_2d(
+    input: bml.array.Array,
+    size_r: u64,
+    size_c: u64,
+    mode: BorderMode,
+) -> bml.array.Array fails { bml.core.Error } {
+    ndimage_priv_validate_mode(mode)?
+    if size_r == 0 || size_c == 0 {
+        fail bml.core.Error.InvalidConfig { code: 934 }
+    }
+    let (rows, cols, data) = ndimage_priv_validate_input(input)?
+    let r_before = (size_r / 2).to_i64()
+    let c_before = (size_c / 2).to_i64()
+    let k = size_r * size_c
+    let rank = k / 2
+    let cval = ndimage_priv_cval(mode)
+    let out = std.Vec.filled<f64>(rows * cols, 0.0)
+    let buf = std.Vec.filled<f64>(k, 0.0)
+
+    for r in 0..rows {
+        let r_i = r.to_i64()
+        for c in 0..cols {
+            let c_i = c.to_i64()
+            let idx: u64 = 0
+            for dr in 0..size_r {
+                let src_r = r_i + dr.to_i64() - r_before
+                let mr = ndimage_priv_map_coord(src_r, rows, mode)
+                for dc in 0..size_c {
+                    let src_c = c_i + dc.to_i64() - c_before
+                    let val = match mr {
+                        .Some(rr) => {
+                            match ndimage_priv_map_coord(src_c, cols, mode) {
+                                .Some(cc) => data[rr * cols + cc],
+                                .None => cval,
+                            }
+                        }
+                        .None => cval,
+                    }
+                    buf[idx] = val
+                    idx += 1
+                }
+            }
+            // Insertion sort on buf[0..k]
+            for i in 1..k {
+                let key = buf[i]
+                let j = i
+                while j > 0 && buf[j - 1] > key {
+                    buf[j] = buf[j - 1]
+                    j -= 1
+                }
+                buf[j] = key
+            }
+            out[r * cols + c] = buf[rank]
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, cols, move out)?
+}

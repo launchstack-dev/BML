@@ -1,0 +1,131 @@
+namespace bml.sci
+
+test "linprog solves standard ub, eq, and bounded LPs accurately" {
+    // min -3 x0 - 2 x1 s.t. 2 x0 + x1 <= 10, x0 + 2 x1 <= 8, x >= 0 -> x = [4, 2], fun = -16
+    let c = bml.array.Vector.from_f64([-3.0, -2.0])
+    let a_ub = bml.array.Array.from_f64(2, 2, [2.0, 1.0, 1.0, 2.0])?
+    let b_ub = bml.array.Vector.from_f64([10.0, 8.0])
+    let res = linprog(c, .Some(a_ub), .Some(b_ub), .None, .None, .None, .None, 500)?
+    assert res.success && res.status == .Optimal
+    assert (res.x.get(0)? - 4.0).abs() < 1e-10
+    assert (res.x.get(1)? - 2.0).abs() < 1e-10
+    assert (res.fun - (-16.0)).abs() < 1e-10
+
+    // With equality constraint, negative lower bound, free variable, and finite upper bound:
+    // min 2 x0 - x1 + 3 x2
+    // s.t. x0 + x1 + x2 == 4
+    //      -x0 + 2 x1 <= 5
+    //      -2 <= x0 <= 3, -inf < x1 <= 4, x2 >= 0
+    // Optimal: x0 = -2, x1 = 1.5 -> wait: -(-2)+2*1.5 = 5, x2 = 4.5 -> fun = -4 - 1.5 + 13.5 = 8.0
+    // Or x0 = 1, x1 = 3, x2 = 0 -> -1 + 6 = 5 <= 5, fun = 2 - 3 + 0 = -1.0!
+    // Check x0 = 1/3? No, x0 + x1 = 4, -x0 + 2 x1 <= 5 -> 3 x1 <= 9 -> x1 <= 3 -> x0 = 1, x1 = 3, x2 = 0 -> fun = -1!
+    let c2 = bml.array.Vector.from_f64([2.0, -1.0, 3.0])
+    let aub2 = bml.array.Array.from_f64(1, 3, [-1.0, 2.0, 0.0])?
+    let bub2 = bml.array.Vector.from_f64([5.0])
+    let aeq2 = bml.array.Array.from_f64(1, 3, [1.0, 1.0, 1.0])?
+    let beq2 = bml.array.Vector.from_f64([4.0])
+    let lb2 = bml.array.Vector.from_f64([-2.0, std.f64.NEG_INFINITY, 0.0])
+    let ub2 = bml.array.Vector.from_f64([3.0, 4.0, std.f64.INFINITY])
+    let res2 = linprog(c2, .Some(aub2), .Some(bub2), .Some(aeq2), .Some(beq2), .Some(lb2), .Some(ub2), 500)?
+    assert res2.success && res2.status == .Optimal
+    assert (res2.x.get(0)? - 1.0).abs() < 1e-10
+    assert (res2.x.get(1)? - 3.0).abs() < 1e-10
+    assert res2.x.get(2)?.abs() < 1e-10
+    assert (res2.fun - (-1.0)).abs() < 1e-10
+}
+
+test "linprog detects infeasible, unbounded, and handles Beale cycling LP via Bland rule" {
+    // Infeasible: x0 + x1 <= 1 and x0 + x1 >= 3 (i.e. -x0 - x1 <= -3), x >= 0
+    let c_inf = bml.array.Vector.from_f64([1.0, 1.0])
+    let a_inf = bml.array.Array.from_f64(2, 2, [1.0, 1.0, -1.0, -1.0])?
+    let b_inf = bml.array.Vector.from_f64([1.0, -3.0])
+    let r_inf = linprog(c_inf, .Some(a_inf), .Some(b_inf), .None, .None, .None, .None, 200)?
+    assert !r_inf.success && r_inf.status == .Infeasible
+
+    // Unbounded: min -x0 - x1 s.t. x0 - x1 <= 1, x >= 0
+    let c_unb = bml.array.Vector.from_f64([-1.0, -1.0])
+    let a_unb = bml.array.Array.from_f64(1, 2, [1.0, -1.0])?
+    let b_unb = bml.array.Vector.from_f64([1.0])
+    let r_unb = linprog(c_unb, .Some(a_unb), .Some(b_unb), .None, .None, .None, .None, 200)?
+    assert !r_unb.success && r_unb.status == .Unbounded
+
+    // Beale's classic cycling example (cycles under naive Dantzig rule, terminates under Bland's rule):
+    // min -0.75 x0 + 20 x1 - 0.5 x2 + 6 x3
+    // s.t. 0.25 x0 - 8 x1 - x2 + 9 x3 <= 0
+    //      0.5  x0 - 12 x1 - 0.5 x2 + 3 x3 <= 0
+    //      x2 <= 1, x >= 0
+    // Known optimum: fun = -1.25 at x = [1, 0, 1, 0]
+    let c_beale = bml.array.Vector.from_f64([-0.75, 20.0, -0.5, 6.0])
+    let a_beale = bml.array.Array.from_f64(3, 4, [
+        0.25, -8.0, -1.0, 9.0,
+        0.5, -12.0, -0.5, 3.0,
+        0.0, 0.0, 1.0, 0.0,
+    ])?
+    let b_beale = bml.array.Vector.from_f64([0.0, 0.0, 1.0])
+    let r_beale = linprog(c_beale, .Some(a_beale), .Some(b_beale), .None, .None, .None, .None, 100)?
+    assert r_beale.success && r_beale.status == .Optimal
+    assert (r_beale.fun - (-1.25)).abs() < 1e-10
+    assert (r_beale.x.get(0)? - 1.0).abs() < 1e-10
+    assert (r_beale.x.get(2)? - 1.0).abs() < 1e-10
+}
+
+test "linprog handles redundant equality constraints, free variables, and fixed variables" {
+    // Redundant equality: x0 + x1 == 3 and 2 x0 + 2 x1 == 6, fixed x2 == 2
+    let c = bml.array.Vector.from_f64([1.0, 4.0, -2.0])
+    let a_eq = bml.array.Array.from_f64(2, 3, [1.0, 1.0, 0.0, 2.0, 2.0, 0.0])?
+    let b_eq = bml.array.Vector.from_f64([3.0, 6.0])
+    let lb = bml.array.Vector.from_f64([0.0, 0.0, 2.0])
+    let ub = bml.array.Vector.from_f64([std.f64.INFINITY, std.f64.INFINITY, 2.0])
+    let r = linprog(c, .None, .None, .Some(a_eq), .Some(b_eq), .Some(lb), .Some(ub), 200)?
+    assert r.success && r.status == .Optimal
+    assert (r.x.get(0)? - 3.0).abs() < 1e-10
+    assert r.x.get(1)?.abs() < 1e-10
+    assert (r.x.get(2)? - 2.0).abs() < 1e-10
+    assert (r.fun - (-1.0)).abs() < 1e-10
+}
+
+test "linprog_mip solves binary knapsack, pure integer, and mixed-integer LPs" {
+    // Pure IP where LP relaxation is fractional:
+    // min -5 x0 - 4 x1 s.t. 6 x0 + 4 x1 <= 24, x0 + 2 x1 <= 6, x >= 0, x integer
+    // LP opt is x = [3, 1.5], fun = -21; IP opt is x = [4, 0], fun = -20
+    let c = bml.array.Vector.from_f64([-5.0, -4.0])
+    let a = bml.array.Array.from_f64(2, 2, [6.0, 4.0, 1.0, 2.0])?
+    let b = bml.array.Vector.from_f64([24.0, 6.0])
+    let r_lp = linprog(c, .Some(a.clone()), .Some(b.clone()), .None, .None, .None, .None, 200)?
+    assert (r_lp.fun - (-21.0)).abs() < 1e-10
+    let r_ip = linprog_mip(c, .Some(a), .Some(b), .None, .None, .None, .None, [true, true], 200, 200)?
+    assert r_ip.success && r_ip.status == .Optimal
+    assert (r_ip.x.get(0)? - 4.0).abs() < 1e-10
+    assert r_ip.x.get(1)?.abs() < 1e-10
+    assert (r_ip.fun - (-20.0)).abs() < 1e-10
+
+    // 0-1 Knapsack: maximize 10 x0 + 13 x1 + 18 x2 + 31 x3 + 7 x4
+    // s.t. 2 x0 + 3 x1 + 4 x2 + 7 x3 + 2 x4 <= 9, x_j in {0, 1}
+    // Optimal: x0=1 (w=2, v=10), x3=1 (w=7, v=31) -> w=9, v=41 (check: x0+x1+x2 = 9, v=10+13+18=41 too! Wait: make unique!)
+    // Make weights [2, 3, 4, 7, 2], values [10, 13, 19, 31, 7], cap = 9:
+    // x0 + x1 + x2 = 2+3+4=9 -> v = 10+13+19 = 42 (unique optimum!)
+    let ck = bml.array.Vector.from_f64([-10.0, -13.0, -19.0, -31.0, -7.0])
+    let ak = bml.array.Array.from_f64(1, 5, [2.0, 3.0, 4.0, 7.0, 2.0])?
+    let bk = bml.array.Vector.from_f64([9.0])
+    let lbk = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 0.0])
+    let ubk = bml.array.Vector.from_f64([1.0, 1.0, 1.0, 1.0, 1.0])
+    let rk = linprog_mip(ck, .Some(ak), .Some(bk), .None, .None, .Some(lbk), .Some(ubk), [true, true, true, true, true], 500, 200)?
+    assert rk.success && rk.status == .Optimal
+    assert (rk.fun - (-42.0)).abs() < 1e-10
+    assert (rk.x.get(0)? - 1.0).abs() < 1e-10
+    assert (rk.x.get(1)? - 1.0).abs() < 1e-10
+    assert (rk.x.get(2)? - 1.0).abs() < 1e-10
+    assert rk.x.get(3)?.abs() < 1e-10
+    assert rk.x.get(4)?.abs() < 1e-10
+
+    // Mixed-integer LP: x0 integer, x1 continuous
+    // min -5 x0 - 4 x1 s.t. 6 x0 + 4 x1 <= 24, x0 + 2 x1 <= 6 -> x0 = 3 (int), x1 = 1.5 (cont), fun = -21
+    let cm = bml.array.Vector.from_f64([-5.0, -4.0])
+    let am = bml.array.Array.from_f64(2, 2, [6.0, 4.0, 1.0, 2.0])?
+    let bm = bml.array.Vector.from_f64([24.0, 6.0])
+    let rm = linprog_mip(cm, .Some(am), .Some(bm), .None, .None, .None, .None, [true, false], 200, 200)?
+    assert rm.success && rm.status == .Optimal
+    assert (rm.x.get(0)? - 3.0).abs() < 1e-10
+    assert (rm.x.get(1)? - 1.5).abs() < 1e-10
+    assert (rm.fun - (-21.0)).abs() < 1e-10
+}

@@ -1,0 +1,91 @@
+namespace bml.sci
+
+test "solve_ivp_bdf integrates stiff coupled linear system (lambda = -1, -1000) accurately" {
+    // A = [[-500.5, 499.5], [499.5, -500.5]] has eigenvalues -1 (v=[1,1]) and -1000 (v=[1,-1])
+    // For y(0) = [2, 0] = [1, 1] + [1, -1]:
+    // exact y0(t) = exp(-t) + exp(-1000*t), y1(t) = exp(-t) - exp(-1000*t)
+    let a = bml.array.Array.from_f64(2, 2, [-500.5, 499.5, 499.5, -500.5])?
+    let y0 = bml.array.Vector.from_f64([2.0, 0.0])
+    let sol = solve_ivp_bdf(OdeSystem.LinearMatrix { a: a.clone() }, 0.0, 2.0, y0, 1e-7, 1e-10, 5000)?
+    let last = sol.t.len() - 1
+    assert (sol.t.get(last)? - 2.0).abs() < 1e-14
+    let exact = (-2.0f64).exp()
+    assert (sol.y.get(last, 0)? - exact).abs() < 1e-5
+    assert (sol.y.get(last, 1)? - exact).abs() < 1e-5
+
+    // Stiff step-size growth: over [0, 10] with lambda = -1000, explicit RK4 needs >3600 steps for stability,
+    // while adaptive BDF finishes in <500 steps at rtol=1e-5.
+    let sol_long = solve_ivp_bdf(OdeSystem.LinearMatrix { a }, 0.0, 10.0, y0, 1e-5, 1e-8, 5000)?
+    let last_l = sol_long.t.len() - 1
+    assert (sol_long.t.get(last_l)? - 10.0).abs() < 1e-14
+    assert (sol_long.y.get(last_l, 0)? - (-10.0f64).exp()).abs() < 1e-5
+    assert sol_long.t.len() < 500
+}
+
+test "solve_ivp_bdf_eval accurately evaluates stiff decay at intermediate timestamps" {
+    // y0' = -1 * y0, y1' = -500 * y1, y(0) = [1.0, 1.0]
+    let t_eval = bml.array.Vector.from_f64([0.0, 0.002, 0.01, 0.5, 1.5])
+    let sol = solve_ivp_bdf_eval(
+        OdeSystem.LinearDecay { rates: [1.0, 500.0] },
+        0.0,
+        t_eval,
+        bml.array.Vector.from_f64([1.0, 1.0]),
+        1e-7,
+        1e-10,
+        5000,
+    )?
+    assert sol.t.len() == 5 && sol.y.shape() == (5, 2)
+    assert (sol.y.get(0, 0)? - 1.0).abs() < 1e-14 && (sol.y.get(0, 1)? - 1.0).abs() < 1e-14
+    assert (sol.y.get(1, 1)? - (-1.0f64).exp()).abs() < 5e-4
+    assert (sol.y.get(2, 1)? - (-5.0f64).exp()).abs() < 5e-4
+    assert (sol.y.get(3, 0)? - (-0.5f64).exp()).abs() < 1e-5
+    assert (sol.y.get(4, 0)? - (-1.5f64).exp()).abs() < 1e-5
+    assert sol.y.get(4, 1)?.abs() < 1e-8
+}
+
+test "solve_ivp_bdf integrates stiff nonlinear Robertson chemical kinetics and conserves mass" {
+    // Robertson problem: y0 + y1 + y2 == 1 conserved at all times
+    let sol = solve_ivp_bdf(
+        OdeSystem.Robertson { k1: 0.04, k2: 3.0e7, k3: 1.0e4 },
+        0.0,
+        1.0,
+        bml.array.Vector.from_f64([1.0, 0.0, 0.0]),
+        1e-5,
+        1e-9,
+        5000,
+    )?
+    let last = sol.t.len() - 1
+    let y0 = sol.y.get(last, 0)?
+    let y1 = sol.y.get(last, 1)?
+    let y2 = sol.y.get(last, 2)?
+    assert (y0 + y1 + y2 - 1.0).abs() < 1e-6
+    // Known Robertson values at t = 1.0: y0 ~ 0.96646, y1 ~ 3.0746e-5, y2 ~ 0.03351
+    assert (y0 - 0.96646).abs() < 5e-4
+    assert (y1 - 3.0746e-5).abs() < 5e-6
+    assert (y2 - 0.03351).abs() < 5e-4
+}
+
+test "solve_ivp_bdf_rhs handles nonlinear closure and validates config" {
+    // Stiff non-autonomous scalar ODE: y' = -50 * (y - cos(t)) - sin(t), y(0) = 1.0 -> exact y(t) = cos(t)
+    let sol = solve_ivp_bdf_rhs(
+        { t, y => bml.array.Vector.from_f64([-50.0 * ((y.get(0) ?? 0.0) - t.cos()) - t.sin()]) },
+        0.0,
+        2.0,
+        bml.array.Vector.from_f64([1.0]),
+        1e-6,
+        1e-9,
+        2000,
+    )?
+    let last = sol.t.len() - 1
+    assert (sol.y.get(last, 0)? - (2.0f64).cos()).abs() < 1e-4
+
+    // Invalid config (t1 < t0) rejected
+    let bad = try {
+        solve_ivp_bdf(OdeSystem.LinearDecay { rates: [1.0] }, 2.0, 1.0, bml.array.Vector.from_f64([1.0]), 1e-5, 1e-8, 100)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 950 } => true,
+        err => fail err
+    }
+    assert bad
+}

@@ -22,6 +22,10 @@ pub enum OdeSystem {
     LotkaVolterra { alpha: f64, beta: f64, delta: f64, gamma: f64 }
     /// Autonomous linear system `y' = A y`.
     LinearMatrix { a: bml.array.Array }
+    /// Stiff Van der Pol relaxation oscillator `[x, v]`: `x' = v`, `v' = mu * (1 - x^2) * v - x`.
+    VanDerPol { mu: f64 }
+    /// Stiff Robertson chemical kinetics `[y0, y1, y2]` with rate constants `k1, k2, k3`.
+    Robertson { k1: f64, k2: f64, k3: f64 }
 }
 
 pub fn OdeSystem.eval(sys: OdeSystem, _t: f64, y: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
@@ -57,6 +61,26 @@ pub fn OdeSystem.eval(sys: OdeSystem, _t: f64, y: bml.array.Vector) -> bml.array
             ])
         }
         .LinearMatrix { a } => a.matvec(y)?,
+        .VanDerPol { mu } => {
+            if y.len() != 2 {
+                fail bml.core.Error.DimensionMismatch { lhs: 2, rhs: y.len() }
+            }
+            let x = y.get(0)?
+            let v = y.get(1)?
+            bml.array.Vector.from_f64([v, mu * (1.0 - x * x) * v - x])
+        }
+        .Robertson { k1, k2, k3 } => {
+            if y.len() != 3 {
+                fail bml.core.Error.DimensionMismatch { lhs: 3, rhs: y.len() }
+            }
+            let y0 = y.get(0)?
+            let y1 = y.get(1)?
+            let y2 = y.get(2)?
+            let r1 = k1 * y0
+            let r2 = k2 * y1 * y1
+            let r3 = k3 * y1 * y2
+            bml.array.Vector.from_f64([-r1 + r3, r1 - r2 - r3, r2])
+        }
     }
 }
 
