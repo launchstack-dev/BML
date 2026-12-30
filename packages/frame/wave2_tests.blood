@@ -54,22 +54,22 @@ test "numeric column scalar arithmetic masks promotion and errors" {
     assert ic_i.get_i64(2)? == 4
 
     // Typed errors: divide by zero, non-numeric, non-finite scalar, overflow
-    let div0 = try { f.div_scalar(0.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DIVIDE_BY_ZERO, _ => false }
+    let div0 = try { f.div_scalar(0.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DIVIDE_BY_ZERO, _ => ? }
     assert div0
-    let div0_f32 = try { f32c.div_scalar(0.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DIVIDE_BY_ZERO, _ => false }
+    let div0_f32 = try { f32c.div_scalar(0.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DIVIDE_BY_ZERO, _ => ? }
     assert div0_f32
     let sc = Column.from_str("s", ["a", "b"])
-    let nonnum = try { sc.add_scalar(1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    let nonnum = try { sc.add_scalar(1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => ? }
     assert nonnum
     let bc = Column.from_bool("b", [true, false])
-    let nonnum_b = try { bc.mul_scalar(2.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    let nonnum_b = try { bc.mul_scalar(2.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => ? }
     assert nonnum_b
-    let nan_sc = try { f.add_scalar(std.f64.NAN)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    let nan_sc = try { f.add_scalar(std.f64.NAN)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => ? }
     assert nan_sc
-    let wrong_i64 = try { f.add_i64(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let wrong_i64 = try { f.add_i64(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert wrong_i64
     let big = Column.from_i64("big", [std.i64.MAX])
-    let ovf = try { big.add_i64(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_VALUE_RANGE, _ => false }
+    let ovf = try { big.add_i64(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_VALUE_RANGE, _ => ? }
     assert ovf
 }
 
@@ -106,7 +106,7 @@ test "numeric column-column arithmetic dataframe helpers and errors" {
 
     // Valid divide by zero fails ERR_DIVIDE_BY_ZERO
     let b_zero = Column.from_f64("bz", [2.0, 0.0, 1.0, 1.0])
-    let dz = try { a.div(b_zero)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DIVIDE_BY_ZERO, _ => false }
+    let dz = try { a.div(b_zero)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DIVIDE_BY_ZERO, _ => ? }
     assert dz
 
     // I64 op I64 keeps I64 for add/sub/mul, promotes to F64 for div
@@ -153,12 +153,12 @@ test "numeric column-column arithmetic dataframe helpers and errors" {
 
     // Type mismatch & length mismatch
     let strc = Column.from_str("s", ["u", "v"])
-    let tm1 = try { ia.add(strc)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    let tm1 = try { ia.add(strc)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => ? }
     assert tm1
-    let tm2 = try { strc.sub(ia)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    let tm2 = try { strc.sub(ia)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => ? }
     assert tm2
     let short = Column.from_i64("sh", [1])
-    let dm = try { ia.add(short)?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 2 && rhs == 1, _ => false }
+    let dm = try { ia.add(short)?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 2 && rhs == 1, _ => ? }
     assert dm
 }
 
@@ -229,15 +229,15 @@ test "rolling and expanding windows with skip-null min_periods" {
     assert (estd.get_f64(3)? - 2.0).abs() < 1e-12
 
     // Parameter & type errors
-    let bad_w0 = try { rolling_sum(c, 0, 1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    let bad_w0 = try { rolling_sum(c, 0, 1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => ? }
     assert bad_w0
-    let bad_mp = try { rolling_sum(c, 2, 3)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    let bad_mp = try { rolling_sum(c, 2, 3)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => ? }
     assert bad_mp
-    let bad_mp0 = try { expanding_sum(c, 0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    let bad_mp0 = try { expanding_sum(c, 0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => ? }
     assert bad_mp0
-    let bad_str = try { rolling_mean(Column.from_str("s", ["a"]), 1, 1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    let bad_str = try { rolling_mean(Column.from_str("s", ["a"]), 1, 1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => ? }
     assert bad_str
-    let bad_nan = try { rolling_mean(Column.from_f64("n", [1.0, std.f64.NAN]), 2, 1)?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => false }
+    let bad_nan = try { rolling_mean(Column.from_f64("n", [1.0, std.f64.NAN]), 2, 1)?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => ? }
     assert bad_nan
 }
 
@@ -264,7 +264,7 @@ test "ewm_mean alpha and halflife with nulls" {
 
     // EwmDecay enum dispatch + ignore_na = true:
     // At i=3 with ignore_na=true: (0.5 * 1.0 + 1.0 * 3.0) / 1.5 = 3.5 / 1.5 = 7/3
-    let e_ign = c.ewm_mean_with(.Alpha(0.5), true, true, 2)?
+    let e_ign = c.ewm_mean_with(.Alpha(0.5), .Adjusted, .Skip, 2)?
     assert e_ign.is_null(0)?
     assert e_ign.is_null(1)?
     assert e_ign.is_null(2)?
@@ -272,15 +272,15 @@ test "ewm_mean alpha and halflife with nulls" {
 
     // adjust = false, ignore_na = false:
     // At i=3 after 1 null gap: old_wt = 0.5^2 = 0.25, alpha = 0.5 => (0.25*1 + 0.5*3)/0.75 = 1.75/0.75 = 7/3
-    let e_noadj = ewm_mean(c, 0.5, false, false, 1)?
+    let e_noadj = ewm_mean(c, 0.5, .Recursive, .Decay, 1)?
     assert (e_noadj.get_f64(3)? - (7.0 / 3.0)).abs() < 1e-12
 
     // Invalid alpha / halflife
-    let bad_a0 = try { ewm_mean(c, 0.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    let bad_a0 = try { ewm_mean(c, 0.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => ? }
     assert bad_a0
-    let bad_a2 = try { ewm_mean(c, 1.5)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    let bad_a2 = try { ewm_mean(c, 1.5)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => ? }
     assert bad_a2
-    let bad_hl = try { ewm_mean_halflife(c, -1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    let bad_hl = try { ewm_mean_halflife(c, -1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => ? }
     assert bad_hl
 }
 
@@ -343,7 +343,7 @@ test "pivot_table melt and get_dummies" {
     assert melted.column("amount")?.get_f64(3)? == 3.5
 
     // melt incompatible Str + F64 fails ERR_DTYPE
-    let bad_melt = try { mdf.melt([], ["id", "q2"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let bad_melt = try { mdf.melt([], ["id", "q2"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert bad_melt
 
     // get_dummies on Str and I64 with nulls and to_array integration
@@ -374,7 +374,7 @@ test "pivot_table melt and get_dummies" {
     assert dum_df.has_column("color=red")
     assert !dum_df.has_column("color=blue")
 
-    let bad_dum = try { ddf.get_dummies(["num"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let bad_dum = try { ddf.get_dummies(["num"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert bad_dum
 }
 
@@ -426,9 +426,9 @@ test "strings categorical_codes and parse_iso_date validation" {
     assert icodes.get_i64(2)? == -1
     assert icodes.get_i64(3)? == 1
 
-    let bad_cat = try { categorical_codes(Column.from_f64("f", [1.0]))?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let bad_cat = try { categorical_codes(Column.from_f64("f", [1.0]))?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert bad_cat
-    let bad_str_op = try { str_lower(Column.from_i64("i", [1]))?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let bad_str_op = try { str_lower(Column.from_i64("i", [1]))?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert bad_str_op
 
     // ISO YYYY-MM-DD date parsing with leap year rules & nulls
@@ -452,7 +452,7 @@ test "strings categorical_codes and parse_iso_date validation" {
     let bad_dates = ["2023-02-29", "1900-02-29", "2100-02-29", "2024-13-01", "2024-00-10", "2024-04-31", "2024-01-00", "2024/01/01", "2024-1-01", "0000-01-01", ""]
     for bd in bad_dates {
         let c = Column.from_str("d", [bd.clone()])
-        let failed = try { c.parse_iso_date()?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DATE_FORMAT, _ => false }
+        let failed = try { c.parse_iso_date()?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DATE_FORMAT, _ => ? }
         assert failed
     }
 
@@ -521,9 +521,9 @@ test "wave2 edge cases empty frames large ewm gaps and reshape errors" {
     assert ps.column("c1")?.is_null(1)?
     assert ps.column("c2")?.get_f64(1)? == 5.0
 
-    let same_key = try { pdf.pivot_table("idx", "idx", "val", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    let same_key = try { pdf.pivot_table("idx", "idx", "val", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => ? }
     assert same_key
-    let bad_piv_key = try { pdf.pivot_table("val", "key", "val", .Count)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => false }
+    let bad_piv_key = try { pdf.pivot_table("val", "key", "val", .Count)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => ? }
     assert bad_piv_key
 
     // melt on Str columns + empty value_vars + collision errors
@@ -535,9 +535,9 @@ test "wave2 edge cases empty frames large ewm gaps and reshape errors" {
     let empty_vv: Vec<str> = []
     let m_empty = pdf.melt(["idx"], empty_vv)?
     assert m_empty.nrows() == 0 && m_empty.ncols() == 3
-    let overlap = try { pdf.melt(["idx"], ["idx", "key"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    let overlap = try { pdf.melt(["idx"], ["idx", "key"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => ? }
     assert overlap
-    let collide_var = try { pdf.melt(["idx"], ["key"], "idx", "v")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    let collide_var = try { pdf.melt(["idx"], ["key"], "idx", "v")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => ? }
     assert collide_var
 
     // Codec malformed tag / mask byte / duplicate column name detection
@@ -550,20 +550,20 @@ test "wave2 edge cases empty frames large ewm gaps and reshape errors" {
     // Header 24 + name_len(8) + "b"(1) + tag(1) + col_len(8) = offset 42
     let bad_mask_payload = raw.clone()
     bad_mask_payload[42] = 9u8
-    let mask_err = try { DataFrame.from_bytes(reseal_payload_for_test(bad_mask_payload))?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let mask_err = try { DataFrame.from_bytes(reseal_payload_for_test(bad_mask_payload))?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert mask_err
 
     // Corrupt dtype tag at offset 33 to 99 and reseal
     let bad_tag_payload = raw.clone()
     bad_tag_payload[33] = 99u8
-    let tag_err = try { DataFrame.from_bytes(reseal_payload_for_test(bad_tag_payload))?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let tag_err = try { DataFrame.from_bytes(reseal_payload_for_test(bad_tag_payload))?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert tag_err
 
     // Rename second column byte 'c' -> 'b' in raw payload to forge duplicate column names
     // Col 0 ends at 42 + 1 (mask) + 1 (val) = 44; Col 1 name_len(8) at 44..52, char 'c' at 52
     let dup_col_payload = raw.clone()
     dup_col_payload[52] = 'b'
-    let dup_err = try { DataFrame.from_bytes(reseal_payload_for_test(dup_col_payload))?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let dup_err = try { DataFrame.from_bytes(reseal_payload_for_test(dup_col_payload))?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert dup_err
 }
 
@@ -612,31 +612,31 @@ test "sealed dataframe binary codec roundtrip corruption and truncation" {
     // Bit-flip corruption -> ChecksumMismatch
     let flipped = bytes.clone()
     flipped[bytes.len() - 1] ^= 0x01
-    let csum_err = try { DataFrame.from_bytes(flipped)?; false } catch { bml.core.Error.ChecksumMismatch => true, _ => false }
+    let csum_err = try { DataFrame.from_bytes(flipped)?; false } catch { bml.core.Error.ChecksumMismatch => true, _ => ? }
     assert csum_err
 
     // Truncation at envelope and payload levels -> InvalidFormat
     let trunc1 = bytes.slice(0, 10)
-    let t1_err = try { DataFrame.from_bytes(trunc1)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let t1_err = try { DataFrame.from_bytes(trunc1)?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert t1_err
     let trunc2 = bytes.slice(0, bytes.len() - 3)
-    let t2_err = try { DataFrame.from_bytes(trunc2)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let t2_err = try { DataFrame.from_bytes(trunc2)?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert t2_err
 
     // Resealed malformed inner payloads -> InvalidFormat
     let raw_payload = bml.core.unseal(bytes)?
     let bad_magic = raw_payload.clone()
     bad_magic[3] = 'X'
-    let bm_err = try { DataFrame.from_bytes(reseal_payload_for_test(bad_magic))?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let bm_err = try { DataFrame.from_bytes(reseal_payload_for_test(bad_magic))?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert bm_err
 
     let trailing = raw_payload.clone()
     trailing.push(0u8)
-    let tr_err = try { DataFrame.from_bytes(reseal_payload_for_test(trailing))?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let tr_err = try { DataFrame.from_bytes(reseal_payload_for_test(trailing))?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert tr_err
 
     let short_payload = raw_payload.slice(0, raw_payload.len() - 5)
-    let sp_err = try { DataFrame.from_bytes(reseal_payload_for_test(short_payload))?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let sp_err = try { DataFrame.from_bytes(reseal_payload_for_test(short_payload))?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert sp_err
 }
 

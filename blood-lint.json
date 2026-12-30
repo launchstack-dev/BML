@@ -1,0 +1,9 @@
+{
+  "lexicon": true,
+  "allow": [],
+  "affine": [
+    "bml.torch.StepLrState",
+    "bml.torch.CosineAnnealingLrState",
+    "bml.torch.ExponentialLrState"
+  ]
+}

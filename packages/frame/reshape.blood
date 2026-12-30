@@ -21,12 +21,12 @@ priv fn unique_sorted_i64(c: Column) -> Vec<i64> fails { bml.core.Error } {
     for i in 0..c.len {
         if !c.is_null(i)? {
             let v = c.get_i64(i)?
-            let seen = false
-            for x in uniq {
+            let seen = for x in uniq {
                 if x == v {
-                    seen = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !seen {
                 uniq.push(v)

@@ -65,7 +65,7 @@ test "Arrow IPC stream round-trips empty batch and rejects corruption" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true
-        _ => false
+        _ => ?
     }
     assert bad
 }
@@ -89,7 +89,7 @@ test "official csv bridge round-trips quoted fields, newlines, TSV, and nulls" {
         false
     } catch {
         bml.core.Error.EmptyInput => true
-        _ => false
+        _ => ?
     }
     assert bad_empty
 
@@ -98,7 +98,7 @@ test "official csv bridge round-trips quoted fields, newlines, TSV, and nulls" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN } => true
-        _ => false
+        _ => ?
     }
     assert bad_dup
 }
@@ -110,7 +110,7 @@ test "parquet bridge rejects bad magic and truncated buffers" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true
-        _ => false
+        _ => ?
     }
     assert r1
 
@@ -119,7 +119,7 @@ test "parquet bridge rejects bad magic and truncated buffers" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true
-        _ => false
+        _ => ?
     }
     assert r2
 
@@ -128,7 +128,7 @@ test "parquet bridge rejects bad magic and truncated buffers" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true
-        _ => false
+        _ => ?
     }
     assert r3
 }

@@ -64,7 +64,7 @@ pub struct DigitsVisionDemoResult {
     pub bmv1_identical: bool
 }
 
-/// Result of 3-class WAV PCM16 MFCC + AudioClassifier training + BMA1 reload.
+/// Result of 3-class WAV PCM16 MFCC + bml.audio.Classifier training + BMA1 reload.
 @derive(Copy)
 pub struct AudioClipsDemoResult {
     pub clips: u64
@@ -320,7 +320,7 @@ pub fn run_wine_torch_demo(csv_text: str) -> WineTorchDemoResult fails { bml.cor
     let l0_id = bml.torch.cross_entropy_logits(mut s, bml.torch.Mlp.forward(mlp, mut s, x_tr_all)?, y_tr_all)?
     let initial_loss = bml.torch.Session.tensor(s, l0_id)?.get(0, 0)?
 
-    let loader = bml.torch.DataLoader.new(x_tr, y_tr_oh, 32, true, 42, false)?
+    let loader = bml.torch.DataLoader.new(x_tr, y_tr_oh, 32, .Shuffled(42), false)?
     let nb = loader.num_batches()
     for epoch in 0..25u64 {
         loader.reset_shuffled(42 + epoch)
@@ -395,7 +395,7 @@ pub fn run_air_passengers_tsa_demo(csv_text: str) -> AirPassengersDemoResult fai
     }
     let roll12 = bml.frame.rolling_mean(pax_col, 12, 12)?
     let rolling12_last = roll12.get_f64(roll12.len() - 1)?
-    let ewm = bml.frame.ewm_mean(pax_col, 0.3, true, false, 1)?
+    let ewm = bml.frame.ewm_mean(pax_col, 0.3, .Adjusted, .Decay, 1)?
     let ewm_last = ewm.get_f64(ewm.len() - 1)?
 
     let series = bml.array.Vector.from_f64(pax_f64)
@@ -493,7 +493,7 @@ pub fn run_digits_vision_demo(labels_csv: str, pgm_bytes_list: [Vec<u8>]) -> Dig
     }
 }
 
-/// Audio clips WAV PCM16 workflow: decode_wav_pcm16 -> periodogram + MFCC -> AudioClassifier + BMA1 reload.
+/// Audio clips WAV PCM16 workflow: decode_wav_pcm16 -> periodogram + MFCC -> bml.audio.Classifier + BMA1 reload.
 pub fn run_audio_clips_demo(labels_csv: str, wav_bytes_list: [Vec<u8>]) -> AudioClipsDemoResult fails { bml.core.Error } {
     let entries = kaggle_parse_label_rows(labels_csv)?
     if entries.len() != wav_bytes_list.len() {
@@ -510,7 +510,7 @@ pub fn run_audio_clips_demo(labels_csv: str, wav_bytes_list: [Vec<u8>]) -> Audio
     let peak_idx = psd.argmax()?
     let peak_freq_hz = freqs.get(peak_idx)?
 
-    let cfg = bml.audio.AudioFeatureConfig {
+    let cfg = bml.audio.FeatureConfig {
         sample_rate: 8000,
         n_fft: 256,
         hop_length: 128,
@@ -520,11 +520,11 @@ pub fn run_audio_clips_demo(labels_csv: str, wav_bytes_list: [Vec<u8>]) -> Audio
         f_min: 0.0,
         f_max: 4000.0,
     }
-    let ds = bml.audio.AudioDataset.from_waveforms(waveforms, labels, 3, cfg)?
+    let ds = bml.audio.Dataset.from_waveforms(waveforms, labels, 3, cfg)?
     let batch = ds.batch_at(ds.labels.len(), 0, false)?
 
     let s = bml.torch.Session.new()
-    let clf = bml.audio.AudioClassifier.new(mut s, 23, ds.feature_dim, 12, 3)?
+    let clf = bml.audio.Classifier.new(mut s, 23, ds.feature_dim, 12, 3)?
     let opt = bml.torch.Adam { lr: 0.05, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
     let state = bml.torch.Adam.init(opt, s, clf.parameters())
 
@@ -546,7 +546,7 @@ pub fn run_audio_clips_demo(labels_csv: str, wav_bytes_list: [Vec<u8>]) -> Audio
 
     let saved = clf.encode(s)?
     let s2 = bml.torch.Session.new()
-    let clf2 = bml.audio.AudioClassifier.new(mut s2, 99, ds.feature_dim, 12, 3)?
+    let clf2 = bml.audio.Classifier.new(mut s2, 99, ds.feature_dim, 12, 3)?
     clf2.load(mut s2, saved)?
     let x_leaf2 = bml.torch.Session.leaf(mut s2, ds.features)?
     let preds2 = clf2.predict_classes(mut s2, x_leaf2)?
@@ -649,7 +649,7 @@ test "digits 8x8 PGM dataset trains SmallConvNet and reloads BMV1" {
     }
 }
 
-test "audio WAV PCM16 dataset computes periodogram/MFCC, trains AudioClassifier, and reloads BMA1" {
+test "audio WAV PCM16 dataset computes periodogram/MFCC, trains bml.audio.Classifier, and reloads BMA1" {
     provide { std.sys.Host } {
         let labels = std.sys.Fs.read_text("datasets/audio/labels.csv")?
         let wavs = load_audio_bytes(labels)?

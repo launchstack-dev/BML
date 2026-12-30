@@ -5,7 +5,7 @@ namespace bml.kaggle_bench
 // pure-Blood bml.audio.decode_wav_pcm16, extracts:
 //   - 26-dim pooled MFCC summary (mean + std across time)
 //   - (13, 24) fixed-length standardized MFCC sequence
-// Evaluates RandomForestClassifier, bml.audio.AudioClassifier (MLP + BMA1),
+// Evaluates RandomForestClassifier, bml.audio.Classifier (MLP + BMA1),
 // and bml.torch.Conv1d + AdamW temporal CNN.
 
 pub struct AudioFsddResult {
@@ -174,10 +174,10 @@ priv fn ad_run_mlp(d: AudioData) -> (f64, bool) fails { bml.core.Error } {
     let sc = bml.ml.StandardScaler {}.fit(d.x_sum_tr)?
     let x_tr_s = sc.transform(d.x_sum_tr)?
     let x_te_s = sc.transform(d.x_sum_te)?
-    let ds_tr = bml.audio.AudioDataset.from_features(x_tr_s, d.y_tr, 10)?
+    let ds_tr = bml.audio.Dataset.from_features(x_tr_s, d.y_tr, 10)?
     let n_tr = ds_tr.len()
     let s = bml.torch.Session.new()
-    let clf = bml.audio.AudioClassifier.new_kaiming(mut s, 23, 26, 32, 10)?
+    let clf = bml.audio.Classifier.new_kaiming(mut s, 23, 26, 32, 10)?
     let opt = bml.torch.Adam { lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
     let state = bml.torch.Adam.init(opt, s, clf.parameters())
     let bsz: u64 = 32
@@ -204,7 +204,7 @@ priv fn ad_run_mlp(d: AudioData) -> (f64, bool) fails { bml.core.Error } {
 
     let saved = clf.encode(s)?
     let s2 = bml.torch.Session.new()
-    let clf2 = bml.audio.AudioClassifier.new(mut s2, 99, 26, 32, 10)?
+    let clf2 = bml.audio.Classifier.new(mut s2, 99, 26, 32, 10)?
     clf2.load(mut s2, saved)?
     let x_te_leaf2 = bml.torch.Session.leaf(mut s2, x_te_s)?
     let preds2 = clf2.predict_classes(mut s2, x_te_leaf2)?
@@ -231,7 +231,7 @@ priv fn ad_run_conv1d_adamw(d: AudioData) -> (f64, f64, f64) fails { bml.core.Er
     params.push(head.weight)
     params.push(head.bias)
     let opt = bml.torch.AdamW { lr: 0.005, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 1.0e-3 }
-    let state = bml.torch.AdamW.init(opt, s, params.clone())
+    let state = bml.torch.AdamW.init(opt, s, params)
 
     let init_loss: f64 = 0.0
     let final_loss: f64 = 0.0
@@ -270,7 +270,7 @@ priv fn ad_run_conv1d_adamw(d: AudioData) -> (f64, f64, f64) fails { bml.core.Er
             final_loss = lv
             bml.torch.Session.zero_grad(mut s)
             bml.torch.Session.backward(mut s, loss)?
-            bml.torch.AdamW.step(opt, mut s, params.clone(), mut state)?
+            bml.torch.AdamW.step(opt, mut s, params, mut state)?
             bml.torch.compact_tape(mut s)
             start = stop
         }

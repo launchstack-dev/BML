@@ -236,7 +236,7 @@ priv fn bk_run_mlp(d: BikeData) -> (f64, Vec<f64>) fails { bml.core.Error } {
     let opt = bml.torch.AdamW { lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 1.0e-4 }
     let state = bml.torch.AdamW.init(opt, s, params)
     let sched = bml.torch.CosineAnnealingLr.new(0.01, 20, 1.0e-4)
-    let loader = bml.torch.DataLoader.new(x_tr_s, y_tr, 128, true, 42, false)?
+    let loader = bml.torch.DataLoader.new(x_tr_s, y_tr, 128, .Shuffled(42), false)?
     let nb = loader.num_batches()
     for ep in 0..20u64 {
         let cur_lr = sched.lr_at(ep)?

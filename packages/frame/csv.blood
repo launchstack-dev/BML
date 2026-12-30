@@ -513,9 +513,13 @@ pub fn DataFrame.to_csv(df: DataFrame, null_marker: str = "", delimiter: u8 = ',
     } else {
         delimiter
     }
+    // `sep` is ASCII by construction above; render it once as a one-byte text run
+    // (the `& 0x7F` mask is the identity here and states the `< 128` proof).
+    let sep_text = ""
+    std.text.push_byte(mut sep_text, sep & 0x7Fu8)
     let out = ""
     for j in 0..width {
-        if j > 0 { std.text.push_byte(mut out, sep) }
+        if j > 0 { out.push(sep_text) }
         csv_append_field(mut out, df.cols[j].name(), true, sep)
     }
     if df.nrows == 0 { return out }
@@ -524,7 +528,7 @@ pub fn DataFrame.to_csv(df: DataFrame, null_marker: str = "", delimiter: u8 = ',
     for i in 0..df.nrows {
         out.push("\n")
         for j in 0..width {
-            if j > 0 { std.text.push_byte(mut out, sep) }
+            if j > 0 { out.push(sep_text) }
             if masks[j][i] {
                 let cell = col_cell_text(df.cols[j], i)
                 csv_append_field(mut out, cell, df.cols[j].dtype() == .Str, sep)

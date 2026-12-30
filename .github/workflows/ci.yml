@@ -12,23 +12,26 @@ permissions:
 jobs:
   blood-verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     env:
       BLOOD_NO_VERDICT_CACHE: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install pinned Blood 0.0.25 compiler
+      - name: Install pinned Blood 0.0.26 compiler
         run: |
           bash tools/bootstrap-blood.sh
           mkdir -p "$HOME/.local/bin"
-          ln -sfn "$HOME/.local/blood-0.0.25/blood" "$HOME/.local/bin/blood"
+          ln -sfn "$HOME/.local/blood-0.0.26/blood" "$HOME/.local/bin/blood"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/blood" --version
 
       - name: Fetch verified official .Blood dependencies
         run: blood pkg fetch
+
+      - name: Validate oracle fixtures and judge self-tests
+        run: python3 reference/check_fixtures.py --skip-venv-versions
 
       - name: Verify conformance codegen and NVPTX hash sync
         run: |
@@ -38,18 +41,18 @@ jobs:
           grep -q "BLOOD_NVPTX_SOURCE_SHA256: str = \"${src_sha}\"" packages/gpu/blood_nvptx_gen.blood
 
       - name: Check workspace
-        run: blood --db /tmp/bml-ci-db check
+        run: blood --db /tmp/bml-ci-db check --all-errors
 
       - name: Run pure-Blood and CPU-fallback unit tests
+        env:
+          BLOOD_RT_SCRUB: "1"
+          BLOOD_RT_NOCACHE: "1"
         run: blood --db /tmp/bml-ci-db test
 
-      - name: Lint hand-written workspace packages
+      - name: Lint every workspace member (packages/* and benchmarks/kaggle/blood)
         run: |
           set -o pipefail
-          blood --db /tmp/bml-ci-db lint \
-            packages/core packages/array packages/linalg packages/sci \
-            packages/statsmodels packages/ml packages/vision packages/audio \
-            packages/ptx packages/gpu packages/examples 2>&1 | tee /tmp/bml-lint.txt
+          blood --db /tmp/bml-ci-db lint 2>&1 | tee /tmp/bml-lint.txt
           grep -qx "ok: 0 lint findings" /tmp/bml-lint.txt
 
       - name: Build and run real-dataset examples
@@ -64,8 +67,10 @@ jobs:
           readelf -d artifacts/bml-examples | grep NEEDED | tee /tmp/examples-needed.txt
           readelf -d artifacts/bml-conformance | grep NEEDED | tee /tmp/conformance-needed.txt
           ! grep -E "libcuda|libpython|libtorch|libopenblas" /tmp/examples-needed.txt /tmp/conformance-needed.txt
-          grep -q "libc.so.6" /tmp/examples-needed.txt
-          grep -q "libc.so.6" /tmp/conformance-needed.txt
+          test "$(grep -c 'Shared library:' /tmp/examples-needed.txt)" -eq 1
+          test "$(grep -c 'Shared library:' /tmp/conformance-needed.txt)" -eq 1
+          grep -q "\[libc.so.6\]" /tmp/examples-needed.txt
+          grep -q "\[libc.so.6\]" /tmp/conformance-needed.txt
 
       - name: Replay oracle conformance suite
         run: |

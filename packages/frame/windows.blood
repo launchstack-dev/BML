@@ -265,23 +265,41 @@ priv fn ewm_mean_impl(c: Column, alpha: f64, adjust: bool, ignore_na: bool, min_
     Column.from_f64_masked(out_name, out, out_valid)?
 }
 
+/// Weighting scheme of an exponentially weighted moving mean.
+/// `Adjusted` (pandas `adjust=True`) divides by the running sum of decayed weights;
+/// `Recursive` (pandas `adjust=False`) uses `y_t = (1 - alpha) * y_{t-1} + alpha * x_t`.
+@derive(Copy, Eq)
+pub enum EwmWeights {
+    Adjusted
+    Recursive
+}
+
+/// Null handling of an exponentially weighted moving mean.
+/// `Decay` (pandas `ignore_na=False`) keeps decaying older weights across null gaps;
+/// `Skip` (pandas `ignore_na=True`) weights observations as if the nulls were absent.
+@derive(Copy, Eq)
+pub enum EwmNulls {
+    Decay
+    Skip
+}
+
 /// Exponentially weighted moving mean parameterized by `alpha` in `(0, 1]`.
-/// Defaults match pandas: `adjust = true`, `ignore_na = false`, `min_periods = 1`.
-pub fn ewm_mean(c: Column, alpha: f64, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
-    ewm_mean_impl(c, alpha, adjust, ignore_na, min_periods, c.name())?
+/// Defaults match pandas: `adjust=True` (`.Adjusted`), `ignore_na=False` (`.Decay`), `min_periods = 1`.
+pub fn ewm_mean(c: Column, alpha: f64, weights: EwmWeights = .Adjusted, nulls: EwmNulls = .Decay, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    ewm_mean_impl(c, alpha, weights == .Adjusted, nulls == .Skip, min_periods, c.name())?
 }
 
 /// Exponentially weighted moving mean parameterized by `halflife > 0`
 /// (`alpha = 1 - exp(-ln(2) / halflife)`).
-pub fn ewm_mean_halflife(c: Column, halflife: f64, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+pub fn ewm_mean_halflife(c: Column, halflife: f64, weights: EwmWeights = .Adjusted, nulls: EwmNulls = .Decay, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
     let alpha = resolve_ewm_alpha(.Halflife(halflife))?
-    ewm_mean_impl(c, alpha, adjust, ignore_na, min_periods, c.name())?
+    ewm_mean_impl(c, alpha, weights == .Adjusted, nulls == .Skip, min_periods, c.name())?
 }
 
 /// Exponentially weighted moving mean accepting `EwmDecay.Alpha(a)` or `EwmDecay.Halflife(hl)`.
-pub fn ewm_mean_with(c: Column, decay: EwmDecay, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+pub fn ewm_mean_with(c: Column, decay: EwmDecay, weights: EwmWeights = .Adjusted, nulls: EwmNulls = .Decay, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
     let alpha = resolve_ewm_alpha(decay)?
-    ewm_mean_impl(c, alpha, adjust, ignore_na, min_periods, c.name())?
+    ewm_mean_impl(c, alpha, weights == .Adjusted, nulls == .Skip, min_periods, c.name())?
 }
 
 // --- Column method aliases ---
@@ -318,14 +336,14 @@ pub fn Column.expanding_std(c: Column, min_periods: u64 = 1) -> Column fails { b
     bml.frame.expanding_std(c, min_periods)?
 }
 
-pub fn Column.ewm_mean(c: Column, alpha: f64, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
-    bml.frame.ewm_mean(c, alpha, adjust, ignore_na, min_periods)?
+pub fn Column.ewm_mean(c: Column, alpha: f64, weights: EwmWeights = .Adjusted, nulls: EwmNulls = .Decay, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    bml.frame.ewm_mean(c, alpha, weights, nulls, min_periods)?
 }
 
-pub fn Column.ewm_mean_halflife(c: Column, halflife: f64, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
-    bml.frame.ewm_mean_halflife(c, halflife, adjust, ignore_na, min_periods)?
+pub fn Column.ewm_mean_halflife(c: Column, halflife: f64, weights: EwmWeights = .Adjusted, nulls: EwmNulls = .Decay, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    bml.frame.ewm_mean_halflife(c, halflife, weights, nulls, min_periods)?
 }
 
-pub fn Column.ewm_mean_with(c: Column, decay: EwmDecay, adjust: bool = true, ignore_na: bool = false, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
-    bml.frame.ewm_mean_with(c, decay, adjust, ignore_na, min_periods)?
+pub fn Column.ewm_mean_with(c: Column, decay: EwmDecay, weights: EwmWeights = .Adjusted, nulls: EwmNulls = .Decay, min_periods: u64 = 1) -> Column fails { bml.core.Error } {
+    bml.frame.ewm_mean_with(c, decay, weights, nulls, min_periods)?
 }

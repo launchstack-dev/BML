@@ -45,20 +45,20 @@ test "column constructors accessors and masks" {
     assert m.get_f64(2)? == 3.0
     let vm = m.valid_mask()
     assert vm[0] && !vm[1] && vm[2]
-    let miss = try { m.get_f64(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    let miss = try { m.get_f64(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => ? }
     assert miss
 
     let ms = Column.from_str_masked("ms", ["x", "IGNORED", ""], [true, false, true])?
     assert ms.null_count() == 1
     assert ms.get_str(0)? == "x"
     assert ms.get_str(2)? == ""
-    let ms_miss = try { ms.get_str(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    let ms_miss = try { ms.get_str(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => ? }
     assert ms_miss
 
     let mb = Column.from_bool_masked("mb", [true, true], [false, true])?
     assert mb.is_null(0)?
     assert mb.get_bool(1)?
-    let mb_miss = try { mb.get_bool(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    let mb_miss = try { mb.get_bool(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => ? }
     assert mb_miss
 
     let mi = Column.from_i64_masked("mi", [9, 9, 9], [true, false, true])?
@@ -87,27 +87,27 @@ test "column constructors accessors and masks" {
     assert e.dtype() == .Bool
     assert e.null_count() == 0
 
-    let badmask = try { Column.from_f64_masked("x", [1.0, 2.0], [true])?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 2 && rhs == 1, _ => false }
+    let badmask = try { Column.from_f64_masked("x", [1.0, 2.0], [true])?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 2 && rhs == 1, _ => ? }
     assert badmask
 
-    let oob_get = try { f.get_f64(5)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 2, _ => false }
+    let oob_get = try { f.get_f64(5)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 2, _ => ? }
     assert oob_get
-    let oob_null = try { f.is_null(2)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 2 && len == 2, _ => false }
+    let oob_null = try { f.is_null(2)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 2 && len == 2, _ => ? }
     assert oob_null
 
-    let wrong1 = try { i.get_f64(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let wrong1 = try { i.get_f64(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert wrong1
-    let wrong2 = try { f.get_i64(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let wrong2 = try { f.get_i64(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert wrong2
-    let wrong3 = try { f.get_f32(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let wrong3 = try { f.get_f32(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert wrong3
-    let wrong4 = try { f.get_bool(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let wrong4 = try { f.get_bool(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert wrong4
-    let wrong5 = try { f.get_str(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let wrong5 = try { f.get_str(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert wrong5
-    let wrong6 = try { b.get_number(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let wrong6 = try { b.get_number(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert wrong6
-    let wrong7 = try { s.get_number(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let wrong7 = try { s.get_number(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert wrong7
 }
 
@@ -118,7 +118,7 @@ test "column setters and set_null" {
     c.set_null(0)?
     assert c.is_null(0)?
     assert c.null_count() == 1
-    let miss = try { c.get_f64(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    let miss = try { c.get_f64(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => ? }
     assert miss
     c.set_f64(0, 7.0)?
     assert c.null_count() == 0
@@ -149,15 +149,15 @@ test "column setters and set_null" {
     sf.set_f32(0, 2.5f32)?
     assert sf.get_f32(0)? == 2.5f32
 
-    let badset = try { si.set_f64(0, 1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let badset = try { si.set_f64(0, 1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert badset
-    let badset2 = try { ss.set_i64(0, 1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let badset2 = try { ss.set_i64(0, 1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert badset2
-    let oobset = try { si.set_i64(3, 1)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 3 && len == 2, _ => false }
+    let oobset = try { si.set_i64(3, 1)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 3 && len == 2, _ => ? }
     assert oobset
-    let oobnull = try { si.set_null(2)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 2 && len == 2, _ => false }
+    let oobnull = try { si.set_null(2)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 2 && len == 2, _ => ? }
     assert oobnull
-    let oobstr = try { ss.set_str(5, "x")?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 1, _ => false }
+    let oobstr = try { ss.set_str(5, "x")?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 1, _ => ? }
     assert oobstr
 }
 
@@ -172,7 +172,7 @@ test "column take and slice preserve mask" {
     assert t.get_str(2)? == "a"
     assert t.is_null(3)?
     assert t.null_count() == 2
-    let orig_miss = try { c.get_str(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    let orig_miss = try { c.get_str(1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => ? }
     assert orig_miss
 
     let none: Vec<u64> = []
@@ -181,16 +181,16 @@ test "column take and slice preserve mask" {
     assert t0.dtype() == .Str
     assert t0.name() == "s"
 
-    let oob = try { c.take([0, 9])?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 9 && len == 4, _ => false }
+    let oob = try { c.take([0, 9])?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 9 && len == 4, _ => ? }
     assert oob
 
     let sl = c.slice(1, 3)?
     assert sl.len() == 2
     assert sl.is_null(0)?
     assert sl.get_str(1)? == "c"
-    let badsl = try { c.slice(3, 1)?; false } catch { bml.core.Error.IndexOutOfBounds { index: _, len: _ } => true, _ => false }
+    let badsl = try { c.slice(3, 1)?; false } catch { bml.core.Error.IndexOutOfBounds { index: _, len: _ } => true, _ => ? }
     assert badsl
-    let badsl2 = try { c.slice(0, 5)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 4, _ => false }
+    let badsl2 = try { c.slice(0, 5)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 4, _ => ? }
     assert badsl2
     let sle = c.slice(4, 4)?
     assert sle.len() == 0
@@ -229,11 +229,11 @@ test "dataframe construction schema and selection" {
     assert df.column_at(1)?.name() == "s"
     assert df.column_name_at(0)? == "a"
 
-    let noc = try { df.column("zz")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let noc = try { df.column("zz")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert noc
-    let oobc = try { df.column_at(2)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 2 && len == 2, _ => false }
+    let oobc = try { df.column_at(2)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 2 && len == 2, _ => ? }
     assert oobc
-    let oobn = try { df.column_name_at(5)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 2, _ => false }
+    let oobn = try { df.column_name_at(5)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 2, _ => ? }
     assert oobn
 
     let empty = DataFrame.empty()
@@ -250,12 +250,12 @@ test "dataframe construction schema and selection" {
     let dupcols: Vec<Column> = []
     dupcols.push(Column.from_i64("x", [1, 2]))
     dupcols.push(Column.from_i64("x", [3, 4]))
-    let dup = try { DataFrame.new(dupcols)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    let dup = try { DataFrame.new(dupcols)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => ? }
     assert dup
     let badcols: Vec<Column> = []
     badcols.push(Column.from_i64("x", [1, 2]))
     badcols.push(Column.from_i64("y", [1, 2, 3]))
-    let badlen = try { DataFrame.new(badcols)?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 2 && rhs == 3, _ => false }
+    let badlen = try { DataFrame.new(badcols)?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 2 && rhs == 3, _ => ? }
     assert badlen
 
     let reordered = df.select(["s", "a"])?
@@ -263,9 +263,9 @@ test "dataframe construction schema and selection" {
     assert reordered.columns()[1] == "a"
     assert reordered.column("a")?.get_f64(0)? == 1.0
     assert reordered.len() == 3
-    let seldup = try { df.select(["a", "a"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    let seldup = try { df.select(["a", "a"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => ? }
     assert seldup
-    let selmiss = try { df.select(["a", "zz"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let selmiss = try { df.select(["a", "zz"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert selmiss
     let none_names: Vec<str> = []
     let empty_sel = df.select(none_names)?
@@ -279,7 +279,7 @@ test "dataframe construction schema and selection" {
     assert dropped.len() == 3
     let dropped_twice = df.drop(["a", "a"])?
     assert dropped_twice.width() == 1
-    let dropmiss = try { df.drop(["nope"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let dropmiss = try { df.drop(["nope"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert dropmiss
     let drop_all = df.drop(["a", "s"])?
     assert drop_all.width() == 0
@@ -287,7 +287,7 @@ test "dataframe construction schema and selection" {
     let without = df.without_column("s")?
     assert without.width() == 1
     assert without.columns()[0] == "a"
-    let without_miss = try { df.without_column("s")?.without_column("s")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let without_miss = try { df.without_column("s")?.without_column("s")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert without_miss
 
     let grown = empty.with_column(Column.from_i64("id", [10, 20]))?
@@ -306,7 +306,7 @@ test "dataframe construction schema and selection" {
     assert replaced2.columns()[0] == "id"
     assert replaced2.columns()[1] == "flag"
     assert replaced2.column("id")?.dtype() == .I64
-    let badwith = try { appended.with_column(Column.from_i64("z", [1]))?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 2 && rhs == 1, _ => false }
+    let badwith = try { appended.with_column(Column.from_i64("z", [1]))?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 2 && rhs == 1, _ => ? }
     assert badwith
 }
 
@@ -325,9 +325,9 @@ test "dataframe row operations stack filter and to_array" {
     assert sl0.len() == 0
     assert sl0.width() == 2
     assert sl0.column("v")?.dtype() == .F64
-    let badsl = try { df.slice(2, 5)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 4, _ => false }
+    let badsl = try { df.slice(2, 5)?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 5 && len == 4, _ => ? }
     assert badsl
-    let badsl2 = try { df.slice(3, 1)?; false } catch { bml.core.Error.IndexOutOfBounds { index: _, len: _ } => true, _ => false }
+    let badsl2 = try { df.slice(3, 1)?; false } catch { bml.core.Error.IndexOutOfBounds { index: _, len: _ } => true, _ => ? }
     assert badsl2
 
     let h = df.head(2)
@@ -359,7 +359,7 @@ test "dataframe row operations stack filter and to_array" {
     let tk0 = df.take(no_idx)?
     assert tk0.len() == 0
     assert tk0.width() == 2
-    let tkoob = try { df.take([0, 9])?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 9 && len == 4, _ => false }
+    let tkoob = try { df.take([0, 9])?; false } catch { bml.core.Error.IndexOutOfBounds { index, len } => index == 9 && len == 4, _ => ? }
     assert tkoob
 
     let mask = bml.array.Vector.from_f64([1.0, 0.0, 2.0, std.f64.NAN])
@@ -370,7 +370,7 @@ test "dataframe row operations stack filter and to_array" {
     let zero = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0])
     assert df.filter(zero)?.len() == 0
     let short = bml.array.Vector.from_f64([1.0, 0.0])
-    let badmask = try { df.filter(short)?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 4 && rhs == 2, _ => false }
+    let badmask = try { df.filter(short)?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 4 && rhs == 2, _ => ? }
     assert badmask
 
     let m = Column.from_bool_masked("m", [true, false, true, true], [true, true, false, true])?
@@ -378,9 +378,9 @@ test "dataframe row operations stack filter and to_array" {
     assert flc.len() == 2
     assert flc.column("id")?.get_i64(0)? == 10
     assert flc.column("id")?.get_i64(1)? == 40
-    let badmaskcol = try { df.filter_column(Column.from_i64("m", [1, 0, 1, 1]))?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let badmaskcol = try { df.filter_column(Column.from_i64("m", [1, 0, 1, 1]))?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert badmaskcol
-    let badmasklen = try { df.filter_column(Column.from_bool("m", [true, false]))?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 4 && rhs == 2, _ => false }
+    let badmasklen = try { df.filter_column(Column.from_bool("m", [true, false]))?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 4 && rhs == 2, _ => ? }
     assert badmasklen
 
     let cols2: Vec<Column> = []
@@ -401,16 +401,16 @@ test "dataframe row operations stack filter and to_array" {
     cols3.push(Column.from_i64("id", [1, 2]))
     cols3.push(Column.from_f64("w", [1.0, 2.0]))
     let df3 = DataFrame.new(cols3)?
-    let badname = try { df.vstack(df3)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_SCHEMA_MISMATCH, _ => false }
+    let badname = try { df.vstack(df3)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_SCHEMA_MISMATCH, _ => ? }
     assert badname
     let cols4: Vec<Column> = []
     cols4.push(Column.from_f64("id", [1.0, 2.0]))
     cols4.push(Column.from_f64("v", [1.0, 2.0]))
     let df4 = DataFrame.new(cols4)?
-    let baddtype = try { df.vstack(df4)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_SCHEMA_MISMATCH, _ => false }
+    let baddtype = try { df.vstack(df4)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_SCHEMA_MISMATCH, _ => ? }
     assert baddtype
     let onlyid = df.select(["id"])?
-    let badwidth = try { df.vstack(onlyid)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_SCHEMA_MISMATCH, _ => false }
+    let badwidth = try { df.vstack(onlyid)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_SCHEMA_MISMATCH, _ => ? }
     assert badwidth
 
     let scorecols: Vec<Column> = []
@@ -421,9 +421,9 @@ test "dataframe row operations stack filter and to_array" {
     assert hs.width() == 3
     assert hs.columns()[2] == "score"
     assert hs.column("score")?.get_f64(1)? == 8.0
-    let hbadrow = try { df.hstack(scoreframe.head(2))?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 4 && rhs == 2, _ => false }
+    let hbadrow = try { df.hstack(scoreframe.head(2))?; false } catch { bml.core.Error.DimensionMismatch { lhs, rhs } => lhs == 4 && rhs == 2, _ => ? }
     assert hbadrow
-    let hdup = try { df.hstack(df)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    let hdup = try { df.hstack(df)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => ? }
     assert hdup
 
     let mat = df.to_array(["v", "id"])?
@@ -439,17 +439,17 @@ test "dataframe row operations stack filter and to_array" {
     assert m0.cols() == 0
 
     let with_null = df.with_column(Column.from_f64_masked("v2", [1.0, 0.0, 3.0, 4.0], [true, false, true, true])?)?
-    let nullarr = try { with_null.to_array(["v2"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    let nullarr = try { with_null.to_array(["v2"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => ? }
     assert nullarr
     let with_str = df.with_column(Column.from_str("s", ["a", "b", "c", "d"]))?
-    let nonnum = try { with_str.to_array(["id", "s"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    let nonnum = try { with_str.to_array(["id", "s"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => ? }
     assert nonnum
-    let missname = try { df.to_array(["v", "nope"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let missname = try { df.to_array(["v", "nope"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert missname
-    let dupname = try { df.to_array(["v", "v"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    let dupname = try { df.to_array(["v", "v"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => ? }
     assert dupname
     let with_nan = df.with_column(Column.from_f64("bad", [1.0, std.f64.NAN, 3.0, 4.0]))?
-    let nanarr = try { with_nan.to_array(["bad"])?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => false }
+    let nanarr = try { with_nan.to_array(["bad"])?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => ? }
     assert nanarr
     let with_f32 = df.with_column(Column.from_f32("f32", [0.5f32, 1.5f32, 2.5f32, 3.5f32]))?
     let fm = with_f32.to_array(["f32"])?
@@ -491,15 +491,15 @@ test "fill_null constant mean and typed fills" {
     let const_i = fill_null(with_i64, ["ii"], .Constant, 7.0)?
     assert const_i.column("ii")?.dtype() == .I64
     assert const_i.column("ii")?.get_i64(1)? == 7
-    let frac_i = try { fill_null(with_i64, ["ii"], .Constant, 2.5)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_VALUE_RANGE, _ => false }
+    let frac_i = try { fill_null(with_i64, ["ii"], .Constant, 2.5)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_VALUE_RANGE, _ => ? }
     assert frac_i
-    let nan_const = try { fill_null(df, ["a"], .Constant, std.f64.NAN)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => false }
+    let nan_const = try { fill_null(df, ["a"], .Constant, std.f64.NAN)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_INVALID_CONFIG, _ => ? }
     assert nan_const
     let big_i = fill_null_i64(with_i64, "ii", 9007199254740993)?
     assert big_i.column("ii")?.dtype() == .I64
     assert big_i.column("ii")?.get_i64(1)? == 9007199254740993
     assert big_i.column("ii")?.get_i64(0)? == 1
-    let wrong_i = try { fill_null_i64(df, "a", 1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let wrong_i = try { fill_null_i64(df, "a", 1)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert wrong_i
 
     let f32cols: Vec<Column> = []
@@ -522,19 +522,19 @@ test "fill_null constant mean and typed fills" {
     let sfill = fill_null_str(typed, "name", "missing")?
     assert sfill.column("name")?.null_count() == 0
     assert sfill.column("name")?.get_str(1)? == "missing"
-    let bool_wrong = try { fill_null(typed, ["name"], .Constant, 1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let bool_wrong = try { fill_null(typed, ["name"], .Constant, 1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert bool_wrong
-    let bool_wrong2 = try { fill_null_bool(typed, "name", true)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let bool_wrong2 = try { fill_null_bool(typed, "name", true)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert bool_wrong2
-    let mean_wrong = try { fill_null(typed, ["ok"], .Mean, 0.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => false }
+    let mean_wrong = try { fill_null(typed, ["ok"], .Mean, 0.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DTYPE, _ => ? }
     assert mean_wrong
-    let miss_col = try { fill_null(df, ["nope"], .Constant, 1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let miss_col = try { fill_null(df, ["nope"], .Constant, 1.0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert miss_col
 
     let allnullcols: Vec<Column> = []
     allnullcols.push(Column.nulls("n", .F64, 2))
     let allnull = DataFrame.new(allnullcols)?
-    let empty_mean = try { fill_null(allnull, ["n"], .Mean, 0.0)?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    let empty_mean = try { fill_null(allnull, ["n"], .Mean, 0.0)?; false } catch { bml.core.Error.EmptyInput => true, _ => ? }
     assert empty_mean
 }
 
@@ -571,7 +571,7 @@ test "drop_nulls and dropna" {
     assert keep_all.len() == 4
     let keep_s = drop_nulls(df, ["s"])?
     assert keep_s.len() == 4
-    let miss = try { drop_nulls(df, ["nope"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let miss = try { drop_nulls(df, ["nope"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert miss
 }
 
@@ -652,7 +652,7 @@ test "sort_by stable asc desc with nulls last" {
     assert fa32.column("tag")?.get_str(0)? == "q"
     assert fa32.column("tag")?.get_str(2)? == "r"
 
-    let miss = try { sort_by(df, "nope", .Asc)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let miss = try { sort_by(df, "nope", .Asc)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert miss
 }
 
@@ -739,7 +739,7 @@ test "groupby_agg sum mean count sorted and null rules" {
     assert scnt.schema_string() == "DataFrame(rows=2, cols=2)[k: Str, s_count: I64]"
     assert scnt.column("s_count")?.get_i64(0)? == 1
     assert scnt.column("s_count")?.get_i64(1)? == 1
-    let str_sum = try { groupby_agg(sdf, "k", "s", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    let str_sum = try { groupby_agg(sdf, "k", "s", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => ? }
     assert str_sum
 
     // Empty input and all-null keys produce a 0-row frame with the same schema.
@@ -765,33 +765,33 @@ test "groupby_agg sum mean count sorted and null rules" {
     assert ans.width() == 2
 
     // Errors.
-    let miss_key = try { groupby_agg(df, "nope", "v", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let miss_key = try { groupby_agg(df, "nope", "v", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert miss_key
-    let miss_val = try { groupby_agg(df, "k", "nope", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let miss_val = try { groupby_agg(df, "k", "nope", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert miss_val
     let fcols: Vec<Column> = []
     fcols.push(Column.from_f64("k", [1.0, 2.0]))
     fcols.push(Column.from_f64("v", [1.0, 2.0]))
     let fdf = DataFrame.new(fcols)?
-    let bad_key = try { groupby_agg(fdf, "k", "v", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => false }
+    let bad_key = try { groupby_agg(fdf, "k", "v", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => ? }
     assert bad_key
     let bcols: Vec<Column> = []
     bcols.push(Column.from_bool("k", [true, false]))
     bcols.push(Column.from_f64("v", [1.0, 2.0]))
     let bdf = DataFrame.new(bcols)?
-    let bad_key2 = try { groupby_agg(bdf, "k", "v", .Count)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => false }
+    let bad_key2 = try { groupby_agg(bdf, "k", "v", .Count)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => ? }
     assert bad_key2
     let nan_cols: Vec<Column> = []
     nan_cols.push(Column.from_str("k", ["a", "a"]))
     nan_cols.push(Column.from_f64("v", [1.0, std.f64.NAN]))
     let nandf = DataFrame.new(nan_cols)?
-    let nan_sum = try { groupby_agg(nandf, "k", "v", .Sum)?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => false }
+    let nan_sum = try { groupby_agg(nandf, "k", "v", .Sum)?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => ? }
     assert nan_sum
     let collcols: Vec<Column> = []
     collcols.push(Column.from_str("v_sum", ["a", "b"]))
     collcols.push(Column.from_i64("v", [1, 2]))
     let colldf = DataFrame.new(collcols)?
-    let collision = try { groupby_agg(colldf, "v_sum", "v", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    let collision = try { groupby_agg(colldf, "v_sum", "v", .Sum)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => ? }
     assert collision
 }
 
@@ -929,21 +929,21 @@ test "joins on str keys and join errors" {
     assert lj.column("v")?.get_i64(4)? == 4
     assert lj.column("w")?.null_count() == 2
 
-    let miss_left = try { inner_join(right, left, "nope")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let miss_left = try { inner_join(right, left, "nope")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert miss_left
-    let miss_right = try { inner_join(left, right, "nope")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let miss_right = try { inner_join(left, right, "nope")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert miss_right
 
     let fcols: Vec<Column> = []
     fcols.push(Column.from_f64("k", [1.0, 2.0]))
     let fr = DataFrame.new(fcols)?
-    let bad_float = try { inner_join(fr, fr, "k")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => false }
+    let bad_float = try { inner_join(fr, fr, "k")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => ? }
     assert bad_float
 
     let bcols: Vec<Column> = []
     bcols.push(Column.from_bool("k", [true, false]))
     let br = DataFrame.new(bcols)?
-    let bad_bool = try { inner_join(br, br, "k")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => false }
+    let bad_bool = try { inner_join(br, br, "k")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => ? }
     assert bad_bool
 
     let icols: Vec<Column> = []
@@ -954,7 +954,7 @@ test "joins on str keys and join errors" {
     scols.push(Column.from_str("k", ["1", "2"]))
     scols.push(Column.from_i64("v", [30, 40]))
     let sr = DataFrame.new(scols)?
-    let bad_mixed = try { inner_join(il, sr, "k")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => false }
+    let bad_mixed = try { inner_join(il, sr, "k")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_KEY_TYPE, _ => ? }
     assert bad_mixed
 
     let clcols: Vec<Column> = []
@@ -966,7 +966,7 @@ test "joins on str keys and join errors" {
     crcols.push(Column.from_i64("k", [1]))
     crcols.push(Column.from_i64("x", [20]))
     let cr = DataFrame.new(crcols)?
-    let collision = try { inner_join(cl, cr, "k")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    let collision = try { inner_join(cl, cr, "k")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => ? }
     assert collision
 }
 
@@ -1044,7 +1044,7 @@ test "describe computes count mean std quartiles" {
     let badcols: Vec<Column> = []
     badcols.push(Column.from_f64("bad", [1.0, std.f64.NAN, 3.0]))
     let badf = DataFrame.new(badcols)?
-    let nf = try { describe(badf)?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => false }
+    let nf = try { describe(badf)?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => ? }
     assert nf
 }
 
@@ -1097,11 +1097,11 @@ test "corr matrix pairwise complete" {
     assert fm.get(1, 1)? == 1.0
     assert fm.get(1, 0)?.is_nan()
 
-    let nonnum = try { corr(df, ["x", "s"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => false }
+    let nonnum = try { corr(df, ["x", "s"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_NON_NUMERIC, _ => ? }
     assert nonnum
-    let miss = try { corr(df, ["x", "nope"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => false }
+    let miss = try { corr(df, ["x", "nope"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_COLUMN_NOT_FOUND, _ => ? }
     assert miss
-    let dup = try { corr(df, ["x", "x"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    let dup = try { corr(df, ["x", "x"])?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => ? }
     assert dup
     let none_names: Vec<str> = []
     let cm0 = corr(df, none_names)?
@@ -1110,7 +1110,7 @@ test "corr matrix pairwise complete" {
     let badcols: Vec<Column> = []
     badcols.push(Column.from_f64("bad", [1.0, std.f64.NAN, 3.0]))
     let badf = DataFrame.new(badcols)?
-    let nf = try { corr(badf, ["bad"])?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => false }
+    let nf = try { corr(badf, ["bad"])?; false } catch { bml.core.Error.NonFinite { index } => index == 1, _ => ? }
     assert nf
 }
 
@@ -1142,7 +1142,7 @@ test "csv parsing inference quoting missing and line endings" {
     assert df.column("note")?.get_str(2)? == "quoted, comma"
     assert df.column("note")?.get_str(3)? == "line\nbreak"
     assert df.column("note")?.null_count() == 1
-    let missing_score = try { df.column("score")?.get_f64(3)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    let missing_score = try { df.column("score")?.get_f64(3)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => ? }
     assert missing_score
 
     let nohead = DataFrame.from_csv("1,2\n3,4\n", false)?
@@ -1157,12 +1157,12 @@ test "csv parsing inference quoting missing and line endings" {
     let tab = DataFrame.from_csv("a\tb\n1\t2\n", true, '\t')?
     assert tab.column("a")?.get_i64(0)? == 1
 
-    let bad_delim1 = try { DataFrame.from_csv("a\n1\n", true, '"')?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_DELIMITER, _ => false }
+    let bad_delim1 = try { DataFrame.from_csv("a\n1\n", true, '"')?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_DELIMITER, _ => ? }
     assert bad_delim1
-    let bad_delim2 = try { DataFrame.from_csv("a\n1\n", true, '\n')?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_DELIMITER, _ => false }
+    let bad_delim2 = try { DataFrame.from_csv("a\n1\n", true, '\n')?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_DELIMITER, _ => ? }
     assert bad_delim2
     let bad_d: u8 = 200
-    let bad_delim3 = try { DataFrame.from_csv("a\n1\n", true, bad_d)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_DELIMITER, _ => false }
+    let bad_delim3 = try { DataFrame.from_csv("a\n1\n", true, bad_d)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_DELIMITER, _ => ? }
     assert bad_delim3
 
     let crlf = DataFrame.from_csv("a,b\r\n1,2\r\n3,4\r\n")?
@@ -1189,7 +1189,7 @@ test "csv parsing inference quoting missing and line endings" {
     assert allnull.column("a")?.is_null(0)?
     assert allnull.column("a")?.is_null(1)?
     assert allnull.column("b")?.get_i64(1)? == 2
-    let allnull_miss = try { allnull.column("a")?.get_f64(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => false }
+    let allnull_miss = try { allnull.column("a")?.get_f64(0)?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_MISSING, _ => ? }
     assert allnull_miss
 
     let quoted = DataFrame.from_csv("s,t\n\"he said \"\"hi\"\"\",1\n\"a,b\",2\n")?
@@ -1243,23 +1243,23 @@ test "csv parsing inference quoting missing and line endings" {
     assert header_only.column("a")?.dtype() == .F64
     assert header_only.column("b")?.null_count() == 0
 
-    let empty_err = try { DataFrame.from_csv("")?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    let empty_err = try { DataFrame.from_csv("")?; false } catch { bml.core.Error.EmptyInput => true, _ => ? }
     assert empty_err
-    let blank_err = try { DataFrame.from_csv("\n\n")?; false } catch { bml.core.Error.EmptyInput => true, _ => false }
+    let blank_err = try { DataFrame.from_csv("\n\n")?; false } catch { bml.core.Error.EmptyInput => true, _ => ? }
     assert blank_err
-    let dup_head = try { DataFrame.from_csv("a,a\n1,2\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => false }
+    let dup_head = try { DataFrame.from_csv("a,a\n1,2\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_DUPLICATE_COLUMN, _ => ? }
     assert dup_head
-    let empty_head = try { DataFrame.from_csv("a,,c\n1,2,3\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_HEADER, _ => false }
+    let empty_head = try { DataFrame.from_csv("a,,c\n1,2,3\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_HEADER, _ => ? }
     assert empty_head
-    let ragged = try { DataFrame.from_csv("a,b\n1,2\n3\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_WIDTH, _ => false }
+    let ragged = try { DataFrame.from_csv("a,b\n1,2\n3\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_WIDTH, _ => ? }
     assert ragged
-    let ragged2 = try { DataFrame.from_csv("a,b\n1,2,3\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_WIDTH, _ => false }
+    let ragged2 = try { DataFrame.from_csv("a,b\n1,2,3\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_WIDTH, _ => ? }
     assert ragged2
-    let unclosed = try { DataFrame.from_csv("a\n\"oops\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_SYNTAX, _ => false }
+    let unclosed = try { DataFrame.from_csv("a\n\"oops\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_SYNTAX, _ => ? }
     assert unclosed
-    let stray = try { DataFrame.from_csv("a\nab\"cd\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_SYNTAX, _ => false }
+    let stray = try { DataFrame.from_csv("a\nab\"cd\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_SYNTAX, _ => ? }
     assert stray
-    let trailing = try { DataFrame.from_csv("a\n\"x\"y\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_SYNTAX, _ => false }
+    let trailing = try { DataFrame.from_csv("a\n\"x\"y\n")?; false } catch { bml.core.Error.InvalidConfig { code } => code == ERR_CSV_SYNTAX, _ => ? }
     assert trailing
 }
 

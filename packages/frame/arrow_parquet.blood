@@ -51,21 +51,21 @@ priv fn col_to_arrow_array(col: Column) -> arrow.Array fails { bml.core.Error } 
     let n = col.len()
     match col.dtype() {
         .F64 => {
-            let b = arrow.Float64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<f64>(n)
             for i in 0..n {
                 if col.is_null(i)? { b.append_null() } else { b.append(col.get_f64(i)?) }
             }
             b.finish()
         }
         .F32 => {
-            let b = arrow.Float32Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<f32>(n)
             for i in 0..n {
                 if col.is_null(i)? { b.append_null() } else { b.append(col.get_f32(i)?) }
             }
             b.finish()
         }
         .I64 => {
-            let b = arrow.Int64Builder.with_capacity(n)
+            let b = arrow.PrimitiveBuilder.with_capacity<i64>(n)
             for i in 0..n {
                 if col.is_null(i)? { b.append_null() } else { b.append(col.get_i64(i)?) }
             }

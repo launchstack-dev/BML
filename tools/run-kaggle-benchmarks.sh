@@ -32,11 +32,14 @@ mkdir -p "$root/artifacts"
 ws="${BML_KAGGLE_STAGE_DIR:-/tmp/bml-kaggle-bench-ws}"
 db="${BML_KAGGLE_DB_DIR:-/tmp/bml-kaggle-bench-db}"
 rm -rf "$ws" "$db"
-mkdir -p "$ws/packages" "$ws/py_cache"
+mkdir -p "$ws/packages" "$ws/benchmarks/kaggle" "$ws/py_cache"
 
+# Mirror the root workspace layout (workspace.blood lists "packages/*" and
+# "benchmarks/kaggle/blood") so the bench manifest's ../../../packages/* paths
+# resolve identically in root and staged builds, with a staging-private --db.
 cp "$root/workspace.blood" "$root/package.lock" "$ws/"
 cp -r "$root/packages/"* "$ws/packages/"
-cp -r "$root/benchmarks/kaggle/blood" "$ws/packages/kaggle_bench"
+cp -r "$root/benchmarks/kaggle/blood" "$ws/benchmarks/kaggle/blood"
 cp -r "$root/reference/data/kaggle" "$ws/data"
 
 echo "[1/7] Fetch verified official .Blood dependencies and build release binary (--release --opt 3 --lto thin)"

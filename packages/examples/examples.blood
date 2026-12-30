@@ -354,7 +354,7 @@ pub fn main() -> u8 {
             let aud_labels = std.sys.Fs.read_text("datasets/audio/labels.csv")?
             let aud_bytes = load_audio_bytes(aud_labels)?
             let aclip = run_audio_clips_demo(aud_labels, aud_bytes)?
-            report.push("Dataset Audio WAV (periodogram + MFCC + AudioClassifier + BMA1)\n")
+            report.push("Dataset Audio WAV (periodogram + MFCC + bml.audio.Classifier + BMA1)\n")
             report.push("  clips=${aclip.clips} peak_hz=")
             std.text.push_f64_shortest(mut report, aclip.peak_freq_hz)
             report.push(" loss: ")
