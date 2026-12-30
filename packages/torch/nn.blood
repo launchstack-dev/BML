@@ -154,6 +154,26 @@ pub fn Mlp.forward(m: Mlp, mut s: Session, x_id: u64) -> u64 fails { bml.core.Er
     Linear.forward(second, mut s, hidden)?
 }
 
+/// Forward pass with mode-aware dropout between hidden ReLU and output projection.
+pub fn Mlp.forward_dropout(
+    m: Mlp,
+    mut s: Session,
+    x_id: u64,
+    drop_prob: f64,
+    mode: TrainMode,
+    seed: u64,
+) -> u64 fails { bml.core.Error } {
+    if m.layers.len() != 2 {
+        fail bml.core.Error.InvalidConfig { code: ERR_MLP_SHAPE }
+    }
+    let first = m.layers[0]
+    let second = m.layers[1]
+    let pre = Linear.forward(first, mut s, x_id)?
+    let hidden = relu_inplace_no_grad(mut s, pre)?
+    let dropped = dropout_mode(mut s, hidden, drop_prob, mode, seed)?
+    Linear.forward(second, mut s, dropped)?
+}
+
 /// Parameter IDs in layer order: [W1, b1, W2, b2, ...].
 pub fn Mlp.parameters(m: Mlp) -> Vec<u64> {
     let out = std.Vec.with_capacity<u64>(m.layers.len() * 2)

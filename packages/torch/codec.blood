@@ -104,16 +104,9 @@ pub fn Session.load_params(mut s: Session, params: [u64], values: Vec<bml.array.
     if n != values.len() {
         fail bml.core.Error.DimensionMismatch { lhs: n, rhs: values.len() }
     }
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if params[i] == params[j] {
-                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
-            }
-        }
-    }
+    validate_unique_param_ids(s, params)?
     for i in 0..n {
         let id = params[i]
-        ensure_param(s, id)?
         let normalized = normalize_f64(values[i])?
         let rows = s.nodes[id].value.rows()
         let cols = s.nodes[id].value.cols()
@@ -216,7 +209,7 @@ pub fn encode_param_map(map: ParamMap) -> Vec<u8> fails { bml.core.Error } {
 
     for i in 0..n {
         let entry = map.entries[i].clone()
-        let sh = TensorShape.new(entry.shape.dims.clone())?
+        let sh = TensorShape.new(entry.shape.dims)?
         if sh.ndim() == 0 || sh.ndim() > MAX_PARAM_MAP_NDIM {
             fail bml.core.Error.InvalidFormat
         }
@@ -337,18 +330,11 @@ pub fn Session.load_param_map(
     if expected_names.len() != n || map.entries.len() != n {
         fail bml.core.Error.DimensionMismatch { lhs: n, rhs: map.entries.len() }
     }
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if param_ids[i] == param_ids[j] {
-                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
-            }
-        }
-    }
+    validate_unique_param_ids(s, param_ids.view_of())?
 
     let prepared: Vec<bml.array.Array> = []
     for i in 0..n {
         let id = param_ids[i]
-        ensure_param(s, id)?
         let entry = map.entries[i].clone()
         if entry.name != expected_names[i] {
             fail bml.core.Error.InvalidFormat

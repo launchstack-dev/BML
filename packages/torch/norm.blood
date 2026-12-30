@@ -196,12 +196,14 @@ pub fn batch_norm_infer(mut s: Session, a_id: u64, gamma_id: u64, beta_id: u64, 
     push_node(mut s, move out, Op.BatchNormInfer(a_id, gamma_id, beta_id, mean_id, var_id, std.f64.to_bits(eps)))
 }
 
-// Per-feature batch mean and biased variance of an f64 slice, as (1 x cols) arrays.
+// Per-feature batch mean and Bessel-corrected (unbiased when rows > 1) variance
+// of an f64 slice, returned as (1 x cols) arrays for EMA running-stat updates.
 @overflow(wrap)
 priv fn batch_stats_slices(xv: [f64], rows: u64, cols: u64) -> (bml.array.Array, bml.array.Array) fails { bml.core.Error } {
     let means = std.Vec.with_capacity<f64>(cols)
     let vars = std.Vec.with_capacity<f64>(cols)
     let inv_r = 1.0 / rows.to_f64()
+    let inv_var_denom = if rows > 1 { 1.0 / (rows - 1).to_f64() } else { 1.0 }
     for j in 0..cols {
         let mean: f64 = 0.0
         for i in 0..rows {
@@ -214,7 +216,7 @@ priv fn batch_stats_slices(xv: [f64], rows: u64, cols: u64) -> (bml.array.Array,
             let d = xv[i * cols + j] - mu
             var += d * d
         }
-        vars.push(var * inv_r)
+        vars.push(var * inv_var_denom)
     }
     let mean_arr = bml.array.Array.from_vec_f64(1, cols, move means)?
     let var_arr = bml.array.Array.from_vec_f64(1, cols, move vars)?
@@ -303,4 +305,165 @@ pub fn BatchNorm.forward_infer(bn: BatchNorm, mut s: Session, x_id: u64) -> u64 
     let mean_id = Session.leaf(mut s, bn.running_mean)?
     let var_id = Session.leaf(mut s, bn.running_var)?
     batch_norm_infer(mut s, x_id, bn.gamma, bn.beta, mean_id, var_id, bn.eps)?
+}
+
+/// Mode-dispatched `BatchNorm` forward pass (`TrainMode.Train` updates running
+/// statistics with Bessel-corrected variance; `TrainMode.Eval` uses frozen running stats).
+pub fn BatchNorm.forward(mut bn: BatchNorm, mut s: Session, x_id: u64, mode: TrainMode) -> u64 fails { bml.core.Error } {
+    match mode {
+        .Train => BatchNorm.forward_train(mut bn, mut s, x_id)?,
+        .Eval => BatchNorm.forward_infer(bn, mut s, x_id)?,
+    }
+}
+
+/// Fused 4D NCHW channel-wise BatchNorm in train mode (`(N, C, H, W)` -> `(N, C, H, W)`)
+/// in a single tape node with zero `NCHW <-> NHWC` permute copies.
+@overflow(wrap)
+pub fn batch_norm2d_train(
+    mut s: Session,
+    x_id: u64,
+    gamma_id: u64,
+    beta_id: u64,
+    eps: f64,
+) -> u64 fails { bml.core.Error } {
+    norm_eps_ok(eps)?
+    let nchw = s.shape_4d(x_id)?
+    let n_batch = nchw.0
+    let channels = nchw.1
+    let h = nchw.2
+    let w = nchw.3
+    affine_id_shape_ok(s, gamma_id, channels)?
+    affine_id_shape_ok(s, beta_id, channels)?
+
+    let hw = h * w
+    let chw = channels * hw
+    let m_count = n_batch * hw
+    let inv_m = 1.0 / m_count.to_f64()
+    let ys = alloc_f64_vec(mut s, n_batch * chw, false)
+    {
+        let xv = node_f64_slice(s, x_id)?
+        let gv = node_f64_slice(s, gamma_id)?
+        let bv = node_f64_slice(s, beta_id)?
+        let dst = ys.view_of_mut()
+        let c: u64 = 0
+        while c < channels {
+            let sum: f64 = 0.0
+            let n: u64 = 0
+            while n < n_batch {
+                let off = n * chw + c * hw
+                sum += bml.array.sum_f64_slice(xv[off..(off + hw)])
+                n += 1
+            }
+            let mu = sum * inv_m
+            let var_acc: f64 = 0.0
+            let n2: u64 = 0
+            while n2 < n_batch {
+                let off = n2 * chw + c * hw
+                let k: u64 = 0
+                while k < hw {
+                    let d = xv[off + k] - mu
+                    var_acc += d * d
+                    k += 1
+                }
+                n2 += 1
+            }
+            let scale = gv[c] / (var_acc * inv_m + eps).sqrt()
+            let shift = bv[c] - mu * scale
+            let scale4 = std.simd.f64x4.splat(scale)
+            let shift4 = std.simd.f64x4.splat(shift)
+            let n3: u64 = 0
+            while n3 < n_batch {
+                let off = n3 * chw + c * hw
+                let k: u64 = 0
+                while k + 4 <= hw {
+                    let vx = std.simd.f64x4.load_slice(xv, off + k)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.fma(vx, scale4, shift4), mut dst, off + k)
+                    k += 4
+                }
+                while k < hw {
+                    dst[off + k] = (xv[off + k] - mu) * scale + bv[c]
+                    k += 1
+                }
+                n3 += 1
+            }
+            c += 1
+        }
+    }
+    let out_shape = TensorShape.d4(n_batch, channels, h, w)?
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_vec_f64(storage.0, storage.1, move ys)?
+    out_arr.require_finite()?
+    push_node_shaped(mut s, move out_arr, move out_shape, Op.BatchNorm2dTrain(x_id, gamma_id, beta_id, std.f64.to_bits(eps)))
+}
+
+/// Fused 4D NCHW channel-wise BatchNorm in inference mode (`(N, C, H, W)` -> `(N, C, H, W)`)
+/// using `(1 x C)` `mean_id` and `var_id` leaves in a single tape node.
+@overflow(wrap)
+pub fn batch_norm2d_infer(
+    mut s: Session,
+    x_id: u64,
+    gamma_id: u64,
+    beta_id: u64,
+    mean_id: u64,
+    var_id: u64,
+    eps: f64,
+) -> u64 fails { bml.core.Error } {
+    norm_eps_ok(eps)?
+    let nchw = s.shape_4d(x_id)?
+    let n_batch = nchw.0
+    let channels = nchw.1
+    let h = nchw.2
+    let w = nchw.3
+    affine_id_shape_ok(s, gamma_id, channels)?
+    affine_id_shape_ok(s, beta_id, channels)?
+    affine_id_shape_ok(s, mean_id, channels)?
+    affine_id_shape_ok(s, var_id, channels)?
+    {
+        let vv = node_f64_slice(s, var_id)?
+        for c in 0..channels {
+            if vv[c] < 0.0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
+            }
+        }
+    }
+    let hw = h * w
+    let chw = channels * hw
+    let ys = alloc_f64_vec(mut s, n_batch * chw, false)
+    {
+        let xv = node_f64_slice(s, x_id)?
+        let gv = node_f64_slice(s, gamma_id)?
+        let bv = node_f64_slice(s, beta_id)?
+        let mv = node_f64_slice(s, mean_id)?
+        let vv = node_f64_slice(s, var_id)?
+        let dst = ys.view_of_mut()
+        let c: u64 = 0
+        while c < channels {
+            let mu = mv[c]
+            let scale = gv[c] / (vv[c] + eps).sqrt()
+            let shift = bv[c] - mu * scale
+            let scale4 = std.simd.f64x4.splat(scale)
+            let shift4 = std.simd.f64x4.splat(shift)
+            let n: u64 = 0
+            while n < n_batch {
+                let off = n * chw + c * hw
+                let k: u64 = 0
+                while k + 4 <= hw {
+                    let vx = std.simd.f64x4.load_slice(xv, off + k)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.fma(vx, scale4, shift4), mut dst, off + k)
+                    k += 4
+                }
+                while k < hw {
+                    dst[off + k] = (xv[off + k] - mu) * scale + bv[c]
+                    k += 1
+                }
+                n += 1
+            }
+            c += 1
+        }
+    }
+    let out_shape = TensorShape.d4(n_batch, channels, h, w)?
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_vec_f64(storage.0, storage.1, move ys)?
+    out_arr.require_finite()?
+    push_node_shaped(mut s, move out_arr, move out_shape, Op.BatchNorm2dInfer(x_id, gamma_id, beta_id, mean_id, var_id, std.f64.to_bits(eps)))
 }

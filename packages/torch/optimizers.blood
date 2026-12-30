@@ -48,17 +48,7 @@ pub fn Rmsprop.step(o: Rmsprop, mut session: Session, params: Vec<u64>, mut stat
         fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
     }
     let n = params.len()
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if params[i] == params[j] {
-                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
-            }
-        }
-    }
-    for i in 0..n {
-        valid_id(session, params[i])?
-        ensure_param(session, params[i])?
-    }
+    validate_unique_param_ids(session, params.view_of())?
     if state.cache.len() == 0 && state.ids.len() == 0 && n > 0 {
         for i in 0..n {
             let id = params[i]
@@ -158,17 +148,7 @@ pub fn Adagrad.step(o: Adagrad, mut session: Session, params: Vec<u64>, mut stat
         fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
     }
     let n = params.len()
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if params[i] == params[j] {
-                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
-            }
-        }
-    }
-    for i in 0..n {
-        valid_id(session, params[i])?
-        ensure_param(session, params[i])?
-    }
+    validate_unique_param_ids(session, params.view_of())?
     if state.acc.len() == 0 && state.ids.len() == 0 && n > 0 {
         for i in 0..n {
             let id = params[i]

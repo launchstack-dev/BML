@@ -54,3 +54,131 @@ pub fn cross_entropy_logits(mut s: Session, logits_id: u64, targets_id: u64) -> 
     out.require_finite()?
     push_node(mut s, move out, Op.CrossEntropyLogits(logits_id, targets_id))
 }
+
+/// Multiclass cross-entropy over 2D `(N, C)` raw logits using integer class
+/// `targets` (`0 <= targets[i] < C`) and `label_smoothing` in `[0.0, 1.0)`
+/// without allocating a dense `N x C` one-hot target matrix.
+@overflow(wrap)
+pub fn cross_entropy_indices(
+    mut s: Session,
+    logits_id: u64,
+    targets: [u64],
+    label_smoothing: f64,
+) -> u64 fails { bml.core.Error } {
+    if !label_smoothing.is_finite() || label_smoothing < 0.0 || label_smoothing >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TARGET_RANGE }
+    }
+    let (rows, cols) = s.value_shape(logits_id)?
+    if rows == 0 || cols == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if targets.len() != rows {
+        fail bml.core.Error.DimensionMismatch { lhs: rows, rhs: targets.len() }
+    }
+    for i in 0..rows {
+        if targets[i] >= cols {
+            fail bml.core.Error.InvalidLabels
+        }
+    }
+    let one_minus_eps = 1.0 - label_smoothing
+    let smooth_share = label_smoothing / cols.to_f64()
+    let total: f64 = 0.0
+    {
+        let zv = node_f64_slice(s, logits_id)?
+        let i: u64 = 0
+        while i < rows {
+            let base = i * cols
+            let mx = zv[base]
+            let j: u64 = 1
+            while j < cols {
+                let v = zv[base + j]
+                if v > mx { mx = v }
+                j += 1
+            }
+            let shifted_sum: f64 = 0.0
+            let row_sum: f64 = 0.0
+            let k: u64 = 0
+            while k < cols {
+                let zik = zv[base + k]
+                shifted_sum += (zik - mx).exp()
+                row_sum += zik
+                k += 1
+            }
+            let lse = mx + shifted_sum.ln()
+            let z_true = zv[base + targets[i]]
+            total += lse - one_minus_eps * z_true - smooth_share * row_sum
+            i += 1
+        }
+    }
+    let loss = total / rows.to_f64()
+    let out = bml.array.Array.from_f64(1, 1, [loss])?
+    out.require_finite()?
+    let buf_id = if s.grad_enabled { push_index_buffer(mut s, targets) } else { 0 }
+    push_node(mut s, move out, Op.CrossEntropyIndices(logits_id, buf_id, std.f64.to_bits(label_smoothing)))
+}
+
+/// Multiclass cross-entropy over soft/mixed 2D `(N, C)` target distributions
+/// (such as Mixup soft targets) combined with optional `label_smoothing` in `[0.0, 1.0)`:
+/// effective target is `q_ij = (1 - eps) * target_ij + eps / C`.
+@overflow(wrap)
+pub fn cross_entropy_logits_smoothed(
+    mut s: Session,
+    logits_id: u64,
+    targets_id: u64,
+    label_smoothing: f64,
+) -> u64 fails { bml.core.Error } {
+    if !label_smoothing.is_finite() || label_smoothing < 0.0 || label_smoothing >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TARGET_RANGE }
+    }
+    if label_smoothing == 0.0 {
+        return cross_entropy_logits(mut s, logits_id, targets_id)?
+    }
+    let zv = node_f64_slice(s, logits_id)?
+    let tv = node_f64_slice(s, targets_id)?
+    let rows = s.nodes[logits_id].value.rows()
+    let cols = s.nodes[logits_id].value.cols()
+    let t_rows = s.nodes[targets_id].value.rows()
+    let t_cols = s.nodes[targets_id].value.cols()
+    if rows != t_rows || cols != t_cols {
+        fail bml.core.Error.ShapeMismatch { rows, cols, len: tv.len() }
+    }
+    if rows == 0 || cols == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let one_minus_eps = 1.0 - label_smoothing
+    let smooth_share = label_smoothing / cols.to_f64()
+    let total: f64 = 0.0
+    let i: u64 = 0
+    while i < rows {
+        let base = i * cols
+        let mx = zv[base]
+        let j: u64 = 1
+        while j < cols {
+            if zv[base + j] > mx { mx = zv[base + j] }
+            j += 1
+        }
+        let shifted_sum: f64 = 0.0
+        let dot: f64 = 0.0
+        let q_sum: f64 = 0.0
+        let k: u64 = 0
+        while k < cols {
+            let tij = tv[base + k]
+            if !(tij >= 0.0 && tij <= 1.0) {
+                fail bml.core.Error.InvalidConfig { code: ERR_TARGET_RANGE }
+            }
+            let qij = one_minus_eps * tij + smooth_share
+            let zik = zv[base + k]
+            shifted_sum += (zik - mx).exp()
+            dot += qij * zik
+            q_sum += qij
+            k += 1
+        }
+        let lse = mx + shifted_sum.ln()
+        total += q_sum * lse - dot
+        i += 1
+    }
+    let loss = total / rows.to_f64()
+    let out = bml.array.Array.from_f64(1, 1, [loss])?
+    out.require_finite()?
+    push_node(mut s, move out, Op.CrossEntropyLogitsSmoothed(logits_id, targets_id, std.f64.to_bits(label_smoothing)))
+}

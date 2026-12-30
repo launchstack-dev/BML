@@ -53,34 +53,34 @@ test "SGD validates configuration and state" {
     let params = s.parameters()
     let opt = Sgd { lr: 0.1, momentum: 0.0, weight_decay: 0.0 }
     let state = Sgd.init(opt, s, params)
-    let neg_lr = try { Sgd.step(Sgd { lr: -0.1 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let neg_lr = try { Sgd.step(Sgd { lr: -0.1 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert neg_lr
-    let nan_lr = try { Sgd.step(Sgd { lr: std.f64.NAN }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let nan_lr = try { Sgd.step(Sgd { lr: std.f64.NAN }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert nan_lr
-    let neg_momentum = try { Sgd.step(Sgd { lr: 0.1, momentum: -0.5 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let neg_momentum = try { Sgd.step(Sgd { lr: 0.1, momentum: -0.5 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert neg_momentum
-    let neg_wd = try { Sgd.step(Sgd { lr: 0.1, weight_decay: -0.01 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let neg_wd = try { Sgd.step(Sgd { lr: 0.1, weight_decay: -0.01 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert neg_wd
     let dup_params: Vec<u64> = []
     dup_params.push(p)
     dup_params.push(p)
-    let dup = try { Sgd.step(opt, mut s, dup_params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let dup = try { Sgd.step(opt, mut s, dup_params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert dup
     let only_x: Vec<u64> = []
     only_x.push(x)
     let state_x = Sgd.init(opt, s, only_x)
-    let not_param = try { Sgd.step(opt, mut s, only_x, mut state_x)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let not_param = try { Sgd.step(opt, mut s, only_x, mut state_x)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert not_param
     let bad_params: Vec<u64> = []
     bad_params.push(99)
     let state_bad = Sgd.init(opt, s, bad_params)
-    let bad_init_id = try { Sgd.step(opt, mut s, bad_params, mut state_bad)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 99, len: 4 } => true, _ => false }
+    let bad_init_id = try { Sgd.step(opt, mut s, bad_params, mut state_bad)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 99, len: 4 } => true, _ => ? }
     assert bad_init_id
     // State built for a different parameter fails typed.
     let other = s.param(bml.array.Array.from_f64(1, 1, [5.0])?)?
     let only_other: Vec<u64> = []
     only_other.push(other)
-    let state_mismatch = try { Sgd.step(opt, mut s, only_other, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let state_mismatch = try { Sgd.step(opt, mut s, only_other, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert state_mismatch
     // Parameter value was not changed by any failed step.
     assert s.tensor(p)?.get(0, 0)? == 1.0
@@ -125,25 +125,25 @@ test "Adam step matches closed form with bias correction and weight decay" {
     Adam.step(opt, mut s2, params2, mut state2)?
     assert (s2.tensor(q)?.get(0, 0)? - p1_expected).abs() <= 1.0e-12
     // Invalid hyperparameters, duplicate params, and non-parameter leaves fail typed.
-    let bad_lr = try { Adam.step(Adam { lr: -0.1 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad_lr = try { Adam.step(Adam { lr: -0.1 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert bad_lr
-    let bad_beta1 = try { Adam.step(Adam { beta1: 1.0 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad_beta1 = try { Adam.step(Adam { beta1: 1.0 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert bad_beta1
-    let bad_beta2 = try { Adam.step(Adam { beta2: -0.1 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad_beta2 = try { Adam.step(Adam { beta2: -0.1 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert bad_beta2
-    let bad_eps = try { Adam.step(Adam { eps: 0.0 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad_eps = try { Adam.step(Adam { eps: 0.0 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert bad_eps
-    let bad_wd = try { Adam.step(Adam { weight_decay: -1.0 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad_wd = try { Adam.step(Adam { weight_decay: -1.0 }, mut s, params, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert bad_wd
     let dup: Vec<u64> = []
     dup.push(p)
     dup.push(p)
-    let bad_dup = try { Adam.step(opt, mut s, dup, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad_dup = try { Adam.step(opt, mut s, dup, mut state)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert bad_dup
     let only_t: Vec<u64> = []
     only_t.push(target)
     let state_t = Adam.init(opt, s, only_t)
-    let bad_leaf = try { Adam.step(opt, mut s, only_t, mut state_t)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad_leaf = try { Adam.step(opt, mut s, only_t, mut state_t)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert bad_leaf
 }
 

@@ -258,7 +258,7 @@ test "ResNetConfig.resnet18 preset builds standard 8-block layout and validates 
     assert failed
 }
 
-test "VisionTransformer forward shapes, full autograd flow, training reduction, and bit-exact BMT2 round-trip" {
+test "Transformer forward shapes, full autograd flow, training reduction, and bit-exact BMT2 round-trip" {
     let batch = make_synthetic_pattern_batch(8, 8)?
     let cfg = ViTConfig {
         in_channels: 1,
@@ -273,15 +273,15 @@ test "VisionTransformer forward shapes, full autograd flow, training reduction, 
     }
 
     let s = bml.torch.Session.new()
-    let vit = VisionTransformer.new(mut s, 3030, cfg)?
+    let vit = Transformer.new(mut s, 3030, cfg)?
     assert vit.num_patches == 4
     // 2 (patch_embed) + 1 (cls) + 1 (pos) + 2*16 (encoder layers) + 2 (norm) + 2 (head) = 40.
-    assert VisionTransformer.parameters(vit).len() == 40
-    assert VisionTransformer.param_names(vit).len() == 40
+    assert Transformer.parameters(vit).len() == 40
+    assert Transformer.param_names(vit).len() == 40
 
     // Forward shape and full gradient flow verification (including cls_token and pos_embed).
     let leaves = batch.to_leaves(mut s)?
-    let logits_id = VisionTransformer.forward(vit, mut s, leaves.0)?
+    let logits_id = Transformer.forward(vit, mut s, leaves.0)?
     assert bml.torch.Session.value_shape(s, logits_id)? == (6, 2)
     let loss_id = bml.torch.cross_entropy_logits(mut s, logits_id, leaves.1)?
     bml.torch.Session.zero_grad(mut s)
@@ -298,32 +298,32 @@ test "VisionTransformer forward shapes, full autograd flow, training reduction, 
     // Train with Adam and confirm loss drops significantly (requires pos_embed to break
     // top-vs-bottom patch permutation symmetry).
     let opt = bml.torch.Adam { lr: 0.015, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
-    let opt_state = bml.torch.Adam.init(opt, s, VisionTransformer.parameters(vit))
-    let first_loss = VisionTransformer.train_step(vit, mut s, batch, opt, mut opt_state)?
+    let opt_state = bml.torch.Adam.init(opt, s, Transformer.parameters(vit))
+    let first_loss = Transformer.train_step(vit, mut s, batch, opt, mut opt_state)?
     let last_loss = first_loss
     for _ in 0..45 {
-        last_loss = VisionTransformer.train_step(vit, mut s, batch, opt, mut opt_state)?
+        last_loss = Transformer.train_step(vit, mut s, batch, opt, mut opt_state)?
     }
     assert last_loss < first_loss * 0.25
 
     // Capture trained logits and predictions.
     let eval_leaves = batch.to_leaves(mut s)?
-    let ref_logits = bml.torch.Session.tensor_vec(s, VisionTransformer.forward(vit, mut s, eval_leaves.0)?)?
-    let ref_preds = VisionTransformer.predict_classes(vit, mut s, eval_leaves.0)?
+    let ref_logits = bml.torch.Session.tensor_vec(s, Transformer.forward(vit, mut s, eval_leaves.0)?)?
+    let ref_preds = Transformer.predict_classes(vit, mut s, eval_leaves.0)?
     assert ref_preds.len() == 6
 
     // Encode to BMT2 and verify magic header.
-    let blob = VisionTransformer.encode(vit, s)?
+    let blob = Transformer.encode(vit, s)?
     let inner = bml.core.unseal(blob)?
     assert inner[0] == 'B' && inner[1] == 'M' && inner[2] == 'T' && inner[3] == '2'
 
     // Reload into a fresh session with a different seed and verify bit-exact parity.
     let s2 = bml.torch.Session.new()
-    let vit2 = VisionTransformer.new(mut s2, 88888, cfg)?
-    VisionTransformer.load(vit2, mut s2, blob)?
+    let vit2 = Transformer.new(mut s2, 88888, cfg)?
+    Transformer.load(vit2, mut s2, blob)?
 
-    let orig_ids = VisionTransformer.parameters(vit)
-    let load_ids = VisionTransformer.parameters(vit2)
+    let orig_ids = Transformer.parameters(vit)
+    let load_ids = Transformer.parameters(vit2)
     for k in 0..orig_ids.len() {
         let a = bml.torch.Session.tensor_vec(s, orig_ids[k])?
         let b = bml.torch.Session.tensor_vec(s2, load_ids[k])?
@@ -334,18 +334,18 @@ test "VisionTransformer forward shapes, full autograd flow, training reduction, 
     }
 
     let eval_leaves2 = batch.to_leaves(mut s2)?
-    let got_logits = bml.torch.Session.tensor_vec(s2, VisionTransformer.forward(vit2, mut s2, eval_leaves2.0)?)?
+    let got_logits = bml.torch.Session.tensor_vec(s2, Transformer.forward(vit2, mut s2, eval_leaves2.0)?)?
     assert got_logits.len() == ref_logits.len()
     for i in 0..ref_logits.len() {
         assert std.f64.to_bits(got_logits[i]) == std.f64.to_bits(ref_logits[i])
     }
-    assert VisionTransformer.predict_classes(vit2, mut s2, eval_leaves2.0)? == ref_preds
+    assert Transformer.predict_classes(vit2, mut s2, eval_leaves2.0)? == ref_preds
 
     // Corruption rejection and atomic preservation.
     let corrupt = blob.clone()
     corrupt[blob.len() - 1] ^= 1u8
     let bad_crc = try {
-        VisionTransformer.load(vit2, mut s2, corrupt)?
+        Transformer.load(vit2, mut s2, corrupt)?
         false
     } catch {
         bml.core.Error.ChecksumMismatch {} => true
@@ -369,7 +369,7 @@ test "VisionTransformer forward shapes, full autograd flow, training reduction, 
         num_classes: 2,
     }
     let bad_patch = try {
-        let _ = VisionTransformer.new(mut s2, 1, bad_patch_cfg)?
+        let _ = Transformer.new(mut s2, 1, bad_patch_cfg)?
         false
     } catch {
         bml.core.Error.InvalidConfig { .. } => true
@@ -389,7 +389,7 @@ test "VisionTransformer forward shapes, full autograd flow, training reduction, 
         num_classes: 2,
     }
     let bad_heads = try {
-        let _ = VisionTransformer.new(mut s2, 1, bad_heads_cfg)?
+        let _ = Transformer.new(mut s2, 1, bad_heads_cfg)?
         false
     } catch {
         bml.core.Error.InvalidConfig { .. } => true
@@ -413,10 +413,10 @@ priv fn perturb_param_entry(
     bml.torch.Session.set_param_nd(mut s, id, sh, vals)?
 }
 
-test "VisionTransformer and ResidualBasicBlock analytical gradients match finite differences" {
+test "Transformer and ResidualBasicBlock analytical gradients match finite differences" {
     let h = 1.0e-6
 
-    // 1. VisionTransformer finite-difference check on cls_token, pos_embed, and patch_embed.weight.
+    // 1. Transformer finite-difference check on cls_token, pos_embed, and patch_embed.weight.
     let s = bml.torch.Session.new()
     let cfg = ViTConfig {
         in_channels: 1,
@@ -429,7 +429,7 @@ test "VisionTransformer and ResidualBasicBlock analytical gradients match finite
         mlp_dim: 8,
         num_classes: 2,
     }
-    let vit = VisionTransformer.new(mut s, 4242, cfg)?
+    let vit = Transformer.new(mut s, 4242, cfg)?
     let x_vals: Vec<f64> = []
     for i in 0..32u64 {
         x_vals.push(((i * 7 + 3) % 19).to_f64() * 0.05)
@@ -438,7 +438,7 @@ test "VisionTransformer and ResidualBasicBlock analytical gradients match finite
     let t = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(2, 2, [1.0, 0.0, 0.0, 1.0])?)?
 
     bml.torch.Session.zero_grad(mut s)
-    let logits = VisionTransformer.forward(vit, mut s, x)?
+    let logits = Transformer.forward(vit, mut s, x)?
     let loss = bml.torch.cross_entropy_logits(mut s, logits, t)?
     bml.torch.Session.backward(mut s, loss)?
 
@@ -453,12 +453,12 @@ test "VisionTransformer and ResidualBasicBlock analytical gradients match finite
             perturb_param_entry(mut s, pid, base, k, h)?
             let lp = bml.torch.Session.tensor(
                 s,
-                bml.torch.cross_entropy_logits(mut s, VisionTransformer.forward(vit, mut s, x)?, t)?,
+                bml.torch.cross_entropy_logits(mut s, Transformer.forward(vit, mut s, x)?, t)?,
             )?.get(0, 0)?
             perturb_param_entry(mut s, pid, base, k, -h)?
             let lm = bml.torch.Session.tensor(
                 s,
-                bml.torch.cross_entropy_logits(mut s, VisionTransformer.forward(vit, mut s, x)?, t)?,
+                bml.torch.cross_entropy_logits(mut s, Transformer.forward(vit, mut s, x)?, t)?,
             )?.get(0, 0)?
             bml.torch.Session.set_param_nd(mut s, pid, sh, base)?
             let num_g = (lp - lm) / (2.0 * h)
@@ -508,4 +508,107 @@ test "VisionTransformer and ResidualBasicBlock analytical gradients match finite
             assert (g[k] - num_g).abs() <= 1.0e-5
         }
     }
+}
+
+test "Vision P0b linear scaling: ViT O(1) tape nodes across batch B, Bessel BatchNorm2d, zero-leak predict_classes, and non-toy ResNet Trainer" {
+    // 1. Bessel-corrected running_var on BatchNorm2d: N=2, C=1, H=2, W=1 -> M=4 values [1, 2, 3, 6].
+    let s_bn = bml.torch.Session.new()
+    let bn = BatchNorm2d.new(mut s_bn, 1)?
+    let x_bn = bml.torch.Session.leaf_4d(mut s_bn, 2, 1, 2, 1, [1.0, 2.0, 3.0, 6.0])?
+    let base_bn_nodes = bml.torch.Session.node_count(s_bn)
+    let _ = BatchNorm2d.forward_mode(mut bn, mut s_bn, x_bn, bml.torch.TrainMode.Train)?
+    // Single-node fused batch_norm2d_train adds exactly 1 tape node (down from 8 permute/reshape nodes).
+    assert bml.torch.Session.node_count(s_bn) - base_bn_nodes == 1
+    let expected_rv = 0.9 * 1.0 + 0.1 * (14.0 / 3.0)
+    assert (bn.running_mean[0] - 0.3).abs() <= 1.0e-12
+    assert (bn.running_var[0] - expected_rv).abs() <= 1.0e-12
+
+    // 2. Non-toy ViT (32x32 RGB, patch=4 -> 64 patches, embed_dim=64, heads=4, mlp=128, depth=2):
+    //    Prove O(1) constant tape nodes across batch sizes B=4 vs B=16 (eliminating both O(B^2) [CLS] loops)
+    //    and 0 leaked tape nodes in predict_classes!
+    let vit_cfg = ViTConfig {
+        in_channels: 3,
+        image_height: 32,
+        image_width: 32,
+        patch_size: 4,
+        embed_dim: 64,
+        depth: 2,
+        num_heads: 4,
+        mlp_dim: 128,
+        num_classes: 10,
+    }
+    let s_b4 = bml.torch.Session.new()
+    let vit4 = Transformer.with_dropout(Transformer.new(mut s_b4, 4040, vit_cfg)?, 0.1)?
+    let x4_vals = std.Vec.filled<f64>(4 * 3 * 32 * 32, 0.125)
+    let x4 = bml.torch.Session.leaf_4d(mut s_b4, 4, 3, 32, 32, x4_vals.view_of())?
+    let mark_pred4 = bml.torch.Session.node_count(s_b4)
+    let preds4 = Transformer.predict_classes(vit4, mut s_b4, x4)?
+    assert preds4.len() == 4
+    // Zero leaked nodes after predict_classes!
+    assert bml.torch.Session.node_count(s_b4) == mark_pred4
+
+    let mark_fwd4 = bml.torch.Session.node_count(s_b4)
+    let logits4 = Transformer.forward_mode(vit4, mut s_b4, x4, bml.torch.TrainMode.Eval, 0)?
+    let vit_nodes_b4 = bml.torch.Session.node_count(s_b4) - mark_fwd4
+    assert bml.torch.Session.value_shape(s_b4, logits4)? == (4, 10)
+
+    let s_b16 = bml.torch.Session.new()
+    let vit16 = Transformer.with_dropout(Transformer.new(mut s_b16, 4040, vit_cfg)?, 0.1)?
+    let x16_vals = std.Vec.filled<f64>(16 * 3 * 32 * 32, 0.125)
+    let x16 = bml.torch.Session.leaf_4d(mut s_b16, 16, 3, 32, 32, x16_vals.view_of())?
+    let mark_fwd16 = bml.torch.Session.node_count(s_b16)
+    let logits16 = Transformer.forward_mode(vit16, mut s_b16, x16, bml.torch.TrainMode.Eval, 0)?
+    let vit_nodes_b16 = bml.torch.Session.node_count(s_b16) - mark_fwd16
+    assert bml.torch.Session.value_shape(s_b16, logits16)? == (16, 10)
+
+    // Exact constant O(1) node count across 4x larger batch (63 nodes at B=4 AND 63 nodes at B=16)!
+    assert vit_nodes_b4 == vit_nodes_b16
+    assert vit_nodes_b16 == 63
+
+    // Verify AdamW ParamGroup exclusions on ViT exclude cls_token, pos_embed, biases, and norms.
+    let vit_groups = bml.torch.build_adamw_param_groups(
+        s_b4,
+        Transformer.param_names(vit4).view_of(),
+        Transformer.parameters(vit4).view_of(),
+        0.05,
+    )?
+    assert vit_groups.len() == 2
+    assert vit_groups[0].weight_decay == 0.05
+    assert vit_groups[1].weight_decay == 0.0
+    assert vit_groups[1].params.contains(vit4.cls_token)
+    assert vit_groups[1].params.contains(vit4.pos_embed)
+    assert vit_groups[0].params.contains(vit4.patch_embed.weight)
+
+    // 3. Non-toy 3-stage ResNet (32x32 RGB, channels [16, 32, 64], blocks [2, 2, 2]) forward + backward + Trainer step.
+    let rn_cfg = ResNetConfig {
+        in_channels: 3,
+        num_classes: 10,
+        stem_channels: 16,
+        stem_kernel: 3,
+        stem_stride: 1,
+        stem_padding: 1,
+        use_stem_maxpool: false,
+        stage_channels: [16, 32, 64],
+        stage_blocks: [2, 2, 2],
+        stage_strides: [1, 2, 2],
+    }
+    let srn = bml.torch.Session.new()
+    let rn = ResNet.new(mut srn, 6060, rn_cfg)?
+    let rn_param_mark = bml.torch.Session.node_count(srn)
+    let x_rn = bml.torch.Session.leaf_4d(mut srn, 4, 3, 32, 32, std.Vec.filled<f64>(4 * 3 * 32 * 32, 0.2))?
+    let rn_pred_mark = bml.torch.Session.node_count(srn)
+    let rn_preds = ResNet.predict_classes(rn, mut srn, x_rn)?
+    assert rn_preds.len() == 4
+    assert bml.torch.Session.node_count(srn) == rn_pred_mark
+
+    let tr_cfg = bml.torch.FitConfig.default(0.001, 0.01, 1, 4)
+    let trainer = bml.torch.Trainer.new(srn, ResNet.param_names(rn), ResNet.parameters(rn), tr_cfg)?
+    let rn_logits = ResNet.forward_mode(mut rn, mut srn, x_rn, bml.torch.Trainer.mode(trainer))?
+    let rn_fwd_nodes = bml.torch.Session.node_count(srn) - rn_pred_mark
+    // 6 basic blocks + stem + pool + flatten + head uses < 60 nodes total thanks to single-node BatchNorm2d!
+    assert rn_fwd_nodes < 60
+    let rn_loss = bml.torch.cross_entropy_indices(mut srn, rn_logits, [0, 3, 7, 1], 0.1)?
+    let step_out = bml.torch.Trainer.backward_and_step(mut trainer, mut srn, rn_loss)?
+    assert step_out.stepped && step_out.global_step == 1
+    assert bml.torch.Session.node_count(srn) == rn_param_mark
 }

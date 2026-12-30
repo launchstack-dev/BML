@@ -138,7 +138,7 @@ test "GGUF loader rejects bad magic, truncation, and missing tensors" {
     bad_magic[0] = 'X'
     let e1 = try { let _ = inspect_gguf(bad_magic)?; false } catch {
         bml.core.Error.InvalidFormat => true
-        _ => false
+        _ => ?
     }
     assert e1
 
@@ -149,7 +149,7 @@ test "GGUF loader rejects bad magic, truncation, and missing tensors" {
         false
     } catch {
         bml.core.Error.InvalidFormat => true
-        _ => false
+        _ => ?
     }
     assert e2
 
@@ -159,7 +159,7 @@ test "GGUF loader rejects bad magic, truncation, and missing tensors" {
         false
     } catch {
         bml.core.Error.InvalidConfig { code: 404 } => true
-        _ => false
+        _ => ?
     }
     assert e3
 }

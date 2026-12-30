@@ -158,10 +158,9 @@ priv fn vjp_loss_bridge(
 
 // --- Differentiable speech activations and log-softmax ---
 
-/// Differentiable SiLU (Swish) activation: `x * sigmoid(x)`.
+/// Differentiable SiLU (Swish) activation: `x * sigmoid(x)` via native `bml.torch.silu`.
 pub fn silu(mut s: bml.torch.Session, x_id: u64) -> u64 fails { bml.core.Error } {
-    let sig = bml.torch.sigmoid(mut s, x_id)?
-    bml.torch.mul(mut s, x_id, sig)?
+    bml.torch.silu(mut s, x_id)?
 }
 
 /// Differentiable Gated Linear Unit (GLU) splitting the last dimension in half:
@@ -344,26 +343,20 @@ pub fn ConformerConvModule.forward(
     let gated_3d = bml.torch.reshape_3d(mut s, gated, b, seq_len, m.d_model)?
     let x_bct = transpose_btc_to_bct(mut s, gated_3d, b, seq_len, m.d_model)?
 
-    // True depthwise 1D convolution across each channel independently.
-    let acc_dw: u64 = 0
-    for c in 0..m.d_model {
-        let xc_2d = bml.torch.slice_cols(mut s, x_bct, c * seq_len, (c + 1) * seq_len)?
-        let xc_3d = bml.torch.reshape_3d(mut s, xc_2d, b, 1, seq_len)?
-        let wc_2d = bml.torch.slice_rows(mut s, m.dw_weight, c, c + 1)?
-        let wc_3d = bml.torch.reshape_3d(mut s, wc_2d, 1, 1, m.kernel_size)?
-        let yc_3d = bml.torch.conv1d(mut s, xc_3d, wc_3d, .None, 1, pad)?
-        let yc_2d = bml.torch.reshape(mut s, yc_3d, b, seq_len)?
-        if c == 0 {
-            acc_dw = yc_2d
-        } else {
-            acc_dw = bml.torch.concat_cols(mut s, acc_dw, yc_2d)?
-        }
-    }
-    let dw_bct = bml.torch.reshape_3d(mut s, acc_dw, b, m.d_model, seq_len)?
+    // Single-node grouped depthwise 1D convolution (`groups = d_model`) with fused bias.
+    let dw_bct = bml.torch.conv1d_ex(
+        mut s,
+        x_bct,
+        m.dw_weight,
+        .Some(m.dw_bias),
+        1,
+        pad,
+        1,
+        m.d_model,
+    )?
     let dw_btc = transpose_bct_to_btc(mut s, dw_bct, b, m.d_model, seq_len)?
     let dw_2d = bml.torch.reshape(mut s, dw_btc, b * seq_len, m.d_model)?
-    let dw_biased = bml.torch.add(mut s, dw_2d, m.dw_bias)?
-    let normed = bml.torch.layer_norm_affine(mut s, dw_biased, m.conv_norm_gamma, m.conv_norm_beta, m.eps)?
+    let normed = bml.torch.layer_norm_affine(mut s, dw_2d, m.conv_norm_gamma, m.conv_norm_beta, m.eps)?
     let activated = silu(mut s, normed)?
     let out_2d = bml.torch.Linear.forward(m.pw_conv2, mut s, activated)?
     bml.torch.reshape_3d(mut s, out_2d, b, seq_len, m.d_model)?
@@ -395,6 +388,7 @@ pub struct ConformerBlock {
     pub ffn_dim: u64
     pub conv_kernel_size: u64
     pub eps: f64
+    pub drop_prob: f64 = 0.0
 }
 
 /// Construct a `ConformerBlock` on `s` initialized deterministically from `SplitMix64(seed)`.
@@ -546,6 +540,38 @@ pub fn ConformerBlock.load(
     bml.torch.Session.load_param_map(mut s, ConformerBlock.param_names(), ConformerBlock.parameters(block), pmap)?
 }
 
+/// Return a copy of `block` configured with residual-branch dropout `drop_prob` (`0 <= p < 1`).
+pub fn ConformerBlock.with_dropout(
+    block: ConformerBlock,
+    drop_prob: f64,
+) -> ConformerBlock fails { bml.core.Error } {
+    if !drop_prob.is_finite() || drop_prob < 0.0 || drop_prob >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_SPEECH_CONFIG }
+    }
+    ConformerBlock {
+        ffn1_norm_gamma: block.ffn1_norm_gamma,
+        ffn1_norm_beta: block.ffn1_norm_beta,
+        ffn1_w1: block.ffn1_w1,
+        ffn1_w2: block.ffn1_w2,
+        mhsa_norm_gamma: block.mhsa_norm_gamma,
+        mhsa_norm_beta: block.mhsa_norm_beta,
+        self_attn: block.self_attn.clone(),
+        conv_module: block.conv_module.clone(),
+        ffn2_norm_gamma: block.ffn2_norm_gamma,
+        ffn2_norm_beta: block.ffn2_norm_beta,
+        ffn2_w1: block.ffn2_w1,
+        ffn2_w2: block.ffn2_w2,
+        final_norm_gamma: block.final_norm_gamma,
+        final_norm_beta: block.final_norm_beta,
+        d_model: block.d_model,
+        num_heads: block.num_heads,
+        ffn_dim: block.ffn_dim,
+        conv_kernel_size: block.conv_kernel_size,
+        eps: block.eps,
+        drop_prob,
+    }
+}
+
 priv fn macaron_ffn_half_step(
     mut s: bml.torch.Session,
     x_3d_id: u64,
@@ -557,24 +583,35 @@ priv fn macaron_ffn_half_step(
     w1: bml.torch.Linear,
     w2: bml.torch.Linear,
     eps: f64,
+    drop_prob: f64,
+    mode: bml.torch.TrainMode,
+    seed: u64,
 ) -> u64 fails { bml.core.Error } {
     let x_2d = bml.torch.reshape(mut s, x_3d_id, b * seq_len, d_model)?
     let ln = bml.torch.layer_norm_affine(mut s, x_2d, norm_gamma, norm_beta, eps)?
     let h1 = bml.torch.Linear.forward(w1, mut s, ln)?
     let act = silu(mut s, h1)?
-    let h2 = bml.torch.Linear.forward(w2, mut s, act)?
+    let h2_raw = bml.torch.Linear.forward(w2, mut s, act)?
+    let h2 = if drop_prob > 0.0 && mode.is_train() {
+        bml.torch.dropout_mode(mut s, h2_raw, drop_prob, mode, seed)?
+    } else {
+        h2_raw
+    };
     let half = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(1, 1, [0.5])?)?
     let scaled_2d = bml.torch.mul(mut s, h2, half)?
     let scaled_3d = bml.torch.reshape_3d(mut s, scaled_2d, b, seq_len, d_model)?
     bml.torch.add(mut s, x_3d_id, scaled_3d)?
 }
 
-/// Forward pass of `ConformerBlock` over a 3D `(B, T, d_model)` or 2D `(T, d_model)` tensor.
-pub fn ConformerBlock.forward(
+/// Mode-aware forward pass of `ConformerBlock` propagating `bml.torch.TrainMode`.
+@overflow(wrap)
+pub fn ConformerBlock.forward_mode(
     block: ConformerBlock,
     mut s: bml.torch.Session,
     x_id: u64,
     mask: bml.torch.AttentionMask,
+    mode: bml.torch.TrainMode,
+    seed: u64,
 ) -> u64 fails { bml.core.Error } {
     let sh = bml.torch.Session.shape_nd(s, x_id)?
     let rank = sh.ndim()
@@ -605,17 +642,30 @@ pub fn ConformerBlock.forward(
         block.ffn1_w1,
         block.ffn1_w2,
         block.eps,
+        block.drop_prob,
+        mode,
+        seed ^ 0x9E3779B97F4A7C15u64,
     )?
 
     // 2. Pre-norm Multi-Head Self-Attention with residual connection.
     let x1_2d = bml.torch.reshape(mut s, x1, b * seq_len, block.d_model)?
     let mhsa_ln_2d = bml.torch.layer_norm_affine(mut s, x1_2d, block.mhsa_norm_gamma, block.mhsa_norm_beta, block.eps)?
     let mhsa_ln_3d = bml.torch.reshape_3d(mut s, mhsa_ln_2d, b, seq_len, block.d_model)?
-    let attn_out = bml.torch.MultiHeadAttention.forward_self(block.self_attn, mut s, mhsa_ln_3d, mask)?
+    let attn_raw = bml.torch.MultiHeadAttention.forward_self(block.self_attn, mut s, mhsa_ln_3d, mask)?
+    let attn_out = if block.drop_prob > 0.0 && mode.is_train() {
+        bml.torch.dropout_mode(mut s, attn_raw, block.drop_prob, mode, seed ^ 0xBF58476D1CE4E5B9u64)?
+    } else {
+        attn_raw
+    };
     let x2 = bml.torch.add(mut s, x1, attn_out)?
 
     // 3. Depthwise-separable convolution module with residual connection.
-    let conv_out = ConformerConvModule.forward(block.conv_module, mut s, x2)?
+    let conv_raw = ConformerConvModule.forward(block.conv_module, mut s, x2)?
+    let conv_out = if block.drop_prob > 0.0 && mode.is_train() {
+        bml.torch.dropout_mode(mut s, conv_raw, block.drop_prob, mode, seed ^ 0x94D049BB133111EBu64)?
+    } else {
+        conv_raw
+    };
     let x3 = bml.torch.add(mut s, x2, conv_out)?
 
     // 4. Second macaron half-step FFN.
@@ -630,6 +680,9 @@ pub fn ConformerBlock.forward(
         block.ffn2_w1,
         block.ffn2_w2,
         block.eps,
+        block.drop_prob,
+        mode,
+        seed ^ 0xD6E8FEB86659FD93u64,
     )?
 
     // 5. Final LayerNorm.
@@ -640,6 +693,16 @@ pub fn ConformerBlock.forward(
     } else {
         out_2d
     }
+}
+
+/// Forward pass of `ConformerBlock` over a 3D `(B, T, d_model)` or 2D `(T, d_model)` tensor.
+pub fn ConformerBlock.forward(
+    block: ConformerBlock,
+    mut s: bml.torch.Session,
+    x_id: u64,
+    mask: bml.torch.AttentionMask,
+) -> u64 fails { bml.core.Error } {
+    ConformerBlock.forward_mode(block, mut s, x_id, mask, bml.torch.TrainMode.Eval, 0)?
 }
 
 /// Multi-layer Conformer speech encoder:
@@ -656,6 +719,7 @@ pub struct ConformerEncoder {
     pub conv_kernel_size: u64
     pub num_layers: u64
     pub eps: f64
+    pub drop_prob: f64 = 0.0
 }
 
 /// Construct a `ConformerEncoder` with `num_layers` stacked `ConformerBlock` layers.
@@ -748,14 +812,43 @@ pub fn ConformerEncoder.load(
     bml.torch.Session.load_param_map(mut s, ConformerEncoder.param_names(enc), ConformerEncoder.parameters(enc), pmap)?
 }
 
-/// Forward pass of `ConformerEncoder` over a 3D `(B, T, input_dim)` or 2D
-/// `(T, input_dim)` acoustic feature sequence, returning `(B, T, d_model)` or
-/// `(T, d_model)`.
-pub fn ConformerEncoder.forward(
+/// Return a copy of `enc` with input and per-block residual dropout set to `drop_prob`.
+pub fn ConformerEncoder.with_dropout(
+    enc: ConformerEncoder,
+    drop_prob: f64,
+) -> ConformerEncoder fails { bml.core.Error } {
+    if !drop_prob.is_finite() || drop_prob < 0.0 || drop_prob >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_SPEECH_CONFIG }
+    }
+    let blocks = std.Vec.with_capacity<ConformerBlock>(enc.blocks.len())
+    for i in 0..enc.blocks.len() {
+        blocks.push(ConformerBlock.with_dropout(enc.blocks[i], drop_prob)?)
+    }
+    ConformerEncoder {
+        input_proj: enc.input_proj,
+        blocks,
+        final_norm_gamma: enc.final_norm_gamma,
+        final_norm_beta: enc.final_norm_beta,
+        input_dim: enc.input_dim,
+        d_model: enc.d_model,
+        num_heads: enc.num_heads,
+        ffn_dim: enc.ffn_dim,
+        conv_kernel_size: enc.conv_kernel_size,
+        num_layers: enc.num_layers,
+        eps: enc.eps,
+        drop_prob,
+    }
+}
+
+/// Mode-aware forward pass of `ConformerEncoder` propagating `bml.torch.TrainMode`.
+@overflow(wrap)
+pub fn ConformerEncoder.forward_mode(
     enc: ConformerEncoder,
     mut s: bml.torch.Session,
     x_id: u64,
     mask: bml.torch.AttentionMask,
+    mode: bml.torch.TrainMode,
+    seed: u64,
 ) -> u64 fails { bml.core.Error } {
     let sh = bml.torch.Session.shape_nd(s, x_id)?
     let rank = sh.ndim()
@@ -773,10 +866,16 @@ pub fn ConformerEncoder.forward(
     } else {
         x_id
     }
-    let proj_2d = bml.torch.Linear.forward(enc.input_proj, mut s, x_2d)?
+    let proj_raw = bml.torch.Linear.forward(enc.input_proj, mut s, x_2d)?
+    let proj_2d = if enc.drop_prob > 0.0 && mode.is_train() {
+        bml.torch.dropout_mode(mut s, proj_raw, enc.drop_prob, mode, seed)?
+    } else {
+        proj_raw
+    };
     let cur = bml.torch.reshape_3d(mut s, proj_2d, b, seq_len, enc.d_model)?
     for i in 0..enc.blocks.len() {
-        cur = ConformerBlock.forward(enc.blocks[i], mut s, cur, mask)?
+        let blk_seed = seed ^ ((i + 1) * 0x9E3779B97F4A7C15u64)
+        cur = ConformerBlock.forward_mode(enc.blocks[i], mut s, cur, mask, mode, blk_seed)?
     }
     let cur_2d = bml.torch.reshape(mut s, cur, b * seq_len, enc.d_model)?
     let out_2d = bml.torch.layer_norm_affine(mut s, cur_2d, enc.final_norm_gamma, enc.final_norm_beta, enc.eps)?
@@ -785,6 +884,18 @@ pub fn ConformerEncoder.forward(
     } else {
         out_2d
     }
+}
+
+/// Forward pass of `ConformerEncoder` over a 3D `(B, T, input_dim)` or 2D
+/// `(T, input_dim)` acoustic feature sequence, returning `(B, T, d_model)` or
+/// `(T, d_model)`.
+pub fn ConformerEncoder.forward(
+    enc: ConformerEncoder,
+    mut s: bml.torch.Session,
+    x_id: u64,
+    mask: bml.torch.AttentionMask,
+) -> u64 fails { bml.core.Error } {
+    ConformerEncoder.forward_mode(enc, mut s, x_id, mask, bml.torch.TrainMode.Eval, 0)?
 }
 
 // ============================================================================
@@ -1595,26 +1706,11 @@ pub fn RnntModel.join(
     let je_all = bml.torch.Linear.forward(model.joint_enc, mut s, enc_2d)?
     let jp_all = bml.torch.Linear.forward(model.joint_pred, mut s, pred_2d)?
 
-    let combined_all: u64 = 0
-    for bi in 0..b {
-        let je_b = bml.torch.slice_rows(mut s, je_all, bi * t_len, (bi + 1) * t_len)?
-        let jp_b = bml.torch.slice_rows(mut s, jp_all, bi * u_p1, (bi + 1) * u_p1)?
-        let batch_grid: u64 = 0
-        for t in 0..t_len {
-            let je_bt = bml.torch.slice_rows(mut s, je_b, t, t + 1)?
-            let sum_bt = bml.torch.add(mut s, jp_b, je_bt)?
-            if t == 0 {
-                batch_grid = sum_bt
-            } else {
-                batch_grid = bml.torch.concat_rows(mut s, batch_grid, sum_bt)?
-            }
-        }
-        if bi == 0 {
-            combined_all = batch_grid
-        } else {
-            combined_all = bml.torch.concat_rows(mut s, combined_all, batch_grid)?
-        }
-    }
+    // Broadcasted 4D joint lattice addition: [B, T, 1, D] + [B, 1, U + 1, D] -> [B, T, U + 1, D].
+    let je_4d = bml.torch.reshape_4d(mut s, je_all, b, t_len, 1, model.joint_dim)?
+    let jp_4d = bml.torch.reshape_4d(mut s, jp_all, b, 1, u_p1, model.joint_dim)?
+    let sum_4d = bml.torch.add_4d_broadcast(mut s, je_4d, jp_4d)?
+    let combined_all = bml.torch.reshape(mut s, sum_4d, b * t_len * u_p1, model.joint_dim)?
 
     let act = bml.torch.tanh(mut s, combined_all)?
     let logits_2d = bml.torch.Linear.forward(model.joint_out, mut s, act)?
@@ -1691,9 +1787,10 @@ priv fn rnnt_argmax_row(vals: [f64]) -> u64 {
     best_idx
 }
 
-/// Streaming greedy RNN-T decoding (Graves, 2012) under `no_grad` over 3D
-/// `(B, T, input_dim)` features, emitting up to `max_symbols_per_step`
-/// non-blank tokens per encoder frame.
+/// Streaming greedy RNN-T decoding (Graves, 2012) under leak-free scoped `no_grad`
+/// over 3D `(B, T, input_dim)` features, emitting up to `max_symbols_per_step`
+/// non-blank tokens per encoder frame and leaving `0` leaked tape nodes on `s`.
+@overflow(wrap)
 pub fn RnntModel.greedy_decode(
     model: RnntModel,
     mut s: bml.torch.Session,
@@ -1707,14 +1804,16 @@ pub fn RnntModel.greedy_decode(
     let b = btd.0
     let t_len = btd.1
 
-    let guard = bml.torch.Session.enter_no_grad(mut s)
+    let scope = bml.torch.Session.enter_no_grad_scoped(mut s)
     let decode_res = try {
         let enc_3d = RnntModel.encode_features(model, mut s, x_id)?
         let enc_2d = bml.torch.reshape(mut s, enc_3d, b * t_len, model.enc_dim)?
         let je_all = bml.torch.Linear.forward(model.joint_enc, mut s, enc_2d)?
+        let batch_mark = bml.torch.Session.node_count(s)
 
         let hyps: Vec<Vec<u64>> = []
         for bi in 0..b {
+            bml.torch.Session.truncate(mut s, batch_mark)?
             let hyp: Vec<u64> = []
             let h_cur = bml.torch.Session.leaf(mut s, bml.array.Array.zeros(.F64, 1, model.pred_dim)?)?
             let c_cur = bml.torch.Session.leaf(mut s, bml.array.Array.zeros(.F64, 1, model.pred_dim)?)?
@@ -1731,11 +1830,18 @@ pub fn RnntModel.greedy_decode(
                 let je_t = bml.torch.slice_rows(mut s, je_all, bi * t_len + t, bi * t_len + t + 1)?
                 let emitted_here: u64 = 0
                 while emitted_here < max_symbols_per_step {
+                    let step_mark = bml.torch.Session.node_count(s)
                     let sum_j = bml.torch.add(mut s, je_t, jp)?
                     let act_j = bml.torch.tanh(mut s, sum_j)?
                     let logits_j = bml.torch.Linear.forward(model.joint_out, mut s, act_j)?
-                    let row = bml.torch.Session.tensor_vec(s, logits_j)?
-                    let tok = rnnt_argmax_row(row.view_of())
+                    let tok = match bml.torch.Session.value_f64_slice(s, logits_j)? {
+                        .Some(row_s) => rnnt_argmax_row(row_s),
+                        .None => {
+                            let row = bml.torch.Session.tensor_vec(s, logits_j)?
+                            rnnt_argmax_row(row.view_of())
+                        }
+                    }
+                    bml.torch.Session.truncate(mut s, step_mark)?
                     if tok == model.blank {
                         break
                     }
@@ -1753,6 +1859,6 @@ pub fn RnntModel.greedy_decode(
         }
         hyps
     }
-    bml.torch.Session.exit_no_grad(mut s, guard)
+    bml.torch.Session.exit_no_grad_scoped(mut s, scope)
     decode_res?
 }

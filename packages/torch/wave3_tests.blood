@@ -103,13 +103,13 @@ test "TensorShape N-D metadata and reshape_nd concat_rows concat_cols gradients"
     let gx = s.grad_vec(x)?
     let x_orig = s.tensor(x)?
     for k in 0..x_orig.len() {
-        s.set_param(x, w3_perturb_linear(x_orig.clone(), k, W3_FD_H)?)?
+        s.set_param(x, w3_perturb_linear(x_orig, k, W3_FD_H)?)?
         let tp1 = tanh(mut s, x)?
         let sp1 = add(mut s, x, tp1)?
         let p_id = reshape_3d(mut s, sp1, 2, 4, 3)?
         let lp = w3_mse_scalar(mut s, p_id, t)?
 
-        s.set_param(x, w3_perturb_linear(x_orig.clone(), k, -W3_FD_H)?)?
+        s.set_param(x, w3_perturb_linear(x_orig, k, -W3_FD_H)?)?
         let tm1 = tanh(mut s, x)?
         let sm1 = add(mut s, x, tm1)?
         let m_id = reshape_3d(mut s, sm1, 2, 4, 3)?
@@ -122,8 +122,8 @@ test "TensorShape N-D metadata and reshape_nd concat_rows concat_cols gradients"
     let s2 = Session.new()
     let a0 = bml.array.Array.from_f64(2, 2, [0.3, -0.5, 0.7, 0.2])?
     let b0 = bml.array.Array.from_f64(2, 2, [-0.4, 0.8, 0.1, -0.9])?
-    let a = s2.param(a0.clone())?
-    let b = s2.param(b0.clone())?
+    let a = s2.param(a0)?
+    let b = s2.param(b0)?
     let cr_chk = concat_rows(mut s2, a, b)?
     assert s2.tensor(cr_chk)?.shape() == (4, 2)
     let cc_chk = concat_cols(mut s2, a, b)?
@@ -135,20 +135,20 @@ test "TensorShape N-D metadata and reshape_nd concat_rows concat_cols gradients"
     let ga = s2.grad_vec(a)?
     let gb = s2.grad_vec(b)?
     for k in 0..4 {
-        s2.set_param(a, w3_perturb_linear(a0.clone(), k, W3_FD_H)?)?
+        s2.set_param(a, w3_perturb_linear(a0, k, W3_FD_H)?)?
         let yp = w3_concat_combo_forward(mut s2, a, b)?
         let lp = w3_mse_scalar(mut s2, yp, t2)?
-        s2.set_param(a, w3_perturb_linear(a0.clone(), k, -W3_FD_H)?)?
+        s2.set_param(a, w3_perturb_linear(a0, k, -W3_FD_H)?)?
         let ym = w3_concat_combo_forward(mut s2, a, b)?
         let lm = w3_mse_scalar(mut s2, ym, t2)?
         assert (ga[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
     }
     s2.set_param(a, a0)?
     for k in 0..4 {
-        s2.set_param(b, w3_perturb_linear(b0.clone(), k, W3_FD_H)?)?
+        s2.set_param(b, w3_perturb_linear(b0, k, W3_FD_H)?)?
         let yp = w3_concat_combo_forward(mut s2, a, b)?
         let lp = w3_mse_scalar(mut s2, yp, t2)?
-        s2.set_param(b, w3_perturb_linear(b0.clone(), k, -W3_FD_H)?)?
+        s2.set_param(b, w3_perturb_linear(b0, k, -W3_FD_H)?)?
         let ym = w3_concat_combo_forward(mut s2, a, b)?
         let lm = w3_mse_scalar(mut s2, ym, t2)?
         assert (gb[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
@@ -180,10 +180,10 @@ test "Conv2d forward and finite difference gradients with and without bias" {
         let orig = s.tensor(pid)?
         let grad = s.grad_vec(pid)?
         for k in 0..orig.len() {
-            s.set_param(pid, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+            s.set_param(pid, w3_perturb_linear(orig, k, W3_FD_H)?)?
             let yp = Conv2d.forward(conv, mut s, x)?
             let lp = w3_mse_scalar(mut s, yp, t)?
-            s.set_param(pid, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+            s.set_param(pid, w3_perturb_linear(orig, k, -W3_FD_H)?)?
             let ym = Conv2d.forward(conv, mut s, x)?
             let lm = w3_mse_scalar(mut s, ym, t)?
             assert (grad[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
@@ -205,10 +205,10 @@ test "Conv2d forward and finite difference gradients with and without bias" {
         let orig = s2.tensor(pid)?
         let grad = s2.grad_vec(pid)?
         for k in 0..orig.len() {
-            s2.set_param(pid, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+            s2.set_param(pid, w3_perturb_linear(orig, k, W3_FD_H)?)?
             let yp = Conv2d.forward(conv2, mut s2, x2)?
             let lp = w3_mse_scalar(mut s2, yp, t2)?
-            s2.set_param(pid, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+            s2.set_param(pid, w3_perturb_linear(orig, k, -W3_FD_H)?)?
             let ym = Conv2d.forward(conv2, mut s2, x2)?
             let lm = w3_mse_scalar(mut s2, ym, t2)?
             assert (grad[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
@@ -236,10 +236,10 @@ test "MaxPool2d AvgPool2d AdaptiveAvgPool2d and Flatten finite difference gradie
     let orig1 = s1.tensor(x1)?
     let g1 = s1.grad_vec(x1)?
     for k in 0..orig1.len() {
-        s1.set_param(x1, w3_perturb_linear(orig1.clone(), k, W3_FD_H)?)?
+        s1.set_param(x1, w3_perturb_linear(orig1, k, W3_FD_H)?)?
         let yp = MaxPool2d.forward(mp, mut s1, x1)?
         let lp = w3_mse_scalar(mut s1, yp, t1)?
-        s1.set_param(x1, w3_perturb_linear(orig1.clone(), k, -W3_FD_H)?)?
+        s1.set_param(x1, w3_perturb_linear(orig1, k, -W3_FD_H)?)?
         let ym = MaxPool2d.forward(mp, mut s1, x1)?
         let lm = w3_mse_scalar(mut s1, ym, t1)?
         assert (g1[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
@@ -259,10 +259,10 @@ test "MaxPool2d AvgPool2d AdaptiveAvgPool2d and Flatten finite difference gradie
         let orig2 = s2.tensor(x2)?
         let g2 = s2.grad_vec(x2)?
         for k in 0..orig2.len() {
-            s2.set_param(x2, w3_perturb_linear(orig2.clone(), k, W3_FD_H)?)?
+            s2.set_param(x2, w3_perturb_linear(orig2, k, W3_FD_H)?)?
             let yp = AvgPool2d.forward(ap, mut s2, x2)?
             let lp = w3_mse_scalar(mut s2, yp, t2)?
-            s2.set_param(x2, w3_perturb_linear(orig2.clone(), k, -W3_FD_H)?)?
+            s2.set_param(x2, w3_perturb_linear(orig2, k, -W3_FD_H)?)?
             let ym = AvgPool2d.forward(ap, mut s2, x2)?
             let lm = w3_mse_scalar(mut s2, ym, t2)?
             assert (g2[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
@@ -289,10 +289,10 @@ test "MaxPool2d AvgPool2d AdaptiveAvgPool2d and Flatten finite difference gradie
         let orig = s3.tensor(pid)?
         let grad = s3.grad_vec(pid)?
         for k in 0..orig.len() {
-            s3.set_param(pid, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+            s3.set_param(pid, w3_perturb_linear(orig, k, W3_FD_H)?)?
             let yp = w3_aap_flat_head_forward(aap, fl, head, mut s3, x3)?
             let lp = w3_mse_scalar(mut s3, yp, t3)?
-            s3.set_param(pid, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+            s3.set_param(pid, w3_perturb_linear(orig, k, -W3_FD_H)?)?
             let ym = w3_aap_flat_head_forward(aap, fl, head, mut s3, x3)?
             let lm = w3_mse_scalar(mut s3, ym, t3)?
             assert (grad[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
@@ -323,17 +323,17 @@ test "Embedding lookup scatter-add finite difference gradients and bounds" {
     // Row 1 was never indexed so its gradient must be identically zero.
     assert gw[3] == 0.0 && gw[4] == 0.0 && gw[5] == 0.0
     for k in 0..orig.len() {
-        s.set_param(emb.weight, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+        s.set_param(emb.weight, w3_perturb_linear(orig, k, W3_FD_H)?)?
         let yp = Embedding.forward_batch(emb, mut s, 2, 3, tokens)?
         let lp = w3_mse_scalar(mut s, yp, t)?
-        s.set_param(emb.weight, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+        s.set_param(emb.weight, w3_perturb_linear(orig, k, -W3_FD_H)?)?
         let ym = Embedding.forward_batch(emb, mut s, 2, 3, tokens)?
         let lm = w3_mse_scalar(mut s, ym, t)?
         assert (gw[k] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
     }
     s.set_param(emb.weight, orig)?
 
-    let oob = try { Embedding.forward(emb, mut s, [0u64, 4])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 4, len: 4 } => true, _ => false }
+    let oob = try { Embedding.forward(emb, mut s, [0u64, 4])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 4, len: 4 } => true, _ => ? }
     assert oob
 }
 
@@ -358,11 +358,11 @@ test "RnnCell and Rnn tanh and relu finite difference gradients through time" {
             let orig = s.tensor(pid)?
             let grad = s.grad_vec(pid)?
             for k in 0..orig.len() {
-                s.set_param(pid, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+                s.set_param(pid, w3_perturb_linear(orig, k, W3_FD_H)?)?
                 let rp = Rnn.forward(rnn, mut s, x, .Some(h0))?
                 let lp_id = w3_pair_mse_loss(mut s, rp.0, t_seq, rp.1, t_last)?
                 let lp = s.tensor(lp_id)?.get(0, 0)?
-                s.set_param(pid, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+                s.set_param(pid, w3_perturb_linear(orig, k, -W3_FD_H)?)?
                 let rm = Rnn.forward(rnn, mut s, x, .Some(h0))?
                 let lm_id = w3_pair_mse_loss(mut s, rm.0, t_seq, rm.1, t_last)?
                 let lm = s.tensor(lm_id)?.get(0, 0)?
@@ -393,11 +393,11 @@ test "GruCell Gru LstmCell and Lstm finite difference gradients through time" {
         let orig = sg.tensor(pid)?
         let grad = sg.grad_vec(pid)?
         for k in 0..orig.len() {
-            sg.set_param(pid, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+            sg.set_param(pid, w3_perturb_linear(orig, k, W3_FD_H)?)?
             let rp = Gru.forward(gru, mut sg, xg, .Some(h0g))?
             let lp_id = w3_pair_mse_loss(mut sg, rp.0, tg_seq, rp.1, tg_last)?
             let lp = sg.tensor(lp_id)?.get(0, 0)?
-            sg.set_param(pid, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+            sg.set_param(pid, w3_perturb_linear(orig, k, -W3_FD_H)?)?
             let rm = Gru.forward(gru, mut sg, xg, .Some(h0g))?
             let lm_id = w3_pair_mse_loss(mut sg, rm.0, tg_seq, rm.1, tg_last)?
             let lm = sg.tensor(lm_id)?.get(0, 0)?
@@ -426,11 +426,11 @@ test "GruCell Gru LstmCell and Lstm finite difference gradients through time" {
         let orig = sl.tensor(pid)?
         let grad = sl.grad_vec(pid)?
         for k in 0..orig.len() {
-            sl.set_param(pid, w3_perturb_linear(orig.clone(), k, W3_FD_H)?)?
+            sl.set_param(pid, w3_perturb_linear(orig, k, W3_FD_H)?)?
             let rp = Lstm.forward(lstm, mut sl, xl, .Some((h0l, c0l)))?
             let lp_id = w3_pair_mse_loss(mut sl, rp.0, tl_seq, rp.2, tl_c)?
             let lp = sl.tensor(lp_id)?.get(0, 0)?
-            sl.set_param(pid, w3_perturb_linear(orig.clone(), k, -W3_FD_H)?)?
+            sl.set_param(pid, w3_perturb_linear(orig, k, -W3_FD_H)?)?
             let rm = Lstm.forward(lstm, mut sl, xl, .Some((h0l, c0l)))?
             let lm_id = w3_pair_mse_loss(mut sl, rm.0, tl_seq, rm.2, tl_c)?
             let lm = sl.tensor(lm_id)?.get(0, 0)?
@@ -465,10 +465,10 @@ test "scaled_dot_product_attention finite difference gradients for none causal a
             let orig = s.tensor(pid)?
             let grad = s.grad_vec(pid)?
             for idx in 0..orig.len() {
-                s.set_param(pid, w3_perturb_linear(orig.clone(), idx, W3_FD_H)?)?
+                s.set_param(pid, w3_perturb_linear(orig, idx, W3_FD_H)?)?
                 let yp = scaled_dot_product_attention(mut s, q, k, v, mask)?
                 let lp = w3_mse_scalar(mut s, yp, t)?
-                s.set_param(pid, w3_perturb_linear(orig.clone(), idx, -W3_FD_H)?)?
+                s.set_param(pid, w3_perturb_linear(orig, idx, -W3_FD_H)?)?
                 let ym = scaled_dot_product_attention(mut s, q, k, v, mask)?
                 let lm = w3_mse_scalar(mut s, ym, t)?
                 assert (grad[idx] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
@@ -492,10 +492,10 @@ test "scaled_dot_product_attention finite difference gradients for none causal a
         let orig = sm.tensor(pid)?
         let grad = sm.grad_vec(pid)?
         for idx in 0..orig.len() {
-            sm.set_param(pid, w3_perturb_linear(orig.clone(), idx, W3_FD_H)?)?
+            sm.set_param(pid, w3_perturb_linear(orig, idx, W3_FD_H)?)?
             let yp = scaled_dot_product_attention(mut sm, q4, k4, v4, .Additive(m2))?
             let lp = w3_mse_scalar(mut sm, yp, tm)?
-            sm.set_param(pid, w3_perturb_linear(orig.clone(), idx, -W3_FD_H)?)?
+            sm.set_param(pid, w3_perturb_linear(orig, idx, -W3_FD_H)?)?
             let ym = scaled_dot_product_attention(mut sm, q4, k4, v4, .Additive(m2))?
             let lm = w3_mse_scalar(mut sm, ym, tm)?
             assert (grad[idx] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
@@ -523,10 +523,10 @@ test "MultiHeadAttention and TransformerEncoderLayer finite difference gradients
         let orig = s1.tensor(pid)?
         let grad = s1.grad_vec(pid)?
         for idx in 0..orig.len() {
-            s1.set_param(pid, w3_perturb_linear(orig.clone(), idx, W3_FD_H)?)?
+            s1.set_param(pid, w3_perturb_linear(orig, idx, W3_FD_H)?)?
             let yp = MultiHeadAttention.forward_self(mha, mut s1, x1, .Causal)?
             let lp = w3_mse_scalar(mut s1, yp, t1)?
-            s1.set_param(pid, w3_perturb_linear(orig.clone(), idx, -W3_FD_H)?)?
+            s1.set_param(pid, w3_perturb_linear(orig, idx, -W3_FD_H)?)?
             let ym = MultiHeadAttention.forward_self(mha, mut s1, x1, .Causal)?
             let lm = w3_mse_scalar(mut s1, ym, t1)?
             assert (grad[idx] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
@@ -544,7 +544,7 @@ test "MultiHeadAttention and TransformerEncoderLayer finite difference gradients
 
     let y2 = TransformerEncoderLayer.forward(enc, mut s2, x2, .None)?
     assert s2.shape_3d(y2)? == (2, 3, 4)
-    let t2_init = Session.leaf(mut s2, t2_arr.clone())?
+    let t2_init = Session.leaf(mut s2, t2_arr)?
     let l2 = mse(mut s2, y2, t2_init)?
     s2.backward(l2)?
 
@@ -560,13 +560,13 @@ test "MultiHeadAttention and TransformerEncoderLayer finite difference gradients
         let grad = enc_grads[ci].clone()
         for idx in 0..orig.len() {
             s2.compact_tape()
-            s2.set_param(pid, w3_perturb_linear(orig.clone(), idx, W3_FD_H)?)?
-            let tp = Session.leaf(mut s2, t2_arr.clone())?
+            s2.set_param(pid, w3_perturb_linear(orig, idx, W3_FD_H)?)?
+            let tp = Session.leaf(mut s2, t2_arr)?
             let yp = TransformerEncoderLayer.forward(enc, mut s2, x2, .None)?
             let lp = w3_mse_scalar(mut s2, yp, tp)?
             s2.compact_tape()
-            s2.set_param(pid, w3_perturb_linear(orig.clone(), idx, -W3_FD_H)?)?
-            let tm = Session.leaf(mut s2, t2_arr.clone())?
+            s2.set_param(pid, w3_perturb_linear(orig, idx, -W3_FD_H)?)?
+            let tm = Session.leaf(mut s2, t2_arr)?
             let ym = TransformerEncoderLayer.forward(enc, mut s2, x2, .None)?
             let lm = w3_mse_scalar(mut s2, ym, tm)?
             assert (grad[idx] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
@@ -589,9 +589,9 @@ test "BatchSampler DataLoader no_grad detach compact_tape and clip_grad_norm" {
     assert BatchSampler.batch_indices(bs_inj, 1)? == [3u64, 0]
     assert BatchSampler.batch_indices(bs_inj, 2)? == [2u64]
 
-    let bad_dup = try { BatchSampler.from_permutation(4, 2, false, [0u64, 1, 1, 2])?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad_dup = try { BatchSampler.from_permutation(4, 2, false, [0u64, 1, 1, 2])?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert bad_dup
-    let bad_oob = try { BatchSampler.from_permutation(4, 2, false, [0u64, 1, 2, 4])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 4, len: 4 } => true, _ => false }
+    let bad_oob = try { BatchSampler.from_permutation(4, 2, false, [0u64, 1, 2, 4])?; false } catch { bml.core.Error.IndexOutOfBounds { index: 4, len: 4 } => true, _ => ? }
     assert bad_oob
 
     let feats = bml.array.Array.from_f64(4, 4, [
@@ -670,16 +670,16 @@ priv fn w3_train_conv_classifier(seed: u64) -> (f64, f64, u64, Vec<f64>) fails {
     let head = Linear.new(mut s, seed + 100, 4, 2)?
     let params = s.parameters()
     let opt = Adam { lr: 0.04, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
-    let state = Adam.init(opt, s, params.clone())
+    let state = Adam.init(opt, s, params)
 
     let x_all0 = Session.leaf_4d(mut s, 8, 1, 4, 4, imgs.to_f64_vec())?
-    let y_all0 = Session.leaf(mut s, labels.clone())?
+    let y_all0 = Session.leaf(mut s, labels)?
     let z0 = w3_conv_net_forward(conv, pool, flat, head, mut s, x_all0)?
     let loss0_id = cross_entropy_logits(mut s, z0, y_all0)?
     let init_loss = s.tensor(loss0_id)?.get(0, 0)?
     s.compact_tape()
 
-    let loader = DataLoader.new_shaped(imgs.clone(), TensorShape.d4(8, 1, 4, 4)?, labels.clone(), 4, true, seed, false)?
+    let loader = DataLoader.new_shaped(imgs.clone(), TensorShape.d4(8, 1, 4, 4)?, labels, 4, .Shuffled(seed), false)?
     for epoch in 0..70 {
         DataLoader.reset_shuffled(mut loader, seed + epoch)
         while DataLoader.next_batch(mut loader)? is .Some(batch) {
@@ -689,7 +689,7 @@ priv fn w3_train_conv_classifier(seed: u64) -> (f64, f64, u64, Vec<f64>) fails {
             s.zero_grad()
             s.backward(loss)?
             let _ = clip_grad_norm(mut s, params, 5.0)?
-            Adam.step(opt, mut s, params.clone(), mut state)?
+            Adam.step(opt, mut s, params, mut state)?
             s.compact_tape()
         }
     }
@@ -752,9 +752,9 @@ priv fn w3_train_sequence_attention(seed: u64) -> (f64, f64, u64) fails { bml.co
     let head = Linear.new(mut s, seed + 33, 12, 2)?
     let params = s.parameters()
     let opt = Adam { lr: 0.03, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
-    let state = Adam.init(opt, s, params.clone())
+    let state = Adam.init(opt, s, params)
 
-    let t0 = Session.leaf(mut s, targets.clone())?
+    let t0 = Session.leaf(mut s, targets)?
     let e0 = Embedding.forward_batch(emb, mut s, 6, 3, tokens)?
     let h0 = TransformerEncoderLayer.forward(enc, mut s, e0, .Causal)?
     let f0 = Flatten.forward(flat, mut s, h0)?
@@ -764,7 +764,7 @@ priv fn w3_train_sequence_attention(seed: u64) -> (f64, f64, u64) fails { bml.co
     s.compact_tape()
 
     for _ in 0..80 {
-        let t_leaf = Session.leaf(mut s, targets.clone())?
+        let t_leaf = Session.leaf(mut s, targets)?
         let x_emb = Embedding.forward_batch(emb, mut s, 6, 3, tokens)?
         let h_enc = TransformerEncoderLayer.forward(enc, mut s, x_emb, .Causal)?
         let f_enc = Flatten.forward(flat, mut s, h_enc)?
@@ -773,7 +773,7 @@ priv fn w3_train_sequence_attention(seed: u64) -> (f64, f64, u64) fails { bml.co
         s.zero_grad()
         s.backward(loss)?
         let _ = clip_grad_norm(mut s, params, 2.0)?
-        Adam.step(opt, mut s, params.clone(), mut state)?
+        Adam.step(opt, mut s, params, mut state)?
         s.compact_tape()
     }
 
@@ -879,15 +879,15 @@ test "sealed codec round-trip and corruption rejection for all Wave 3 layers" {
 
     let flipped = b_enc.clone()
     flipped[b_enc.len() - 1] ^= 1
-    let crc_err = try { decode_param_map(flipped)?; false } catch { bml.core.Error.ChecksumMismatch => true, _ => false }
+    let crc_err = try { decode_param_map(flipped)?; false } catch { bml.core.Error.ChecksumMismatch => true, _ => ? }
     assert crc_err
 
     let truncated = b_enc[0..(b_enc.len() - 5)]
-    let trunc_err = try { decode_param_map(truncated)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let trunc_err = try { decode_param_map(truncated)?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert trunc_err
 
     let before_nb = s2.tensor_vec(conv_nb2.weight)?
-    let count_err = try { Conv2d.load(conv_nb2, mut s2, b_conv_b)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 1, rhs: 2 } => true, _ => false }
+    let count_err = try { Conv2d.load(conv_nb2, mut s2, b_conv_b)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 1, rhs: 2 } => true, _ => ? }
     assert count_err
     assert s2.tensor_vec(conv_nb2.weight)? == before_nb
 
@@ -905,7 +905,7 @@ test "sealed codec round-trip and corruption rejection for all Wave 3 layers" {
     bml.core.push_u64_le(mut bad_payload, std.f64.to_bits(std.f64.NAN))
     let bad_sealed: Vec<u8> = []
     bml.core.seal(bad_payload, mut bad_sealed)
-    let nan_err = try { decode_param_map(bad_sealed)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let nan_err = try { decode_param_map(bad_sealed)?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert nan_err
 
     // Bad inner magic, bad version, trailing bytes, and duplicate parameter names fail InvalidFormat.
@@ -914,7 +914,7 @@ test "sealed codec round-trip and corruption rejection for all Wave 3 layers" {
     bml.core.push_u64_le(mut bad_magic_p, 0)
     let bad_magic_s: Vec<u8> = []
     bml.core.seal(bad_magic_p, mut bad_magic_s)
-    let magic_err = try { decode_param_map(bad_magic_s)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let magic_err = try { decode_param_map(bad_magic_s)?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert magic_err
 
     let bad_ver_p: Vec<u8> = ['B', 'M', 'T', '2']
@@ -922,7 +922,7 @@ test "sealed codec round-trip and corruption rejection for all Wave 3 layers" {
     bml.core.push_u64_le(mut bad_ver_p, 0)
     let bad_ver_s: Vec<u8> = []
     bml.core.seal(bad_ver_p, mut bad_ver_s)
-    let ver_err = try { decode_param_map(bad_ver_s)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let ver_err = try { decode_param_map(bad_ver_s)?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert ver_err
 
     let trail_p: Vec<u8> = ['B', 'M', 'T', '2']
@@ -931,7 +931,7 @@ test "sealed codec round-trip and corruption rejection for all Wave 3 layers" {
     trail_p.push(0xAB)
     let trail_s: Vec<u8> = []
     bml.core.seal(trail_p, mut trail_s)
-    let trail_err = try { decode_param_map(trail_s)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let trail_err = try { decode_param_map(trail_s)?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert trail_err
 
     let dup_p: Vec<u8> = ['B', 'M', 'T', '2']
@@ -946,6 +946,6 @@ test "sealed codec round-trip and corruption rejection for all Wave 3 layers" {
     }
     let dup_s: Vec<u8> = []
     bml.core.seal(dup_p, mut dup_s)
-    let dup_err = try { decode_param_map(dup_s)?; false } catch { bml.core.Error.InvalidFormat => true, _ => false }
+    let dup_err = try { decode_param_map(dup_s)?; false } catch { bml.core.Error.InvalidFormat => true, _ => ? }
     assert dup_err
 }

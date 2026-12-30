@@ -31,14 +31,14 @@ pub fn StepLr.new(base_lr: f64, step_size: u64, gamma: f64) -> StepLr {
 }
 
 /// Learning rate at `epoch` (0-based). Fails on invalid configuration.
-pub fn StepLr.lr_at(cfg: StepLr, epoch: u64) -> f64 fails { bml.core.Error } {
-    sched_check_base(cfg.base_lr)?
-    sched_check_gamma(cfg.gamma)?
-    if cfg.step_size == 0 {
+pub fn StepLr.lr_at(config: StepLr, epoch: u64) -> f64 fails { bml.core.Error } {
+    sched_check_base(config.base_lr)?
+    sched_check_gamma(config.gamma)?
+    if config.step_size == 0 {
         fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
     }
-    let decays = epoch / cfg.step_size
-    cfg.base_lr * cfg.gamma.pow(decays.to_f64())
+    let decays = epoch / config.step_size
+    config.base_lr * config.gamma.pow(decays.to_f64())
 }
 
 /// Stateful StepLr: holds the current epoch, advanced explicitly.
@@ -85,13 +85,13 @@ pub fn MultiStepLr.new(base_lr: f64, milestones: Vec<u64>, gamma: f64) -> MultiS
 }
 
 /// Learning rate at `epoch` (0-based). Fails on invalid configuration.
-pub fn MultiStepLr.lr_at(cfg: MultiStepLr, epoch: u64) -> f64 fails { bml.core.Error } {
-    sched_check_base(cfg.base_lr)?
-    sched_check_gamma(cfg.gamma)?
+pub fn MultiStepLr.lr_at(config: MultiStepLr, epoch: u64) -> f64 fails { bml.core.Error } {
+    sched_check_base(config.base_lr)?
+    sched_check_gamma(config.gamma)?
     let decays: u64 = 0
     let prev: u64 = 0
     let first = true
-    for m in cfg.milestones {
+    for m in config.milestones {
         if !first && m < prev {
             fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
         }
@@ -101,7 +101,7 @@ pub fn MultiStepLr.lr_at(cfg: MultiStepLr, epoch: u64) -> f64 fails { bml.core.E
             decays += 1
         }
     }
-    cfg.base_lr * cfg.gamma.pow(decays.to_f64())
+    config.base_lr * config.gamma.pow(decays.to_f64())
 }
 
 /// Stateful MultiStepLr.
@@ -146,20 +146,20 @@ pub fn CosineAnnealingLr.new(base_lr: f64, t_max: u64, eta_min: f64) -> CosineAn
 }
 
 /// Learning rate at `step` (0-based). Fails on invalid configuration.
-pub fn CosineAnnealingLr.lr_at(cfg: CosineAnnealingLr, step: u64) -> f64 fails { bml.core.Error } {
-    sched_check_base(cfg.base_lr)?
-    if !cfg.eta_min.is_finite() || cfg.eta_min < 0.0 || cfg.eta_min > cfg.base_lr {
+pub fn CosineAnnealingLr.lr_at(config: CosineAnnealingLr, step: u64) -> f64 fails { bml.core.Error } {
+    sched_check_base(config.base_lr)?
+    if !config.eta_min.is_finite() || config.eta_min < 0.0 || config.eta_min > config.base_lr {
         fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
     }
-    if cfg.t_max == 0 {
+    if config.t_max == 0 {
         fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
     }
-    if step >= cfg.t_max {
-        return cfg.eta_min
+    if step >= config.t_max {
+        return config.eta_min
     }
     let pi = 3.141592653589793
-    let angle = pi * step.to_f64() / cfg.t_max.to_f64()
-    cfg.eta_min + (cfg.base_lr - cfg.eta_min) * 0.5 * (1.0 + angle.cos())
+    let angle = pi * step.to_f64() / config.t_max.to_f64()
+    config.eta_min + (config.base_lr - config.eta_min) * 0.5 * (1.0 + angle.cos())
 }
 
 /// Stateful CosineAnnealingLr.
@@ -201,10 +201,10 @@ pub fn ExponentialLr.new(base_lr: f64, gamma: f64) -> ExponentialLr {
 }
 
 /// Learning rate at `epoch` (0-based). Fails on invalid configuration.
-pub fn ExponentialLr.lr_at(cfg: ExponentialLr, epoch: u64) -> f64 fails { bml.core.Error } {
-    sched_check_base(cfg.base_lr)?
-    sched_check_gamma(cfg.gamma)?
-    cfg.base_lr * cfg.gamma.pow(epoch.to_f64())
+pub fn ExponentialLr.lr_at(config: ExponentialLr, epoch: u64) -> f64 fails { bml.core.Error } {
+    sched_check_base(config.base_lr)?
+    sched_check_gamma(config.gamma)?
+    config.base_lr * config.gamma.pow(epoch.to_f64())
 }
 
 /// Stateful ExponentialLr.
@@ -232,6 +232,179 @@ pub fn ExponentialLrState.advance(mut state: ExponentialLrState) -> f64 fails { 
 
 pub fn ExponentialLrState.reset(mut state: ExponentialLrState) {
     state.epoch = 0
+}
+
+/// Linear warmup followed by cosine decay per step:
+/// - Warmup (`step < warmup_steps`):
+///   `min_lr + (max_lr - min_lr) * ((step + 1) / (warmup_steps + 1))`
+/// - Cosine decay (`warmup_steps <= step < total_steps`):
+///   `min_lr + (max_lr - min_lr) * 0.5 * (1 + cos(pi * (step - warmup_steps) / (total_steps - warmup_steps)))`
+/// - Post-schedule (`step >= total_steps`): `min_lr`.
+@derive(Copy)
+pub struct WarmupCosineLr {
+    pub max_lr: f64 = 0.001
+    pub min_lr: f64 = 0.0
+    pub warmup_steps: u64 = 0
+    pub total_steps: u64 = 1
+}
+
+pub fn WarmupCosineLr.new(
+    max_lr: f64,
+    min_lr: f64,
+    warmup_steps: u64,
+    total_steps: u64,
+) -> WarmupCosineLr {
+    WarmupCosineLr { max_lr, min_lr, warmup_steps, total_steps }
+}
+
+/// Learning rate at 0-based optimizer `step`. Fails on invalid configuration.
+pub fn WarmupCosineLr.lr_at(config: WarmupCosineLr, step: u64) -> f64 fails { bml.core.Error } {
+    sched_check_base(config.max_lr)?
+    if !config.min_lr.is_finite() || config.min_lr < 0.0 || config.min_lr > config.max_lr {
+        fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
+    }
+    if config.total_steps == 0 || config.warmup_steps > config.total_steps {
+        fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
+    }
+    if step < config.warmup_steps {
+        let frac = (step + 1).to_f64() / (config.warmup_steps + 1).to_f64()
+        return config.min_lr + (config.max_lr - config.min_lr) * frac
+    }
+    if step >= config.total_steps {
+        return config.min_lr
+    }
+    let decay_span = config.total_steps - config.warmup_steps
+    if decay_span == 0 {
+        return config.min_lr
+    }
+    let pi = 3.141592653589793
+    let progress = (step - config.warmup_steps).to_f64() / decay_span.to_f64()
+    config.min_lr + (config.max_lr - config.min_lr) * 0.5 * (1.0 + (pi * progress).cos())
+}
+
+/// Stateful per-step `WarmupCosineLr`.
+@derive(Copy)
+pub struct WarmupCosineLrState {
+    priv config: WarmupCosineLr
+    priv step: u64
+}
+
+pub fn WarmupCosineLrState.new(config: WarmupCosineLr) -> WarmupCosineLrState {
+    WarmupCosineLrState { config, step: 0 }
+}
+
+pub fn WarmupCosineLrState.step(state: WarmupCosineLrState) -> u64 {
+    state.step
+}
+
+pub fn WarmupCosineLrState.lr(state: WarmupCosineLrState) -> f64 fails { bml.core.Error } {
+    WarmupCosineLr.lr_at(state.config, state.step)?
+}
+
+pub fn WarmupCosineLrState.advance(mut state: WarmupCosineLrState) -> f64 fails { bml.core.Error } {
+    state.step += 1
+    WarmupCosineLr.lr_at(state.config, state.step)?
+}
+
+pub fn WarmupCosineLrState.reset(mut state: WarmupCosineLrState) {
+    state.step = 0
+}
+
+/// 1cycle cosine learning-rate policy (Smith & Topin):
+/// - Phase 1 (`0 <= step < pct_start * total_steps`): cosine warmup from
+///   `initial_lr = max_lr / div_factor` up to `max_lr`.
+/// - Phase 2 (`pct_start * total_steps <= step < total_steps`): cosine annealing
+///   from `max_lr` down to `min_lr = initial_lr / final_div_factor`.
+/// - Post-schedule (`step >= total_steps`): `min_lr`.
+@derive(Copy)
+pub struct OneCycleLr {
+    pub max_lr: f64 = 0.001
+    pub total_steps: u64 = 1
+    pub pct_start: f64 = 0.3
+    pub div_factor: f64 = 25.0
+    pub final_div_factor: f64 = 10000.0
+}
+
+pub fn OneCycleLr.new(max_lr: f64, total_steps: u64, pct_start: f64) -> OneCycleLr {
+    OneCycleLr {
+        max_lr,
+        total_steps,
+        pct_start,
+        div_factor: 25.0,
+        final_div_factor: 10000.0,
+    }
+}
+
+pub fn OneCycleLr.with_factors(
+    max_lr: f64,
+    total_steps: u64,
+    pct_start: f64,
+    div_factor: f64,
+    final_div_factor: f64,
+) -> OneCycleLr {
+    OneCycleLr { max_lr, total_steps, pct_start, div_factor, final_div_factor }
+}
+
+/// Learning rate at 0-based optimizer `step`. Fails on invalid configuration.
+pub fn OneCycleLr.lr_at(config: OneCycleLr, step: u64) -> f64 fails { bml.core.Error } {
+    sched_check_base(config.max_lr)?
+    if config.total_steps == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
+    }
+    if !config.pct_start.is_finite() || config.pct_start < 0.0 || config.pct_start >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
+    }
+    if !config.div_factor.is_finite() || config.div_factor < 1.0
+        || !config.final_div_factor.is_finite() || config.final_div_factor < 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_SCHED_CONFIG }
+    }
+    let initial_lr = config.max_lr / config.div_factor
+    let min_lr = initial_lr / config.final_div_factor
+    if step >= config.total_steps {
+        return min_lr
+    }
+    let total_f = config.total_steps.to_f64()
+    let up_steps = config.pct_start * total_f
+    let sf = step.to_f64()
+    let pi = 3.141592653589793
+    if up_steps > 0.0 && sf < up_steps {
+        let pct = sf / up_steps
+        return initial_lr + (config.max_lr - initial_lr) * 0.5 * (1.0 - (pi * pct).cos())
+    }
+    let down_span = total_f - up_steps
+    if down_span <= 0.0 {
+        return min_lr
+    }
+    let pct = (sf - up_steps) / down_span
+    min_lr + (config.max_lr - min_lr) * 0.5 * (1.0 + (pi * pct).cos())
+}
+
+/// Stateful per-step `OneCycleLr`.
+@derive(Copy)
+pub struct OneCycleLrState {
+    priv config: OneCycleLr
+    priv step: u64
+}
+
+pub fn OneCycleLrState.new(config: OneCycleLr) -> OneCycleLrState {
+    OneCycleLrState { config, step: 0 }
+}
+
+pub fn OneCycleLrState.step(state: OneCycleLrState) -> u64 {
+    state.step
+}
+
+pub fn OneCycleLrState.lr(state: OneCycleLrState) -> f64 fails { bml.core.Error } {
+    OneCycleLr.lr_at(state.config, state.step)?
+}
+
+pub fn OneCycleLrState.advance(mut state: OneCycleLrState) -> f64 fails { bml.core.Error } {
+    state.step += 1
+    OneCycleLr.lr_at(state.config, state.step)?
+}
+
+pub fn OneCycleLrState.reset(mut state: OneCycleLrState) {
+    state.step = 0
 }
 
 /// Copy of this SGD config with the learning rate replaced. This is the

@@ -5,15 +5,37 @@ namespace bml.torch
 // tensors using general im2col/col2im + pure-Blood SIMD GEMM kernels with exact
 // analytical reverse-mode derivatives.
 
+priv fn conv_out_dim_dilated(
+    in_dim: u64,
+    kernel: u64,
+    stride: u64,
+    pad: u64,
+    dilation: u64,
+) -> u64 fails { bml.core.Error } {
+    if in_dim == 0 || kernel == 0 || stride == 0 || dilation == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let span = (kernel - 1).checked_mul(dilation) ?? 0
+    if kernel > 1 && span / (kernel - 1) != dilation {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let eff_kernel = span.checked_add(1) ?? 0
+    if eff_kernel == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let two_pad = pad.checked_mul(2) ?? 0
+    if pad != 0 && two_pad / pad != 2 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let padded = in_dim.checked_add(two_pad) ?? 0
+    if padded < in_dim || padded < eff_kernel {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    (padded - eff_kernel) / stride + 1
+}
+
 priv fn conv_out_dim(in_dim: u64, kernel: u64, stride: u64, pad: u64) -> u64 fails { bml.core.Error } {
-    if in_dim == 0 || kernel == 0 || stride == 0 {
-        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
-    }
-    let padded = in_dim + 2 * pad
-    if padded < kernel {
-        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
-    }
-    (padded - kernel) / stride + 1
+    conv_out_dim_dilated(in_dim, kernel, stride, pad, 1)?
 }
 
 priv fn conv_transpose_out_dim(
@@ -92,7 +114,7 @@ priv fn zero_col_range(mut col: [f64], start: u64, end: u64) {
 }
 
 @overflow(wrap)
-priv fn im2col_2d_into(
+priv fn im2col_2d_dilated_into(
     xv: [f64],
     x_n_base: u64,
     c_in: u64,
@@ -104,6 +126,8 @@ priv fn im2col_2d_into(
     stride_w: u64,
     pad_h: u64,
     pad_w: u64,
+    dilation_h: u64,
+    dilation_w: u64,
     h_out: u64,
     w_out: u64,
     mut col: [f64],
@@ -119,16 +143,18 @@ priv fn im2col_2d_into(
         let x_nc = x_n_base + ci * hw_in
         let r: u64 = 0
         while r < kh {
-            let hr = valid_out_range(r, pad_h, stride_h, h_in, h_out)
+            let r_eff = r * dilation_h
+            let hr = valid_out_range(r_eff, pad_h, stride_h, h_in, h_out)
             let oh_lo = hr.0
             let oh_hi = hr.1
             let c: u64 = 0
             while c < kw {
+                let c_eff = c * dilation_w
                 let col_row = ((ci * kh + r) * kw + c) * hw_out
                 if oh_lo >= oh_hi {
                     zero_col_range(mut col, col_row, col_row + hw_out)
                 } else {
-                    let wr = valid_out_range(c, pad_w, stride_w, w_in, w_out)
+                    let wr = valid_out_range(c_eff, pad_w, stride_w, w_in, w_out)
                     let ow_lo = wr.0
                     let ow_hi = wr.1
                     if ow_lo >= ow_hi {
@@ -137,12 +163,12 @@ priv fn im2col_2d_into(
                         zero_col_range(mut col, col_row, col_row + oh_lo * w_out)
                         let oh = oh_lo
                         while oh < oh_hi {
-                            let ih = oh * stride_h + r - pad_h
+                            let ih = oh * stride_h + r_eff - pad_h
                             let x_row = x_nc + ih * w_in
                             let c_row = col_row + oh * w_out
                             zero_col_range(mut col, c_row, c_row + ow_lo)
                             if stride_w == 1 {
-                                let iw_lo = ow_lo + c - pad_w
+                                let iw_lo = ow_lo + c_eff - pad_w
                                 let cnt = ow_hi - ow_lo
                                 let _ = std.slice.copy_from<f64>(
                                     mut col[(c_row + ow_lo)..(c_row + ow_hi)],
@@ -151,7 +177,7 @@ priv fn im2col_2d_into(
                             } else {
                                 let ow = ow_lo
                                 while ow < ow_hi {
-                                    let iw = ow * stride_w + c - pad_w
+                                    let iw = ow * stride_w + c_eff - pad_w
                                     col[c_row + ow] = xv[x_row + iw]
                                     ow += 1
                                 }
@@ -170,7 +196,92 @@ priv fn im2col_2d_into(
     }
 }
 
+priv fn im2col_2d_into(
+    xv: [f64],
+    x_n_base: u64,
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    kh: u64,
+    kw: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    h_out: u64,
+    w_out: u64,
+    mut col: [f64],
+) {
+    im2col_2d_dilated_into(xv, x_n_base, c_in, h_in, w_in, kh, kw, stride_h, stride_w, pad_h, pad_w, 1, 1, h_out, w_out, mut col)
+}
+
 @overflow(wrap)
+priv fn col2im_2d_dilated_add(
+    col: [f64],
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    kh: u64,
+    kw: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    dilation_h: u64,
+    dilation_w: u64,
+    h_out: u64,
+    w_out: u64,
+    mut dx: [f64],
+    x_n_base: u64,
+) {
+    let hw_in = h_in * w_in
+    let hw_out = h_out * w_out
+    let ci: u64 = 0
+    while ci < c_in {
+        let x_nc = x_n_base + ci * hw_in
+        let r: u64 = 0
+        while r < kh {
+            let r_eff = r * dilation_h
+            let hr = valid_out_range(r_eff, pad_h, stride_h, h_in, h_out)
+            let oh_lo = hr.0
+            let oh_hi = hr.1
+            if oh_lo < oh_hi {
+                let c: u64 = 0
+                while c < kw {
+                    let c_eff = c * dilation_w
+                    let wr = valid_out_range(c_eff, pad_w, stride_w, w_in, w_out)
+                    let ow_lo = wr.0
+                    let ow_hi = wr.1
+                    if ow_lo < ow_hi {
+                        let col_row = ((ci * kh + r) * kw + c) * hw_out
+                        let oh = oh_lo
+                        while oh < oh_hi {
+                            let ih = oh * stride_h + r_eff - pad_h
+                            let x_row = x_nc + ih * w_in
+                            let c_row = col_row + oh * w_out
+                            if stride_w == 1 {
+                                let iw_lo = ow_lo + c_eff - pad_w
+                                bml.array.axpy_f64_offset(mut dx, x_row + iw_lo, col, c_row + ow_lo, 1.0, ow_hi - ow_lo)
+                            } else {
+                                let ow = ow_lo
+                                while ow < ow_hi {
+                                    let iw = ow * stride_w + c_eff - pad_w
+                                    dx[x_row + iw] += col[c_row + ow]
+                                    ow += 1
+                                }
+                            }
+                            oh += 1
+                        }
+                    }
+                    c += 1
+                }
+            }
+            r += 1
+        }
+        ci += 1
+    }
+}
+
 priv fn col2im_2d_add(
     col: [f64],
     c_in: u64,
@@ -187,49 +298,11 @@ priv fn col2im_2d_add(
     mut dx: [f64],
     x_n_base: u64,
 ) {
-    let hw_in = h_in * w_in
-    let hw_out = h_out * w_out
-    let ci: u64 = 0
-    while ci < c_in {
-        let x_nc = x_n_base + ci * hw_in
-        let r: u64 = 0
-        while r < kh {
-            let hr = valid_out_range(r, pad_h, stride_h, h_in, h_out)
-            let oh_lo = hr.0
-            let oh_hi = hr.1
-            if oh_lo < oh_hi {
-                let c: u64 = 0
-                while c < kw {
-                    let wr = valid_out_range(c, pad_w, stride_w, w_in, w_out)
-                    let ow_lo = wr.0
-                    let ow_hi = wr.1
-                    if ow_lo < ow_hi {
-                        let col_row = ((ci * kh + r) * kw + c) * hw_out
-                        let oh = oh_lo
-                        while oh < oh_hi {
-                            let ih = oh * stride_h + r - pad_h
-                            let x_row = x_nc + ih * w_in
-                            let c_row = col_row + oh * w_out
-                            let ow = ow_lo
-                            while ow < ow_hi {
-                                let iw = ow * stride_w + c - pad_w
-                                dx[x_row + iw] += col[c_row + ow]
-                                ow += 1
-                            }
-                            oh += 1
-                        }
-                    }
-                    c += 1
-                }
-            }
-            r += 1
-        }
-        ci += 1
-    }
+    col2im_2d_dilated_add(col, c_in, h_in, w_in, kh, kw, stride_h, stride_w, pad_h, pad_w, 1, 1, h_out, w_out, mut dx, x_n_base)
 }
 
 @overflow(wrap)
-priv fn im2col_1d_into(
+priv fn im2col_1d_dilated_into(
     xv: [f64],
     x_n_base: u64,
     c_in: u64,
@@ -237,6 +310,7 @@ priv fn im2col_1d_into(
     kernel: u64,
     stride: u64,
     pad: u64,
+    dilation: u64,
     l_out: u64,
     mut col: [f64],
 ) {
@@ -248,7 +322,8 @@ priv fn im2col_1d_into(
         let x_nc = x_n_base + ci * l_in
         let r: u64 = 0
         while r < kernel {
-            let lr = valid_out_range(r, pad, stride, l_in, l_out)
+            let r_eff = r * dilation
+            let lr = valid_out_range(r_eff, pad, stride, l_in, l_out)
             let ol_lo = lr.0
             let ol_hi = lr.1
             let c_row = (ci * kernel + r) * l_out
@@ -257,7 +332,7 @@ priv fn im2col_1d_into(
             } else {
                 zero_col_range(mut col, c_row, c_row + ol_lo)
                 if stride == 1 {
-                    let il_lo = ol_lo + r - pad
+                    let il_lo = ol_lo + r_eff - pad
                     let cnt = ol_hi - ol_lo
                     let _ = std.slice.copy_from<f64>(
                         mut col[(c_row + ol_lo)..(c_row + ol_hi)],
@@ -266,7 +341,7 @@ priv fn im2col_1d_into(
                 } else {
                     let ol = ol_lo
                     while ol < ol_hi {
-                        col[c_row + ol] = xv[x_nc + ol * stride + r - pad]
+                        col[c_row + ol] = xv[x_nc + ol * stride + r_eff - pad]
                         ol += 1
                     }
                 }
@@ -278,7 +353,61 @@ priv fn im2col_1d_into(
     }
 }
 
+priv fn im2col_1d_into(
+    xv: [f64],
+    x_n_base: u64,
+    c_in: u64,
+    l_in: u64,
+    kernel: u64,
+    stride: u64,
+    pad: u64,
+    l_out: u64,
+    mut col: [f64],
+) {
+    im2col_1d_dilated_into(xv, x_n_base, c_in, l_in, kernel, stride, pad, 1, l_out, mut col)
+}
+
 @overflow(wrap)
+priv fn col2im_1d_dilated_add(
+    col: [f64],
+    c_in: u64,
+    l_in: u64,
+    kernel: u64,
+    stride: u64,
+    pad: u64,
+    dilation: u64,
+    l_out: u64,
+    mut dx: [f64],
+    x_n_base: u64,
+) {
+    let ci: u64 = 0
+    while ci < c_in {
+        let x_nc = x_n_base + ci * l_in
+        let r: u64 = 0
+        while r < kernel {
+            let r_eff = r * dilation
+            let lr = valid_out_range(r_eff, pad, stride, l_in, l_out)
+            let ol_lo = lr.0
+            let ol_hi = lr.1
+            if ol_lo < ol_hi {
+                let c_row = (ci * kernel + r) * l_out
+                if stride == 1 {
+                    let il_lo = ol_lo + r_eff - pad
+                    bml.array.axpy_f64_offset(mut dx, x_nc + il_lo, col, c_row + ol_lo, 1.0, ol_hi - ol_lo)
+                } else {
+                    let ol = ol_lo
+                    while ol < ol_hi {
+                        dx[x_nc + ol * stride + r_eff - pad] += col[c_row + ol]
+                        ol += 1
+                    }
+                }
+            }
+            r += 1
+        }
+        ci += 1
+    }
+}
+
 priv fn col2im_1d_add(
     col: [f64],
     c_in: u64,
@@ -290,32 +419,13 @@ priv fn col2im_1d_add(
     mut dx: [f64],
     x_n_base: u64,
 ) {
-    let ci: u64 = 0
-    while ci < c_in {
-        let x_nc = x_n_base + ci * l_in
-        let r: u64 = 0
-        while r < kernel {
-            let lr = valid_out_range(r, pad, stride, l_in, l_out)
-            let ol_lo = lr.0
-            let ol_hi = lr.1
-            if ol_lo < ol_hi {
-                let c_row = (ci * kernel + r) * l_out
-                let ol = ol_lo
-                while ol < ol_hi {
-                    dx[x_nc + ol * stride + r - pad] += col[c_row + ol]
-                    ol += 1
-                }
-            }
-            r += 1
-        }
-        ci += 1
-    }
+    col2im_1d_dilated_add(col, c_in, l_in, kernel, stride, pad, 1, l_out, mut dx, x_n_base)
 }
 
-/// Functional 2D cross-correlation over NCHW input `(N, C_in, H_in, W_in)` and
-/// weight `(C_out, C_in, kH, kW)`, with optional bias of length `C_out`.
+/// Functional 2D cross-correlation with `dilation` and `groups` over NCHW input
+/// `(N, C_in, H_in, W_in)` and weight `(C_out, C_in / groups, kH, kW)`.
 @overflow(wrap)
-pub fn conv2d(
+pub fn conv2d_ex(
     mut s: Session,
     x_id: u64,
     w_id: u64,
@@ -324,6 +434,9 @@ pub fn conv2d(
     stride_w: u64,
     pad_h: u64,
     pad_w: u64,
+    dilation_h: u64,
+    dilation_w: u64,
+    groups: u64,
 ) -> u64 fails { bml.core.Error } {
     let x_sh = s.shape_4d(x_id)?
     let w_sh = s.shape_4d(w_id)?
@@ -335,11 +448,16 @@ pub fn conv2d(
     let w_cin = w_sh.1
     let kh = w_sh.2
     let kw = w_sh.3
-    if c_in != w_cin {
-        fail bml.core.Error.DimensionMismatch { lhs: c_in, rhs: w_cin }
+    if groups == 0 || c_in % groups != 0 || c_out % groups != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
     }
-    let h_out = conv_out_dim(h_in, kh, stride_h, pad_h)?
-    let w_out = conv_out_dim(w_in, kw, stride_w, pad_w)?
+    let c_in_g = c_in / groups
+    let c_out_g = c_out / groups
+    if c_in_g != w_cin {
+        fail bml.core.Error.DimensionMismatch { lhs: c_in_g, rhs: w_cin }
+    }
+    let h_out = conv_out_dim_dilated(h_in, kh, stride_h, pad_h, dilation_h)?
+    let w_out = conv_out_dim_dilated(w_in, kw, stride_w, pad_w, dilation_w)?
 
     let has_bias = false
     let bid_checked: u64 = 0
@@ -358,13 +476,17 @@ pub fn conv2d(
     let hw_in = h_in * w_in
     let chw_in = c_in * hw_in
     let k_hw = kh * kw
-    let ck_hw = c_in * k_hw
+    let ck_g = c_in_g * k_hw
     let hw_out = h_out * w_out
     let chw_out = c_out * hw_out
+    let w_g_stride = c_out_g * ck_g
+    let o_g_stride = c_out_g * hw_out
+    let x_g_stride = c_in_g * hw_in
+    let col_g_len = ck_g * hw_out
 
     let out_vals = alloc_f64_vec(mut s, n_batch * chw_out, false)
-    let col = take_conv_col_scratch(mut s, ck_hw * hw_out)
-    let bp_need = bml.array.gemm_f64_scratch_len_for(c_out, ck_hw, hw_out)
+    let col = take_conv_col_scratch(mut s, col_g_len)
+    let bp_need = bml.array.gemm_f64_scratch_len_for(c_out_g, ck_g, hw_out)
     let bp = take_gemm_scratch(mut s, bp_need)
     {
         let xv = node_f64_slice(s, x_id)?
@@ -376,7 +498,6 @@ pub fn conv2d(
 
         let n: u64 = 0
         while n < n_batch {
-            im2col_2d_into(xv, n * chw_in, c_in, h_in, w_in, kh, kw, stride_h, stride_w, pad_h, pad_w, h_out, w_out, mut col_m)
             let o_off = n * chw_out
             if has_bias {
                 let co: u64 = 0
@@ -396,7 +517,40 @@ pub fn conv2d(
                     co += 1
                 }
             }
-            bml.array.gemm_f64_acc_into_with_bp(wv, col_m[0..(ck_hw * hw_out)], mut out_s[o_off..(o_off + chw_out)], c_out, ck_hw, hw_out, has_bias, mut bp_m)
+            let g_idx: u64 = 0
+            while g_idx < groups {
+                im2col_2d_dilated_into(
+                    xv,
+                    n * chw_in + g_idx * x_g_stride,
+                    c_in_g,
+                    h_in,
+                    w_in,
+                    kh,
+                    kw,
+                    stride_h,
+                    stride_w,
+                    pad_h,
+                    pad_w,
+                    dilation_h,
+                    dilation_w,
+                    h_out,
+                    w_out,
+                    mut col_m,
+                )
+                let w_off = g_idx * w_g_stride
+                let og_off = o_off + g_idx * o_g_stride
+                bml.array.gemm_f64_acc_into_with_bp(
+                    wv[w_off..(w_off + w_g_stride)],
+                    col_m[0..col_g_len],
+                    mut out_s[og_off..(og_off + o_g_stride)],
+                    c_out_g,
+                    ck_g,
+                    hw_out,
+                    has_bias,
+                    mut bp_m,
+                )
+                g_idx += 1
+            }
             n += 1
         }
     }
@@ -407,29 +561,59 @@ pub fn conv2d(
     let storage = out_shape.as_2d_storage()
     let out_arr = bml.array.Array.from_vec_f64(storage.0, storage.1, move out_vals)?
     out_arr.require_finite()?
-    match bias_id {
-        .Some(bid) => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv2dBias(x_id, w_id, bid, stride_h, stride_w, pad_h, pad_w)),
-        .None => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv2d(x_id, w_id, stride_h, stride_w, pad_h, pad_w)),
+    if dilation_h == 1 && dilation_w == 1 && groups == 1 {
+        match bias_id {
+            .Some(bid) => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv2dBias(x_id, w_id, bid, stride_h, stride_w, pad_h, pad_w)),
+            .None => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv2d(x_id, w_id, stride_h, stride_w, pad_h, pad_w)),
+        }
+    } else {
+        let b_tag = if has_bias { bid_checked + 1 } else { 0 }
+        let meta_id = if s.grad_enabled {
+            push_index_buffer(mut s, [stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w, groups])
+        } else {
+            0
+        }
+        push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv2dGrouped(x_id, w_id, b_tag, meta_id))
     }
 }
 
+/// Functional 2D cross-correlation over NCHW input `(N, C_in, H_in, W_in)` and
+/// weight `(C_out, C_in, kH, kW)`, with optional bias of length `C_out`.
+pub fn conv2d(
+    mut s: Session,
+    x_id: u64,
+    w_id: u64,
+    bias_id: Option<u64>,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+) -> u64 fails { bml.core.Error } {
+    conv2d_ex(mut s, x_id, w_id, bias_id, stride_h, stride_w, pad_h, pad_w, 1, 1, 1)?
+}
+
 @overflow(wrap)
-priv fn conv2d_backward_slices(
-    xv: [f64],
-    x_rows: u64,
-    x_cols: u64,
-    x_sh: (u64, u64, u64, u64),
-    wv: [f64],
-    w_rows: u64,
-    w_cols: u64,
-    w_sh: (u64, u64, u64, u64),
+priv fn conv2d_backward_pooled(
+    mut s: Session,
+    x_id: u64,
+    w_id: u64,
     gv: [f64],
     out_sh: (u64, u64, u64, u64),
     stride_h: u64,
     stride_w: u64,
     pad_h: u64,
     pad_w: u64,
+    dilation_h: u64,
+    dilation_w: u64,
+    groups: u64,
 ) -> (bml.array.Array, bml.array.Array, Vec<f64>) fails { bml.core.Error } {
+    let x_rows = s.nodes[x_id].value.rows()
+    let x_cols = s.nodes[x_id].value.cols()
+    let x_sh = s.nodes[x_id].shape.as_nchw()?
+    let w_rows = s.nodes[w_id].value.rows()
+    let w_cols = s.nodes[w_id].value.cols()
+    let w_sh = s.nodes[w_id].shape.as_nchw()?
+
     let n_batch = x_sh.0
     let c_in = x_sh.1
     let h_in = x_sh.2
@@ -439,42 +623,96 @@ priv fn conv2d_backward_slices(
     let kw = w_sh.3
     let h_out = out_sh.2
     let w_out = out_sh.3
+    let c_in_g = c_in / groups
+    let c_out_g = c_out / groups
 
     let hw_in = h_in * w_in
     let chw_in = c_in * hw_in
     let k_hw = kh * kw
-    let ck_hw = c_in * k_hw
+    let ck_g = c_in_g * k_hw
     let hw_out = h_out * w_out
     let chw_out = c_out * hw_out
+    let col_g_len = ck_g * hw_out
+    let w_g_stride = c_out_g * ck_g
+    let o_g_stride = c_out_g * hw_out
+    let x_g_stride = c_in_g * hw_in
 
-    let dx = std.Vec.filled<f64>(xv.len(), 0.0)
-    let dw = std.Vec.filled<f64>(wv.len(), 0.0)
-    let db = std.Vec.filled<f64>(c_out, 0.0)
-    let col = std.Vec.filled<f64>(ck_hw * hw_out, 0.0)
-    let dcol = std.Vec.filled<f64>(ck_hw * hw_out, 0.0)
+    let dx = alloc_f64_vec(mut s, x_rows * x_cols, true)
+    let dw = alloc_f64_vec(mut s, w_rows * w_cols, true)
+    let db = alloc_f64_vec(mut s, c_out, true)
+    let col = take_conv_col_scratch(mut s, col_g_len)
+    let dcol = take_conv_dcol_scratch(mut s, col_g_len)
 
-    let dx_s = dx.view_of_mut()
-    let dw_s = dw.view_of_mut()
-    let db_s = db.view_of_mut()
-    let col_m = col.view_of_mut()
-    let dcol_m = dcol.view_of_mut()
+    {
+        let xv = node_f64_slice(s, x_id)?
+        let wv = node_f64_slice(s, w_id)?
+        let dx_s = dx.view_of_mut()
+        let dw_s = dw.view_of_mut()
+        let db_s = db.view_of_mut()
+        let col_m = col.view_of_mut()
+        let dcol_m = dcol.view_of_mut()
 
-    let n: u64 = 0
-    while n < n_batch {
-        let g_n_base = n * chw_out
-        let co: u64 = 0
-        while co < c_out {
-            let g_off = g_n_base + co * hw_out
-            db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + hw_out)])
-            co += 1
+        let n: u64 = 0
+        while n < n_batch {
+            let g_n_base = n * chw_out
+            let co: u64 = 0
+            while co < c_out {
+                let g_off = g_n_base + co * hw_out
+                db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + hw_out)])
+                co += 1
+            }
+            let g_idx: u64 = 0
+            while g_idx < groups {
+                let x_g_base = n * chw_in + g_idx * x_g_stride
+                im2col_2d_dilated_into(
+                    xv,
+                    x_g_base,
+                    c_in_g,
+                    h_in,
+                    w_in,
+                    kh,
+                    kw,
+                    stride_h,
+                    stride_w,
+                    pad_h,
+                    pad_w,
+                    dilation_h,
+                    dilation_w,
+                    h_out,
+                    w_out,
+                    mut col_m[0..col_g_len],
+                )
+                let g_g_off = g_n_base + g_idx * o_g_stride
+                let g_slice = gv[g_g_off..(g_g_off + o_g_stride)]
+                let w_off = g_idx * w_g_stride
+                bml.array.gemm_f64_nt_into(g_slice, col_m[0..col_g_len], mut dw_s[w_off..(w_off + w_g_stride)], c_out_g, hw_out, ck_g, true)
+                bml.array.gemm_f64_tn_into(wv[w_off..(w_off + w_g_stride)], g_slice, mut dcol_m[0..col_g_len], ck_g, c_out_g, hw_out, false)
+                col2im_2d_dilated_add(
+                    dcol_m[0..col_g_len],
+                    c_in_g,
+                    h_in,
+                    w_in,
+                    kh,
+                    kw,
+                    stride_h,
+                    stride_w,
+                    pad_h,
+                    pad_w,
+                    dilation_h,
+                    dilation_w,
+                    h_out,
+                    w_out,
+                    mut dx_s,
+                    x_g_base,
+                )
+                g_idx += 1
+            }
+            n += 1
         }
-        im2col_2d_into(xv, n * chw_in, c_in, h_in, w_in, kh, kw, stride_h, stride_w, pad_h, pad_w, h_out, w_out, mut col_m)
-        let g_slice = gv[g_n_base..(g_n_base + chw_out)]
-        bml.array.gemm_f64_nt_into(g_slice, col_m, mut dw_s, c_out, hw_out, ck_hw, true)
-        bml.array.gemm_f64_tn_into(wv, g_slice, mut dcol_m, ck_hw, c_out, hw_out, false)
-        col2im_2d_add(dcol_m, c_in, h_in, w_in, kh, kw, stride_h, stride_w, pad_h, pad_w, h_out, w_out, mut dx_s, n * chw_in)
-        n += 1
     }
+
+    put_conv_col_scratch(mut s, move col)
+    put_conv_dcol_scratch(mut s, move dcol)
 
     let dx_arr = bml.array.Array.from_vec_f64(x_rows, x_cols, move dx)?
     let dw_arr = bml.array.Array.from_vec_f64(w_rows, w_cols, move dw)?
@@ -482,8 +720,8 @@ priv fn conv2d_backward_slices(
 }
 
 /// 2D convolutional layer over NCHW inputs `(N, C_in, H, W)`.
-/// Weight shape is `(C_out, C_in, kernel_h, kernel_w)`; optional bias is `(1, C_out)`.
-@derive(Copy, Eq)
+/// Weight shape is `(C_out, C_in / groups, kernel_h, kernel_w)`; optional bias is `(1, C_out)`.
+@derive(Eq)
 pub struct Conv2d {
     pub weight: u64
     pub bias: Option<u64>
@@ -495,11 +733,14 @@ pub struct Conv2d {
     pub stride_w: u64
     pub pad_h: u64
     pub pad_w: u64
+    pub dilation_h: u64 = 1
+    pub dilation_w: u64 = 1
+    pub groups: u64 = 1
 }
 
-/// Create a Conv2d layer with asymmetric 2D kernel/stride/padding and Glorot-uniform
-/// weights drawn deterministically from `SplitMix64(seed)` (zero bias when `use_bias`).
-pub fn Conv2d.new_2d(
+/// Create a Conv2d layer with asymmetric 2D kernel/stride/padding/dilation/groups and
+/// Glorot-uniform weights drawn deterministically from `SplitMix64(seed)`.
+pub fn Conv2d.new_2d_ex(
     mut s: Session,
     seed: u64,
     in_channels: u64,
@@ -510,25 +751,31 @@ pub fn Conv2d.new_2d(
     stride_w: u64,
     pad_h: u64,
     pad_w: u64,
+    dilation_h: u64,
+    dilation_w: u64,
+    groups: u64,
     use_bias: bool,
 ) -> Conv2d fails { bml.core.Error } {
     if in_channels == 0 || out_channels == 0 || kernel_h == 0 || kernel_w == 0 {
         fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
     }
-    if stride_h == 0 || stride_w == 0 {
+    if stride_h == 0 || stride_w == 0 || dilation_h == 0 || dilation_w == 0
+        || groups == 0 || in_channels % groups != 0 || out_channels % groups != 0 {
         fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
     }
-    let fan_in = in_channels * kernel_h * kernel_w
-    let fan_out = out_channels * kernel_h * kernel_w
+    let c_in_g = in_channels / groups
+    let c_out_g = out_channels / groups
+    let fan_in = c_in_g * kernel_h * kernel_w
+    let fan_out = c_out_g * kernel_h * kernel_w
     let limit = (6.0 / (fan_in.to_f64() + fan_out.to_f64())).sqrt()
     let rng = bml.core.SplitMix64.new(seed)
-    let count = out_channels * in_channels * kernel_h * kernel_w
+    let count = out_channels * c_in_g * kernel_h * kernel_w
     let w_vals = std.Vec.with_capacity<f64>(count)
     for _ in 0..count {
         let u = rng.next_f64()
         w_vals.push((2.0 * u - 1.0) * limit)
     }
-    let weight_id = Session.param_4d(mut s, out_channels, in_channels, kernel_h, kernel_w, w_vals)?
+    let weight_id = Session.param_4d(mut s, out_channels, c_in_g, kernel_h, kernel_w, w_vals)?
     let bias_opt: Option<u64> = if use_bias {
         let b_arr = bml.array.Array.zeros(.F64, 1, out_channels)?
         let b_id = Session.param(mut s, b_arr)?
@@ -547,7 +794,59 @@ pub fn Conv2d.new_2d(
         stride_w,
         pad_h,
         pad_w,
+        dilation_h,
+        dilation_w,
+        groups,
     }
+}
+
+/// Create a square Conv2d layer with explicit `dilation` and `groups` (Glorot uniform).
+pub fn Conv2d.new_ex(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    dilation: u64,
+    groups: u64,
+    use_bias: bool,
+) -> Conv2d fails { bml.core.Error } {
+    Conv2d.new_2d_ex(
+        mut s,
+        seed,
+        in_channels,
+        out_channels,
+        kernel_size,
+        kernel_size,
+        stride,
+        stride,
+        padding,
+        padding,
+        dilation,
+        dilation,
+        groups,
+        use_bias,
+    )?
+}
+
+/// Create a Conv2d layer with asymmetric 2D kernel/stride/padding and Glorot-uniform
+/// weights drawn deterministically from `SplitMix64(seed)` (zero bias when `use_bias`).
+pub fn Conv2d.new_2d(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    use_bias: bool,
+) -> Conv2d fails { bml.core.Error } {
+    Conv2d.new_2d_ex(mut s, seed, in_channels, out_channels, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w, 1, 1, 1, use_bias)?
 }
 
 /// Create a Conv2d layer with square kernel, stride, and padding.
@@ -561,13 +860,13 @@ pub fn Conv2d.new(
     padding: u64,
     use_bias: bool,
 ) -> Conv2d fails { bml.core.Error } {
-    Conv2d.new_2d(mut s, seed, in_channels, out_channels, kernel_size, kernel_size, stride, stride, padding, padding, use_bias)?
+    Conv2d.new_2d_ex(mut s, seed, in_channels, out_channels, kernel_size, kernel_size, stride, stride, padding, padding, 1, 1, 1, use_bias)?
 }
 
-/// Create a Conv2d layer with asymmetric 2D kernel/stride/padding and
+/// Create a Conv2d layer with asymmetric 2D kernel/stride/padding/dilation/groups and
 /// PyTorch-parity fan-in Kaiming uniform weights and biases in U[-bound, +bound],
-/// where bound = 1 / sqrt(in_channels * kernel_h * kernel_w).
-pub fn Conv2d.new_2d_kaiming(
+/// where bound = 1 / sqrt((in_channels / groups) * kernel_h * kernel_w).
+pub fn Conv2d.new_2d_kaiming_ex(
     mut s: Session,
     seed: u64,
     in_channels: u64,
@@ -578,24 +877,29 @@ pub fn Conv2d.new_2d_kaiming(
     stride_w: u64,
     pad_h: u64,
     pad_w: u64,
+    dilation_h: u64,
+    dilation_w: u64,
+    groups: u64,
     use_bias: bool,
 ) -> Conv2d fails { bml.core.Error } {
     if in_channels == 0 || out_channels == 0 || kernel_h == 0 || kernel_w == 0 {
         fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
     }
-    if stride_h == 0 || stride_w == 0 {
+    if stride_h == 0 || stride_w == 0 || dilation_h == 0 || dilation_w == 0
+        || groups == 0 || in_channels % groups != 0 || out_channels % groups != 0 {
         fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
     }
-    let fan_in = in_channels * kernel_h * kernel_w
+    let c_in_g = in_channels / groups
+    let fan_in = c_in_g * kernel_h * kernel_w
     let bound = 1.0 / (fan_in.to_f64()).sqrt()
     let rng = bml.core.SplitMix64.new(seed)
-    let count = out_channels * in_channels * kernel_h * kernel_w
+    let count = out_channels * c_in_g * kernel_h * kernel_w
     let w_vals = std.Vec.with_capacity<f64>(count)
     for _ in 0..count {
         let u = rng.next_f64()
         w_vals.push((2.0 * u - 1.0) * bound)
     }
-    let weight_id = Session.param_4d(mut s, out_channels, in_channels, kernel_h, kernel_w, w_vals)?
+    let weight_id = Session.param_4d(mut s, out_channels, c_in_g, kernel_h, kernel_w, w_vals)?
     let bias_opt: Option<u64> = if use_bias {
         let b_vals = std.Vec.with_capacity<f64>(out_channels)
         for _ in 0..out_channels {
@@ -619,7 +923,60 @@ pub fn Conv2d.new_2d_kaiming(
         stride_w,
         pad_h,
         pad_w,
+        dilation_h,
+        dilation_w,
+        groups,
     }
+}
+
+/// Create a square Conv2d layer with explicit `dilation` and `groups` (Kaiming uniform).
+pub fn Conv2d.new_kaiming_ex(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    dilation: u64,
+    groups: u64,
+    use_bias: bool,
+) -> Conv2d fails { bml.core.Error } {
+    Conv2d.new_2d_kaiming_ex(
+        mut s,
+        seed,
+        in_channels,
+        out_channels,
+        kernel_size,
+        kernel_size,
+        stride,
+        stride,
+        padding,
+        padding,
+        dilation,
+        dilation,
+        groups,
+        use_bias,
+    )?
+}
+
+/// Create a Conv2d layer with asymmetric 2D kernel/stride/padding and
+/// PyTorch-parity fan-in Kaiming uniform weights and biases in U[-bound, +bound],
+/// where bound = 1 / sqrt(in_channels * kernel_h * kernel_w).
+pub fn Conv2d.new_2d_kaiming(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_h: u64,
+    kernel_w: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    use_bias: bool,
+) -> Conv2d fails { bml.core.Error } {
+    Conv2d.new_2d_kaiming_ex(mut s, seed, in_channels, out_channels, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w, 1, 1, 1, use_bias)?
 }
 
 /// Create a Conv2d layer with square kernel, stride, and padding using
@@ -634,7 +991,7 @@ pub fn Conv2d.new_kaiming(
     padding: u64,
     use_bias: bool,
 ) -> Conv2d fails { bml.core.Error } {
-    Conv2d.new_2d_kaiming(mut s, seed, in_channels, out_channels, kernel_size, kernel_size, stride, stride, padding, padding, use_bias)?
+    Conv2d.new_2d_kaiming_ex(mut s, seed, in_channels, out_channels, kernel_size, kernel_size, stride, stride, padding, padding, 1, 1, 1, use_bias)?
 }
 
 /// Tracked parameter IDs `[weight]` or `[weight, bias]`.
@@ -648,14 +1005,18 @@ pub fn Conv2d.parameters(c: Conv2d) -> Vec<u64> {
 
 /// Forward pass of `Conv2d` on a 4D NCHW input node.
 pub fn Conv2d.forward(c: Conv2d, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    if c.groups == 0 || c.in_channels % c.groups != 0 || c.out_channels % c.groups != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
     let w_sh = s.shape_4d(c.weight)?
-    if w_sh.0 != c.out_channels || w_sh.1 != c.in_channels || w_sh.2 != c.kernel_h || w_sh.3 != c.kernel_w {
+    if w_sh.0 != c.out_channels || w_sh.1 != c.in_channels / c.groups || w_sh.2 != c.kernel_h || w_sh.3 != c.kernel_w {
         fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
     }
-    conv2d(mut s, x_id, c.weight, c.bias, c.stride_h, c.stride_w, c.pad_h, c.pad_w)?
+    conv2d_ex(mut s, x_id, c.weight, c.bias, c.stride_h, c.stride_w, c.pad_h, c.pad_w, c.dilation_h, c.dilation_w, c.groups)?
 }
 
-/// Functional 2D max pooling over NCHW input `(N, C, H, W)`.
+/// Functional 2D max pooling over NCHW input `(N, C, H, W)` saving flat argmax
+/// indices during grad-enabled forward passes for `O(N_out)` scatter-add backward.
 @overflow(wrap)
 pub fn max_pool2d(
     mut s: Session,
@@ -678,13 +1039,17 @@ pub fn max_pool2d(
     let hw_in = h_in * w_in
     let chw_in = channels * hw_in
     let hw_out = h_out * w_out
-    let out_vals = alloc_f64_vec(mut s, n_batch * channels * hw_out, false)
+    let total_out = n_batch * channels * hw_out
+    let record_idx = s.grad_enabled
+    let out_vals = alloc_f64_vec(mut s, total_out, false)
+    let argmax_idx = if record_idx { std.Vec.filled<u64>(total_out, 0) } else { [] }
     {
         let xv = node_f64_slice(s, x_id)?
         let out_s = out_vals.view_of_mut()
+        let idx_s = argmax_idx.view_of_mut()
         let out_idx: u64 = 0
 
-        if pad_h == 0 && pad_w == 0 && kernel_h == 2 && kernel_w == 2 && stride_h == 2 && stride_w == 2 {
+        if !record_idx && pad_h == 0 && pad_w == 0 && kernel_h == 2 && kernel_w == 2 && stride_h == 2 && stride_w == 2 {
             let nc_total = n_batch * channels
             let nc: u64 = 0
             while nc < nc_total {
@@ -732,6 +1097,39 @@ pub fn max_pool2d(
                 }
                 nc += 1
             }
+        } else if pad_h == 0 && pad_w == 0 && kernel_h == 2 && kernel_w == 2 && stride_h == 2 && stride_w == 2 {
+            let nc_total = n_batch * channels
+            let nc: u64 = 0
+            while nc < nc_total {
+                let nc_base = nc * hw_in
+                let oh: u64 = 0
+                while oh < h_out {
+                    let r0 = nc_base + (oh * 2) * w_in
+                    let r1 = r0 + w_in
+                    let ow: u64 = 0
+                    while ow < w_out {
+                        let iw = ow * 2
+                        let i0 = r0 + iw
+                        let i1 = i0 + 1
+                        let i2 = r1 + iw
+                        let i3 = i2 + 1
+                        let best = xv[i0]
+                        let best_i = i0
+                        let v1 = xv[i1]
+                        if v1 > best { best = v1; best_i = i1 }
+                        let v2 = xv[i2]
+                        if v2 > best { best = v2; best_i = i2 }
+                        let v3 = xv[i3]
+                        if v3 > best { best = v3; best_i = i3 }
+                        out_s[out_idx] = best
+                        idx_s[out_idx] = best_i
+                        out_idx += 1
+                        ow += 1
+                    }
+                    oh += 1
+                }
+                nc += 1
+            }
         } else if pad_h == 0 && pad_w == 0 {
             let nc_total = n_batch * channels
             let nc: u64 = 0
@@ -743,19 +1141,27 @@ pub fn max_pool2d(
                     let ow: u64 = 0
                     while ow < w_out {
                         let iw_start = ow * stride_w
-                        let best = xv[nc_base + ih_start * w_in + iw_start]
+                        let best_i = nc_base + ih_start * w_in + iw_start
+                        let best = xv[best_i]
                         let r: u64 = 0
                         while r < kernel_h {
                             let row_base = nc_base + (ih_start + r) * w_in
                             let c: u64 = 0
                             while c < kernel_w {
-                                let v = xv[row_base + iw_start + c]
-                                if v > best { best = v }
+                                let cur_i = row_base + iw_start + c
+                                let v = xv[cur_i]
+                                if v > best {
+                                    best = v
+                                    best_i = cur_i
+                                }
                                 c += 1
                             }
                             r += 1
                         }
                         out_s[out_idx] = best
+                        if record_idx {
+                            idx_s[out_idx] = best_i
+                        }
                         out_idx += 1
                         ow += 1
                     }
@@ -787,19 +1193,27 @@ pub fn max_pool2d(
                             }
                             let ih0 = ih_start + r_lo - pad_h
                             let iw0 = iw_start + c_lo - pad_w
-                            let best = xv[nc_base + ih0 * w_in + iw0]
+                            let best_i = nc_base + ih0 * w_in + iw0
+                            let best = xv[best_i]
                             let r = r_lo
                             while r < r_hi {
                                 let row_base = nc_base + (ih_start + r - pad_h) * w_in
                                 let c = c_lo
                                 while c < c_hi {
-                                    let v = xv[row_base + iw_start + c - pad_w]
-                                    if v > best { best = v }
+                                    let cur_i = row_base + iw_start + c - pad_w
+                                    let v = xv[cur_i]
+                                    if v > best {
+                                        best = v
+                                        best_i = cur_i
+                                    }
                                     c += 1
                                 }
                                 r += 1
                             }
                             out_s[out_idx] = best
+                            if record_idx {
+                                idx_s[out_idx] = best_i
+                            }
                             out_idx += 1
                             ow += 1
                         }
@@ -815,91 +1229,33 @@ pub fn max_pool2d(
     let out_shape = TensorShape.d4(n_batch, channels, h_out, w_out)?
     let storage = out_shape.as_2d_storage()
     let out_arr = bml.array.Array.from_vec_f64(storage.0, storage.1, move out_vals)?
-    push_node_shaped(mut s, move out_arr, move out_shape, Op.MaxPool2d(x_id, kernel_h, kernel_w, stride_h, stride_w, pad_h, pad_w))
+    let buf_id = if record_idx { push_index_buffer_vec(mut s, move argmax_idx) } else { 0 }
+    push_node_shaped(mut s, move out_arr, move out_shape, Op.MaxPool2d(x_id, buf_id))
 }
 
 @overflow(wrap)
-priv fn max_pool2d_backward_slices(
-    xv: [f64],
-    x_rows: u64,
-    x_cols: u64,
-    x_sh: (u64, u64, u64, u64),
+priv fn max_pool2d_backward_pooled(
+    mut s: Session,
+    x_id: u64,
+    buf_id: u64,
     gv: [f64],
-    out_sh: (u64, u64, u64, u64),
-    kernel_h: u64,
-    kernel_w: u64,
-    stride_h: u64,
-    stride_w: u64,
-    pad_h: u64,
-    pad_w: u64,
 ) -> bml.array.Array fails { bml.core.Error } {
-    let n_batch = x_sh.0
-    let channels = x_sh.1
-    let h_in = x_sh.2
-    let w_in = x_sh.3
-    let h_out = out_sh.2
-    let w_out = out_sh.3
-    let dx = std.Vec.filled<f64>(xv.len(), 0.0)
-    let dx_s = dx.view_of_mut()
-
-    let hw_in = h_in * w_in
-    let chw_in = channels * hw_in
-    let hw_out = h_out * w_out
-    let chw_out = channels * hw_out
-
-    let n: u64 = 0
-    while n < n_batch {
-        let n_base = n * chw_in
-        let g_n_base = n * chw_out
-        let ch: u64 = 0
-        while ch < channels {
-            let nc_base = n_base + ch * hw_in
-            let g_nc_base = g_n_base + ch * hw_out
-            let oh: u64 = 0
-            while oh < h_out {
-                let ih_start = oh * stride_h
-                let r_lo: u64 = if ih_start >= pad_h { 0 } else { pad_h - ih_start }
-                let r_hi_raw = h_in + pad_h
-                let r_hi: u64 = if r_hi_raw <= ih_start { 0 } else if r_hi_raw - ih_start < kernel_h { r_hi_raw - ih_start } else { kernel_h }
-                let g_row_base = g_nc_base + oh * w_out
-                let ow: u64 = 0
-                while ow < w_out {
-                    let iw_start = ow * stride_w
-                    let c_lo: u64 = if iw_start >= pad_w { 0 } else { pad_w - iw_start }
-                    let c_hi_raw = w_in + pad_w
-                    let c_hi: u64 = if c_hi_raw <= iw_start { 0 } else if c_hi_raw - iw_start < kernel_w { c_hi_raw - iw_start } else { kernel_w }
-                    if r_lo >= r_hi || c_lo >= c_hi {
-                        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
-                    }
-                    let ih0 = ih_start + r_lo - pad_h
-                    let iw0 = iw_start + c_lo - pad_w
-                    let best_idx = nc_base + ih0 * w_in + iw0
-                    let best = xv[best_idx]
-                    let r = r_lo
-                    while r < r_hi {
-                        let row_base = nc_base + (ih_start + r - pad_h) * w_in
-                        let c = c_lo
-                        while c < c_hi {
-                            let idx = row_base + iw_start + c - pad_w
-                            let v = xv[idx]
-                            if v > best {
-                                best = v
-                                best_idx = idx
-                            }
-                            c += 1
-                        }
-                        r += 1
-                    }
-                    dx_s[best_idx] += gv[g_row_base + ow]
-                    ow += 1
-                }
-                oh += 1
-            }
-            ch += 1
-        }
-        n += 1
+    if buf_id >= s.index_buffers.len() {
+        fail bml.core.Error.IndexOutOfBounds { index: buf_id, len: s.index_buffers.len() }
     }
-
+    let x_rows = s.nodes[x_id].value.rows()
+    let x_cols = s.nodes[x_id].value.cols()
+    let dx = alloc_f64_vec(mut s, x_rows * x_cols, true)
+    {
+        let idxs = s.index_buffers[buf_id].view_of()
+        let dx_s = dx.view_of_mut()
+        let n_out = idxs.len()
+        let k: u64 = 0
+        while k < n_out {
+            dx_s[idxs[k]] += gv[k]
+            k += 1
+        }
+    }
     bml.array.Array.from_vec_f64(x_rows, x_cols, move dx)?
 }
 
@@ -1239,16 +1595,19 @@ pub fn AdaptiveAvgPool2d.forward(pool: AdaptiveAvgPool2d, mut s: Session, x_id: 
     adaptive_avg_pool2d(mut s, x_id, pool.out_h, pool.out_w)?
 }
 
-/// Functional 1D cross-correlation over `(N, C_in, L)` input and
-/// `(C_out, C_in, K)` weight, with optional bias of length `C_out`.
+/// Functional 1D cross-correlation with `dilation` and `groups` over `(N, C_in, L)`
+/// input and `(C_out, C_in / groups, K)` weight, with optional bias of length `C_out`
+/// and a direct zero-`im2col` SIMD fast path for depthwise (`groups == C_in == C_out`) convs.
 @overflow(wrap)
-pub fn conv1d(
+pub fn conv1d_ex(
     mut s: Session,
     x_id: u64,
     w_id: u64,
     bias_id: Option<u64>,
     stride: u64,
     pad: u64,
+    dilation: u64,
+    groups: u64,
 ) -> u64 fails { bml.core.Error } {
     let x_sh = s.shape_3d(x_id)?
     let w_sh = s.shape_3d(w_id)?
@@ -1258,10 +1617,15 @@ pub fn conv1d(
     let c_out = w_sh.0
     let w_cin = w_sh.1
     let kernel = w_sh.2
-    if c_in != w_cin {
-        fail bml.core.Error.DimensionMismatch { lhs: c_in, rhs: w_cin }
+    if groups == 0 || c_in % groups != 0 || c_out % groups != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
     }
-    let l_out = conv_out_dim(l_in, kernel, stride, pad)?
+    let c_in_g = c_in / groups
+    let c_out_g = c_out / groups
+    if c_in_g != w_cin {
+        fail bml.core.Error.DimensionMismatch { lhs: c_in_g, rhs: w_cin }
+    }
+    let l_out = conv_out_dim_dilated(l_in, kernel, stride, pad, dilation)?
     let has_bias = false
     let bid_checked: u64 = 0
     if bias_id is .Some(bid) {
@@ -1277,11 +1641,83 @@ pub fn conv1d(
     }
 
     let cl_in = c_in * l_in
-    let ckl = c_in * kernel
     let cl_out = c_out * l_out
+
+    if groups == c_in && c_out == c_in {
+        // Direct SIMD FMA depthwise 1D convolution (zero im2col workspace).
+        let out_vals = alloc_f64_vec(mut s, n_batch * cl_out, !has_bias)
+        {
+            let xv = node_f64_slice(s, x_id)?
+            let wv = node_f64_slice(s, w_id)?
+            let braw: [f64] = if has_bias { node_f64_slice(s, bid_checked)? } else { [] }
+            let out_s = out_vals.view_of_mut()
+            let n: u64 = 0
+            while n < n_batch {
+                let x_n_off = n * cl_in
+                let o_n_off = n * cl_out
+                let ch: u64 = 0
+                while ch < c_in {
+                    let x_nc = x_n_off + ch * l_in
+                    let o_nc = o_n_off + ch * l_out
+                    if has_bias {
+                        let bv = braw[ch]
+                        let bv4 = std.simd.f64x4.splat(bv)
+                        let k: u64 = 0
+                        while k + 4 <= l_out {
+                            std.simd.f64x4.store_slice(bv4, mut out_s, o_nc + k)
+                            k += 4
+                        }
+                        while k < l_out {
+                            out_s[o_nc + k] = bv
+                            k += 1
+                        }
+                    }
+                    let w_base = ch * kernel
+                    let r: u64 = 0
+                    while r < kernel {
+                        let r_eff = r * dilation
+                        let lr = valid_out_range(r_eff, pad, stride, l_in, l_out)
+                        let ol_lo = lr.0
+                        let ol_hi = lr.1
+                        if ol_lo < ol_hi {
+                            let w_val = wv[w_base + r]
+                            if stride == 1 {
+                                let il_lo = ol_lo + r_eff - pad
+                                bml.array.axpy_f64_offset(mut out_s, o_nc + ol_lo, xv, x_nc + il_lo, w_val, ol_hi - ol_lo)
+                            } else {
+                                let ol = ol_lo
+                                while ol < ol_hi {
+                                    out_s[o_nc + ol] += w_val * xv[x_nc + ol * stride + r_eff - pad]
+                                    ol += 1
+                                }
+                            }
+                        }
+                        r += 1
+                    }
+                    ch += 1
+                }
+                n += 1
+            }
+        }
+        let out_shape = TensorShape.d3(n_batch, c_out, l_out)?
+        let storage = out_shape.as_2d_storage()
+        let out_arr = bml.array.Array.from_vec_f64(storage.0, storage.1, move out_vals)?
+        out_arr.require_finite()?
+        return match bias_id {
+            .Some(bid) => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv1dBias(x_id, w_id, bid, stride, pad, dilation, groups)),
+            .None => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv1d(x_id, w_id, stride, pad, dilation, groups)),
+        }
+    }
+
+    let ck_g = c_in_g * kernel
+    let col_g_len = ck_g * l_out
+    let w_g_stride = c_out_g * ck_g
+    let o_g_stride = c_out_g * l_out
+    let x_g_stride = c_in_g * l_in
+
     let out_vals = alloc_f64_vec(mut s, n_batch * cl_out, false)
-    let col = take_conv_col_scratch(mut s, ckl * l_out)
-    let bp_need = bml.array.gemm_f64_scratch_len_for(c_out, ckl, l_out)
+    let col = take_conv_col_scratch(mut s, col_g_len)
+    let bp_need = bml.array.gemm_f64_scratch_len_for(c_out_g, ck_g, l_out)
     let bp = take_gemm_scratch(mut s, bp_need)
     {
         let xv = node_f64_slice(s, x_id)?
@@ -1293,7 +1729,6 @@ pub fn conv1d(
 
         let n: u64 = 0
         while n < n_batch {
-            im2col_1d_into(xv, n * cl_in, c_in, l_in, kernel, stride, pad, l_out, mut col_m)
             let o_off = n * cl_out
             if has_bias {
                 let co: u64 = 0
@@ -1313,7 +1748,34 @@ pub fn conv1d(
                     co += 1
                 }
             }
-            bml.array.gemm_f64_acc_into_with_bp(wv, col_m[0..(ckl * l_out)], mut out_s[o_off..(o_off + cl_out)], c_out, ckl, l_out, has_bias, mut bp_m)
+            let g_idx: u64 = 0
+            while g_idx < groups {
+                im2col_1d_dilated_into(
+                    xv,
+                    n * cl_in + g_idx * x_g_stride,
+                    c_in_g,
+                    l_in,
+                    kernel,
+                    stride,
+                    pad,
+                    dilation,
+                    l_out,
+                    mut col_m,
+                )
+                let w_off = g_idx * w_g_stride
+                let og_off = o_off + g_idx * o_g_stride
+                bml.array.gemm_f64_acc_into_with_bp(
+                    wv[w_off..(w_off + w_g_stride)],
+                    col_m[0..col_g_len],
+                    mut out_s[og_off..(og_off + o_g_stride)],
+                    c_out_g,
+                    ck_g,
+                    l_out,
+                    has_bias,
+                    mut bp_m,
+                )
+                g_idx += 1
+            }
             n += 1
         }
     }
@@ -1325,26 +1787,43 @@ pub fn conv1d(
     let out_arr = bml.array.Array.from_vec_f64(storage.0, storage.1, move out_vals)?
     out_arr.require_finite()?
     match bias_id {
-        .Some(bid) => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv1dBias(x_id, w_id, bid, stride, pad)),
-        .None => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv1d(x_id, w_id, stride, pad)),
+        .Some(bid) => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv1dBias(x_id, w_id, bid, stride, pad, dilation, groups)),
+        .None => push_node_shaped(mut s, move out_arr, move out_shape, Op.Conv1d(x_id, w_id, stride, pad, dilation, groups)),
     }
 }
 
+/// Functional 1D cross-correlation over `(N, C_in, L)` input and
+/// `(C_out, C_in, K)` weight, with optional bias of length `C_out`.
+pub fn conv1d(
+    mut s: Session,
+    x_id: u64,
+    w_id: u64,
+    bias_id: Option<u64>,
+    stride: u64,
+    pad: u64,
+) -> u64 fails { bml.core.Error } {
+    conv1d_ex(mut s, x_id, w_id, bias_id, stride, pad, 1, 1)?
+}
+
 @overflow(wrap)
-priv fn conv1d_backward_slices(
-    xv: [f64],
-    x_rows: u64,
-    x_cols: u64,
-    x_sh: (u64, u64, u64),
-    wv: [f64],
-    w_rows: u64,
-    w_cols: u64,
-    w_sh: (u64, u64, u64),
+priv fn conv1d_backward_pooled(
+    mut s: Session,
+    x_id: u64,
+    w_id: u64,
     gv: [f64],
     out_sh: (u64, u64, u64),
     stride: u64,
     pad: u64,
+    dilation: u64,
+    groups: u64,
 ) -> (bml.array.Array, bml.array.Array, Vec<f64>) fails { bml.core.Error } {
+    let x_rows = s.nodes[x_id].value.rows()
+    let x_cols = s.nodes[x_id].value.cols()
+    let x_sh = s.nodes[x_id].shape.as_btd()?
+    let w_rows = s.nodes[w_id].value.rows()
+    let w_cols = s.nodes[w_id].value.cols()
+    let w_sh = s.nodes[w_id].shape.as_btd()?
+
     let n_batch = x_sh.0
     let c_in = x_sh.1
     let l_in = x_sh.2
@@ -1352,45 +1831,121 @@ priv fn conv1d_backward_slices(
     let kernel = w_sh.2
     let l_out = out_sh.2
     let cl_in = c_in * l_in
-    let ckl = c_in * kernel
     let cl_out = c_out * l_out
 
-    let dx = std.Vec.filled<f64>(xv.len(), 0.0)
-    let dw = std.Vec.filled<f64>(wv.len(), 0.0)
-    let db = std.Vec.filled<f64>(c_out, 0.0)
-    let col = std.Vec.filled<f64>(ckl * l_out, 0.0)
-    let dcol = std.Vec.filled<f64>(ckl * l_out, 0.0)
+    let dx = alloc_f64_vec(mut s, x_rows * x_cols, true)
+    let dw = alloc_f64_vec(mut s, w_rows * w_cols, true)
+    let db = alloc_f64_vec(mut s, c_out, true)
 
-    let dx_s = dx.view_of_mut()
-    let dw_s = dw.view_of_mut()
-    let db_s = db.view_of_mut()
-    let col_m = col.view_of_mut()
-    let dcol_m = dcol.view_of_mut()
-
-    let n: u64 = 0
-    while n < n_batch {
-        let g_n_base = n * cl_out
-        let co: u64 = 0
-        while co < c_out {
-            let g_off = g_n_base + co * l_out
-            db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + l_out)])
-            co += 1
+    if groups == c_in && c_out == c_in {
+        {
+            let xv = node_f64_slice(s, x_id)?
+            let wv = node_f64_slice(s, w_id)?
+            let dx_s = dx.view_of_mut()
+            let dw_s = dw.view_of_mut()
+            let db_s = db.view_of_mut()
+            let n: u64 = 0
+            while n < n_batch {
+                let x_n_off = n * cl_in
+                let g_n_off = n * cl_out
+                let ch: u64 = 0
+                while ch < c_in {
+                    let x_nc = x_n_off + ch * l_in
+                    let g_nc = g_n_off + ch * l_out
+                    db_s[ch] += bml.array.sum_f64_slice(gv[g_nc..(g_nc + l_out)])
+                    let w_base = ch * kernel
+                    let r: u64 = 0
+                    while r < kernel {
+                        let r_eff = r * dilation
+                        let lr = valid_out_range(r_eff, pad, stride, l_in, l_out)
+                        let ol_lo = lr.0
+                        let ol_hi = lr.1
+                        if ol_lo < ol_hi {
+                            let w_val = wv[w_base + r]
+                            if stride == 1 {
+                                let cnt = ol_hi - ol_lo
+                                let il_lo = ol_lo + r_eff - pad
+                                dw_s[w_base + r] += bml.array.dot_f64_offset(gv, g_nc + ol_lo, xv, x_nc + il_lo, cnt)
+                                bml.array.axpy_f64_offset(mut dx_s, x_nc + il_lo, gv, g_nc + ol_lo, w_val, cnt)
+                            } else {
+                                let acc_dw: f64 = 0.0
+                                let ol = ol_lo
+                                while ol < ol_hi {
+                                    let il = ol * stride + r_eff - pad
+                                    let g_val = gv[g_nc + ol]
+                                    acc_dw += g_val * xv[x_nc + il]
+                                    dx_s[x_nc + il] += w_val * g_val
+                                    ol += 1
+                                }
+                                dw_s[w_base + r] += acc_dw
+                            }
+                        }
+                        r += 1
+                    }
+                    ch += 1
+                }
+                n += 1
+            }
         }
-        im2col_1d_into(xv, n * cl_in, c_in, l_in, kernel, stride, pad, l_out, mut col_m)
-        let g_slice = gv[g_n_base..(g_n_base + cl_out)]
-        bml.array.gemm_f64_nt_into(g_slice, col_m, mut dw_s, c_out, l_out, ckl, true)
-        bml.array.gemm_f64_tn_into(wv, g_slice, mut dcol_m, ckl, c_out, l_out, false)
-        col2im_1d_add(dcol_m, c_in, l_in, kernel, stride, pad, l_out, mut dx_s, n * cl_in)
-        n += 1
+        let dx_arr = bml.array.Array.from_vec_f64(x_rows, x_cols, move dx)?
+        let dw_arr = bml.array.Array.from_vec_f64(w_rows, w_cols, move dw)?
+        return (dx_arr, dw_arr, db)
     }
+
+    let c_in_g = c_in / groups
+    let c_out_g = c_out / groups
+    let ck_g = c_in_g * kernel
+    let col_g_len = ck_g * l_out
+    let w_g_stride = c_out_g * ck_g
+    let o_g_stride = c_out_g * l_out
+    let x_g_stride = c_in_g * l_in
+
+    let col = take_conv_col_scratch(mut s, col_g_len)
+    let dcol = take_conv_dcol_scratch(mut s, col_g_len)
+    {
+        let xv = node_f64_slice(s, x_id)?
+        let wv = node_f64_slice(s, w_id)?
+        let dx_s = dx.view_of_mut()
+        let dw_s = dw.view_of_mut()
+        let db_s = db.view_of_mut()
+        let col_m = col.view_of_mut()
+        let dcol_m = dcol.view_of_mut()
+
+        let n: u64 = 0
+        while n < n_batch {
+            let g_n_base = n * cl_out
+            let co: u64 = 0
+            while co < c_out {
+                let g_off = g_n_base + co * l_out
+                db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + l_out)])
+                co += 1
+            }
+            let g_idx: u64 = 0
+            while g_idx < groups {
+                let x_g_base = n * cl_in + g_idx * x_g_stride
+                im2col_1d_dilated_into(xv, x_g_base, c_in_g, l_in, kernel, stride, pad, dilation, l_out, mut col_m[0..col_g_len])
+                let g_g_off = g_n_base + g_idx * o_g_stride
+                let g_slice = gv[g_g_off..(g_g_off + o_g_stride)]
+                let w_off = g_idx * w_g_stride
+                bml.array.gemm_f64_nt_into(g_slice, col_m[0..col_g_len], mut dw_s[w_off..(w_off + w_g_stride)], c_out_g, l_out, ck_g, true)
+                bml.array.gemm_f64_tn_into(wv[w_off..(w_off + w_g_stride)], g_slice, mut dcol_m[0..col_g_len], ck_g, c_out_g, l_out, false)
+                col2im_1d_dilated_add(dcol_m[0..col_g_len], c_in_g, l_in, kernel, stride, pad, dilation, l_out, mut dx_s, x_g_base)
+                g_idx += 1
+            }
+            n += 1
+        }
+    }
+    put_conv_col_scratch(mut s, move col)
+    put_conv_dcol_scratch(mut s, move dcol)
 
     let dx_arr = bml.array.Array.from_vec_f64(x_rows, x_cols, move dx)?
     let dw_arr = bml.array.Array.from_vec_f64(w_rows, w_cols, move dw)?
     (dx_arr, dw_arr, db)
 }
 
-/// 1D convolutional layer over `(N, C_in, L)` inputs.
-@derive(Copy, Eq)
+/// 1D convolutional layer over `(N, C_in, L)` inputs with optional `dilation` and `groups`.
+/// Weight shape is `(C_out, C_in / groups, kernel_size)`.
+@derive(Eq)
 pub struct Conv1d {
     pub weight: u64
     pub bias: Option<u64>
@@ -1399,6 +1954,61 @@ pub struct Conv1d {
     pub kernel_size: u64
     pub stride: u64
     pub padding: u64
+    pub dilation: u64 = 1
+    pub groups: u64 = 1
+}
+
+/// Create a Conv1d layer with explicit `dilation` and `groups` (Glorot uniform).
+pub fn Conv1d.new_ex(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    dilation: u64,
+    groups: u64,
+    use_bias: bool,
+) -> Conv1d fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || kernel_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    if stride == 0 || dilation == 0 || groups == 0
+        || in_channels % groups != 0 || out_channels % groups != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let c_in_g = in_channels / groups
+    let c_out_g = out_channels / groups
+    let fan_in = c_in_g * kernel_size
+    let fan_out = c_out_g * kernel_size
+    let limit = (6.0 / (fan_in.to_f64() + fan_out.to_f64())).sqrt()
+    let rng = bml.core.SplitMix64.new(seed)
+    let count = out_channels * c_in_g * kernel_size
+    let w_vals = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        let u = rng.next_f64()
+        w_vals.push((2.0 * u - 1.0) * limit)
+    }
+    let weight_id = Session.param_3d(mut s, out_channels, c_in_g, kernel_size, w_vals)?
+    let bias_opt: Option<u64> = if use_bias {
+        let b_arr = bml.array.Array.zeros(.F64, 1, out_channels)?
+        let b_id = Session.param(mut s, b_arr)?
+        .Some(b_id)
+    } else {
+        .None
+    }
+    Conv1d {
+        weight: weight_id,
+        bias: bias_opt,
+        in_channels,
+        out_channels,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        groups,
+    }
 }
 
 pub fn Conv1d.new(
@@ -1411,31 +2021,65 @@ pub fn Conv1d.new(
     padding: u64,
     use_bias: bool,
 ) -> Conv1d fails { bml.core.Error } {
+    Conv1d.new_ex(mut s, seed, in_channels, out_channels, kernel_size, stride, padding, 1, 1, use_bias)?
+}
+
+/// Create a Conv1d layer with explicit `dilation` and `groups` using PyTorch-parity
+/// fan-in Kaiming uniform weights and biases in U[-bound, +bound], where
+/// bound = 1 / sqrt((in_channels / groups) * kernel_size).
+pub fn Conv1d.new_kaiming_ex(
+    mut s: Session,
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    dilation: u64,
+    groups: u64,
+    use_bias: bool,
+) -> Conv1d fails { bml.core.Error } {
     if in_channels == 0 || out_channels == 0 || kernel_size == 0 {
         fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
     }
-    if stride == 0 {
+    if stride == 0 || dilation == 0 || groups == 0
+        || in_channels % groups != 0 || out_channels % groups != 0 {
         fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
     }
-    let fan_in = in_channels * kernel_size
-    let fan_out = out_channels * kernel_size
-    let limit = (6.0 / (fan_in.to_f64() + fan_out.to_f64())).sqrt()
+    let c_in_g = in_channels / groups
+    let fan_in = c_in_g * kernel_size
+    let bound = 1.0 / (fan_in.to_f64()).sqrt()
     let rng = bml.core.SplitMix64.new(seed)
-    let count = out_channels * in_channels * kernel_size
+    let count = out_channels * c_in_g * kernel_size
     let w_vals = std.Vec.with_capacity<f64>(count)
     for _ in 0..count {
         let u = rng.next_f64()
-        w_vals.push((2.0 * u - 1.0) * limit)
+        w_vals.push((2.0 * u - 1.0) * bound)
     }
-    let weight_id = Session.param_3d(mut s, out_channels, in_channels, kernel_size, w_vals)?
+    let weight_id = Session.param_3d(mut s, out_channels, c_in_g, kernel_size, w_vals)?
     let bias_opt: Option<u64> = if use_bias {
-        let b_arr = bml.array.Array.zeros(.F64, 1, out_channels)?
+        let b_vals = std.Vec.with_capacity<f64>(out_channels)
+        for _ in 0..out_channels {
+            let u = rng.next_f64()
+            b_vals.push((2.0 * u - 1.0) * bound)
+        }
+        let b_arr = bml.array.Array.from_vec_f64(1, out_channels, move b_vals)?
         let b_id = Session.param(mut s, b_arr)?
         .Some(b_id)
     } else {
         .None
     }
-    Conv1d { weight: weight_id, bias: bias_opt, in_channels, out_channels, kernel_size, stride, padding }
+    Conv1d {
+        weight: weight_id,
+        bias: bias_opt,
+        in_channels,
+        out_channels,
+        kernel_size,
+        stride,
+        padding,
+        dilation,
+        groups,
+    }
 }
 
 /// Create a Conv1d layer with PyTorch-parity fan-in Kaiming uniform weights and
@@ -1450,35 +2094,7 @@ pub fn Conv1d.new_kaiming(
     padding: u64,
     use_bias: bool,
 ) -> Conv1d fails { bml.core.Error } {
-    if in_channels == 0 || out_channels == 0 || kernel_size == 0 {
-        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
-    }
-    if stride == 0 {
-        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
-    }
-    let fan_in = in_channels * kernel_size
-    let bound = 1.0 / (fan_in.to_f64()).sqrt()
-    let rng = bml.core.SplitMix64.new(seed)
-    let count = out_channels * in_channels * kernel_size
-    let w_vals = std.Vec.with_capacity<f64>(count)
-    for _ in 0..count {
-        let u = rng.next_f64()
-        w_vals.push((2.0 * u - 1.0) * bound)
-    }
-    let weight_id = Session.param_3d(mut s, out_channels, in_channels, kernel_size, w_vals)?
-    let bias_opt: Option<u64> = if use_bias {
-        let b_vals = std.Vec.with_capacity<f64>(out_channels)
-        for _ in 0..out_channels {
-            let u = rng.next_f64()
-            b_vals.push((2.0 * u - 1.0) * bound)
-        }
-        let b_arr = bml.array.Array.from_vec_f64(1, out_channels, move b_vals)?
-        let b_id = Session.param(mut s, b_arr)?
-        .Some(b_id)
-    } else {
-        .None
-    }
-    Conv1d { weight: weight_id, bias: bias_opt, in_channels, out_channels, kernel_size, stride, padding }
+    Conv1d.new_kaiming_ex(mut s, seed, in_channels, out_channels, kernel_size, stride, padding, 1, 1, use_bias)?
 }
 
 pub fn Conv1d.parameters(c: Conv1d) -> Vec<u64> {
@@ -1490,11 +2106,14 @@ pub fn Conv1d.parameters(c: Conv1d) -> Vec<u64> {
 }
 
 pub fn Conv1d.forward(c: Conv1d, mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    if c.groups == 0 || c.in_channels % c.groups != 0 || c.out_channels % c.groups != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
     let w_sh = s.shape_3d(c.weight)?
-    if w_sh.0 != c.out_channels || w_sh.1 != c.in_channels || w_sh.2 != c.kernel_size {
+    if w_sh.0 != c.out_channels || w_sh.1 != c.in_channels / c.groups || w_sh.2 != c.kernel_size {
         fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
     }
-    conv1d(mut s, x_id, c.weight, c.bias, c.stride, c.padding)?
+    conv1d_ex(mut s, x_id, c.weight, c.bias, c.stride, c.padding, c.dilation, c.groups)?
 }
 
 /// Functional 1D transposed convolution over `(N, C_in, L_in)` input and
@@ -1588,20 +2207,22 @@ pub fn conv_transpose1d(
 }
 
 @overflow(wrap)
-priv fn conv_transpose1d_backward_slices(
-    xv: [f64],
-    x_rows: u64,
-    x_cols: u64,
-    x_sh: (u64, u64, u64),
-    wv: [f64],
-    w_rows: u64,
-    w_cols: u64,
-    w_sh: (u64, u64, u64),
+priv fn conv_transpose1d_backward_pooled(
+    mut s: Session,
+    x_id: u64,
+    w_id: u64,
     gv: [f64],
     out_sh: (u64, u64, u64),
     stride: u64,
     pad: u64,
 ) -> (bml.array.Array, bml.array.Array, Vec<f64>) fails { bml.core.Error } {
+    let x_rows = s.nodes[x_id].value.rows()
+    let x_cols = s.nodes[x_id].value.cols()
+    let x_sh = s.nodes[x_id].shape.as_btd()?
+    let w_rows = s.nodes[w_id].value.rows()
+    let w_cols = s.nodes[w_id].value.cols()
+    let w_sh = s.nodes[w_id].shape.as_btd()?
+
     let n_batch = x_sh.0
     let c_in = x_sh.1
     let l_in = x_sh.2
@@ -1612,36 +2233,44 @@ priv fn conv_transpose1d_backward_slices(
     let cl_in = c_in * l_in
     let ck_out = c_out * kernel
     let cl_out = c_out * l_out
+    let col_len = ck_out * l_in
 
-    let dx = std.Vec.filled<f64>(xv.len(), 0.0)
-    let dw = std.Vec.filled<f64>(wv.len(), 0.0)
-    let db = std.Vec.filled<f64>(c_out, 0.0)
-    let col = std.Vec.filled<f64>(ck_out * l_in, 0.0)
+    let dx = alloc_f64_vec(mut s, x_rows * x_cols, true)
+    let dw = alloc_f64_vec(mut s, w_rows * w_cols, true)
+    let db = alloc_f64_vec(mut s, c_out, true)
+    let col = take_conv_col_scratch(mut s, col_len)
     let bp_need = bml.array.gemm_f64_scratch_len_for(c_in, ck_out, l_in)
-    let bp = std.Vec.filled<f64>(bp_need, 0.0)
+    let bp = take_gemm_scratch(mut s, bp_need)
 
-    let dx_s = dx.view_of_mut()
-    let dw_s = dw.view_of_mut()
-    let db_s = db.view_of_mut()
-    let col_m = col.view_of_mut()
-    let bp_m = bp.view_of_mut()
+    {
+        let xv = node_f64_slice(s, x_id)?
+        let wv = node_f64_slice(s, w_id)?
+        let dx_s = dx.view_of_mut()
+        let dw_s = dw.view_of_mut()
+        let db_s = db.view_of_mut()
+        let col_m = col.view_of_mut()
+        let bp_m = bp.view_of_mut()
 
-    let n: u64 = 0
-    while n < n_batch {
-        let g_n_base = n * cl_out
-        let co: u64 = 0
-        while co < c_out {
-            let g_off = g_n_base + co * l_out
-            db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + l_out)])
-            co += 1
+        let n: u64 = 0
+        while n < n_batch {
+            let g_n_base = n * cl_out
+            let co: u64 = 0
+            while co < c_out {
+                let g_off = g_n_base + co * l_out
+                db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + l_out)])
+                co += 1
+            }
+            im2col_1d_into(gv, g_n_base, c_out, l_out, kernel, stride, pad, l_in, mut col_m[0..col_len])
+            let x_n_base = n * cl_in
+            let x_slice = xv[x_n_base..(x_n_base + cl_in)]
+            bml.array.gemm_f64_nt_into(x_slice, col_m[0..col_len], mut dw_s, c_in, l_in, ck_out, true)
+            bml.array.gemm_f64_acc_into_with_bp(wv, col_m[0..col_len], mut dx_s[x_n_base..(x_n_base + cl_in)], c_in, ck_out, l_in, false, mut bp_m)
+            n += 1
         }
-        im2col_1d_into(gv, g_n_base, c_out, l_out, kernel, stride, pad, l_in, mut col_m)
-        let x_n_base = n * cl_in
-        let x_slice = xv[x_n_base..(x_n_base + cl_in)]
-        bml.array.gemm_f64_nt_into(x_slice, col_m, mut dw_s, c_in, l_in, ck_out, true)
-        bml.array.gemm_f64_acc_into_with_bp(wv, col_m, mut dx_s[x_n_base..(x_n_base + cl_in)], c_in, ck_out, l_in, false, mut bp_m)
-        n += 1
     }
+
+    put_conv_col_scratch(mut s, move col)
+    put_gemm_scratch(mut s, move bp)
 
     let dx_arr = bml.array.Array.from_vec_f64(x_rows, x_cols, move dx)?
     let dw_arr = bml.array.Array.from_vec_f64(w_rows, w_cols, move dw)?
@@ -1861,15 +2490,10 @@ pub fn conv_transpose2d(
 }
 
 @overflow(wrap)
-priv fn conv_transpose2d_backward_slices(
-    xv: [f64],
-    x_rows: u64,
-    x_cols: u64,
-    x_sh: (u64, u64, u64, u64),
-    wv: [f64],
-    w_rows: u64,
-    w_cols: u64,
-    w_sh: (u64, u64, u64, u64),
+priv fn conv_transpose2d_backward_pooled(
+    mut s: Session,
+    x_id: u64,
+    w_id: u64,
     gv: [f64],
     out_sh: (u64, u64, u64, u64),
     stride_h: u64,
@@ -1877,6 +2501,13 @@ priv fn conv_transpose2d_backward_slices(
     pad_h: u64,
     pad_w: u64,
 ) -> (bml.array.Array, bml.array.Array, Vec<f64>) fails { bml.core.Error } {
+    let x_rows = s.nodes[x_id].value.rows()
+    let x_cols = s.nodes[x_id].value.cols()
+    let x_sh = s.nodes[x_id].shape.as_nchw()?
+    let w_rows = s.nodes[w_id].value.rows()
+    let w_cols = s.nodes[w_id].value.cols()
+    let w_sh = s.nodes[w_id].shape.as_nchw()?
+
     let n_batch = x_sh.0
     let c_in = x_sh.1
     let h_in = x_sh.2
@@ -1893,36 +2524,44 @@ priv fn conv_transpose2d_backward_slices(
     let ck_out = c_out * k_hw
     let hw_out = h_out * w_out
     let chw_out = c_out * hw_out
+    let col_len = ck_out * hw_in
 
-    let dx = std.Vec.filled<f64>(xv.len(), 0.0)
-    let dw = std.Vec.filled<f64>(wv.len(), 0.0)
-    let db = std.Vec.filled<f64>(c_out, 0.0)
-    let col = std.Vec.filled<f64>(ck_out * hw_in, 0.0)
+    let dx = alloc_f64_vec(mut s, x_rows * x_cols, true)
+    let dw = alloc_f64_vec(mut s, w_rows * w_cols, true)
+    let db = alloc_f64_vec(mut s, c_out, true)
+    let col = take_conv_col_scratch(mut s, col_len)
     let bp_need = bml.array.gemm_f64_scratch_len_for(c_in, ck_out, hw_in)
-    let bp = std.Vec.filled<f64>(bp_need, 0.0)
+    let bp = take_gemm_scratch(mut s, bp_need)
 
-    let dx_s = dx.view_of_mut()
-    let dw_s = dw.view_of_mut()
-    let db_s = db.view_of_mut()
-    let col_m = col.view_of_mut()
-    let bp_m = bp.view_of_mut()
+    {
+        let xv = node_f64_slice(s, x_id)?
+        let wv = node_f64_slice(s, w_id)?
+        let dx_s = dx.view_of_mut()
+        let dw_s = dw.view_of_mut()
+        let db_s = db.view_of_mut()
+        let col_m = col.view_of_mut()
+        let bp_m = bp.view_of_mut()
 
-    let n: u64 = 0
-    while n < n_batch {
-        let g_n_base = n * chw_out
-        let co: u64 = 0
-        while co < c_out {
-            let g_off = g_n_base + co * hw_out
-            db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + hw_out)])
-            co += 1
+        let n: u64 = 0
+        while n < n_batch {
+            let g_n_base = n * chw_out
+            let co: u64 = 0
+            while co < c_out {
+                let g_off = g_n_base + co * hw_out
+                db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + hw_out)])
+                co += 1
+            }
+            im2col_2d_into(gv, g_n_base, c_out, h_out, w_out, kh, kw, stride_h, stride_w, pad_h, pad_w, h_in, w_in, mut col_m[0..col_len])
+            let x_n_base = n * chw_in
+            let x_slice = xv[x_n_base..(x_n_base + chw_in)]
+            bml.array.gemm_f64_nt_into(x_slice, col_m[0..col_len], mut dw_s, c_in, hw_in, ck_out, true)
+            bml.array.gemm_f64_acc_into_with_bp(wv, col_m[0..col_len], mut dx_s[x_n_base..(x_n_base + chw_in)], c_in, ck_out, hw_in, false, mut bp_m)
+            n += 1
         }
-        im2col_2d_into(gv, g_n_base, c_out, h_out, w_out, kh, kw, stride_h, stride_w, pad_h, pad_w, h_in, w_in, mut col_m)
-        let x_n_base = n * chw_in
-        let x_slice = xv[x_n_base..(x_n_base + chw_in)]
-        bml.array.gemm_f64_nt_into(x_slice, col_m, mut dw_s, c_in, hw_in, ck_out, true)
-        bml.array.gemm_f64_acc_into_with_bp(wv, col_m, mut dx_s[x_n_base..(x_n_base + chw_in)], c_in, ck_out, hw_in, false, mut bp_m)
-        n += 1
     }
+
+    put_conv_col_scratch(mut s, move col)
+    put_gemm_scratch(mut s, move bp)
 
     let dx_arr = bml.array.Array.from_vec_f64(x_rows, x_cols, move dx)?
     let dw_arr = bml.array.Array.from_vec_f64(w_rows, w_cols, move dw)?
@@ -2300,11 +2939,16 @@ priv fn col2im_3d_add(
                                         let ih = oh * stride_h + rh - pad_h
                                         let x_row = x_d_base + ih * w_in
                                         let c_row = c_d_base + oh * w_out
-                                        let ow = ow_lo
-                                        while ow < ow_hi {
-                                            let iw = ow * stride_w + rw - pad_w
-                                            dx[x_row + iw] += col[c_row + ow]
-                                            ow += 1
+                                        if stride_w == 1 {
+                                            let iw_lo = ow_lo + rw - pad_w
+                                            bml.array.axpy_f64_offset(mut dx, x_row + iw_lo, col, c_row + ow_lo, 1.0, ow_hi - ow_lo)
+                                        } else {
+                                            let ow = ow_lo
+                                            while ow < ow_hi {
+                                                let iw = ow * stride_w + rw - pad_w
+                                                dx[x_row + iw] += col[c_row + ow]
+                                                ow += 1
+                                            }
                                         }
                                         oh += 1
                                     }
@@ -2459,15 +3103,10 @@ pub fn conv3d(
 }
 
 @overflow(wrap)
-priv fn conv3d_backward_slices(
-    xv: [f64],
-    x_rows: u64,
-    x_cols: u64,
-    x_sh: (u64, u64, u64, u64, u64),
-    wv: [f64],
-    w_rows: u64,
-    w_cols: u64,
-    w_sh: (u64, u64, u64, u64, u64),
+priv fn conv3d_backward_pooled(
+    mut s: Session,
+    x_id: u64,
+    w_id: u64,
     gv: [f64],
     out_sh: (u64, u64, u64, u64, u64),
     stride_d: u64,
@@ -2477,6 +3116,13 @@ priv fn conv3d_backward_slices(
     pad_h: u64,
     pad_w: u64,
 ) -> (bml.array.Array, bml.array.Array, Vec<f64>) fails { bml.core.Error } {
+    let x_rows = s.nodes[x_id].value.rows()
+    let x_cols = s.nodes[x_id].value.cols()
+    let x_sh = s.nodes[x_id].shape.as_ncdhw()?
+    let w_rows = s.nodes[w_id].value.rows()
+    let w_cols = s.nodes[w_id].value.cols()
+    let w_sh = s.nodes[w_id].shape.as_ncdhw()?
+
     let n_batch = x_sh.0
     let c_in = x_sh.1
     let d_in = x_sh.2
@@ -2496,75 +3142,83 @@ priv fn conv3d_backward_slices(
     let ck_dhw = c_in * k_dhw
     let dhw_out = d_out * h_out * w_out
     let cdhw_out = c_out * dhw_out
+    let col_len = ck_dhw * dhw_out
 
-    let dx = std.Vec.filled<f64>(xv.len(), 0.0)
-    let dw = std.Vec.filled<f64>(wv.len(), 0.0)
-    let db = std.Vec.filled<f64>(c_out, 0.0)
-    let col = std.Vec.filled<f64>(ck_dhw * dhw_out, 0.0)
-    let dcol = std.Vec.filled<f64>(ck_dhw * dhw_out, 0.0)
+    let dx = alloc_f64_vec(mut s, x_rows * x_cols, true)
+    let dw = alloc_f64_vec(mut s, w_rows * w_cols, true)
+    let db = alloc_f64_vec(mut s, c_out, true)
+    let col = take_conv_col_scratch(mut s, col_len)
+    let dcol = take_conv_dcol_scratch(mut s, col_len)
 
-    let dx_s = dx.view_of_mut()
-    let dw_s = dw.view_of_mut()
-    let db_s = db.view_of_mut()
-    let col_m = col.view_of_mut()
-    let dcol_m = dcol.view_of_mut()
+    {
+        let xv = node_f64_slice(s, x_id)?
+        let wv = node_f64_slice(s, w_id)?
+        let dx_s = dx.view_of_mut()
+        let dw_s = dw.view_of_mut()
+        let db_s = db.view_of_mut()
+        let col_m = col.view_of_mut()
+        let dcol_m = dcol.view_of_mut()
 
-    let n: u64 = 0
-    while n < n_batch {
-        let g_n_base = n * cdhw_out
-        let co: u64 = 0
-        while co < c_out {
-            let g_off = g_n_base + co * dhw_out
-            db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + dhw_out)])
-            co += 1
+        let n: u64 = 0
+        while n < n_batch {
+            let g_n_base = n * cdhw_out
+            let co: u64 = 0
+            while co < c_out {
+                let g_off = g_n_base + co * dhw_out
+                db_s[co] += bml.array.sum_f64_slice(gv[g_off..(g_off + dhw_out)])
+                co += 1
+            }
+            im2col_3d_into(
+                xv,
+                n * cdhw_in,
+                c_in,
+                d_in,
+                h_in,
+                w_in,
+                kd,
+                kh,
+                kw,
+                stride_d,
+                stride_h,
+                stride_w,
+                pad_d,
+                pad_h,
+                pad_w,
+                d_out,
+                h_out,
+                w_out,
+                mut col_m[0..col_len],
+            )
+            let g_slice = gv[g_n_base..(g_n_base + cdhw_out)]
+            bml.array.gemm_f64_nt_into(g_slice, col_m[0..col_len], mut dw_s, c_out, dhw_out, ck_dhw, true)
+            bml.array.gemm_f64_tn_into(wv, g_slice, mut dcol_m[0..col_len], ck_dhw, c_out, dhw_out, false)
+            col2im_3d_add(
+                dcol_m[0..col_len],
+                c_in,
+                d_in,
+                h_in,
+                w_in,
+                kd,
+                kh,
+                kw,
+                stride_d,
+                stride_h,
+                stride_w,
+                pad_d,
+                pad_h,
+                pad_w,
+                d_out,
+                h_out,
+                w_out,
+                mut dx_s,
+                n * cdhw_in,
+            )
+            n += 1
         }
-        im2col_3d_into(
-            xv,
-            n * cdhw_in,
-            c_in,
-            d_in,
-            h_in,
-            w_in,
-            kd,
-            kh,
-            kw,
-            stride_d,
-            stride_h,
-            stride_w,
-            pad_d,
-            pad_h,
-            pad_w,
-            d_out,
-            h_out,
-            w_out,
-            mut col_m,
-        )
-        let g_slice = gv[g_n_base..(g_n_base + cdhw_out)]
-        bml.array.gemm_f64_nt_into(g_slice, col_m, mut dw_s, c_out, dhw_out, ck_dhw, true)
-        bml.array.gemm_f64_tn_into(wv, g_slice, mut dcol_m, ck_dhw, c_out, dhw_out, false)
-        col2im_3d_add(
-            dcol_m,
-            c_in,
-            d_in,
-            h_in,
-            w_in,
-            kd,
-            kh,
-            kw,
-            stride_d,
-            stride_h,
-            stride_w,
-            pad_d,
-            pad_h,
-            pad_w,
-            d_out,
-            h_out,
-            w_out,
-            mut dx_s,
-            n * cdhw_in,
-        )
-        n += 1
     }
+
+    put_conv_col_scratch(mut s, move col)
+    put_conv_dcol_scratch(mut s, move dcol)
 
     let dx_arr = bml.array.Array.from_vec_f64(x_rows, x_cols, move dx)?
     let dw_arr = bml.array.Array.from_vec_f64(w_rows, w_cols, move dw)?
@@ -2809,10 +3463,10 @@ pub fn flatten(mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
 /// Flatten an unaliased activation node in place without copying its buffer when
 /// autograd recording is disabled (`!s.grad_enabled`); otherwise fall back to `flatten`.
 pub fn flatten_inplace_no_grad(mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
-    if s.grad_enabled || s.params.contains(x_id) {
+    valid_id(s, x_id)?
+    if s.grad_enabled || s.nodes[x_id].is_param {
         return flatten(mut s, x_id)?
     }
-    valid_id(s, x_id)?
     let rank = s.nodes[x_id].shape.dims.len()
     if rank == 0 {
         fail bml.core.Error.InvalidConfig { code: ERR_SHAPE_RANK }

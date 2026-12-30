@@ -1,0 +1,609 @@
+namespace bml.torch
+
+priv const TR_FD_H: f64 = 1.0e-6
+priv const TR_FD_TOL: f64 = 1.0e-5
+
+priv fn tr_perturb_array(a: bml.array.Array, idx: u64, delta: f64) -> bml.array.Array fails { bml.core.Error } {
+    let rows = a.rows()
+    let cols = a.cols()
+    let xs = a.to_f64_vec()
+    xs[idx] += delta
+    bml.array.Array.from_f64(rows, cols, xs)?
+}
+
+@overflow(wrap)
+priv fn tr_pattern_vec(n: u64, seed_shift: u64, scale: f64) -> Vec<f64> {
+    let out = std.Vec.with_capacity<f64>(n)
+    for k in 0..n {
+        let v = (((k * 11 + seed_shift * 7 + 3) % 19).to_f64() - 9.0) * scale + 0.007 * k.to_f64()
+        out.push(v)
+    }
+    out
+}
+
+priv fn tr_scalar_loss(mut s: Session, out_id: u64, target_id: u64) -> f64 fails { bml.core.Error } {
+    let l_id = mse(mut s, out_id, target_id)?
+    s.tensor(l_id)?.get(0, 0)?
+}
+
+priv fn tr_make_target(mut s: Session, out_id: u64) -> u64 fails { bml.core.Error } {
+    let (r, c) = s.value_shape(out_id)?
+    let tv = tr_pattern_vec(r * c, 5, 0.08)
+    s.leaf(bml.array.Array.from_f64(r, c, tv)?)?
+}
+
+test "conv1d_ex and conv2d_ex grouped, depthwise, and dilated finite-difference gradients" {
+    // 1. Grouped + dilated Conv1d: N=2, C_in=4, L=7, C_out=6, K=3, stride=1, pad=2, dilation=2, groups=2.
+    let s1 = Session.new()
+    let x1 = Session.param_3d(mut s1, 2, 4, 7, tr_pattern_vec(2 * 4 * 7, 1, 0.1))?
+    let c1 = Conv1d.new_ex(mut s1, 101, 4, 6, 3, 1, 2, 2, 2, true)?
+    let b1 = match c1.bias { .Some(id) => id, .None => 0 }
+    s1.set_param(b1, bml.array.Array.from_f64(1, 6, [0.1, -0.2, 0.15, -0.05, 0.2, -0.1])?)?
+
+    let y1 = Conv1d.forward(c1, mut s1, x1)?
+    assert s1.shape_3d(y1)? == (2, 6, 7)
+    let t1 = tr_make_target(mut s1, y1)?
+    s1.backward(mse(mut s1, y1, t1)?)?
+
+    for pid in [x1, c1.weight, b1] {
+        let orig = s1.tensor(pid)?
+        let grad = s1.grad_vec(pid)?
+        for k in 0..orig.len() {
+            let scope_p = s1.enter_no_grad_scoped()
+            s1.set_param(pid, tr_perturb_array(orig, k, TR_FD_H)?)?
+            let lp = tr_scalar_loss(mut s1, Conv1d.forward(c1, mut s1, x1)?, t1)?
+            s1.set_param(pid, tr_perturb_array(orig, k, -TR_FD_H)?)?
+            let lm = tr_scalar_loss(mut s1, Conv1d.forward(c1, mut s1, x1)?, t1)?
+            s1.exit_no_grad_scoped(scope_p)
+            assert (grad[k] - (lp - lm) / (2.0 * TR_FD_H)).abs() <= TR_FD_TOL
+        }
+        s1.set_param(pid, orig)?
+    }
+
+    // 2. Depthwise 1D Conv1d (groups == C_in == C_out == 5, dilation=2): exercises direct SIMD fast path.
+    let sdw = Session.new()
+    let xdw = Session.param_3d(mut sdw, 2, 5, 9, tr_pattern_vec(2 * 5 * 9, 2, 0.11))?
+    let cdw = Conv1d.new_kaiming_ex(mut sdw, 202, 5, 5, 3, 1, 2, 2, 5, true)?
+    let bdw = match cdw.bias { .Some(id) => id, .None => 0 }
+    let ydw = Conv1d.forward(cdw, mut sdw, xdw)?
+    assert sdw.shape_3d(ydw)? == (2, 5, 9)
+    let tdw = tr_make_target(mut sdw, ydw)?
+    sdw.backward(mse(mut sdw, ydw, tdw)?)?
+
+    for pid in [xdw, cdw.weight, bdw] {
+        let orig = sdw.tensor(pid)?
+        let grad = sdw.grad_vec(pid)?
+        for k in 0..orig.len() {
+            let scope_p = sdw.enter_no_grad_scoped()
+            sdw.set_param(pid, tr_perturb_array(orig, k, TR_FD_H)?)?
+            let lp = tr_scalar_loss(mut sdw, Conv1d.forward(cdw, mut sdw, xdw)?, tdw)?
+            sdw.set_param(pid, tr_perturb_array(orig, k, -TR_FD_H)?)?
+            let lm = tr_scalar_loss(mut sdw, Conv1d.forward(cdw, mut sdw, xdw)?, tdw)?
+            sdw.exit_no_grad_scoped(scope_p)
+            assert (grad[k] - (lp - lm) / (2.0 * TR_FD_H)).abs() <= TR_FD_TOL
+        }
+        sdw.set_param(pid, orig)?
+    }
+
+    // 3. Grouped + asymmetric dilated Conv2d: N=2, C_in=4, H=5, W=6, C_out=6, K=(2,3), stride=(1,2), pad=(1,2), dilation=(2,2), groups=2.
+    let s2 = Session.new()
+    let x2 = Session.param_4d(mut s2, 2, 4, 5, 6, tr_pattern_vec(2 * 4 * 5 * 6, 3, 0.09))?
+    let c2 = Conv2d.new_2d_ex(mut s2, 303, 4, 6, 2, 3, 1, 2, 1, 2, 2, 2, 2, true)?
+    let b2 = match c2.bias { .Some(id) => id, .None => 0 }
+    s2.set_param(b2, bml.array.Array.from_f64(1, 6, [-0.15, 0.25, -0.05, 0.1, -0.2, 0.3])?)?
+    let y2 = Conv2d.forward(c2, mut s2, x2)?
+    assert s2.shape_4d(y2)? == (2, 6, 5, 3)
+    let t2 = tr_make_target(mut s2, y2)?
+    s2.backward(mse(mut s2, y2, t2)?)?
+
+    for pid in [x2, c2.weight, b2] {
+        let orig = s2.tensor(pid)?
+        let grad = s2.grad_vec(pid)?
+        let limit = if orig.len() < 24 { orig.len() } else { 24 }
+        for k in 0..limit {
+            let scope_p = s2.enter_no_grad_scoped()
+            s2.set_param(pid, tr_perturb_array(orig, k, TR_FD_H)?)?
+            let lp = tr_scalar_loss(mut s2, Conv2d.forward(c2, mut s2, x2)?, t2)?
+            s2.set_param(pid, tr_perturb_array(orig, k, -TR_FD_H)?)?
+            let lm = tr_scalar_loss(mut s2, Conv2d.forward(c2, mut s2, x2)?, t2)?
+            s2.exit_no_grad_scoped(scope_p)
+            assert (grad[k] - (lp - lm) / (2.0 * TR_FD_H)).abs() <= TR_FD_TOL
+        }
+        s2.set_param(pid, orig)?
+    }
+}
+
+priv fn tr_multi_cat_forward(mut s: Session, a: u64, b: u64, c: u64) -> u64 fails { bml.core.Error } {
+    let r_cat = cat_rows_many(mut s, [a, b, c])?
+    let c_cat = cat_cols_many(mut s, [a, b, c])?
+    let r_flat = reshape(mut s, r_cat, 2, 9)?
+    let st = stack_steps(mut s, [a, b, c])?
+    let st_flat = reshape(mut s, st, 2, 9)?
+    add(mut s, add(mut s, r_flat, c_cat)?, st_flat)?
+}
+
+test "cat_rows_many, cat_cols_many, stack_steps, and add_4d_broadcast finite-difference gradients" {
+    let s = Session.new()
+    let a = s.param(bml.array.Array.from_f64(2, 3, tr_pattern_vec(6, 1, 0.12))?)?
+    let b = s.param(bml.array.Array.from_f64(2, 3, tr_pattern_vec(6, 2, 0.14))?)?
+    let c = s.param(bml.array.Array.from_f64(2, 3, tr_pattern_vec(6, 3, 0.11))?)?
+
+    let st_chk = stack_steps(mut s, [a, b, c])?
+    assert s.shape_3d(st_chk)? == (2, 3, 3)
+
+    let out = tr_multi_cat_forward(mut s, a, b, c)?
+    let tgt = tr_make_target(mut s, out)?
+    s.backward(mse(mut s, out, tgt)?)?
+
+    for pid in [a, b, c] {
+        let orig = s.tensor(pid)?
+        let grad = s.grad_vec(pid)?
+        for k in 0..orig.len() {
+            let sc = s.enter_no_grad_scoped()
+            s.set_param(pid, tr_perturb_array(orig, k, TR_FD_H)?)?
+            let lp = tr_scalar_loss(mut s, tr_multi_cat_forward(mut s, a, b, c)?, tgt)?
+            s.set_param(pid, tr_perturb_array(orig, k, -TR_FD_H)?)?
+            let lm = tr_scalar_loss(mut s, tr_multi_cat_forward(mut s, a, b, c)?, tgt)?
+            s.exit_no_grad_scoped(sc)
+            assert (grad[k] - (lp - lm) / (2.0 * TR_FD_H)).abs() <= TR_FD_TOL
+        }
+        s.set_param(pid, orig)?
+    }
+
+    // Broadcasted 4D RNN-T joint lattice addition: [B=2, T=3, 1, D=5] + [B=2, 1, U=4, D=5] -> [2, 3, 4, 5].
+    let s4 = Session.new()
+    let je = Session.param_4d(mut s4, 2, 3, 1, 5, tr_pattern_vec(2 * 3 * 5, 4, 0.13))?
+    let jp = Session.param_4d(mut s4, 2, 1, 4, 5, tr_pattern_vec(2 * 4 * 5, 7, 0.11))?
+    // Verify `add` also dispatches 4D broadcast cleanly.
+    let jsum = add(mut s4, je, jp)?
+    assert s4.shape_4d(jsum)? == (2, 3, 4, 5)
+    let jtgt = tr_make_target(mut s4, jsum)?
+    s4.backward(mse(mut s4, jsum, jtgt)?)?
+
+    for pid in [je, jp] {
+        let orig = s4.tensor(pid)?
+        let grad = s4.grad_vec(pid)?
+        for k in 0..orig.len() {
+            let sc = s4.enter_no_grad_scoped()
+            s4.set_param(pid, tr_perturb_array(orig, k, TR_FD_H)?)?
+            let lp = tr_scalar_loss(mut s4, add_4d_broadcast(mut s4, je, jp)?, jtgt)?
+            s4.set_param(pid, tr_perturb_array(orig, k, -TR_FD_H)?)?
+            let lm = tr_scalar_loss(mut s4, add_4d_broadcast(mut s4, je, jp)?, jtgt)?
+            s4.exit_no_grad_scoped(sc)
+            assert (grad[k] - (lp - lm) / (2.0 * TR_FD_H)).abs() <= TR_FD_TOL
+        }
+        s4.set_param(pid, orig)?
+    }
+}
+
+test "native gelu, gelu_tanh, silu, cross_entropy_indices, and batch_norm2d finite-difference gradients" {
+    // 1. gelu, gelu_tanh, silu exact values + finite differences.
+    let s = Session.new()
+    let x = s.param(bml.array.Array.from_f64(2, 4, [-2.1, -0.75, 0.0, 1.0, 0.45, 1.8, -1.3, 2.5])?)?
+    let g_exact = gelu(mut s, x)?
+    let g_vals = s.tensor_vec(g_exact)?
+    assert g_vals[2].abs() <= 1.0e-15
+    assert (g_vals[3] - 0.8413447460685429).abs() <= 1.0e-7
+
+    let si = silu(mut s, x)?
+    let si_vals = s.tensor_vec(si)?
+    assert si_vals[2].abs() <= 1.0e-15
+    assert (si_vals[3] - (1.0 / (1.0 + (-1.0f64).exp()))).abs() <= 1.0e-12
+
+    let gt = gelu_tanh(mut s, x)?
+    let combo = add(mut s, add(mut s, g_exact, gt)?, si)?
+    let tgt = tr_make_target(mut s, combo)?
+    s.backward(mse(mut s, combo, tgt)?)?
+    let gx = s.grad_vec(x)?
+    let x_orig = s.tensor(x)?
+    for k in 0..x_orig.len() {
+        let sc = s.enter_no_grad_scoped()
+        s.set_param(x, tr_perturb_array(x_orig, k, TR_FD_H)?)?
+        let cp = add(mut s, add(mut s, gelu(mut s, x)?, gelu_tanh(mut s, x)?)?, silu(mut s, x)?)?
+        let lp = tr_scalar_loss(mut s, cp, tgt)?
+        s.set_param(x, tr_perturb_array(x_orig, k, -TR_FD_H)?)?
+        let cm = add(mut s, add(mut s, gelu(mut s, x)?, gelu_tanh(mut s, x)?)?, silu(mut s, x)?)?
+        let lm = tr_scalar_loss(mut s, cm, tgt)?
+        s.exit_no_grad_scoped(sc)
+        assert (gx[k] - (lp - lm) / (2.0 * TR_FD_H)).abs() <= TR_FD_TOL
+    }
+    s.set_param(x, x_orig)?
+
+    // 2. cross_entropy_indices with label_smoothing = 0.15 matches smoothed one-hot & finite differences.
+    let sce = Session.new()
+    let logits = sce.param(bml.array.Array.from_f64(3, 4, tr_pattern_vec(12, 9, 0.25))?)?
+    let labels: Vec<u64> = [2, 0, 3]
+    let eps = 0.15
+    let loss_idx = cross_entropy_indices(mut sce, logits, labels.view_of(), eps)?
+    let v_idx = sce.tensor(loss_idx)?.get(0, 0)?
+    sce.backward(loss_idx)?
+    let g_idx = sce.grad_vec(logits)?
+
+    // Compare against explicit smoothed one-hot distribution.
+    let off_v = eps / 4.0
+    let on_v = (1.0 - eps) + off_v
+    let smooth_oh: Vec<f64> = [
+        off_v, off_v, on_v, off_v,
+        on_v, off_v, off_v, off_v,
+        off_v, off_v, off_v, on_v,
+    ]
+    let oh_leaf = sce.leaf(bml.array.Array.from_f64(3, 4, smooth_oh)?)?
+    sce.zero_grad()
+    let loss_oh = cross_entropy_logits(mut sce, logits, oh_leaf)?
+    let v_oh = sce.tensor(loss_oh)?.get(0, 0)?
+    sce.backward(loss_oh)?
+    let g_oh = sce.grad_vec(logits)?
+    assert (v_idx - v_oh).abs() <= 1.0e-12
+    for k in 0..g_idx.len() {
+        assert (g_idx[k] - g_oh[k]).abs() <= 1.0e-12
+    }
+
+    // 3. Fused NCHW batch_norm2d_train & batch_norm2d_infer finite differences.
+    let sbn = Session.new()
+    let xbn = Session.param_4d(mut sbn, 2, 3, 2, 3, tr_pattern_vec(36, 6, 0.2))?
+    let gamma = sbn.param(bml.array.Array.from_f64(1, 3, [1.2, 0.8, 1.5])?)?
+    let beta = sbn.param(bml.array.Array.from_f64(1, 3, [-0.1, 0.25, -0.3])?)?
+    let ybn = batch_norm2d_train(mut sbn, xbn, gamma, beta, 1.0e-5)?
+    assert sbn.shape_4d(ybn)? == (2, 3, 2, 3)
+    let tbn = tr_make_target(mut sbn, ybn)?
+    sbn.backward(mse(mut sbn, ybn, tbn)?)?
+
+    for pid in [xbn, gamma, beta] {
+        let orig = sbn.tensor(pid)?
+        let grad = sbn.grad_vec(pid)?
+        for k in 0..orig.len() {
+            let sc = sbn.enter_no_grad_scoped()
+            sbn.set_param(pid, tr_perturb_array(orig, k, TR_FD_H)?)?
+            let lp = tr_scalar_loss(mut sbn, batch_norm2d_train(mut sbn, xbn, gamma, beta, 1.0e-5)?, tbn)?
+            sbn.set_param(pid, tr_perturb_array(orig, k, -TR_FD_H)?)?
+            let lm = tr_scalar_loss(mut sbn, batch_norm2d_train(mut sbn, xbn, gamma, beta, 1.0e-5)?, tbn)?
+            sbn.exit_no_grad_scoped(sc)
+            assert (grad[k] - (lp - lm) / (2.0 * TR_FD_H)).abs() <= TR_FD_TOL
+        }
+        sbn.set_param(pid, orig)?
+    }
+}
+
+test "Bessel BatchNorm running_var, zero-leak with_no_grad, Embedding lookup, and Lstm linear T scaling" {
+    // 1. Bessel N / (N - 1) unbiased variance in BatchNorm.forward_train.
+    let s = Session.new()
+    let bn = BatchNorm.new(mut s, 1)?
+    // Column values [1, 2, 3, 6] -> mean = 3.0, sum sq dev = 4 + 1 + 0 + 9 = 14, unbiased var = 14 / 3.
+    let x = s.leaf(bml.array.Array.from_f64(4, 1, [1.0, 2.0, 3.0, 6.0])?)?
+    let _ = BatchNorm.forward(mut bn, mut s, x, TrainMode.Train)?
+    let expected_rv = 0.9 * 1.0 + 0.1 * (14.0 / 3.0)
+    assert (bn.running_mean.get(0, 0)? - 0.3).abs() <= 1.0e-12
+    assert (bn.running_var.get(0, 0)? - expected_rv).abs() <= 1.0e-12
+
+    // Eval mode must NOT mutate running_mean or running_var.
+    let _ = BatchNorm.forward(mut bn, mut s, x, TrainMode.Eval)?
+    assert (bn.running_var.get(0, 0)? - expected_rv).abs() <= 1.0e-12
+
+    // 2. Scoped with_no_grad leaks 0 tape nodes across Embedding, MaxPool2d, and cat_rows_many.
+    let s_inf = Session.new()
+    let emb = Embedding.new(mut s_inf, 77, 1024, 16)?
+    let pool = MaxPool2d.new(2, 2, 0)?
+    let base_nodes = s_inf.node_count()
+    for step_i in 0..8 {
+        let val = with_no_grad(mut s_inf, { mut sess =>
+            try {
+                let e1 = Embedding.forward(emb, mut sess, [step_i, step_i + 3, step_i + 7, step_i + 11])?
+                let e2 = Embedding.forward(emb, mut sess, [step_i + 1, step_i + 5, step_i + 9, step_i + 13])?
+                let cat = cat_rows_many(mut sess, [e1, e2])?
+                let as4 = reshape_4d(mut sess, cat, 2, 1, 4, 16)?
+                let p4 = MaxPool2d.forward(pool, mut sess, as4)?
+                let m = mean_all(mut sess, p4)?
+                sess.tensor(m)?.get(0, 0)?
+            }
+        })?
+        assert val.is_finite()
+        assert s_inf.node_count() == base_nodes
+    }
+
+    // 3. Non-toy Lstm sequence scaling: B=4, D=32, H=64 at T=40 vs T=80.
+    // Prior O(T^2) stack_time_steps allocated T-1 growing concat_cols tensors;
+    // single-allocation stack_steps uses 1 node and linear total tape nodes in T.
+    let s_t40 = Session.new()
+    let lstm40 = Lstm.new(mut s_t40, 505, 32, 64)?
+    let x40 = Session.leaf_3d(mut s_t40, 4, 40, 32, tr_pattern_vec(4 * 40 * 32, 1, 0.05))?
+    let base40 = s_t40.node_count()
+    let out40 = Lstm.forward(lstm40, mut s_t40, x40, .None)?
+    let nodes40 = s_t40.node_count() - base40
+    assert s_t40.shape_3d(out40.0)? == (4, 40, 64)
+
+    let s_t80 = Session.new()
+    let lstm80 = Lstm.new(mut s_t80, 505, 32, 64)?
+    let x80 = Session.leaf_3d(mut s_t80, 4, 80, 32, tr_pattern_vec(4 * 80 * 32, 1, 0.05))?
+    let base80 = s_t80.node_count()
+    let out80 = Lstm.forward(lstm80, mut s_t80, x80, .None)?
+    let nodes80 = s_t80.node_count() - base80
+    assert s_t80.shape_3d(out80.0)? == (4, 80, 64)
+
+    // Linear scaling in T: doubling T from 40 to 80 doubles cell nodes (ratio <= 2.0, never quadratic 4x).
+    assert nodes80 <= nodes40 * 2
+    assert nodes80 < 1600
+}
+
+test "ParamGroup AdamW exclusions, WarmupCosineLr, OneCycleLr, and O(P) duplicate checks" {
+    let s = Session.new()
+    let fc_w = s.param(bml.array.Array.filled(.F64, 4, 3, 2.0)?)?
+    let fc_b = s.param(bml.array.Array.filled(.F64, 1, 3, 2.0)?)?
+    let patch_w = Session.param_4d(mut s, 4, 3, 2, 2, std.Vec.filled<f64>(48, 2.0))?
+    let ln_g = s.param(bml.array.Array.filled(.F64, 1, 4, 2.0)?)?
+    let ln_b = s.param(bml.array.Array.filled(.F64, 1, 4, 2.0)?)?
+    let emb_w = s.param(bml.array.Array.filled(.F64, 10, 4, 2.0)?)?
+    let cls_tok = s.param(bml.array.Array.filled(.F64, 1, 4, 2.0)?)?
+    let pos_emb = s.param(bml.array.Array.filled(.F64, 5, 4, 2.0)?)?
+
+    let names: Vec<str> = [
+        "fc.weight",
+        "fc.bias",
+        "patch_embed.weight",
+        "norm1.gamma",
+        "norm1.beta",
+        "predictor.embed.weight",
+        "cls_token",
+        "pos_embed",
+    ]
+    let ids: Vec<u64> = [fc_w, fc_b, patch_w, ln_g, ln_b, emb_w, cls_tok, pos_emb]
+
+    // Populate zero gradients on all 8 parameters so only decoupled weight decay acts.
+    for id in ids {
+        let loss_z = mul(mut s, sum_all(mut s, id)?, s.leaf(bml.array.Array.from_f64(1, 1, [0.0])?)?)?
+        s.backward(loss_z)?
+    }
+
+    let groups = build_adamw_param_groups(s, names.view_of(), ids.view_of(), 0.1)?
+    assert groups.len() == 2
+    assert groups[0].params == [fc_w, patch_w]
+    assert groups[0].weight_decay == 0.1
+    assert groups[1].params == [fc_b, ln_g, ln_b, emb_w, cls_tok, pos_emb]
+    assert groups[1].weight_decay == 0.0
+
+    let opt = AdamW { lr: 0.1, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.1 }
+    let st = AdamW.init_groups(opt, s, groups.view_of())
+    AdamW.step_groups(opt, mut s, groups.view_of(), mut st)?
+
+    // Decayed weights shrank by lr * wd * 2.0 = 0.02 -> 1.98; excluded parameters stayed exact 2.0!
+    assert (s.tensor_vec(fc_w)?[0] - 1.98).abs() <= 1.0e-12
+    assert (s.tensor_vec(patch_w)?[0] - 1.98).abs() <= 1.0e-12
+    for ex_id in [fc_b, ln_g, ln_b, emb_w, cls_tok, pos_emb] {
+        assert std.f64.to_bits(s.tensor_vec(ex_id)?[0]) == std.f64.to_bits(2.0)
+    }
+
+    // Duplicate parameter across groups and duplicate u64.MAX must fail with ERR_DUPLICATE_PARAM.
+    let dup_failed = try {
+        let _ = clip_grad_norm(mut s, [fc_w, fc_b, fc_w], 1.0)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        err => fail err
+    }
+    assert dup_failed
+
+    let max_dup_failed = try {
+        let _ = clip_grad_norm(mut s, [u64.MAX, u64.MAX], 1.0)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { .. } => true
+        err => fail err
+    }
+    assert max_dup_failed
+
+    // WarmupCosineLr schedule checks.
+    let wc = WarmupCosineLr.new(0.01, 0.001, 4, 14)
+    let lr0 = WarmupCosineLr.lr_at(wc, 0)?
+    let lr3 = WarmupCosineLr.lr_at(wc, 3)?
+    let lr4 = WarmupCosineLr.lr_at(wc, 4)?
+    let lr9 = WarmupCosineLr.lr_at(wc, 9)?
+    let lr14 = WarmupCosineLr.lr_at(wc, 14)?
+    assert lr0 > 0.001 && lr3 > lr0 && lr4 > lr3
+    assert (lr4 - 0.01).abs() <= 1.0e-12
+    assert (lr9 - 0.0055).abs() <= 1.0e-12
+    assert (lr14 - 0.001).abs() <= 1.0e-12
+
+    // OneCycleLr schedule checks.
+    let oc = OneCycleLr.with_factors(0.02, 100, 0.3, 20.0, 1000.0)
+    let oc0 = OneCycleLr.lr_at(oc, 0)?
+    let oc15 = OneCycleLr.lr_at(oc, 15)?
+    let oc30 = OneCycleLr.lr_at(oc, 30)?
+    let oc65 = OneCycleLr.lr_at(oc, 65)?
+    let oc100 = OneCycleLr.lr_at(oc, 100)?
+    assert (oc0 - 0.001).abs() <= 1.0e-12
+    assert oc15 > oc0 && oc30 > oc15
+    assert (oc30 - 0.02).abs() <= 1.0e-12
+    assert oc65 < oc30 && oc65 > oc100
+    assert (oc100 - 1.0e-6).abs() <= 1.0e-15
+}
+
+test "Trainer grad_accum_steps exact equivalence, EarlyStopping restoration, EmaWeights, and BatchAugment" {
+    // 1. Verify 4 micro-batches of size 2 with grad_accum_steps = 4 produce the exact same
+    //    AdamW parameter update as 1 full batch of size 8 with grad_accum_steps = 1,
+    //    while keeping transient tape compacted after every micro-batch.
+    let x_data = tr_pattern_vec(8 * 4, 3, 0.2)
+    let y_labels: Vec<u64> = [0, 1, 2, 0, 2, 1, 0, 2]
+
+    let s_full = Session.new()
+    let mlp_full = Mlp.new(mut s_full, 9001, 4, 6, 3)?
+    let p_names: Vec<str> = ["fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"]
+    let cfg_full = FitConfig {
+        epochs: 1,
+        batch_size: 8,
+        lr: 0.01,
+        weight_decay: 0.02,
+        grad_accum_steps: 1,
+        max_grad_norm: 0.5,
+        label_smoothing: 0.1,
+    }
+    let tr_full = Trainer.new(s_full, p_names, Mlp.parameters(mlp_full), cfg_full)?
+    let xf_id = s_full.leaf(bml.array.Array.from_f64(8, 4, x_data.clone())?)?
+    let lf_id = cross_entropy_indices(mut s_full, Mlp.forward(mlp_full, mut s_full, xf_id)?, y_labels.view_of(), 0.1)?
+    let res_full = Trainer.backward_and_step(mut tr_full, mut s_full, lf_id)?
+    assert res_full.stepped && res_full.global_step == 1
+
+    let s_acc = Session.new()
+    let mlp_acc = Mlp.new(mut s_acc, 9001, 4, 6, 3)?
+    let base_param_nodes = s_acc.node_count()
+    let cfg_acc = FitConfig {
+        epochs: 1,
+        batch_size: 2,
+        lr: 0.01,
+        weight_decay: 0.02,
+        grad_accum_steps: 4,
+        max_grad_norm: 0.5,
+        label_smoothing: 0.1,
+    }
+    let tr_acc = Trainer.new(s_acc, p_names, Mlp.parameters(mlp_acc), cfg_acc)?
+    for mb in 0..4 {
+        let sub_x = std.Vec.with_capacity<f64>(8)
+        for k in 0..8 {
+            sub_x.push(x_data[mb * 8 + k])
+        }
+        let sub_y: Vec<u64> = [y_labels[mb * 2], y_labels[mb * 2 + 1]]
+        let xm = s_acc.leaf(bml.array.Array.from_f64(2, 4, sub_x)?)?
+        let lm = cross_entropy_indices(mut s_acc, Mlp.forward(mlp_acc, mut s_acc, xm)?, sub_y.view_of(), 0.1)?
+        let r_mb = Trainer.backward_and_step(mut tr_acc, mut s_acc, lm)?
+        // Tape is compacted immediately after EVERY micro-batch!
+        assert s_acc.node_count() == base_param_nodes
+        if mb < 3 {
+            assert !r_mb.stepped
+        } else {
+            assert r_mb.stepped && r_mb.global_step == 1
+            assert (r_mb.grad_norm - res_full.grad_norm).abs() <= 1.0e-12
+        }
+    }
+
+    let ids_f = Mlp.parameters(mlp_full)
+    let ids_a = Mlp.parameters(mlp_acc)
+    for i in 0..ids_f.len() {
+        let vf = s_full.tensor_vec(ids_f[i])?
+        let va = s_acc.tensor_vec(ids_a[i])?
+        for k in 0..vf.len() {
+            assert (vf[k] - va[k]).abs() <= 1.0e-12
+        }
+    }
+
+    // 2. EmaWeights update, shadow swap, and live restore.
+    let sema = Session.new()
+    let p_ema = sema.param(bml.array.Array.from_f64(1, 2, [10.0, 20.0])?)?
+    let ema = EmaWeights.new(sema, [p_ema], 0.9)?
+    sema.set_param(p_ema, bml.array.Array.from_f64(1, 2, [0.0, 10.0])?)?
+    EmaWeights.update(mut ema, sema)?
+    assert EmaWeights.num_updates(ema) == 1
+    EmaWeights.apply_shadow(mut ema, mut sema)?
+    assert (sema.tensor_vec(p_ema)?[0] - 9.0).abs() <= 1.0e-12
+    assert (sema.tensor_vec(p_ema)?[1] - 19.0).abs() <= 1.0e-12
+    EmaWeights.restore_live(mut ema, mut sema)?
+    assert (sema.tensor_vec(p_ema)?[0] - 0.0).abs() <= 1.0e-12
+    assert (sema.tensor_vec(p_ema)?[1] - 10.0).abs() <= 1.0e-12
+
+    // 3. EarlyStopping best-ParamMap snapshot and restoration when later epochs degrade.
+    let es = EarlyStopping.new(2, 0.0, MonitorMode.Min)?
+    sema.set_param(p_ema, bml.array.Array.from_f64(1, 2, [3.0, 4.0])?)?
+    assert !EarlyStopping.observe(mut es, sema, ["w"], [p_ema], 0, 0.50)?
+    sema.set_param(p_ema, bml.array.Array.from_f64(1, 2, [1.25, -2.5])?)?
+    assert !EarlyStopping.observe(mut es, sema, ["w"], [p_ema], 1, 0.20)?
+    sema.set_param(p_ema, bml.array.Array.from_f64(1, 2, [99.0, 99.0])?)?
+    assert !EarlyStopping.observe(mut es, sema, ["w"], [p_ema], 2, 0.35)?
+    assert EarlyStopping.observe(mut es, sema, ["w"], [p_ema], 3, 0.40)?
+    assert EarlyStopping.should_stop(es)
+    assert EarlyStopping.best_epoch(es) == 1
+    assert EarlyStopping.restore_best(es, mut sema, ["w"], [p_ema])?
+    assert (sema.tensor_vec(p_ema)?[0] - 1.25).abs() <= 1.0e-12
+    assert (sema.tensor_vec(p_ema)?[1] - (-2.5)).abs() <= 1.0e-12
+
+    // 4. Deterministic BatchAugment primitives.
+    let img = std.Vec.filled<f64>(2 * 3 * 8 * 8, 1.0)
+    let cropped1 = BatchAugment.pad_random_crop_4d(img.view_of(), 2, 3, 8, 8, 2, 42)?
+    let cropped2 = BatchAugment.pad_random_crop_4d(img.view_of(), 2, 3, 8, 8, 2, 42)?
+    assert cropped1 == cropped2 && cropped1.len() == img.len()
+
+    let cut = BatchAugment.cutout_4d(img.view_of(), 2, 3, 8, 8, 4, 4, 42)?
+    let cut_zeros: u64 = 0
+    for v in cut {
+        if v == 0.0 { cut_zeros += 1 }
+    }
+    assert cut_zeros > 0 && cut_zeros <= 2 * 3 * 16
+
+    let (mx, my_arr, lam) = BatchAugment.mixup_labels(
+        [1.0, 0.0, 0.0, 1.0, 2.0, 2.0, -1.0, 3.0],
+        [0, 1, 2, 0],
+        4,
+        3,
+        0.4,
+        123,
+    )?
+    assert mx.len() == 8 && my_arr.shape() == (4, 3) && lam >= 0.0 && lam <= 1.0
+    for r in 0..4 {
+        let row_sum = my_arr.get(r, 0)? + my_arr.get(r, 1)? + my_arr.get(r, 2)?
+        assert (row_sum - 1.0).abs() <= 1.0e-12
+    }
+
+    let spec1 = BatchAugment.spec_augment_1d(std.Vec.filled<f64>(2 * 16 * 12, 1.0).view_of(), 2, 16, 12, 4, 3, 77)?
+    let spec2 = BatchAugment.spec_augment_2d(std.Vec.filled<f64>(2 * 1 * 12 * 16, 1.0).view_of(), 2, 1, 12, 16, 2, 3, 2, 4, 77)?
+    assert spec1.len() == 2 * 16 * 12 && spec2.len() == 2 * 1 * 12 * 16
+}
+
+test "Trainer.fit_classifier end-to-end convergence with WarmupCosineLr, EMA, and zero tape leak" {
+    let n_samples: u64 = 24
+    let feats = std.Vec.with_capacity<f64>(n_samples * 4)
+    let labels = std.Vec.with_capacity<u64>(n_samples)
+    for i in 0..n_samples {
+        let cls = i % 3
+        let j = (i % 5).to_f64() * 0.05
+        if cls == 0 {
+            feats.push(1.2 + j); feats.push(-0.8 + j); feats.push(0.1); feats.push(-0.2)
+        } else if cls == 1 {
+            feats.push(-0.9 + j); feats.push(1.3 + j); feats.push(-0.2); feats.push(0.4)
+        } else {
+            feats.push(-0.1 + j); feats.push(-0.3 + j); feats.push(1.4); feats.push(1.1)
+        }
+        labels.push(cls)
+    }
+    let x_arr = bml.array.Array.from_f64(n_samples, 4, feats)?
+    let x_sh = TensorShape.d2(n_samples, 4)?
+
+    let s = Session.new()
+    let mlp = Mlp.new_kaiming(mut s, 2026, 4, 16, 3)?
+    let base_nodes = s.node_count()
+    let sched = LrSchedule.WarmupCosine(WarmupCosineLr.new(0.05, 0.005, 3, 30))
+    let config = FitConfig {
+        epochs: 12,
+        batch_size: 6,
+        lr: 0.05,
+        weight_decay: 0.01,
+        schedule: sched,
+        grad_accum_steps: 2,
+        max_grad_norm: 2.0,
+        label_smoothing: 0.05,
+        ema_decay: 0.85,
+        patience: 5,
+        min_delta: 1.0e-5,
+        seed: 77,
+    }
+    let trainer = Trainer.new(
+        s,
+        ["fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"],
+        Mlp.parameters(mlp),
+        config,
+    )?
+    let hist = Trainer.fit_classifier(
+        mut trainer,
+        mut s,
+        x_arr,
+        x_sh,
+        labels.view_of(),
+        .Some(x_arr.clone()),
+        .Some(x_sh.clone()),
+        labels.view_of(),
+        { mut sess, x_in, mode, step_seed =>
+            try Mlp.forward_dropout(mlp, mut sess, x_in, 0.1, mode, step_seed)
+        },
+    )?
+    assert !hist.epochs.is_empty()
+    let last_ep = hist.epochs[hist.epochs.len() - 1]
+    assert last_ep.train_loss < hist.epochs[0].train_loss
+    assert last_ep.val_acc >= 0.95
+    // Zero leaked forward/eval tape nodes after multi-epoch training + validation!
+    assert s.node_count() == base_nodes
+}

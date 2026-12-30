@@ -276,7 +276,7 @@ test "resample_linear, windowed-sinc resample, SpecAugment masking, and SNR-scal
     assert approx_eq(measured_snr_db, 20.0, 1e-10)
 }
 
-test "AudioDataset MFCC extraction, AudioClassifier training, and bit-exact BMA1 persistence" {
+test "Dataset MFCC extraction, Classifier training, and bit-exact BMA1 persistence" {
     let waveforms: Vec<Waveform> = []
     let labels: Vec<u64> = []
     for k in 0..8 {
@@ -292,7 +292,7 @@ test "AudioDataset MFCC extraction, AudioClassifier training, and bit-exact BMA1
         labels.push(if is_high { 1 } else { 0 })
     }
 
-    let cfg = AudioFeatureConfig {
+    let cfg = FeatureConfig {
         sample_rate: 4000,
         n_fft: 64,
         hop_length: 32,
@@ -302,36 +302,36 @@ test "AudioDataset MFCC extraction, AudioClassifier training, and bit-exact BMA1
         f_min: 50.0,
         f_max: 2000.0,
     }
-    let ds = AudioDataset.from_waveforms(waveforms, labels, 2, cfg)?
+    let ds = Dataset.from_waveforms(waveforms, labels, 2, cfg)?
     assert ds.len() == 8
     assert ds.feature_dim == 12
     let batch = ds.batch_at(8, 0, false)?
 
     let s = bml.torch.Session.new()
-    let clf = AudioClassifier.new(mut s, 31415, 12, 8, 2)?
+    let clf = Classifier.new(mut s, 31415, 12, 8, 2)?
     let opt = bml.torch.Adam { lr: 0.03, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
-    let opt_state = bml.torch.Adam.init(opt, s, AudioClassifier.parameters(clf))
+    let opt_state = bml.torch.Adam.init(opt, s, Classifier.parameters(clf))
 
-    let first_loss = AudioClassifier.train_step(clf, mut s, batch, opt, mut opt_state)?
+    let first_loss = Classifier.train_step(clf, mut s, batch, opt, mut opt_state)?
     let last_loss = first_loss
     for _ in 0..45 {
-        last_loss = AudioClassifier.train_step(clf, mut s, batch, opt, mut opt_state)?
+        last_loss = Classifier.train_step(clf, mut s, batch, opt, mut opt_state)?
     }
     assert last_loss < first_loss * 0.2
 
     let leaves = batch.to_leaves(mut s)?
-    let preds = AudioClassifier.predict_classes(clf, mut s, leaves.0)?
+    let preds = Classifier.predict_classes(clf, mut s, leaves.0)?
     assert preds == [0, 1, 0, 1, 0, 1, 0, 1]
-    let trained_logits = bml.torch.Session.tensor_vec(s, AudioClassifier.forward(clf, mut s, leaves.0)?)?
+    let trained_logits = bml.torch.Session.tensor_vec(s, Classifier.forward(clf, mut s, leaves.0)?)?
 
     // Sealed "BMA1" persistence round-trip with bit-exact f64 verification.
-    let blob = AudioClassifier.encode(clf, s)?
+    let blob = Classifier.encode(clf, s)?
     let s2 = bml.torch.Session.new()
-    let clf2 = AudioClassifier.new(mut s2, 777, 12, 8, 2)?
-    AudioClassifier.load(clf2, mut s2, blob)?
+    let clf2 = Classifier.new(mut s2, 777, 12, 8, 2)?
+    Classifier.load(clf2, mut s2, blob)?
 
-    let orig_ids = AudioClassifier.parameters(clf)
-    let load_ids = AudioClassifier.parameters(clf2)
+    let orig_ids = Classifier.parameters(clf)
+    let load_ids = Classifier.parameters(clf2)
     for p_idx in 0..orig_ids.len() {
         let v_orig = bml.torch.Session.tensor_vec(s, orig_ids[p_idx])?
         let v_load = bml.torch.Session.tensor_vec(s2, load_ids[p_idx])?
@@ -342,7 +342,7 @@ test "AudioDataset MFCC extraction, AudioClassifier training, and bit-exact BMA1
     }
 
     let leaves2 = batch.to_leaves(mut s2)?
-    let reloaded_logits = bml.torch.Session.tensor_vec(s2, AudioClassifier.forward(clf2, mut s2, leaves2.0)?)?
+    let reloaded_logits = bml.torch.Session.tensor_vec(s2, Classifier.forward(clf2, mut s2, leaves2.0)?)?
     assert reloaded_logits.len() == trained_logits.len()
     for i in 0..trained_logits.len() {
         assert std.f64.to_bits(reloaded_logits[i]) == std.f64.to_bits(trained_logits[i])
@@ -351,14 +351,14 @@ test "AudioDataset MFCC extraction, AudioClassifier training, and bit-exact BMA1
     // Checksum corruption detection + atomic rollback check.
     let corrupt = blob.clone()
     corrupt[blob.len() - 1] ^= 1u8
-    let bad_crc = try { AudioClassifier.load(clf2, mut s2, corrupt)?; false } catch { bml.core.Error.ChecksumMismatch {} => true, err => fail err }
+    let bad_crc = try { Classifier.load(clf2, mut s2, corrupt)?; false } catch { bml.core.Error.ChecksumMismatch {} => true, err => fail err }
     assert bad_crc
     let after_fail_w0 = bml.torch.Session.tensor_vec(s2, load_ids[0])?
     let ref_w0 = bml.torch.Session.tensor_vec(s, orig_ids[0])?
     assert std.f64.to_bits(after_fail_w0[0]) == std.f64.to_bits(ref_w0[0])
 
     let s3 = bml.torch.Session.new()
-    let wrong_clf = AudioClassifier.new(mut s3, 1, 12, 16, 2)?
-    let bad_arch = try { AudioClassifier.load(wrong_clf, mut s3, blob)?; false } catch { bml.core.Error.InvalidConfig { .. } => true, err => fail err }
+    let wrong_clf = Classifier.new(mut s3, 1, 12, 16, 2)?
+    let bad_arch = try { Classifier.load(wrong_clf, mut s3, blob)?; false } catch { bml.core.Error.InvalidConfig { .. } => true, err => fail err }
     assert bad_arch
 }

@@ -2,10 +2,12 @@ Package {
     name: "bml.vision"
     version: "0.1.0"
     caps: []
+    test_caps: []
     deps: [
         Dep { name: "bml.core", source: .Path { path: "../core" } }
         Dep { name: "bml.array", source: .Path { path: "../array" } }
         Dep { name: "bml.torch", source: .Path { path: "../torch" } }
         Dep { name: "image", source: .Blood }
+        Dep { name: "ffv1", source: .Blood }
     ]
 }

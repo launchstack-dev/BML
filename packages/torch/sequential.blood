@@ -4,6 +4,8 @@ namespace bml.torch
 @derive(Copy, Eq)
 pub enum Activation {
     Relu
+    Gelu
+    Silu
     Sigmoid
     Tanh
     Identity
@@ -56,6 +58,8 @@ pub fn Sequential.forward(seq: Sequential, mut s: Session, x_id: u64) -> u64 fai
         } else {
             match seq.activation {
                 .Relu => relu(mut s, next)?,
+                .Gelu => gelu(mut s, next)?,
+                .Silu => silu(mut s, next)?,
                 .Sigmoid => sigmoid(mut s, next)?,
                 .Tanh => tanh(mut s, next)?,
                 .Identity => next,

@@ -132,7 +132,7 @@ pub fn scaled_dot_product_attention(
     let has_additive = match mask {
         .Additive(mid) => {
             let m_sh = s.shape_nd(mid)?
-            mask_slices = validate_additive_mask_slices(m_sh, dims.clone())?
+            mask_slices = validate_additive_mask_slices(m_sh, dims)?
             let _ = node_f64_slice(s, mid)?
             mask_id_checked = mid
             true
@@ -148,7 +148,7 @@ pub fn scaled_dot_product_attention(
     let m_stride = dims.s_q * dims.s_k
 
     let out_vals = alloc_f64_vec(mut s, dims.slices * o_stride, false)
-    let scores_buf = std.Vec.filled<f64>(m_stride, 0.0)
+    let scores_buf = take_sdpa_scratch(mut s, m_stride)
     let bp = take_gemm_scratch(mut s, bml.array.gemm_f64_scratch_len_for(dims.s_q, dims.s_k, dims.d_v))
     {
         let qv = node_f64_slice(s, q_id)?
@@ -174,7 +174,7 @@ pub fn scaled_dot_product_attention(
             bml.array.gemm_f64_nt_into(
                 qv[q_base..(q_base + q_stride)],
                 kv[k_base..(k_base + k_stride)],
-                mut sc_m,
+                mut sc_m[0..m_stride],
                 dims.s_q,
                 dims.d_k,
                 dims.s_k,
@@ -221,7 +221,7 @@ pub fn scaled_dot_product_attention(
             }
 
             bml.array.gemm_f64_acc_into_with_bp(
-                sc_m,
+                sc_m[0..m_stride],
                 vv[v_base..(v_base + v_stride)],
                 mut out_s[o_base..(o_base + o_stride)],
                 dims.s_q,
@@ -233,6 +233,7 @@ pub fn scaled_dot_product_attention(
             m += 1
         }
     }
+    put_sdpa_scratch(mut s, move scores_buf)
     put_gemm_scratch(mut s, move bp)
 
     let out_shape = dims.out_shape
@@ -247,39 +248,41 @@ pub fn scaled_dot_product_attention(
 }
 
 @overflow(wrap)
-priv fn sdpa_backward_slices(
-    qv: [f64],
-    q_rows: u64,
-    q_cols: u64,
-    q_sh: TensorShape,
-    kv: [f64],
-    k_rows: u64,
-    k_cols: u64,
-    k_sh: TensorShape,
-    vv: [f64],
-    v_rows: u64,
-    v_cols: u64,
-    v_sh: TensorShape,
+priv fn sdpa_backward_pooled(
+    mut s: Session,
+    q_id: u64,
+    k_id: u64,
+    v_id: u64,
     gv: [f64],
     is_causal: bool,
     has_additive: bool,
-    mask_s: [f64],
-    mask_rows: u64,
-    mask_cols: u64,
-    mask_sh: TensorShape,
+    mask_id: u64,
 ) -> (bml.array.Array, bml.array.Array, bml.array.Array, Option<bml.array.Array>) fails { bml.core.Error } {
-    let dims = parse_sdpa_dims(q_sh, k_sh, v_sh)?
-    let dq = std.Vec.filled<f64>(qv.len(), 0.0)
-    let dk = std.Vec.filled<f64>(kv.len(), 0.0)
-    let dv = std.Vec.filled<f64>(vv.len(), 0.0)
+    let q_rows = s.nodes[q_id].value.rows()
+    let q_cols = s.nodes[q_id].value.cols()
+    let k_rows = s.nodes[k_id].value.rows()
+    let k_cols = s.nodes[k_id].value.cols()
+    let v_rows = s.nodes[v_id].value.rows()
+    let v_cols = s.nodes[v_id].value.cols()
+    let dims = parse_sdpa_dims(
+        s.nodes[q_id].shape.clone(),
+        s.nodes[k_id].shape.clone(),
+        s.nodes[v_id].shape.clone(),
+    )?
 
     let mask_slices: u64 = if has_additive {
-        validate_additive_mask_slices(mask_sh, dims.clone())?
+        validate_additive_mask_slices(s.nodes[mask_id].shape.clone(), dims)?
     } else {
         0
     }
+    let mask_rows: u64 = if has_additive { s.nodes[mask_id].value.rows() } else { 0 }
+    let mask_cols: u64 = if has_additive { s.nodes[mask_id].value.cols() } else { 0 }
+
+    let dq = alloc_f64_vec(mut s, q_rows * q_cols, true)
+    let dk = alloc_f64_vec(mut s, k_rows * k_cols, true)
+    let dv = alloc_f64_vec(mut s, v_rows * v_cols, true)
     let dmask = if has_additive {
-        std.Vec.filled<f64>(mask_s.len(), 0.0)
+        alloc_f64_vec(mut s, mask_rows * mask_cols, true)
     } else {
         []
     }
@@ -291,145 +294,161 @@ priv fn sdpa_backward_slices(
     let o_stride = dims.s_q * dims.d_v
     let m_stride = dims.s_q * dims.s_k
 
-    let probs_buf = std.Vec.filled<f64>(m_stride, 0.0)
-    let dp_buf = std.Vec.filled<f64>(m_stride, 0.0)
-    let ds_buf = std.Vec.filled<f64>(m_stride, 0.0)
+    let probs_buf = take_sdpa_scratch(mut s, m_stride)
+    let dp_buf = take_conv_col_scratch(mut s, m_stride)
+    let ds_buf = take_conv_dcol_scratch(mut s, m_stride)
+    let bp_need_q = bml.array.gemm_f64_scratch_len_for(dims.s_q, dims.s_k, dims.d_k)
+    let bp = take_gemm_scratch(mut s, bp_need_q)
 
-    let dq_s = dq.view_of_mut()
-    let dk_s = dk.view_of_mut()
-    let dv_s = dv.view_of_mut()
-    let dm_s = dmask.view_of_mut()
-    let p_m = probs_buf.view_of_mut()
-    let dp_m = dp_buf.view_of_mut()
-    let ds_m = ds_buf.view_of_mut()
+    {
+        let qv = node_f64_slice(s, q_id)?
+        let kv = node_f64_slice(s, k_id)?
+        let vv = node_f64_slice(s, v_id)?
+        let mask_s: [f64] = if has_additive { node_f64_slice(s, mask_id)? } else { [] }
+        let dq_s = dq.view_of_mut()
+        let dk_s = dk.view_of_mut()
+        let dv_s = dv.view_of_mut()
+        let dm_s = dmask.view_of_mut()
+        let p_m = probs_buf.view_of_mut()
+        let dp_m = dp_buf.view_of_mut()
+        let ds_m = ds_buf.view_of_mut()
+        let bp_m = bp.view_of_mut()
 
-    let m: u64 = 0
-    while m < dims.slices {
-        let q_base = m * q_stride
-        let k_base = m * k_stride
-        let v_base = m * v_stride
-        let o_base = m * o_stride
-        let m_base = if has_additive {
-            resolve_mask_slice(m, mask_slices, dims.slices, dims.heads) * m_stride
-        } else {
-            0
-        }
-
-        bml.array.gemm_f64_nt_into(
-            qv[q_base..(q_base + q_stride)],
-            kv[k_base..(k_base + k_stride)],
-            mut p_m,
-            dims.s_q,
-            dims.d_k,
-            dims.s_k,
-            false,
-        )
-
-        let i: u64 = 0
-        while i < dims.s_q {
-            let valid_k = if is_causal {
-                if i + 1 < dims.s_k { i + 1 } else { dims.s_k }
+        let m: u64 = 0
+        while m < dims.slices {
+            let q_base = m * q_stride
+            let k_base = m * k_stride
+            let v_base = m * v_stride
+            let o_base = m * o_stride
+            let m_base = if has_additive {
+                resolve_mask_slice(m, mask_slices, dims.slices, dims.heads) * m_stride
             } else {
-                dims.s_k
+                0
             }
-            let row_off = i * dims.s_k
-            let mx: f64 = 0.0
-            let j: u64 = 0
-            while j < valid_k {
-                let sc = p_m[row_off + j] * scale + (if has_additive { mask_s[m_base + row_off + j] } else { 0.0 })
-                p_m[row_off + j] = sc
-                if j == 0 || sc > mx {
-                    mx = sc
+
+            bml.array.gemm_f64_nt_into(
+                qv[q_base..(q_base + q_stride)],
+                kv[k_base..(k_base + k_stride)],
+                mut p_m[0..m_stride],
+                dims.s_q,
+                dims.d_k,
+                dims.s_k,
+                false,
+            )
+
+            let i: u64 = 0
+            while i < dims.s_q {
+                let valid_k = if is_causal {
+                    if i + 1 < dims.s_k { i + 1 } else { dims.s_k }
+                } else {
+                    dims.s_k
                 }
-                j += 1
-            }
-            let exp_sum: f64 = 0.0
-            let j2: u64 = 0
-            while j2 < valid_k {
-                let e = (p_m[row_off + j2] - mx).exp()
-                p_m[row_off + j2] = e
-                exp_sum += e
-                j2 += 1
-            }
-            let inv_sum = 1.0 / exp_sum
-            let j3: u64 = 0
-            while j3 < valid_k {
-                p_m[row_off + j3] *= inv_sum
-                j3 += 1
-            }
-            while j3 < dims.s_k {
-                p_m[row_off + j3] = 0.0
-                j3 += 1
-            }
-            i += 1
-        }
-
-        // dV_m = P_m^T @ dO_m and dP_m = dO_m @ V_m^T
-        bml.array.gemm_f64_tn_into(
-            p_m,
-            gv[o_base..(o_base + o_stride)],
-            mut dv_s[v_base..(v_base + v_stride)],
-            dims.s_k,
-            dims.s_q,
-            dims.d_v,
-            false,
-        )
-        bml.array.gemm_f64_nt_into(
-            gv[o_base..(o_base + o_stride)],
-            vv[v_base..(v_base + v_stride)],
-            mut dp_m,
-            dims.s_q,
-            dims.d_v,
-            dims.s_k,
-            false,
-        )
-
-        let r: u64 = 0
-        while r < dims.s_q {
-            let valid_k = if is_causal {
-                if r + 1 < dims.s_k { r + 1 } else { dims.s_k }
-            } else {
-                dims.s_k
-            }
-            let row_off = r * dims.s_k
-            let row_dot = bml.array.dot_f64_offset(p_m, row_off, dp_m, row_off, valid_k)
-            let j: u64 = 0
-            while j < valid_k {
-                let ds_ij = p_m[row_off + j] * (dp_m[row_off + j] - row_dot)
-                if has_additive {
-                    dm_s[m_base + row_off + j] += ds_ij
+                let row_off = i * dims.s_k
+                let mx: f64 = 0.0
+                let j: u64 = 0
+                while j < valid_k {
+                    let sc = p_m[row_off + j] * scale + (if has_additive { mask_s[m_base + row_off + j] } else { 0.0 })
+                    p_m[row_off + j] = sc
+                    if j == 0 || sc > mx {
+                        mx = sc
+                    }
+                    j += 1
                 }
-                ds_m[row_off + j] = ds_ij * scale
-                j += 1
+                let exp_sum: f64 = 0.0
+                let j2: u64 = 0
+                while j2 < valid_k {
+                    let e = (p_m[row_off + j2] - mx).exp()
+                    p_m[row_off + j2] = e
+                    exp_sum += e
+                    j2 += 1
+                }
+                let inv_sum = 1.0 / exp_sum
+                let j3: u64 = 0
+                while j3 < valid_k {
+                    p_m[row_off + j3] *= inv_sum
+                    j3 += 1
+                }
+                while j3 < dims.s_k {
+                    p_m[row_off + j3] = 0.0
+                    j3 += 1
+                }
+                i += 1
             }
-            while j < dims.s_k {
-                ds_m[row_off + j] = 0.0
-                j += 1
+
+            // dV_m = P_m^T @ dO_m and dP_m = dO_m @ V_m^T
+            bml.array.gemm_f64_tn_into(
+                p_m[0..m_stride],
+                gv[o_base..(o_base + o_stride)],
+                mut dv_s[v_base..(v_base + v_stride)],
+                dims.s_k,
+                dims.s_q,
+                dims.d_v,
+                false,
+            )
+            bml.array.gemm_f64_nt_into(
+                gv[o_base..(o_base + o_stride)],
+                vv[v_base..(v_base + v_stride)],
+                mut dp_m[0..m_stride],
+                dims.s_q,
+                dims.d_v,
+                dims.s_k,
+                false,
+            )
+
+            let r: u64 = 0
+            while r < dims.s_q {
+                let valid_k = if is_causal {
+                    if r + 1 < dims.s_k { r + 1 } else { dims.s_k }
+                } else {
+                    dims.s_k
+                }
+                let row_off = r * dims.s_k
+                let row_dot = bml.array.dot_f64_offset(p_m, row_off, dp_m, row_off, valid_k)
+                let j: u64 = 0
+                while j < valid_k {
+                    let ds_ij = p_m[row_off + j] * (dp_m[row_off + j] - row_dot)
+                    if has_additive {
+                        dm_s[m_base + row_off + j] += ds_ij
+                    }
+                    ds_m[row_off + j] = ds_ij * scale
+                    j += 1
+                }
+                while j < dims.s_k {
+                    ds_m[row_off + j] = 0.0
+                    j += 1
+                }
+                r += 1
             }
-            r += 1
+
+            // dQ_m = dS_scaled @ K_m and dK_m = dS_scaled^T @ Q_m
+            bml.array.gemm_f64_acc_into_with_bp(
+                ds_m[0..m_stride],
+                kv[k_base..(k_base + k_stride)],
+                mut dq_s[q_base..(q_base + q_stride)],
+                dims.s_q,
+                dims.s_k,
+                dims.d_k,
+                false,
+                mut bp_m,
+            )
+            bml.array.gemm_f64_tn_into(
+                ds_m[0..m_stride],
+                qv[q_base..(q_base + q_stride)],
+                mut dk_s[k_base..(k_base + k_stride)],
+                dims.s_k,
+                dims.s_q,
+                dims.d_k,
+                false,
+            )
+
+            m += 1
         }
-
-        // dQ_m = dS_scaled @ K_m and dK_m = dS_scaled^T @ Q_m
-        bml.array.gemm_f64_into(
-            ds_m,
-            kv[k_base..(k_base + k_stride)],
-            mut dq_s[q_base..(q_base + q_stride)],
-            dims.s_q,
-            dims.s_k,
-            dims.d_k,
-        )
-        bml.array.gemm_f64_tn_into(
-            ds_m,
-            qv[q_base..(q_base + q_stride)],
-            mut dk_s[k_base..(k_base + k_stride)],
-            dims.s_k,
-            dims.s_q,
-            dims.d_k,
-            false,
-        )
-
-        m += 1
     }
+
+    put_sdpa_scratch(mut s, move probs_buf)
+    put_conv_col_scratch(mut s, move dp_buf)
+    put_conv_dcol_scratch(mut s, move ds_buf)
+    put_gemm_scratch(mut s, move bp)
 
     let dq_arr = bml.array.Array.from_vec_f64(q_rows, q_cols, move dq)?
     let dk_arr = bml.array.Array.from_vec_f64(k_rows, k_cols, move dk)?
@@ -523,7 +542,7 @@ pub fn merge_heads(mut s: Session, x_id: u64) -> u64 fails { bml.core.Error } {
 }
 
 /// Multi-head scaled dot-product attention with Q, K, V, and output `Linear` projections.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct MultiHeadAttention {
     pub q_proj: Linear
     pub k_proj: Linear
@@ -652,7 +671,6 @@ pub fn MultiHeadAttention.forward_self(
 /// Post-LN Transformer encoder layer:
 /// `x1 = LayerNorm(x + MultiHeadSelfAttention(x))`
 /// `x2 = LayerNorm(x1 + Linear2(ReLU(Linear1(x1))))`.
-@derive(Copy)
 pub struct TransformerEncoderLayer {
     pub self_attn: MultiHeadAttention
     pub norm1_gamma: u64
@@ -665,6 +683,7 @@ pub struct TransformerEncoderLayer {
     pub num_heads: u64
     pub dim_feedforward: u64
     pub eps: f64
+    pub dropout_p: f64 = 0.0
 }
 
 pub fn TransformerEncoderLayer.new(
@@ -706,6 +725,31 @@ pub fn TransformerEncoderLayer.new(
         num_heads,
         dim_feedforward,
         eps: 1.0e-5,
+        dropout_p: 0.0,
+    }
+}
+
+/// Return a copy of `layer` configured with residual/FFN `dropout_p` in `[0.0, 1.0)`.
+pub fn TransformerEncoderLayer.with_dropout(
+    layer: TransformerEncoderLayer,
+    dropout_p: f64,
+) -> TransformerEncoderLayer fails { bml.core.Error } {
+    if !dropout_p.is_finite() || dropout_p < 0.0 || dropout_p >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+    }
+    TransformerEncoderLayer {
+        self_attn: layer.self_attn.clone(),
+        norm1_gamma: layer.norm1_gamma,
+        norm1_beta: layer.norm1_beta,
+        ffn1: layer.ffn1,
+        ffn2: layer.ffn2,
+        norm2_gamma: layer.norm2_gamma,
+        norm2_beta: layer.norm2_beta,
+        d_model: layer.d_model,
+        num_heads: layer.num_heads,
+        dim_feedforward: layer.dim_feedforward,
+        eps: layer.eps,
+        dropout_p,
     }
 }
 
@@ -730,6 +774,19 @@ pub fn TransformerEncoderLayer.forward(
     x_id: u64,
     mask: AttentionMask,
 ) -> u64 fails { bml.core.Error } {
+    TransformerEncoderLayer.forward_mode(layer, mut s, x_id, mask, .Eval, 0)?
+}
+
+/// Mode-aware forward pass over a 3D `(B, S, d_model)` or 2D `(S, d_model)` sequence node,
+/// applying sublayer and FFN dropout when `mode == .Train && layer.dropout_p > 0.0`.
+pub fn TransformerEncoderLayer.forward_mode(
+    layer: TransformerEncoderLayer,
+    mut s: Session,
+    x_id: u64,
+    mask: AttentionMask,
+    mode: TrainMode,
+    seed: u64,
+) -> u64 fails { bml.core.Error } {
     let x_sh = s.shape_nd(x_id)?
     let rank = x_sh.ndim()
     if rank != 2 && rank != 3 {
@@ -741,16 +798,23 @@ pub fn TransformerEncoderLayer.forward(
     if d_in != layer.d_model {
         fail bml.core.Error.DimensionMismatch { lhs: d_in, rhs: layer.d_model }
     }
+    let rng = bml.core.SplitMix64.new(seed)
+    let s1 = rng.next_u64()
+    let s2 = rng.next_u64()
+    let s3 = rng.next_u64()
 
     let attn_out = MultiHeadAttention.forward_self(layer.self_attn, mut s, x_id, mask)?
-    let res1 = add(mut s, x_id, attn_out)?
+    let attn_drop = dropout_mode(mut s, attn_out, layer.dropout_p, mode, s1)?
+    let res1 = add(mut s, x_id, attn_drop)?
     let res1_2d = reshape(mut s, res1, b * seq_len, layer.d_model)?
     let ln1_2d = layer_norm_affine(mut s, res1_2d, layer.norm1_gamma, layer.norm1_beta, layer.eps)?
 
     let ffn_pre = Linear.forward(layer.ffn1, mut s, ln1_2d)?
     let ffn_act = relu(mut s, ffn_pre)?
-    let ffn_out = Linear.forward(layer.ffn2, mut s, ffn_act)?
-    let res2_2d = add(mut s, ln1_2d, ffn_out)?
+    let ffn_act_drop = dropout_mode(mut s, ffn_act, layer.dropout_p, mode, s2)?
+    let ffn_out = Linear.forward(layer.ffn2, mut s, ffn_act_drop)?
+    let ffn_out_drop = dropout_mode(mut s, ffn_out, layer.dropout_p, mode, s3)?
+    let res2_2d = add(mut s, ln1_2d, ffn_out_drop)?
     let ln2_2d = layer_norm_affine(mut s, res2_2d, layer.norm2_gamma, layer.norm2_beta, layer.eps)?
 
     if rank == 3 {

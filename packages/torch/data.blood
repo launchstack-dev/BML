@@ -164,8 +164,8 @@ pub struct DataBatch {
 /// as non-parameter leaves on `s`, returning `(features_id, targets_id)`.
 pub fn DataBatch.to_leaves(batch: DataBatch, mut s: Session) -> (u64, u64) fails { bml.core.Error } {
     let x_id = match batch.features.as_f64_slice() {
-        .Some(fv) => Session.leaf_nd(mut s, batch.feature_shape.clone(), fv)?,
-        .None => Session.leaf_nd(mut s, batch.feature_shape.clone(), batch.features.to_f64_vec())?,
+        .Some(fv) => Session.leaf_nd(mut s, batch.feature_shape, fv)?,
+        .None => Session.leaf_nd(mut s, batch.feature_shape, batch.features.to_f64_vec())?,
     }
     let y_id = Session.leaf(mut s, batch.targets)?
     (x_id, y_id)
@@ -188,7 +188,7 @@ priv fn validate_loader_arrays(
 ) -> (bml.array.Array, TensorShape, bml.array.Array) fails { bml.core.Error } {
     let f_norm = normalize_f64(features)?
     let t_norm = normalize_f64(targets)?
-    let f_sh = TensorShape.new(feature_shape.dims.clone())?
+    let f_sh = TensorShape.new(feature_shape.dims)?
     if f_sh.numel() != f_norm.len() || f_sh.dims[0] != f_norm.rows() {
         fail bml.core.Error.ShapeMismatch { rows: f_norm.rows(), cols: f_norm.cols(), len: f_sh.numel() }
     }
@@ -198,22 +198,28 @@ priv fn validate_loader_arrays(
     (f_norm, f_sh, t_norm)
 }
 
+/// Order in which a `DataLoader` visits samples each epoch: `Sequential`, or
+/// `Shuffled(seed)` with a deterministic `SplitMix64(seed)` permutation.
+@derive(Copy, Eq)
+pub enum SampleOrder {
+    Sequential
+    Shuffled(u64)
+}
+
 /// Create a `DataLoader` with explicit logical `feature_shape` (e.g. 4D NCHW or 3D BTD).
 pub fn DataLoader.new_shaped(
     features: bml.array.Array,
     feature_shape: TensorShape,
     targets: bml.array.Array,
     batch_size: u64,
-    shuffle: bool,
-    seed: u64,
+    order: SampleOrder,
     drop_last: bool,
 ) -> DataLoader fails { bml.core.Error } {
     let checked = validate_loader_arrays(features, feature_shape, targets)?
     let n = checked.0.rows()
-    let sampler = if shuffle {
-        BatchSampler.shuffled(n, batch_size, drop_last, seed)?
-    } else {
-        BatchSampler.sequential(n, batch_size, drop_last)?
+    let sampler = match order {
+        .Shuffled(seed) => BatchSampler.shuffled(n, batch_size, drop_last, seed)?,
+        .Sequential => BatchSampler.sequential(n, batch_size, drop_last)?,
     }
     DataLoader {
         features: checked.0,
@@ -224,20 +230,19 @@ pub fn DataLoader.new_shaped(
     }
 }
 
-/// Create a 2D `(N x D)` `DataLoader` with optional `SplitMix64(seed)` shuffling.
+/// Create a 2D `(N x D)` `DataLoader`; `order` selects sequential or `SplitMix64(seed)` shuffled batches.
 pub fn DataLoader.new(
     features: bml.array.Array,
     targets: bml.array.Array,
     batch_size: u64,
-    shuffle: bool,
-    seed: u64,
+    order: SampleOrder,
     drop_last: bool,
 ) -> DataLoader fails { bml.core.Error } {
     if features.rows() == 0 || features.cols() == 0 {
         fail bml.core.Error.InvalidShape { rows: features.rows(), cols: features.cols() }
     }
     let sh = TensorShape.d2(features.rows(), features.cols())?
-    DataLoader.new_shaped(features, sh, targets, batch_size, shuffle, seed, drop_last)?
+    DataLoader.new_shaped(features, sh, targets, batch_size, order, drop_last)?
 }
 
 /// Create a `DataLoader` with explicit logical `feature_shape` and caller-injected
@@ -354,6 +359,26 @@ pub fn no_grad_exit(mut s: Session, guard: NoGradGuard) {
     Session.exit_no_grad(mut s, guard)
 }
 
+/// Enter a leak-free scoped `no_grad` block on `s`; `no_grad_scope_exit` restores
+/// `grad_enabled` and truncates + recycles all transient nodes allocated in the scope.
+pub fn no_grad_scope_enter(mut s: Session) -> NoGradScope {
+    Session.enter_no_grad_scoped(mut s)
+}
+
+/// Exit a leak-free scoped `no_grad` block created by `no_grad_scope_enter`.
+pub fn no_grad_scope_exit(mut s: Session, scope: NoGradScope) {
+    Session.exit_no_grad_scoped(mut s, scope)
+}
+
+/// Execute `body` under `no_grad` and automatically truncate + recycle all
+/// transient inference activations and index buffers created inside `body`.
+pub fn with_no_grad<T>(
+    mut s: Session,
+    body: (mut Session) -> Result<T, bml.core.Error>,
+) -> T fails { bml.core.Error } {
+    Session.with_no_grad(mut s, body)?
+}
+
 /// Compact transient forward/backward tape nodes on `s` while keeping all
 /// tracked parameter leaves, IDs, shapes, values, and parameter gradients intact.
 pub fn compact_tape(mut s: Session) {
@@ -368,29 +393,26 @@ pub fn clear_tape(mut s: Session) {
 /// Clip the global L2 norm of the gradients of `params` in-place to `max_norm`.
 /// Uses `clip_coef = max_norm / (total_norm + 1e-6)` when `clip_coef < 1.0`.
 /// Returns the unclipped `total_norm`.
+@overflow(wrap)
 pub fn clip_grad_norm(mut s: Session, params: [u64], max_norm: f64) -> f64 fails { bml.core.Error } {
     if !max_norm.is_finite() || max_norm < 0.0 {
         fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
     }
+    validate_unique_param_ids(s, params)?
     let n = params.len()
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if params[i] == params[j] {
-                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
-            }
-        }
-    }
     let total_sq: f64 = 0.0
     for i in 0..n {
         let id = params[i]
-        ensure_param(s, id)?
-        let gv = s.nodes[id].grad.to_f64_vec()
-        for k in 0..gv.len() {
+        let gv = s.nodes[id].grad.as_f64_slice() ?? []
+        let len = gv.len()
+        let k: u64 = 0
+        while k < len {
             let v = gv[k]
             if !v.is_finite() {
                 fail bml.core.Error.NonFinite { index: k }
             }
             total_sq += v * v
+            k += 1
         }
     }
     let total_norm = total_sq.sqrt()
@@ -399,10 +421,27 @@ pub fn clip_grad_norm(mut s: Session, params: [u64], max_norm: f64) -> f64 fails
     }
     let clip_coef = max_norm / (total_norm + 1.0e-6)
     if clip_coef < 1.0 {
+        let coef_v = std.simd.f64x4.splat(clip_coef)
         for i in 0..n {
             let id = params[i]
-            let scaled = s.nodes[id].grad.scale(clip_coef)
-            s.nodes[id].grad = scaled
+            if !s.nodes[id].grad.is_empty() {
+                let gr = s.nodes[id].grad.rows()
+                let gc = s.nodes[id].grad.cols()
+                let g_vec = s.nodes[id].grad.take_f64_vec()
+                let gs = g_vec.view_of_mut()
+                let count = gs.len()
+                let k: u64 = 0
+                while k + 4 <= count {
+                    let v = std.simd.f64x4.load_slice(gs, k)
+                    std.simd.f64x4.store_slice(std.simd.f64x4.mul(v, coef_v), mut gs, k)
+                    k += 4
+                }
+                while k < count {
+                    gs[k] *= clip_coef
+                    k += 1
+                }
+                s.nodes[id].grad = bml.array.Array.from_vec_f64(gr, gc, move g_vec)?
+            }
         }
     }
     total_norm

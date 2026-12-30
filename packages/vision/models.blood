@@ -161,7 +161,7 @@ pub fn ImageDataset.batch_at(
 }
 
 /// Pure-Blood convolutional classifier:
-/// `Conv2d -> ReLU -> MaxPool2d -> Flatten -> Linear`.
+/// `Conv2d -> ReLU -> MaxPool2d -> Flatten -> (optional Dropout) -> Linear`.
 @derive(Eq)
 pub struct SmallConvNet {
     pub conv: bml.torch.Conv2d
@@ -177,6 +177,7 @@ pub struct SmallConvNet {
     pub in_height: u64
     pub in_width: u64
     pub num_classes: u64
+    pub drop_prob_ppm: u64 = 0
 }
 
 priv fn checked_conv_pool_features(
@@ -353,9 +354,43 @@ pub fn SmallConvNet.parameters(net: SmallConvNet) -> Vec<u64> {
     ids
 }
 
-/// Forward pass returning raw class logits `(N, num_classes)` for a 4D
-/// `(N, in_channels, in_height, in_width)` input leaf/node `x_id`.
-pub fn SmallConvNet.forward(net: SmallConvNet, mut s: bml.torch.Session, x_id: u64) -> u64 fails { bml.core.Error } {
+/// Return a copy of `net` configured with classifier-head dropout `drop_prob` (`0 <= p < 1`).
+pub fn SmallConvNet.with_dropout(
+    net: SmallConvNet,
+    drop_prob: f64,
+) -> SmallConvNet fails { bml.core.Error } {
+    if !drop_prob.is_finite() || drop_prob < 0.0 || drop_prob >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let ppm = (drop_prob * 1000000.0 + 0.5).floor().to_u64()
+    let clamped_ppm = if ppm >= 1000000 { 999999 } else { ppm }
+    SmallConvNet {
+        conv: net.conv.clone(),
+        pool: net.pool,
+        flat: net.flat,
+        head: net.head,
+        in_channels: net.in_channels,
+        conv_channels: net.conv_channels,
+        kernel_size: net.kernel_size,
+        stride: net.stride,
+        padding: net.padding,
+        pool_size: net.pool_size,
+        in_height: net.in_height,
+        in_width: net.in_width,
+        num_classes: net.num_classes,
+        drop_prob_ppm: clamped_ppm,
+    }
+}
+
+/// Mode-aware forward pass propagating `bml.torch.TrainMode` (`Train` applies
+/// dropout when `drop_prob_ppm > 0`; `Eval` disables dropout).
+pub fn SmallConvNet.forward_mode(
+    net: SmallConvNet,
+    mut s: bml.torch.Session,
+    x_id: u64,
+    mode: bml.torch.TrainMode,
+    seed: u64,
+) -> u64 fails { bml.core.Error } {
     let x_sh = bml.torch.Session.shape_4d(s, x_id)?
     if x_sh.1 != net.in_channels || x_sh.2 != net.in_height || x_sh.3 != net.in_width {
         fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
@@ -364,54 +399,60 @@ pub fn SmallConvNet.forward(net: SmallConvNet, mut s: bml.torch.Session, x_id: u
     let r_id = bml.torch.relu_inplace_no_grad(mut s, c_id)?
     let p_id = bml.torch.MaxPool2d.forward(net.pool, mut s, r_id)?
     let f_id = bml.torch.flatten_inplace_no_grad(mut s, p_id)?
-    bml.torch.Linear.forward(net.head, mut s, f_id)?
+    let h_id = if net.drop_prob_ppm > 0 && mode.is_train() {
+        let p = net.drop_prob_ppm.to_f64() * 1.0e-6
+        bml.torch.dropout_mode(mut s, f_id, p, mode, seed)?
+    } else {
+        f_id
+    };
+    bml.torch.Linear.forward(net.head, mut s, h_id)?
 }
 
-/// Predict argmax class labels for a 4D input node without recording autograd edges.
+/// Forward pass returning raw class logits `(N, num_classes)` for a 4D
+/// `(N, in_channels, in_height, in_width)` input leaf/node `x_id`.
+pub fn SmallConvNet.forward(net: SmallConvNet, mut s: bml.torch.Session, x_id: u64) -> u64 fails { bml.core.Error } {
+    SmallConvNet.forward_mode(net, mut s, x_id, bml.torch.TrainMode.Eval, 0)?
+}
+
+/// Predict argmax class labels for a 4D input node without recording or leaking autograd nodes.
 @overflow(wrap)
 pub fn SmallConvNet.predict_classes(
     net: SmallConvNet,
     mut s: bml.torch.Session,
     x_id: u64,
 ) -> Vec<u64> fails { bml.core.Error } {
-    let mark = bml.torch.Session.node_count(s)
-    let guard = bml.torch.no_grad_enter(mut s)
-    let logits_res = try SmallConvNet.forward(net, mut s, x_id)
-    bml.torch.no_grad_exit(mut s, guard)
-    let logits_id = match logits_res {
-        .Ok(id) => id
-        .Err(e) => {
-            let _ = try { bml.torch.Session.truncate(mut s, mark)?; () } catch { _ => fail e }
-            fail e
-        }
-    }
-    let (rows, cols) = bml.torch.Session.value_shape(s, logits_id)?
-    let preds = std.Vec.with_capacity<u64>(rows)
-    match bml.torch.Session.value_f64_slice(s, logits_id)? {
-        .Some(xs) => {
-            for r in 0..rows {
-                let base = r * cols
-                let best: u64 = 0
-                let best_val = xs[base]
-                for c in 1..cols {
-                    let v = xs[base + c]
-                    if v > best_val {
-                        best = c
-                        best_val = v
+    let scope = bml.torch.no_grad_scope_enter(mut s)
+    let pred_res = try {
+        let logits_id = SmallConvNet.forward_mode(net, mut s, x_id, bml.torch.TrainMode.Eval, 0)?
+        let (rows, cols) = bml.torch.Session.value_shape(s, logits_id)?
+        let preds = std.Vec.with_capacity<u64>(rows)
+        match bml.torch.Session.value_f64_slice(s, logits_id)? {
+            .Some(xs) => {
+                for r in 0..rows {
+                    let base = r * cols
+                    let best: u64 = 0
+                    let best_val = xs[base]
+                    for c in 1..cols {
+                        let v = xs[base + c]
+                        if v > best_val {
+                            best = c
+                            best_val = v
+                        }
                     }
+                    preds.push(best)
                 }
-                preds.push(best)
+            }
+            .None => {
+                let logits = bml.torch.Session.tensor(s, logits_id)?
+                for r in 0..rows {
+                    preds.push(logits.row(r)?.argmax()?)
+                }
             }
         }
-        .None => {
-            let logits = bml.torch.Session.tensor(s, logits_id)?
-            for r in 0..rows {
-                preds.push(logits.row(r)?.argmax()?)
-            }
-        }
+        preds
     }
-    bml.torch.Session.truncate(mut s, mark)?
-    preds
+    bml.torch.no_grad_scope_exit(mut s, scope)
+    pred_res?
 }
 
 /// Run one Adam training step (zero_grad -> forward -> cross_entropy_logits ->

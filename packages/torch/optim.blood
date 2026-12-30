@@ -40,18 +40,7 @@ pub fn Sgd.init(s: Sgd, session: Session, params: Vec<u64>) -> SgdState {
 }
 
 priv fn validate_unique_params(session: Session, params: [u64]) -> () fails { bml.core.Error } {
-    let n = params.len()
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if params[i] == params[j] {
-                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
-            }
-        }
-    }
-    for i in 0..n {
-        valid_id(session, params[i])?
-        ensure_param(session, params[i])?
-    }
+    validate_unique_param_ids(session, params)?
 }
 
 /// Apply one SGD update to every tracked parameter leaf in `params`.
@@ -401,4 +390,354 @@ pub fn AdamW.step(w: AdamW, mut session: Session, params: Vec<u64>, mut state: A
 /// Copy of this AdamW config with the learning rate replaced.
 pub fn AdamW.with_lr(opt: AdamW, lr: f64) -> AdamW {
     AdamW { lr, beta1: opt.beta1, beta2: opt.beta2, eps: opt.eps, weight_decay: opt.weight_decay }
+}
+
+/// Parameter group with per-group decoupled weight decay and learning-rate multiplier.
+pub struct ParamGroup {
+    pub params: Vec<u64>
+    pub weight_decay: f64
+    pub lr_scale: f64 = 1.0
+}
+
+/// Construct a `ParamGroup` with `lr_scale = 1.0`.
+pub fn ParamGroup.new(params: Vec<u64>, weight_decay: f64) -> ParamGroup {
+    ParamGroup { params: params.clone(), weight_decay, lr_scale: 1.0 }
+}
+
+/// Construct a `ParamGroup` with an explicit learning-rate multiplier `lr_scale`.
+pub fn ParamGroup.with_lr_scale(params: Vec<u64>, weight_decay: f64, lr_scale: f64) -> ParamGroup {
+    ParamGroup { params: params.clone(), weight_decay, lr_scale }
+}
+
+@overflow(wrap)
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bytes_ends_with(hay: [u8], needle: [u8]) -> bool {
+    if hay.len() < needle.len() {
+        return false
+    }
+    let off = hay.len() - needle.len()
+    for i in 0..needle.len() {
+        if hay[off + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn bytes_contains(hay: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if hay.len() < needle.len() {
+        return false
+    }
+    let limit = hay.len() - needle.len()
+    let start: u64 = 0
+    while start <= limit {
+        let matched = for j in 0..needle.len() {
+            if hay[start + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return true
+        }
+        start += 1
+    }
+    false
+}
+
+/// Return true when parameter `(name, id)` should be excluded from AdamW weight decay:
+/// - Explicit `no_decay_ids` membership (e.g. `Embedding.parameters`)
+/// - 1D biases (`bias`, `*.bias`, `bias_ih`, `bias_hh`)
+/// - LayerNorm / BatchNorm scale and shift (`gamma`, `beta`, `*norm*`)
+/// - Embedding tables (`*embed*`, excluding conv `patch_embed.weight`)
+/// - Learnable `[CLS]` token and positional embeddings (`cls_token`, `pos_embed`)
+/// - Unlabeled 1D or `(1, D)` row parameters not named `weight` / `*.weight`.
+pub fn is_adamw_no_decay_param(
+    s: Session,
+    name: str,
+    id: u64,
+    no_decay_ids: [u64],
+) -> bool fails { bml.core.Error } {
+    ensure_param(s, id)?
+    for k in 0..no_decay_ids.len() {
+        if no_decay_ids[k] == id {
+            return true
+        }
+    }
+    let nb = std.bytes.of_str(name)
+    if bytes_eq(nb, std.bytes.of_str("bias"))
+        || bytes_ends_with(nb, std.bytes.of_str(".bias"))
+        || bytes_contains(nb, std.bytes.of_str("bias_")) {
+        return true
+    }
+    if bytes_eq(nb, std.bytes.of_str("gamma"))
+        || bytes_ends_with(nb, std.bytes.of_str(".gamma"))
+        || bytes_eq(nb, std.bytes.of_str("beta"))
+        || bytes_ends_with(nb, std.bytes.of_str(".beta"))
+        || bytes_contains(nb, std.bytes.of_str("norm."))
+        || bytes_contains(nb, std.bytes.of_str("_norm")) {
+        return true
+    }
+    if bytes_eq(nb, std.bytes.of_str("cls_token"))
+        || bytes_ends_with(nb, std.bytes.of_str(".cls_token"))
+        || bytes_eq(nb, std.bytes.of_str("pos_embed"))
+        || bytes_ends_with(nb, std.bytes.of_str(".pos_embed"))
+        || bytes_contains(nb, std.bytes.of_str("pos_emb")) {
+        return true
+    }
+    if bytes_contains(nb, std.bytes.of_str("embed"))
+        && !bytes_contains(nb, std.bytes.of_str("patch_embed")) {
+        return true
+    }
+    let sh = s.nodes[id].shape.dims.view_of()
+    if sh.len() == 1 {
+        return true
+    }
+    let is_weight_name = bytes_eq(nb, std.bytes.of_str("weight"))
+        || bytes_ends_with(nb, std.bytes.of_str(".weight"))
+        || bytes_contains(nb, std.bytes.of_str("weight_"))
+    if sh.len() == 2 && sh[0] == 1 && !is_weight_name {
+        return true
+    }
+    false
+}
+
+/// Partition named parameters into `[decay_group, no_decay_group]` (omitting empty groups)
+/// with `weight_decay` on multi-dimensional weights and `0.0` on biases, LayerNorm/BatchNorm
+/// `gamma`/`beta`, `Embedding`, `cls_token`, `pos_embed`, and any `no_decay_ids`.
+pub fn build_adamw_param_groups_ex(
+    s: Session,
+    param_names: [str],
+    param_ids: [u64],
+    no_decay_ids: [u64],
+    weight_decay: f64,
+) -> Vec<ParamGroup> fails { bml.core.Error } {
+    if param_names.len() != param_ids.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: param_names.len(), rhs: param_ids.len() }
+    }
+    if !weight_decay.is_finite() || weight_decay < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
+    }
+    validate_unique_param_ids(s, param_ids)?
+    let decay_ids: Vec<u64> = []
+    let zero_decay_ids: Vec<u64> = []
+    for i in 0..param_ids.len() {
+        let id = param_ids[i]
+        if is_adamw_no_decay_param(s, param_names[i], id, no_decay_ids)? {
+            zero_decay_ids.push(id)
+        } else {
+            decay_ids.push(id)
+        }
+    }
+    let groups: Vec<ParamGroup> = []
+    if !decay_ids.is_empty() {
+        groups.push(ParamGroup.new(decay_ids, weight_decay))
+    }
+    if !zero_decay_ids.is_empty() {
+        groups.push(ParamGroup.new(zero_decay_ids, 0.0))
+    }
+    groups
+}
+
+/// Partition named parameters into `[decay_group, no_decay_group]` with standard
+/// AdamW exclusions (`0.0` decay on 1D biases, norms, embeddings, `cls_token`, `pos_embed`).
+pub fn build_adamw_param_groups(
+    s: Session,
+    param_names: [str],
+    param_ids: [u64],
+    weight_decay: f64,
+) -> Vec<ParamGroup> fails { bml.core.Error } {
+    let empty_ids: [u64] = []
+    build_adamw_param_groups_ex(s, param_names, param_ids, empty_ids, weight_decay)?
+}
+
+/// Allocate zero moments for a list of `ParamGroup`s in group-then-parameter order.
+@overflow(wrap)
+pub fn AdamW.init_groups(w: AdamW, session: Session, groups: [ParamGroup]) -> AdamState {
+    let total: u64 = 0
+    for g_i in 0..groups.len() {
+        total += groups[g_i].params.len()
+    }
+    let _ = w
+    let m = std.Vec.with_capacity<bml.array.Array>(total)
+    let v = std.Vec.with_capacity<bml.array.Array>(total)
+    let ids = std.Vec.with_capacity<u64>(total)
+    let node_count = session.nodes.len()
+    for g_i in 0..groups.len() {
+        let gp = groups[g_i].params.view_of()
+        for i in 0..gp.len() {
+            let id = gp[i]
+            ids.push(id)
+            if id < node_count {
+                let r = session.nodes[id].value.rows()
+                let c = session.nodes[id].value.cols()
+                m.push(bml.array.Array.zeros(.F64, r, c) ?? session.nodes[id].value.scale(0.0))
+                v.push(bml.array.Array.zeros(.F64, r, c) ?? session.nodes[id].value.scale(0.0))
+            }
+        }
+    }
+    AdamState { m, v, ids, step: 0 }
+}
+
+/// Apply one decoupled AdamW step across multiple `ParamGroup`s, sharing a single
+/// bias-correction step counter while applying each group's `weight_decay` and `lr_scale`.
+@overflow(wrap)
+pub fn AdamW.step_groups(
+    w: AdamW,
+    mut session: Session,
+    groups: [ParamGroup],
+    mut state: AdamState,
+) -> () fails { bml.core.Error } {
+    if !w.lr.is_finite() || w.lr < 0.0
+        || !w.beta1.is_finite() || w.beta1 < 0.0 || w.beta1 >= 1.0
+        || !w.beta2.is_finite() || w.beta2 < 0.0 || w.beta2 >= 1.0
+        || !w.eps.is_finite() || w.eps <= 0.0
+        || !w.weight_decay.is_finite() || w.weight_decay < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
+    }
+    let total: u64 = 0
+    for g_i in 0..groups.len() {
+        let g_wd = groups[g_i].weight_decay
+        let g_scale = groups[g_i].lr_scale
+        if !g_wd.is_finite() || g_wd < 0.0 || !g_scale.is_finite() || g_scale < 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
+        }
+        total += groups[g_i].params.len()
+    }
+    let all_ids = std.Vec.with_capacity<u64>(total)
+    for g_i in 0..groups.len() {
+        let gp = groups[g_i].params.view_of()
+        for i in 0..gp.len() {
+            all_ids.push(gp[i])
+        }
+    }
+    validate_unique_param_ids(session, all_ids.view_of())?
+    if state.m.len() == 0 && state.v.len() == 0 && state.ids.len() == 0 && total > 0 {
+        for i in 0..total {
+            let id = all_ids[i]
+            let r = session.nodes[id].value.rows()
+            let c = session.nodes[id].value.cols()
+            state.ids.push(id)
+            state.m.push(bml.array.Array.zeros(.F64, r, c)?)
+            state.v.push(bml.array.Array.zeros(.F64, r, c)?)
+        }
+    }
+    if state.ids.len() != total || state.m.len() != total || state.v.len() != total {
+        fail bml.core.Error.InvalidConfig { code: ERR_STATE_MISMATCH }
+    }
+    if total == 0 {
+        return
+    }
+
+    let t = state.step + 1
+    let tf = t.to_f64()
+    let inv_bc1 = 1.0 / (1.0 - w.beta1.pow(tf))
+    let inv_bc2 = 1.0 / (1.0 - w.beta2.pow(tf))
+    let omb1 = 1.0 - w.beta1
+    let omb2 = 1.0 - w.beta2
+
+    let b1_v = std.simd.f64x4.splat(w.beta1)
+    let b2_v = std.simd.f64x4.splat(w.beta2)
+    let omb1_v = std.simd.f64x4.splat(omb1)
+    let omb2_v = std.simd.f64x4.splat(omb2)
+    let ibc1_v = std.simd.f64x4.splat(inv_bc1)
+    let ibc2_v = std.simd.f64x4.splat(inv_bc2)
+    let eps_v = std.simd.f64x4.splat(w.eps)
+
+    let flat_idx: u64 = 0
+    for g_i in 0..groups.len() {
+        let gp = groups[g_i].params.view_of()
+        let group_lr = w.lr * groups[g_i].lr_scale
+        let group_wd = groups[g_i].weight_decay
+        let lr_wd = group_lr * group_wd
+        let lr_v = std.simd.f64x4.splat(group_lr)
+        let lr_wd_v = std.simd.f64x4.splat(lr_wd)
+        for p_i in 0..gp.len() {
+            let id = gp[p_i]
+            if state.ids[flat_idx] != id {
+                fail bml.core.Error.InvalidConfig { code: ERR_STATE_MISMATCH }
+            }
+            let vr = session.nodes[id].value.rows()
+            let vc = session.nodes[id].value.cols()
+            let gr = session.nodes[id].grad.rows()
+            let gc = session.nodes[id].grad.cols()
+            if gr != vr || gc != vc {
+                fail bml.core.Error.ShapeMismatch { rows: vr, cols: vc, len: gr * gc }
+            }
+            if state.m[flat_idx].rows() != vr || state.m[flat_idx].cols() != vc {
+                fail bml.core.Error.ShapeMismatch { rows: vr, cols: vc, len: state.m[flat_idx].len() }
+            }
+            if state.v[flat_idx].rows() != vr || state.v[flat_idx].cols() != vc {
+                fail bml.core.Error.ShapeMismatch { rows: vr, cols: vc, len: state.v[flat_idx].len() }
+            }
+            let p_vec = session.nodes[id].value.take_f64_vec()
+            let m_vec = state.m[flat_idx].take_f64_vec()
+            let v_vec = state.v[flat_idx].take_f64_vec()
+            let g_slice = session.nodes[id].grad.as_f64_slice() ?? []
+            let ps = p_vec.view_of_mut()
+            let ms = m_vec.view_of_mut()
+            let vs = v_vec.view_of_mut()
+            let count = vr * vc
+            assert ps.len() >= count && ms.len() >= count && vs.len() >= count && g_slice.len() >= count
+            let bad_idx: Option<u64> = .None
+            let k: u64 = 0
+            while k + 4 <= count {
+                let pv = std.simd.f64x4.load_slice(ps, k)
+                let gv = std.simd.f64x4.load_slice(g_slice, k)
+                let mv = std.simd.f64x4.fma(b1_v, std.simd.f64x4.load_slice(ms, k), std.simd.f64x4.mul(omb1_v, gv))
+                let vv = std.simd.f64x4.fma(b2_v, std.simd.f64x4.load_slice(vs, k), std.simd.f64x4.mul(omb2_v, std.simd.f64x4.mul(gv, gv)))
+                let mhat = std.simd.f64x4.mul(mv, ibc1_v)
+                let vhat = std.simd.f64x4.mul(vv, ibc2_v)
+                let denom = std.simd.f64x4.add(std.simd.f64x4.sqrt(vhat), eps_v)
+                let step_v = std.simd.f64x4.fma(lr_wd_v, pv, std.simd.f64x4.div(std.simd.f64x4.mul(lr_v, mhat), denom))
+                std.simd.f64x4.store_slice(mv, mut ms, k)
+                std.simd.f64x4.store_slice(vv, mut vs, k)
+                std.simd.f64x4.store_slice(std.simd.f64x4.sub(pv, step_v), mut ps, k)
+                k += 4
+            }
+            while k < count {
+                let pv = ps[k]
+                let gv = g_slice[k]
+                let mv = w.beta1 * ms[k] + omb1 * gv
+                let vv = w.beta2 * vs[k] + omb2 * (gv * gv)
+                ms[k] = mv
+                vs[k] = vv
+                ps[k] = pv - (lr_wd * pv + group_lr * (mv * inv_bc1) / ((vv * inv_bc2).sqrt() + w.eps))
+                k += 1
+            }
+            let j: u64 = 0
+            while j < count {
+                if !std.f64.is_finite(ms[j]) || !std.f64.is_finite(vs[j]) || !std.f64.is_finite(ps[j]) {
+                    bad_idx = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            state.m[flat_idx] = bml.array.Array.from_vec_f64(vr, vc, move m_vec)?
+            state.v[flat_idx] = bml.array.Array.from_vec_f64(vr, vc, move v_vec)?
+            session.nodes[id].value = bml.array.Array.from_vec_f64(vr, vc, move p_vec)?
+            if bad_idx is .Some(bi) {
+                fail bml.core.Error.NonFinite { index: bi }
+            }
+            flat_idx += 1
+        }
+    }
+    state.step = t
 }

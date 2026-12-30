@@ -69,7 +69,6 @@ priv fn reduce_broadcast_ref(g: bml.array.Array, target_rows: u64, target_cols: 
 
 // Sum a gradient whose shape is the broadcast output shape back down to the
 // parent shape (target_rows x target_cols). Dimensions of size 1 are reduced.
-@overflow(wrap)
 priv fn reduce_broadcast(move g: bml.array.Array, target_rows: u64, target_cols: u64) -> bml.array.Array fails { bml.core.Error } {
     if g.rows() == target_rows && g.cols() == target_cols {
         return g
@@ -367,6 +366,86 @@ pub fn Session.backward(mut s: Session, loss_id: u64) -> () fails { bml.core.Err
                         accumulate_broadcast_ref(mut s, a, g)?
                         accumulate_broadcast_ref(mut s, b, g)?
                     }
+                    .Add4dBroadcast(a, b) => {
+                        let ash = s.nodes[a].shape.as_nchw()?
+                        let bsh = s.nodes[b].shape.as_nchw()?
+                        let osh = s.nodes[i].shape.as_nchw()?
+                        let d0 = osh.0
+                        let d1 = osh.1
+                        let d2 = osh.2
+                        let d3 = osh.3
+                        let ar = s.nodes[a].value.rows()
+                        let ac = s.nodes[a].value.cols()
+                        let br = s.nodes[b].value.rows()
+                        let bc = s.nodes[b].value.cols()
+                        let da_vec = alloc_f64_vec(mut s, ar * ac, true)
+                        let db_vec = alloc_f64_vec(mut s, br * bc, true)
+                        {
+                            let gv = g.as_f64_slice() ?? []
+                            let da_s = da_vec.view_of_mut()
+                            let db_s = db_vec.view_of_mut()
+                            if ash.3 == d3 && bsh.3 == d3 {
+                                let i0: u64 = 0
+                                while i0 < d0 {
+                                    let a0 = if ash.0 == 1 { 0 } else { i0 }
+                                    let b0 = if bsh.0 == 1 { 0 } else { i0 }
+                                    let i1: u64 = 0
+                                    while i1 < d1 {
+                                        let a1 = if ash.1 == 1 { 0 } else { i1 }
+                                        let b1 = if bsh.1 == 1 { 0 } else { i1 }
+                                        let i2: u64 = 0
+                                        while i2 < d2 {
+                                            let a2 = if ash.2 == 1 { 0 } else { i2 }
+                                            let b2 = if bsh.2 == 1 { 0 } else { i2 }
+                                            let a_off = ((a0 * ash.1 + a1) * ash.2 + a2) * d3
+                                            let b_off = ((b0 * bsh.1 + b1) * bsh.2 + b2) * d3
+                                            let o_off = ((i0 * d1 + i1) * d2 + i2) * d3
+                                            bml.array.axpy_f64_offset(mut da_s, a_off, gv, o_off, 1.0, d3)
+                                            bml.array.axpy_f64_offset(mut db_s, b_off, gv, o_off, 1.0, d3)
+                                            i2 += 1
+                                        }
+                                        i1 += 1
+                                    }
+                                    i0 += 1
+                                }
+                            } else {
+                                let i0: u64 = 0
+                                while i0 < d0 {
+                                    let a0 = if ash.0 == 1 { 0 } else { i0 }
+                                    let b0 = if bsh.0 == 1 { 0 } else { i0 }
+                                    let i1: u64 = 0
+                                    while i1 < d1 {
+                                        let a1 = if ash.1 == 1 { 0 } else { i1 }
+                                        let b1 = if bsh.1 == 1 { 0 } else { i1 }
+                                        let i2: u64 = 0
+                                        while i2 < d2 {
+                                            let a2 = if ash.2 == 1 { 0 } else { i2 }
+                                            let b2 = if bsh.2 == 1 { 0 } else { i2 }
+                                            let a_base = ((a0 * ash.1 + a1) * ash.2 + a2) * ash.3
+                                            let b_base = ((b0 * bsh.1 + b1) * bsh.2 + b2) * bsh.3
+                                            let o_base = ((i0 * d1 + i1) * d2 + i2) * d3
+                                            let i3: u64 = 0
+                                            while i3 < d3 {
+                                                let a3 = if ash.3 == 1 { 0 } else { i3 }
+                                                let b3 = if bsh.3 == 1 { 0 } else { i3 }
+                                                let gval = gv[o_base + i3]
+                                                da_s[a_base + a3] += gval
+                                                db_s[b_base + b3] += gval
+                                                i3 += 1
+                                            }
+                                            i2 += 1
+                                        }
+                                        i1 += 1
+                                    }
+                                    i0 += 1
+                                }
+                            }
+                        }
+                        let da = bml.array.Array.from_vec_f64(ar, ac, move da_vec)?
+                        let db = bml.array.Array.from_vec_f64(br, bc, move db_vec)?
+                        accumulate_into(mut s, a, move da)?
+                        accumulate_into(mut s, b, move db)?
+                    }
                     .Sub(a, b) => {
                         accumulate_broadcast_ref(mut s, a, g)?
                         let br = s.nodes[b].value.rows()
@@ -450,6 +529,69 @@ pub fn Session.backward(mut s: Session, loss_id: u64) -> () fails { bml.core.Err
                         let da = bml.array.Array.from_vec_f64(tr, tc, move out)?
                         accumulate_into(mut s, a, move da)?
                     }
+                    .Gelu(a) => {
+                        let ar = s.nodes[a].value.rows()
+                        let ac = s.nodes[a].value.cols()
+                        let n = ar * ac
+                        let out = alloc_f64_vec(mut s, n, false)
+                        let inv_sqrt2: f64 = 0.70710678118654752440
+                        let inv_sqrt2pi: f64 = 0.39894228040143267794
+                        {
+                            let xv = node_f64_slice(s, a)?
+                            let gv = g.as_f64_slice() ?? []
+                            let dst = out.view_of_mut()
+                            for k in 0..n {
+                                let x = xv[k]
+                                let cdf = 0.5 * std.f64.erfc(-x * inv_sqrt2)
+                                let pdf = inv_sqrt2pi * (-0.5 * x * x).exp()
+                                dst[k] = gv[k] * (cdf + x * pdf)
+                            }
+                        }
+                        let da = bml.array.Array.from_vec_f64(ar, ac, move out)?
+                        accumulate_into(mut s, a, move da)?
+                    }
+                    .GeluTanh(a) => {
+                        let ar = s.nodes[a].value.rows()
+                        let ac = s.nodes[a].value.cols()
+                        let n = ar * ac
+                        let out = alloc_f64_vec(mut s, n, false)
+                        let k_coef: f64 = 0.79788456080286535588
+                        let c_coef: f64 = 0.044715
+                        {
+                            let xv = node_f64_slice(s, a)?
+                            let gv = g.as_f64_slice() ?? []
+                            let dst = out.view_of_mut()
+                            for k in 0..n {
+                                let x = xv[k]
+                                let x2 = x * x
+                                let u = k_coef * (x + c_coef * x * x2)
+                                let th = u.tanh()
+                                let sech2 = 1.0 - th * th
+                                let du = k_coef * (1.0 + 3.0 * c_coef * x2)
+                                dst[k] = gv[k] * (0.5 * (1.0 + th) + 0.5 * x * sech2 * du)
+                            }
+                        }
+                        let da = bml.array.Array.from_vec_f64(ar, ac, move out)?
+                        accumulate_into(mut s, a, move da)?
+                    }
+                    .Silu(a) => {
+                        let ar = s.nodes[a].value.rows()
+                        let ac = s.nodes[a].value.cols()
+                        let n = ar * ac
+                        let out = alloc_f64_vec(mut s, n, false)
+                        {
+                            let xv = node_f64_slice(s, a)?
+                            let gv = g.as_f64_slice() ?? []
+                            let dst = out.view_of_mut()
+                            for k in 0..n {
+                                let x = xv[k]
+                                let sig = bml.sci.sigmoid(x)
+                                dst[k] = gv[k] * sig * (1.0 + x * (1.0 - sig))
+                            }
+                        }
+                        let da = bml.array.Array.from_vec_f64(ar, ac, move out)?
+                        accumulate_into(mut s, a, move da)?
+                    }
                     .SoftmaxRows(a) => {
                         let rows = s.nodes[i].value.rows()
                         let cols = s.nodes[i].value.cols()
@@ -486,7 +628,7 @@ pub fn Session.backward(mut s: Session, loss_id: u64) -> () fails { bml.core.Err
                         }
                         let gw = g.get(0, 0)?
                         let factor = gw * 2.0 / n.to_f64()
-                        let b_is_nonparam_leaf = (match s.nodes[b].op { .Leaf => true, _ => false }) && !s.params.contains(b) && a != b
+                        let b_is_nonparam_leaf = (match s.nodes[b].op { .Leaf => true, _ => false }) && !s.nodes[b].is_param && a != b
                         let dpv = alloc_f64_vec(mut s, n, false)
                         if b_is_nonparam_leaf {
                             {
@@ -536,7 +678,7 @@ pub fn Session.backward(mut s: Session, loss_id: u64) -> () fails { bml.core.Err
                         }
                         let gw = g.get(0, 0)?
                         let factor = gw / n.to_f64()
-                        let b_is_nonparam_leaf = (match s.nodes[b].op { .Leaf => true, _ => false }) && !s.params.contains(b) && a != b
+                        let b_is_nonparam_leaf = (match s.nodes[b].op { .Leaf => true, _ => false }) && !s.nodes[b].is_param && a != b
                         let dzv = alloc_f64_vec(mut s, n, false)
                         if b_is_nonparam_leaf {
                             {
@@ -817,7 +959,7 @@ pub fn Session.backward(mut s: Session, loss_id: u64) -> () fails { bml.core.Err
                         }
                         let gw = g.get(0, 0)?
                         let factor = gw / rows3.to_f64()
-                        let b_is_nonparam_leaf = (match s.nodes[b].op { .Leaf => true, _ => false }) && !s.params.contains(b) && a != b
+                        let b_is_nonparam_leaf = (match s.nodes[b].op { .Leaf => true, _ => false }) && !s.nodes[b].is_param && a != b
                         let dzv = alloc_f64_vec(mut s, rows3 * cols3, false)
                         if b_is_nonparam_leaf {
                             {
@@ -882,6 +1024,99 @@ pub fn Session.backward(mut s: Session, loss_id: u64) -> () fails { bml.core.Err
                             accumulate_into(mut s, a, move dz)?
                             accumulate_into(mut s, b, move dt)?
                         }
+                    }
+                    .CrossEntropyLogitsSmoothed(a, b, eps_bits) => {
+                        let smoothing = std.f64.from_bits(eps_bits)
+                        let rows3 = s.nodes[a].value.rows()
+                        let cols3 = s.nodes[a].value.cols()
+                        let tr3 = s.nodes[b].value.rows()
+                        let tc3 = s.nodes[b].value.cols()
+                        if rows3 != tr3 || cols3 != tc3 {
+                            fail bml.core.Error.ShapeMismatch { rows: rows3, cols: cols3, len: tr3 * tc3 }
+                        }
+                        if g.rows() != 1 || g.cols() != 1 {
+                            fail bml.core.Error.ShapeMismatch { rows: 1, cols: 1, len: g.len() }
+                        }
+                        if rows3 == 0 || cols3 == 0 {
+                            fail bml.core.Error.EmptyInput
+                        }
+                        let gw = g.get(0, 0)?
+                        let factor = gw / rows3.to_f64()
+                        let one_minus_eps = 1.0 - smoothing
+                        let smooth_share = smoothing / cols3.to_f64()
+                        let dzv = alloc_f64_vec(mut s, rows3 * cols3, false)
+                        let dtv = alloc_f64_vec(mut s, rows3 * cols3, false)
+                        {
+                            let zz = node_f64_slice(s, a)?
+                            let tt = node_f64_slice(s, b)?
+                            let dz_s = dzv.view_of_mut()
+                            let dt_s = dtv.view_of_mut()
+                            for i2 in 0..rows3 {
+                                let base = i2 * cols3
+                                let mx: f64 = zz[base]
+                                for j2 in 1..cols3 {
+                                    if zz[base + j2] > mx { mx = zz[base + j2] }
+                                }
+                                let shifted_sum: f64 = 0.0
+                                let q_sum: f64 = 0.0
+                                for j2 in 0..cols3 {
+                                    shifted_sum += (zz[base + j2] - mx).exp()
+                                    q_sum += one_minus_eps * tt[base + j2] + smooth_share
+                                }
+                                let lse = mx + shifted_sum.ln()
+                                for j2 in 0..cols3 {
+                                    let p = (zz[base + j2] - lse).exp()
+                                    let qij = one_minus_eps * tt[base + j2] + smooth_share
+                                    dz_s[base + j2] = factor * (p * q_sum - qij)
+                                    dt_s[base + j2] = factor * one_minus_eps * (-(zz[base + j2] - lse))
+                                }
+                            }
+                        }
+                        let dz = bml.array.Array.from_vec_f64(rows3, cols3, move dzv)?
+                        let dt = bml.array.Array.from_vec_f64(rows3, cols3, move dtv)?
+                        accumulate_into(mut s, a, move dz)?
+                        accumulate_into(mut s, b, move dt)?
+                    }
+                    .CrossEntropyIndices(a, buf_id, eps_bits) => {
+                        if buf_id >= s.index_buffers.len() {
+                            fail bml.core.Error.IndexOutOfBounds { index: buf_id, len: s.index_buffers.len() }
+                        }
+                        let smoothing = std.f64.from_bits(eps_bits)
+                        let rows3 = s.nodes[a].value.rows()
+                        let cols3 = s.nodes[a].value.cols()
+                        if g.rows() != 1 || g.cols() != 1 {
+                            fail bml.core.Error.ShapeMismatch { rows: 1, cols: 1, len: g.len() }
+                        }
+                        let gw = g.get(0, 0)?
+                        let factor = gw / rows3.to_f64()
+                        let one_minus_eps = 1.0 - smoothing
+                        let smooth_share = smoothing / cols3.to_f64()
+                        let dzv = alloc_f64_vec(mut s, rows3 * cols3, false)
+                        {
+                            let zz = node_f64_slice(s, a)?
+                            let targets = s.index_buffers[buf_id].view_of()
+                            let dz_s = dzv.view_of_mut()
+                            for i2 in 0..rows3 {
+                                let base = i2 * cols3
+                                let mx = zz[base]
+                                for j2 in 1..cols3 {
+                                    if zz[base + j2] > mx { mx = zz[base + j2] }
+                                }
+                                let shifted_sum: f64 = 0.0
+                                for j2 in 0..cols3 {
+                                    shifted_sum += (zz[base + j2] - mx).exp()
+                                }
+                                let lse = mx + shifted_sum.ln()
+                                let y_true = targets[i2]
+                                for j2 in 0..cols3 {
+                                    let p = (zz[base + j2] - lse).exp()
+                                    let q = smooth_share + (if j2 == y_true { one_minus_eps } else { 0.0 })
+                                    dz_s[base + j2] = factor * (p - q)
+                                }
+                            }
+                        }
+                        let dz = bml.array.Array.from_vec_f64(rows3, cols3, move dzv)?
+                        accumulate_into(mut s, a, move dz)?
                     }
                     .Dropout(a, m2) => {
                         let da = g.mul(s.nodes[m2].value)?
@@ -989,6 +1224,162 @@ pub fn Session.backward(mut s: Session, loss_id: u64) -> () fails { bml.core.Err
                         accumulate_into(mut s, mean_id, move dm)?
                         accumulate_into(mut s, var_id, move dv)?
                     }
+                    .BatchNorm2dTrain(a, gam, bet, bits) => {
+                        let eps = std.f64.from_bits(bits)
+                        let nchw = s.nodes[a].shape.as_nchw()?
+                        let n_batch = nchw.0
+                        let channels = nchw.1
+                        let hw = nchw.2 * nchw.3
+                        let chw = channels * hw
+                        let inv_m = 1.0 / (n_batch * hw).to_f64()
+                        let ar = s.nodes[a].value.rows()
+                        let ac = s.nodes[a].value.cols()
+                        let dx_vec = alloc_f64_vec(mut s, ar * ac, false)
+                        let dg_vec = alloc_f64_vec(mut s, channels, false)
+                        let db_vec = alloc_f64_vec(mut s, channels, false)
+                        {
+                            let xv = node_f64_slice(s, a)?
+                            let gamv = node_f64_slice(s, gam)?
+                            let gv = g.as_f64_slice() ?? []
+                            let dx_s = dx_vec.view_of_mut()
+                            let dg_s = dg_vec.view_of_mut()
+                            let db_s = db_vec.view_of_mut()
+                            let c: u64 = 0
+                            while c < channels {
+                                let sum: f64 = 0.0
+                                let n: u64 = 0
+                                while n < n_batch {
+                                    let off = n * chw + c * hw
+                                    sum += bml.array.sum_f64_slice(xv[off..(off + hw)])
+                                    n += 1
+                                }
+                                let mu = sum * inv_m
+                                let var_acc: f64 = 0.0
+                                let n2: u64 = 0
+                                while n2 < n_batch {
+                                    let off = n2 * chw + c * hw
+                                    let k: u64 = 0
+                                    while k < hw {
+                                        let d = xv[off + k] - mu
+                                        var_acc += d * d
+                                        k += 1
+                                    }
+                                    n2 += 1
+                                }
+                                let inv_std = 1.0 / (var_acc * inv_m + eps).sqrt()
+                                let sg: f64 = 0.0
+                                let sb: f64 = 0.0
+                                let n3: u64 = 0
+                                while n3 < n_batch {
+                                    let off = n3 * chw + c * hw
+                                    let k: u64 = 0
+                                    while k < hw {
+                                        let xhat = (xv[off + k] - mu) * inv_std
+                                        let g_val = gv[off + k]
+                                        sg += g_val * xhat
+                                        sb += g_val
+                                        k += 1
+                                    }
+                                    n3 += 1
+                                }
+                                dg_s[c] = sg
+                                db_s[c] = sb
+                                let gc = gamv[c]
+                                let mean_dh = (sb * gc) * inv_m
+                                let mean_dh_xhat = (sg * gc) * inv_m
+                                let n4: u64 = 0
+                                while n4 < n_batch {
+                                    let off = n4 * chw + c * hw
+                                    let k: u64 = 0
+                                    while k < hw {
+                                        let xhat = (xv[off + k] - mu) * inv_std
+                                        let dh = gv[off + k] * gc
+                                        dx_s[off + k] = (dh - mean_dh - xhat * mean_dh_xhat) * inv_std
+                                        k += 1
+                                    }
+                                    n4 += 1
+                                }
+                                c += 1
+                            }
+                        }
+                        let da = bml.array.Array.from_vec_f64(ar, ac, move dx_vec)?
+                        let dg = bml.array.Array.from_vec_f64(1, channels, move dg_vec)?
+                        let db = bml.array.Array.from_vec_f64(1, channels, move db_vec)?
+                        accumulate_into(mut s, a, move da)?
+                        accumulate_into(mut s, gam, move dg)?
+                        accumulate_into(mut s, bet, move db)?
+                    }
+                    .BatchNorm2dInfer(a, gam, bet, mean_id, var_id, bits) => {
+                        let eps = std.f64.from_bits(bits)
+                        let nchw = s.nodes[a].shape.as_nchw()?
+                        let n_batch = nchw.0
+                        let channels = nchw.1
+                        let hw = nchw.2 * nchw.3
+                        let chw = channels * hw
+                        let ar = s.nodes[a].value.rows()
+                        let ac = s.nodes[a].value.cols()
+                        let dx_vec = alloc_f64_vec(mut s, ar * ac, false)
+                        let dg_vec = alloc_f64_vec(mut s, channels, false)
+                        let db_vec = alloc_f64_vec(mut s, channels, false)
+                        let dm_vec = alloc_f64_vec(mut s, channels, false)
+                        let dv_vec = alloc_f64_vec(mut s, channels, false)
+                        {
+                            let xv = node_f64_slice(s, a)?
+                            let gamv = node_f64_slice(s, gam)?
+                            let meanv = node_f64_slice(s, mean_id)?
+                            let varv = node_f64_slice(s, var_id)?
+                            let gv = g.as_f64_slice() ?? []
+                            let dx_s = dx_vec.view_of_mut()
+                            let dg_s = dg_vec.view_of_mut()
+                            let db_s = db_vec.view_of_mut()
+                            let dm_s = dm_vec.view_of_mut()
+                            let dv_s = dv_vec.view_of_mut()
+                            let c: u64 = 0
+                            while c < channels {
+                                let mu = meanv[c]
+                                let v_eps = varv[c] + eps
+                                let inv_std = 1.0 / v_eps.sqrt()
+                                let gc = gamv[c]
+                                let scale = gc * inv_std
+                                let sg: f64 = 0.0
+                                let sb: f64 = 0.0
+                                let sm: f64 = 0.0
+                                let sv: f64 = 0.0
+                                let n: u64 = 0
+                                while n < n_batch {
+                                    let off = n * chw + c * hw
+                                    let k: u64 = 0
+                                    while k < hw {
+                                        let g_val = gv[off + k]
+                                        let xhat = (xv[off + k] - mu) * inv_std
+                                        let dh = g_val * gc
+                                        sg += g_val * xhat
+                                        sb += g_val
+                                        sm += -dh * inv_std
+                                        sv += dh * (-0.5 * xhat / v_eps)
+                                        dx_s[off + k] = g_val * scale
+                                        k += 1
+                                    }
+                                    n += 1
+                                }
+                                dg_s[c] = sg
+                                db_s[c] = sb
+                                dm_s[c] = sm
+                                dv_s[c] = sv
+                                c += 1
+                            }
+                        }
+                        let da = bml.array.Array.from_vec_f64(ar, ac, move dx_vec)?
+                        let dg = bml.array.Array.from_vec_f64(1, channels, move dg_vec)?
+                        let db = bml.array.Array.from_vec_f64(1, channels, move db_vec)?
+                        let dm = bml.array.Array.from_vec_f64(1, channels, move dm_vec)?
+                        let dv = bml.array.Array.from_vec_f64(1, channels, move dv_vec)?
+                        accumulate_into(mut s, a, move da)?
+                        accumulate_into(mut s, gam, move dg)?
+                        accumulate_into(mut s, bet, move db)?
+                        accumulate_into(mut s, mean_id, move dm)?
+                        accumulate_into(mut s, var_id, move dv)?
+                    }
                     .ConcatRows(a, b) => {
                         let ar = s.nodes[a].value.rows()
                         let br = s.nodes[b].value.rows()
@@ -1005,6 +1396,79 @@ pub fn Session.backward(mut s: Session, loss_id: u64) -> () fails { bml.core.Err
                         accumulate_into(mut s, a, move da)?
                         accumulate_into(mut s, b, move db)?
                     }
+                    .CatRowsMany(buf_id) => {
+                        if buf_id >= s.index_buffers.len() {
+                            fail bml.core.Error.IndexOutOfBounds { index: buf_id, len: s.index_buffers.len() }
+                        }
+                        let n_ids = s.index_buffers[buf_id].len()
+                        let cols = g.cols()
+                        let off: u64 = 0
+                        for k in 0..n_ids {
+                            let child_id = s.index_buffers[buf_id][k]
+                            let rk = s.nodes[child_id].value.rows()
+                            let len = rk * cols
+                            let d_vec = alloc_f64_vec(mut s, len, false)
+                            {
+                                let gv = g.as_f64_slice() ?? []
+                                let _ = std.slice.copy_from<f64>(mut d_vec.view_of_mut(), gv[off..(off + len)])
+                            }
+                            off += len
+                            let d_arr = bml.array.Array.from_vec_f64(rk, cols, move d_vec)?
+                            accumulate_into(mut s, child_id, move d_arr)?
+                        }
+                    }
+                    .CatColsMany(buf_id) => {
+                        if buf_id >= s.index_buffers.len() {
+                            fail bml.core.Error.IndexOutOfBounds { index: buf_id, len: s.index_buffers.len() }
+                        }
+                        let n_ids = s.index_buffers[buf_id].len()
+                        let rows = g.rows()
+                        let total_cols = g.cols()
+                        let col_off: u64 = 0
+                        for k in 0..n_ids {
+                            let child_id = s.index_buffers[buf_id][k]
+                            let ck = s.nodes[child_id].value.cols()
+                            let d_vec = alloc_f64_vec(mut s, rows * ck, false)
+                            {
+                                let gv = g.as_f64_slice() ?? []
+                                let dst = d_vec.view_of_mut()
+                                for r in 0..rows {
+                                    let s0 = r * total_cols + col_off
+                                    let d0 = r * ck
+                                    let _ = std.slice.copy_from<f64>(mut dst[d0..(d0 + ck)], gv[s0..(s0 + ck)])
+                                }
+                            }
+                            col_off += ck
+                            let d_arr = bml.array.Array.from_vec_f64(rows, ck, move d_vec)?
+                            accumulate_into(mut s, child_id, move d_arr)?
+                        }
+                    }
+                    .StackSteps(buf_id) => {
+                        if buf_id >= s.index_buffers.len() {
+                            fail bml.core.Error.IndexOutOfBounds { index: buf_id, len: s.index_buffers.len() }
+                        }
+                        let btd = s.nodes[i].shape.as_btd()?
+                        let batch = btd.0
+                        let seq_len = btd.1
+                        let dim = btd.2
+                        let row_stride = seq_len * dim
+                        for t in 0..seq_len {
+                            let child_id = s.index_buffers[buf_id][t]
+                            let d_vec = alloc_f64_vec(mut s, batch * dim, false)
+                            {
+                                let gv = g.as_f64_slice() ?? []
+                                let dst = d_vec.view_of_mut()
+                                let t_off = t * dim
+                                for b_i in 0..batch {
+                                    let s0 = b_i * row_stride + t_off
+                                    let d0 = b_i * dim
+                                    let _ = std.slice.copy_from<f64>(mut dst[d0..(d0 + dim)], gv[s0..(s0 + dim)])
+                                }
+                            }
+                            let d_arr = bml.array.Array.from_vec_f64(batch, dim, move d_vec)?
+                            accumulate_into(mut s, child_id, move d_arr)?
+                        }
+                    }
                     .Flatten(a) => {
                         let ar = s.nodes[a].value.rows()
                         let ac = s.nodes[a].value.cols()
@@ -1016,205 +1480,122 @@ pub fn Session.backward(mut s: Session, loss_id: u64) -> () fails { bml.core.Err
                         accumulate_into(mut s, a, move da)?
                     }
                     .Conv2d(x_id, w_id, sh, sw, ph, pw) => {
-                        let x_rows = s.nodes[x_id].value.rows()
-                        let x_cols = s.nodes[x_id].value.cols()
-                        let x_sh = s.nodes[x_id].shape.as_nchw()?
-                        let w_rows = s.nodes[w_id].value.rows()
-                        let w_cols = s.nodes[w_id].value.cols()
-                        let w_sh = s.nodes[w_id].shape.as_nchw()?
                         let out_sh = s.nodes[i].shape.as_nchw()?
-                        let grads = {
-                            let xv = node_f64_slice(s, x_id)?
-                            let wv = node_f64_slice(s, w_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            conv2d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, sh, sw, ph, pw)?
-                        }
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = conv2d_backward_pooled(mut s, x_id, w_id, gv, out_sh, sh, sw, ph, pw, 1, 1, 1)?
                         accumulate_into(mut s, x_id, move grads.0)?
                         accumulate_into(mut s, w_id, move grads.1)?
                     }
                     .Conv2dBias(x_id, w_id, b_id, sh, sw, ph, pw) => {
-                        let x_rows = s.nodes[x_id].value.rows()
-                        let x_cols = s.nodes[x_id].value.cols()
-                        let x_sh = s.nodes[x_id].shape.as_nchw()?
-                        let w_rows = s.nodes[w_id].value.rows()
-                        let w_cols = s.nodes[w_id].value.cols()
-                        let w_sh = s.nodes[w_id].shape.as_nchw()?
                         let b_rows = s.nodes[b_id].value.rows()
                         let b_cols = s.nodes[b_id].value.cols()
                         let out_sh = s.nodes[i].shape.as_nchw()?
-                        let grads = {
-                            let xv = node_f64_slice(s, x_id)?
-                            let wv = node_f64_slice(s, w_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            conv2d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, sh, sw, ph, pw)?
-                        }
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = conv2d_backward_pooled(mut s, x_id, w_id, gv, out_sh, sh, sw, ph, pw, 1, 1, 1)?
                         let db_arr = bml.array.Array.from_vec_f64(b_rows, b_cols, move grads.2)?
                         accumulate_into(mut s, x_id, move grads.0)?
                         accumulate_into(mut s, w_id, move grads.1)?
                         accumulate_into(mut s, b_id, move db_arr)?
                     }
-                    .Conv1d(x_id, w_id, stride, pad) => {
-                        let x_rows = s.nodes[x_id].value.rows()
-                        let x_cols = s.nodes[x_id].value.cols()
-                        let x_sh = s.nodes[x_id].shape.as_btd()?
-                        let w_rows = s.nodes[w_id].value.rows()
-                        let w_cols = s.nodes[w_id].value.cols()
-                        let w_sh = s.nodes[w_id].shape.as_btd()?
-                        let out_sh = s.nodes[i].shape.as_btd()?
-                        let grads = {
-                            let xv = node_f64_slice(s, x_id)?
-                            let wv = node_f64_slice(s, w_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            conv1d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, stride, pad)?
+                    .Conv2dGrouped(x_id, w_id, b_tag, meta_id) => {
+                        if meta_id >= s.index_buffers.len() {
+                            fail bml.core.Error.IndexOutOfBounds { index: meta_id, len: s.index_buffers.len() }
                         }
+                        let sh = s.index_buffers[meta_id][0]
+                        let sw = s.index_buffers[meta_id][1]
+                        let ph = s.index_buffers[meta_id][2]
+                        let pw = s.index_buffers[meta_id][3]
+                        let dh = s.index_buffers[meta_id][4]
+                        let dw_dil = s.index_buffers[meta_id][5]
+                        let grp = s.index_buffers[meta_id][6]
+                        let out_sh = s.nodes[i].shape.as_nchw()?
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = conv2d_backward_pooled(mut s, x_id, w_id, gv, out_sh, sh, sw, ph, pw, dh, dw_dil, grp)?
+                        accumulate_into(mut s, x_id, move grads.0)?
+                        accumulate_into(mut s, w_id, move grads.1)?
+                        if b_tag > 0 {
+                            let b_id = b_tag - 1
+                            let b_rows = s.nodes[b_id].value.rows()
+                            let b_cols = s.nodes[b_id].value.cols()
+                            let db_arr = bml.array.Array.from_vec_f64(b_rows, b_cols, move grads.2)?
+                            accumulate_into(mut s, b_id, move db_arr)?
+                        }
+                    }
+                    .Conv1d(x_id, w_id, stride, pad, dilation, groups) => {
+                        let out_sh = s.nodes[i].shape.as_btd()?
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = conv1d_backward_pooled(mut s, x_id, w_id, gv, out_sh, stride, pad, dilation, groups)?
                         accumulate_into(mut s, x_id, move grads.0)?
                         accumulate_into(mut s, w_id, move grads.1)?
                     }
-                    .Conv1dBias(x_id, w_id, b_id, stride, pad) => {
-                        let x_rows = s.nodes[x_id].value.rows()
-                        let x_cols = s.nodes[x_id].value.cols()
-                        let x_sh = s.nodes[x_id].shape.as_btd()?
-                        let w_rows = s.nodes[w_id].value.rows()
-                        let w_cols = s.nodes[w_id].value.cols()
-                        let w_sh = s.nodes[w_id].shape.as_btd()?
+                    .Conv1dBias(x_id, w_id, b_id, stride, pad, dilation, groups) => {
                         let b_rows = s.nodes[b_id].value.rows()
                         let b_cols = s.nodes[b_id].value.cols()
                         let out_sh = s.nodes[i].shape.as_btd()?
-                        let grads = {
-                            let xv = node_f64_slice(s, x_id)?
-                            let wv = node_f64_slice(s, w_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            conv1d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, stride, pad)?
-                        }
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = conv1d_backward_pooled(mut s, x_id, w_id, gv, out_sh, stride, pad, dilation, groups)?
                         let db_arr = bml.array.Array.from_vec_f64(b_rows, b_cols, move grads.2)?
                         accumulate_into(mut s, x_id, move grads.0)?
                         accumulate_into(mut s, w_id, move grads.1)?
                         accumulate_into(mut s, b_id, move db_arr)?
                     }
                     .ConvTranspose1d(x_id, w_id, stride, pad, _out_pad) => {
-                        let x_rows = s.nodes[x_id].value.rows()
-                        let x_cols = s.nodes[x_id].value.cols()
-                        let x_sh = s.nodes[x_id].shape.as_btd()?
-                        let w_rows = s.nodes[w_id].value.rows()
-                        let w_cols = s.nodes[w_id].value.cols()
-                        let w_sh = s.nodes[w_id].shape.as_btd()?
                         let out_sh = s.nodes[i].shape.as_btd()?
-                        let grads = {
-                            let xv = node_f64_slice(s, x_id)?
-                            let wv = node_f64_slice(s, w_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            conv_transpose1d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, stride, pad)?
-                        }
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = conv_transpose1d_backward_pooled(mut s, x_id, w_id, gv, out_sh, stride, pad)?
                         accumulate_into(mut s, x_id, move grads.0)?
                         accumulate_into(mut s, w_id, move grads.1)?
                     }
                     .ConvTranspose1dBias(x_id, w_id, b_id, stride, pad, _out_pad) => {
-                        let x_rows = s.nodes[x_id].value.rows()
-                        let x_cols = s.nodes[x_id].value.cols()
-                        let x_sh = s.nodes[x_id].shape.as_btd()?
-                        let w_rows = s.nodes[w_id].value.rows()
-                        let w_cols = s.nodes[w_id].value.cols()
-                        let w_sh = s.nodes[w_id].shape.as_btd()?
                         let b_rows = s.nodes[b_id].value.rows()
                         let b_cols = s.nodes[b_id].value.cols()
                         let out_sh = s.nodes[i].shape.as_btd()?
-                        let grads = {
-                            let xv = node_f64_slice(s, x_id)?
-                            let wv = node_f64_slice(s, w_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            conv_transpose1d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, stride, pad)?
-                        }
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = conv_transpose1d_backward_pooled(mut s, x_id, w_id, gv, out_sh, stride, pad)?
                         let db_arr = bml.array.Array.from_vec_f64(b_rows, b_cols, move grads.2)?
                         accumulate_into(mut s, x_id, move grads.0)?
                         accumulate_into(mut s, w_id, move grads.1)?
                         accumulate_into(mut s, b_id, move db_arr)?
                     }
                     .ConvTranspose2d(x_id, w_id, sh, sw, ph, pw, _oph, _opw) => {
-                        let x_rows = s.nodes[x_id].value.rows()
-                        let x_cols = s.nodes[x_id].value.cols()
-                        let x_sh = s.nodes[x_id].shape.as_nchw()?
-                        let w_rows = s.nodes[w_id].value.rows()
-                        let w_cols = s.nodes[w_id].value.cols()
-                        let w_sh = s.nodes[w_id].shape.as_nchw()?
                         let out_sh = s.nodes[i].shape.as_nchw()?
-                        let grads = {
-                            let xv = node_f64_slice(s, x_id)?
-                            let wv = node_f64_slice(s, w_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            conv_transpose2d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, sh, sw, ph, pw)?
-                        }
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = conv_transpose2d_backward_pooled(mut s, x_id, w_id, gv, out_sh, sh, sw, ph, pw)?
                         accumulate_into(mut s, x_id, move grads.0)?
                         accumulate_into(mut s, w_id, move grads.1)?
                     }
                     .ConvTranspose2dBias(x_id, w_id, b_id, sh, sw, ph, pw, _oph, _opw) => {
-                        let x_rows = s.nodes[x_id].value.rows()
-                        let x_cols = s.nodes[x_id].value.cols()
-                        let x_sh = s.nodes[x_id].shape.as_nchw()?
-                        let w_rows = s.nodes[w_id].value.rows()
-                        let w_cols = s.nodes[w_id].value.cols()
-                        let w_sh = s.nodes[w_id].shape.as_nchw()?
                         let b_rows = s.nodes[b_id].value.rows()
                         let b_cols = s.nodes[b_id].value.cols()
                         let out_sh = s.nodes[i].shape.as_nchw()?
-                        let grads = {
-                            let xv = node_f64_slice(s, x_id)?
-                            let wv = node_f64_slice(s, w_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            conv_transpose2d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, sh, sw, ph, pw)?
-                        }
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = conv_transpose2d_backward_pooled(mut s, x_id, w_id, gv, out_sh, sh, sw, ph, pw)?
                         let db_arr = bml.array.Array.from_vec_f64(b_rows, b_cols, move grads.2)?
                         accumulate_into(mut s, x_id, move grads.0)?
                         accumulate_into(mut s, w_id, move grads.1)?
                         accumulate_into(mut s, b_id, move db_arr)?
                     }
                     .Conv3d(x_id, w_id, sd, sh, sw, pd, ph, pw) => {
-                        let x_rows = s.nodes[x_id].value.rows()
-                        let x_cols = s.nodes[x_id].value.cols()
-                        let x_sh = s.nodes[x_id].shape.as_ncdhw()?
-                        let w_rows = s.nodes[w_id].value.rows()
-                        let w_cols = s.nodes[w_id].value.cols()
-                        let w_sh = s.nodes[w_id].shape.as_ncdhw()?
                         let out_sh = s.nodes[i].shape.as_ncdhw()?
-                        let grads = {
-                            let xv = node_f64_slice(s, x_id)?
-                            let wv = node_f64_slice(s, w_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            conv3d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, sd, sh, sw, pd, ph, pw)?
-                        }
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = conv3d_backward_pooled(mut s, x_id, w_id, gv, out_sh, sd, sh, sw, pd, ph, pw)?
                         accumulate_into(mut s, x_id, move grads.0)?
                         accumulate_into(mut s, w_id, move grads.1)?
                     }
                     .Conv3dBias(x_id, w_id, b_id, sd, sh, sw, pd, ph, pw) => {
-                        let x_rows = s.nodes[x_id].value.rows()
-                        let x_cols = s.nodes[x_id].value.cols()
-                        let x_sh = s.nodes[x_id].shape.as_ncdhw()?
-                        let w_rows = s.nodes[w_id].value.rows()
-                        let w_cols = s.nodes[w_id].value.cols()
-                        let w_sh = s.nodes[w_id].shape.as_ncdhw()?
                         let b_rows = s.nodes[b_id].value.rows()
                         let b_cols = s.nodes[b_id].value.cols()
                         let out_sh = s.nodes[i].shape.as_ncdhw()?
-                        let grads = {
-                            let xv = node_f64_slice(s, x_id)?
-                            let wv = node_f64_slice(s, w_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            conv3d_backward_slices(xv, x_rows, x_cols, x_sh, wv, w_rows, w_cols, w_sh, gv, out_sh, sd, sh, sw, pd, ph, pw)?
-                        }
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = conv3d_backward_pooled(mut s, x_id, w_id, gv, out_sh, sd, sh, sw, pd, ph, pw)?
                         let db_arr = bml.array.Array.from_vec_f64(b_rows, b_cols, move grads.2)?
                         accumulate_into(mut s, x_id, move grads.0)?
                         accumulate_into(mut s, w_id, move grads.1)?
                         accumulate_into(mut s, b_id, move db_arr)?
                     }
-                    .MaxPool2d(x_id, kh, kw, sh, sw, ph, pw) => {
-                        let x_rows = s.nodes[x_id].value.rows()
-                        let x_cols = s.nodes[x_id].value.cols()
-                        let x_sh = s.nodes[x_id].shape.as_nchw()?
-                        let out_sh = s.nodes[i].shape.as_nchw()?
-                        let dx = {
-                            let xv = node_f64_slice(s, x_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            max_pool2d_backward_slices(xv, x_rows, x_cols, x_sh, gv, out_sh, kh, kw, sh, sw, ph, pw)?
-                        }
+                    .MaxPool2d(x_id, buf_id) => {
+                        let gv = g.as_f64_slice() ?? []
+                        let dx = max_pool2d_backward_pooled(mut s, x_id, buf_id, gv)?
                         accumulate_into(mut s, x_id, move dx)?
                     }
                     .AvgPool2d(x_id, kh, kw, sh, sw, ph, pw, inc_flag) => {
@@ -1272,66 +1653,15 @@ pub fn Session.backward(mut s: Session, loss_id: u64) -> () fails { bml.core.Err
                         accumulate_into(mut s, x_id, move dx)?
                     }
                     .Sdpa(q_id, k_id, v_id, causal_flag) => {
-                        let grads = {
-                            let qv = node_f64_slice(s, q_id)?
-                            let kv = node_f64_slice(s, k_id)?
-                            let vv = node_f64_slice(s, v_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            sdpa_backward_slices(
-                                qv,
-                                s.nodes[q_id].value.rows(),
-                                s.nodes[q_id].value.cols(),
-                                s.nodes[q_id].shape.clone(),
-                                kv,
-                                s.nodes[k_id].value.rows(),
-                                s.nodes[k_id].value.cols(),
-                                s.nodes[k_id].shape.clone(),
-                                vv,
-                                s.nodes[v_id].value.rows(),
-                                s.nodes[v_id].value.cols(),
-                                s.nodes[v_id].shape.clone(),
-                                gv,
-                                causal_flag != 0,
-                                false,
-                                [],
-                                0,
-                                0,
-                                TensorShape { dims: [1, 1] },
-                            )?
-                        }
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = sdpa_backward_pooled(mut s, q_id, k_id, v_id, gv, causal_flag != 0, false, 0)?
                         accumulate_into(mut s, q_id, move grads.0)?
                         accumulate_into(mut s, k_id, move grads.1)?
                         accumulate_into(mut s, v_id, move grads.2)?
                     }
                     .SdpaMasked(q_id, k_id, v_id, mask_id) => {
-                        let grads = {
-                            let qv = node_f64_slice(s, q_id)?
-                            let kv = node_f64_slice(s, k_id)?
-                            let vv = node_f64_slice(s, v_id)?
-                            let mv = node_f64_slice(s, mask_id)?
-                            let gv = g.as_f64_slice() ?? []
-                            sdpa_backward_slices(
-                                qv,
-                                s.nodes[q_id].value.rows(),
-                                s.nodes[q_id].value.cols(),
-                                s.nodes[q_id].shape.clone(),
-                                kv,
-                                s.nodes[k_id].value.rows(),
-                                s.nodes[k_id].value.cols(),
-                                s.nodes[k_id].shape.clone(),
-                                vv,
-                                s.nodes[v_id].value.rows(),
-                                s.nodes[v_id].value.cols(),
-                                s.nodes[v_id].shape.clone(),
-                                gv,
-                                false,
-                                true,
-                                mv,
-                                s.nodes[mask_id].value.rows(),
-                                s.nodes[mask_id].value.cols(),
-                                s.nodes[mask_id].shape.clone(),
-                            )?
-                        }
+                        let gv = g.as_f64_slice() ?? []
+                        let grads = sdpa_backward_pooled(mut s, q_id, k_id, v_id, gv, false, true, mask_id)?
                         accumulate_into(mut s, q_id, move grads.0)?
                         accumulate_into(mut s, k_id, move grads.1)?
                         accumulate_into(mut s, v_id, move grads.2)?

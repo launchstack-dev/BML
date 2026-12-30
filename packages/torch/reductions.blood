@@ -155,7 +155,7 @@ pub fn set_elem(mut s: Session, a_id: u64, row: u64, col: u64, value_id: u64) ->
 pub fn reshape_nd(mut s: Session, a_id: u64, target_shape: TensorShape) -> u64 fails { bml.core.Error } {
     valid_id(s, a_id)?
     let total = s.nodes[a_id].value.len()
-    let validated = TensorShape.new(target_shape.dims.clone())?
+    let validated = TensorShape.new(target_shape.dims)?
     let storage = validated.as_2d_storage()
     if validated.numel() != total {
         fail bml.core.Error.ShapeMismatch { rows: storage.0, cols: storage.1, len: total }
@@ -233,4 +233,135 @@ pub fn concat_cols(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core
     }
     let out = bml.array.Array.from_vec_f64(rows, out_cols, move out_vec)?
     push_node(mut s, move out, Op.ConcatCols(a_id, b_id))
+}
+
+/// Concatenate multiple 2D tensors vertically along axis 0 in a single allocation:
+/// `[(r_0 x cols), (r_1 x cols), ...] -> ((sum r_k) x cols)`.
+@overflow(wrap)
+pub fn cat_rows_many(mut s: Session, ids: [u64]) -> u64 fails { bml.core.Error } {
+    let count = ids.len()
+    if count == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let (_, cols) = s.value_shape(ids[0])?
+    let total_rows: u64 = 0
+    for k in 0..count {
+        let (rk, ck) = s.value_shape(ids[k])?
+        if ck != cols {
+            fail bml.core.Error.DimensionMismatch { lhs: cols, rhs: ck }
+        }
+        let next_rows = total_rows.checked_add(rk) ?? 0
+        if next_rows < total_rows {
+            fail bml.core.Error.InvalidShape { rows: total_rows, cols }
+        }
+        total_rows = next_rows
+    }
+    let total_elems = total_rows.checked_mul(cols) ?? 0
+    if total_rows != 0 && total_elems / total_rows != cols {
+        fail bml.core.Error.InvalidShape { rows: total_rows, cols }
+    }
+    let out_vec = alloc_f64_vec(mut s, total_elems, false)
+    {
+        let dst = out_vec.view_of_mut()
+        let off: u64 = 0
+        for k in 0..count {
+            let id = ids[k]
+            let src = node_f64_slice(s, id)?
+            let len = src.len()
+            let _ = std.slice.copy_from<f64>(mut dst[off..(off + len)], src)
+            off += len
+        }
+    }
+    let out = bml.array.Array.from_vec_f64(total_rows, cols, move out_vec)?
+    let buf_id = if s.grad_enabled { push_index_buffer(mut s, ids) } else { 0 }
+    push_node(mut s, move out, Op.CatRowsMany(buf_id))
+}
+
+/// Concatenate multiple 2D tensors horizontally along axis 1 in a single allocation:
+/// `[(rows x c_0), (rows x c_1), ...] -> (rows x (sum c_k))`.
+@overflow(wrap)
+pub fn cat_cols_many(mut s: Session, ids: [u64]) -> u64 fails { bml.core.Error } {
+    let count = ids.len()
+    if count == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let (rows, _) = s.value_shape(ids[0])?
+    let total_cols: u64 = 0
+    for k in 0..count {
+        let (rk, ck) = s.value_shape(ids[k])?
+        if rk != rows {
+            fail bml.core.Error.DimensionMismatch { lhs: rows, rhs: rk }
+        }
+        let next_cols = total_cols.checked_add(ck) ?? 0
+        if next_cols < total_cols {
+            fail bml.core.Error.InvalidShape { rows, cols: total_cols }
+        }
+        total_cols = next_cols
+    }
+    let total_elems = rows.checked_mul(total_cols) ?? 0
+    if rows != 0 && total_elems / rows != total_cols {
+        fail bml.core.Error.InvalidShape { rows, cols: total_cols }
+    }
+    let out_vec = alloc_f64_vec(mut s, total_elems, false)
+    {
+        let dst = out_vec.view_of_mut()
+        let col_off: u64 = 0
+        for k in 0..count {
+            let id = ids[k]
+            let ck = s.nodes[id].value.cols()
+            let src = node_f64_slice(s, id)?
+            let r: u64 = 0
+            while r < rows {
+                let d0 = r * total_cols + col_off
+                let s0 = r * ck
+                let _ = std.slice.copy_from<f64>(mut dst[d0..(d0 + ck)], src[s0..(s0 + ck)])
+                r += 1
+            }
+            col_off += ck
+        }
+    }
+    let out = bml.array.Array.from_vec_f64(rows, total_cols, move out_vec)?
+    let buf_id = if s.grad_enabled { push_index_buffer(mut s, ids) } else { 0 }
+    push_node(mut s, move out, Op.CatColsMany(buf_id))
+}
+
+/// Stack `T` 2D step tensors each of shape `(B, D)` into a single 3D `(B, T, D)`
+/// sequence tensor in one pooled allocation and one tape node (`O(B * T * D)`).
+@overflow(wrap)
+pub fn stack_steps(mut s: Session, steps: [u64]) -> u64 fails { bml.core.Error } {
+    let seq_len = steps.len()
+    if seq_len == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let (batch, dim) = s.value_shape(steps[0])?
+    for t in 1..seq_len {
+        let (rk, ck) = s.value_shape(steps[t])?
+        if rk != batch {
+            fail bml.core.Error.DimensionMismatch { lhs: batch, rhs: rk }
+        }
+        if ck != dim {
+            fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: ck }
+        }
+    }
+    let out_shape = TensorShape.d3(batch, seq_len, dim)?
+    let total = out_shape.numel()
+    let row_stride = seq_len * dim
+    let out_vec = alloc_f64_vec(mut s, total, false)
+    {
+        let dst = out_vec.view_of_mut()
+        for t in 0..seq_len {
+            let src = node_f64_slice(s, steps[t])?
+            let t_off = t * dim
+            let b: u64 = 0
+            while b < batch {
+                let d0 = b * row_stride + t_off
+                let s0 = b * dim
+                let _ = std.slice.copy_from<f64>(mut dst[d0..(d0 + dim)], src[s0..(s0 + dim)])
+                b += 1
+            }
+        }
+    }
+    let out = bml.array.Array.from_vec_f64(batch, row_stride, move out_vec)?
+    let buf_id = if s.grad_enabled { push_index_buffer(mut s, steps) } else { 0 }
+    push_node_shaped(mut s, move out, move out_shape, Op.StackSteps(buf_id))
 }

@@ -23,33 +23,33 @@ test "Session leaf param tensor parameters and set_param" {
     let g0 = s.grad(w)?
     assert g0.shape() == (1, 2) && g0.sum() == 0.0
     // Non-parameter leaf cannot be set.
-    let bad_leaf = try { s.set_param(x, bml.array.Array.zeros(.F64, 2, 2)?)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad_leaf = try { s.set_param(x, bml.array.Array.zeros(.F64, 2, 2)?)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert bad_leaf
     // Non-leaf node cannot be set.
-    let bad_node = try { s.set_param(z, bml.array.Array.zeros(.F64, 2, 2)?)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => false }
+    let bad_node = try { s.set_param(z, bml.array.Array.zeros(.F64, 2, 2)?)?; false } catch { bml.core.Error.InvalidConfig { code: _ } => true, _ => ? }
     assert bad_node
     // Shape mismatch is rejected.
-    let bad_shape = try { s.set_param(w, bml.array.Array.zeros(.F64, 2, 1)?)?; false } catch { bml.core.Error.ShapeMismatch { rows: 1, cols: 2, len: 2 } => true, _ => false }
+    let bad_shape = try { s.set_param(w, bml.array.Array.zeros(.F64, 2, 1)?)?; false } catch { bml.core.Error.ShapeMismatch { rows: 1, cols: 2, len: 2 } => true, _ => ? }
     assert bad_shape
     // Non-finite parameter value is rejected.
-    let bad_value = try { s.set_param(w, bml.array.Array.from_f64(1, 2, [1.0, std.f64.NAN])?)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    let bad_value = try { s.set_param(w, bml.array.Array.from_f64(1, 2, [1.0, std.f64.NAN])?)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => ? }
     assert bad_value
 }
 
 test "Session rejects invalid leaves ids and non-scalar backward" {
     let s = Session.new()
-    let empty = try { s.leaf(bml.array.Array.zeros(.F64, 0, 2)?)?; false } catch { bml.core.Error.InvalidShape { rows: 0, cols: 2 } => true, _ => false }
+    let empty = try { s.leaf(bml.array.Array.zeros(.F64, 0, 2)?)?; false } catch { bml.core.Error.InvalidShape { rows: 0, cols: 2 } => true, _ => ? }
     assert empty
-    let non_finite = try { s.leaf(bml.array.Array.from_f64(1, 2, [1.0, std.f64.INFINITY])?)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => false }
+    let non_finite = try { s.leaf(bml.array.Array.from_f64(1, 2, [1.0, std.f64.INFINITY])?)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, _ => ? }
     assert non_finite
     let x = s.param(bml.array.Array.from_f64(2, 2, [1.0, 2.0, 3.0, 4.0])?)?
-    let missing_tensor = try { s.tensor(99)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 99, len: 1 } => true, _ => false }
+    let missing_tensor = try { s.tensor(99)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 99, len: 1 } => true, _ => ? }
     assert missing_tensor
-    let missing_grad = try { s.grad(99)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 99, len: 1 } => true, _ => false }
+    let missing_grad = try { s.grad(99)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 99, len: 1 } => true, _ => ? }
     assert missing_grad
-    let missing_backward = try { s.backward(99)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 99, len: 1 } => true, _ => false }
+    let missing_backward = try { s.backward(99)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 99, len: 1 } => true, _ => ? }
     assert missing_backward
-    let non_scalar = try { s.backward(x)?; false } catch { bml.core.Error.ShapeMismatch { rows: 2, cols: 2, len: 1 } => true, _ => false }
+    let non_scalar = try { s.backward(x)?; false } catch { bml.core.Error.ShapeMismatch { rows: 2, cols: 2, len: 1 } => true, _ => ? }
     assert non_scalar
 }
 

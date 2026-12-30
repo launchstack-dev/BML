@@ -8,9 +8,117 @@ namespace bml.torch
 pub fn add(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
     valid_id(s, a_id)?
     valid_id(s, b_id)?
+    if s.nodes[a_id].shape.ndim() == 4 && s.nodes[b_id].shape.ndim() == 4 {
+        let ar = s.nodes[a_id].value.rows()
+        let ac = s.nodes[a_id].value.cols()
+        let br = s.nodes[b_id].value.rows()
+        let bc = s.nodes[b_id].value.cols()
+        let ok_2d = (ar == br || ar == 1 || br == 1) && (ac == bc || ac == 1 || bc == 1) && s.nodes[a_id].shape == s.nodes[b_id].shape
+        if !ok_2d {
+            return add_4d_broadcast(mut s, a_id, b_id)?
+        }
+    }
     let out = s.nodes[a_id].value.add(s.nodes[b_id].value)?
     let sh = binary_result_shape(s, a_id, b_id, out.rows(), out.cols())
     push_node_shaped(mut s, move out, move sh, Op.Add(a_id, b_id))
+}
+
+/// Broadcasted 4D elementwise addition supporting joint lattices such as
+/// `[B, T, 1, D] + [B, 1, U, D] -> [B, T, U, D]` in a single pooled allocation.
+@overflow(wrap)
+pub fn add_4d_broadcast(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+    let ash = s.shape_4d(a_id)?
+    let bsh = s.shape_4d(b_id)?
+    let d0_ok = ash.0 == bsh.0 || ash.0 == 1 || bsh.0 == 1
+    let d1_ok = ash.1 == bsh.1 || ash.1 == 1 || bsh.1 == 1
+    let d2_ok = ash.2 == bsh.2 || ash.2 == 1 || bsh.2 == 1
+    let d3_ok = ash.3 == bsh.3 || ash.3 == 1 || bsh.3 == 1
+    if !d0_ok || !d1_ok || !d2_ok || !d3_ok {
+        let ar = s.nodes[a_id].value.rows()
+        let ac = s.nodes[a_id].value.cols()
+        let br = s.nodes[b_id].value.rows()
+        let bc = s.nodes[b_id].value.cols()
+        fail bml.core.Error.BroadcastMismatch { lhs_rows: ar, lhs_cols: ac, rhs_rows: br, rhs_cols: bc }
+    }
+    let d0 = if ash.0 >= bsh.0 { ash.0 } else { bsh.0 }
+    let d1 = if ash.1 >= bsh.1 { ash.1 } else { bsh.1 }
+    let d2 = if ash.2 >= bsh.2 { ash.2 } else { bsh.2 }
+    let d3 = if ash.3 >= bsh.3 { ash.3 } else { bsh.3 }
+    let out_shape = TensorShape.d4(d0, d1, d2, d3)?
+    let total = out_shape.numel()
+    let out_vals = alloc_f64_vec(mut s, total, false)
+    {
+        let av = node_f64_slice(s, a_id)?
+        let bv = node_f64_slice(s, b_id)?
+        let dst = out_vals.view_of_mut()
+        if ash.3 == d3 && bsh.3 == d3 {
+            let i0: u64 = 0
+            while i0 < d0 {
+                let a0 = if ash.0 == 1 { 0 } else { i0 }
+                let b0 = if bsh.0 == 1 { 0 } else { i0 }
+                let i1: u64 = 0
+                while i1 < d1 {
+                    let a1 = if ash.1 == 1 { 0 } else { i1 }
+                    let b1 = if bsh.1 == 1 { 0 } else { i1 }
+                    let i2: u64 = 0
+                    while i2 < d2 {
+                        let a2 = if ash.2 == 1 { 0 } else { i2 }
+                        let b2 = if bsh.2 == 1 { 0 } else { i2 }
+                        let a_off = ((a0 * ash.1 + a1) * ash.2 + a2) * d3
+                        let b_off = ((b0 * bsh.1 + b1) * bsh.2 + b2) * d3
+                        let o_off = ((i0 * d1 + i1) * d2 + i2) * d3
+                        let k: u64 = 0
+                        while k + 4 <= d3 {
+                            let va = std.simd.f64x4.load_slice(av, a_off + k)
+                            let vb = std.simd.f64x4.load_slice(bv, b_off + k)
+                            std.simd.f64x4.store_slice(std.simd.f64x4.add(va, vb), mut dst, o_off + k)
+                            k += 4
+                        }
+                        while k < d3 {
+                            dst[o_off + k] = av[a_off + k] + bv[b_off + k]
+                            k += 1
+                        }
+                        i2 += 1
+                    }
+                    i1 += 1
+                }
+                i0 += 1
+            }
+        } else {
+            let i0: u64 = 0
+            while i0 < d0 {
+                let a0 = if ash.0 == 1 { 0 } else { i0 }
+                let b0 = if bsh.0 == 1 { 0 } else { i0 }
+                let i1: u64 = 0
+                while i1 < d1 {
+                    let a1 = if ash.1 == 1 { 0 } else { i1 }
+                    let b1 = if bsh.1 == 1 { 0 } else { i1 }
+                    let i2: u64 = 0
+                    while i2 < d2 {
+                        let a2 = if ash.2 == 1 { 0 } else { i2 }
+                        let b2 = if bsh.2 == 1 { 0 } else { i2 }
+                        let a_base = ((a0 * ash.1 + a1) * ash.2 + a2) * ash.3
+                        let b_base = ((b0 * bsh.1 + b1) * bsh.2 + b2) * bsh.3
+                        let o_base = ((i0 * d1 + i1) * d2 + i2) * d3
+                        let i3: u64 = 0
+                        while i3 < d3 {
+                            let a3 = if ash.3 == 1 { 0 } else { i3 }
+                            let b3 = if bsh.3 == 1 { 0 } else { i3 }
+                            dst[o_base + i3] = av[a_base + a3] + bv[b_base + b3]
+                            i3 += 1
+                        }
+                        i2 += 1
+                    }
+                    i1 += 1
+                }
+                i0 += 1
+            }
+        }
+    }
+    let storage = out_shape.as_2d_storage()
+    let out_arr = bml.array.Array.from_vec_f64(storage.0, storage.1, move out_vals)?
+    out_arr.require_finite()?
+    push_node_shaped(mut s, move out_arr, move out_shape, Op.Add4dBroadcast(a_id, b_id))
 }
 
 pub fn sub(mut s: Session, a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
@@ -92,10 +200,10 @@ pub fn relu(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
 /// autograd recording is disabled (`!s.grad_enabled`); otherwise fall back to `relu`.
 @overflow(wrap)
 pub fn relu_inplace_no_grad(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
-    if s.grad_enabled || s.params.contains(a_id) {
+    valid_id(s, a_id)?
+    if s.grad_enabled || s.nodes[a_id].is_param {
         return relu(mut s, a_id)?
     }
-    valid_id(s, a_id)?
     let rows = s.nodes[a_id].value.rows()
     let cols = s.nodes[a_id].value.cols()
     let ys = s.nodes[a_id].value.take_f64_vec()
@@ -159,6 +267,80 @@ pub fn tanh(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
     push_node_shaped(mut s, move out, move sh, Op.Tanh(a_id))
 }
 
+/// Exact Gaussian Error Linear Unit (`x * Phi(x)`), matching PyTorch `F.gelu(x)`.
+@overflow(wrap)
+pub fn gelu(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    valid_id(s, a_id)?
+    let rows = s.nodes[a_id].value.rows()
+    let cols = s.nodes[a_id].value.cols()
+    let n = rows * cols
+    let ys = alloc_f64_vec(mut s, n, false)
+    let inv_sqrt2: f64 = 0.70710678118654752440
+    {
+        let xs = node_f64_slice(s, a_id)?
+        let dst = ys.view_of_mut()
+        let i: u64 = 0
+        while i < n {
+            let x = xs[i]
+            dst[i] = 0.5 * x * std.f64.erfc(-x * inv_sqrt2)
+            i += 1
+        }
+    }
+    let out = bml.array.Array.from_vec_f64(rows, cols, move ys)?
+    let sh = unary_result_shape(s, a_id, rows, cols)
+    push_node_shaped(mut s, move out, move sh, Op.Gelu(a_id))
+}
+
+/// Tanh-approximated GELU (`0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`),
+/// matching PyTorch `F.gelu(x, approximate='tanh')`.
+@overflow(wrap)
+pub fn gelu_tanh(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    valid_id(s, a_id)?
+    let rows = s.nodes[a_id].value.rows()
+    let cols = s.nodes[a_id].value.cols()
+    let n = rows * cols
+    let ys = alloc_f64_vec(mut s, n, false)
+    let k_coef: f64 = 0.79788456080286535588
+    let c_coef: f64 = 0.044715
+    {
+        let xs = node_f64_slice(s, a_id)?
+        let dst = ys.view_of_mut()
+        let i: u64 = 0
+        while i < n {
+            let x = xs[i]
+            let u = k_coef * (x + c_coef * x * x * x)
+            dst[i] = 0.5 * x * (1.0 + u.tanh())
+            i += 1
+        }
+    }
+    let out = bml.array.Array.from_vec_f64(rows, cols, move ys)?
+    let sh = unary_result_shape(s, a_id, rows, cols)
+    push_node_shaped(mut s, move out, move sh, Op.GeluTanh(a_id))
+}
+
+/// Native Sigmoid Linear Unit (Swish) activation: `silu(x) = x * sigmoid(x)`.
+@overflow(wrap)
+pub fn silu(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
+    valid_id(s, a_id)?
+    let rows = s.nodes[a_id].value.rows()
+    let cols = s.nodes[a_id].value.cols()
+    let n = rows * cols
+    let ys = alloc_f64_vec(mut s, n, false)
+    {
+        let xs = node_f64_slice(s, a_id)?
+        let dst = ys.view_of_mut()
+        let i: u64 = 0
+        while i < n {
+            let x = xs[i]
+            dst[i] = x * bml.sci.sigmoid(x)
+            i += 1
+        }
+    }
+    let out = bml.array.Array.from_vec_f64(rows, cols, move ys)?
+    let sh = unary_result_shape(s, a_id, rows, cols)
+    push_node_shaped(mut s, move out, move sh, Op.Silu(a_id))
+}
+
 /// Row-wise softmax with max-shift for numerical stability.
 @overflow(wrap)
 pub fn softmax_rows(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
@@ -201,7 +383,6 @@ pub fn softmax_rows(mut s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
 }
 
 /// Mean squared error: mean((pred - target)^2), returned as a 1 x 1 tensor.
-@overflow(wrap)
 pub fn mse(mut s: Session, pred_id: u64, target_id: u64) -> u64 fails { bml.core.Error } {
     let pv = node_f64_slice(s, pred_id)?
     let tv = node_f64_slice(s, target_id)?

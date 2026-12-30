@@ -3,18 +3,18 @@ namespace bml.torch
 priv fn adamw_test_run(wd: f64, decoupled: bool) -> bml.array.Array fails { bml.core.Error } {
     let s = Session.new()
     let p0 = bml.array.Array.from_f64(1, 2, [1.0, 2.0])?
-    let p = s.param(p0.clone())?
+    let p = s.param(p0)?
     let t = s.leaf(bml.array.Array.from_f64(1, 2, [0.0, 0.0])?)?
     let loss = mse(mut s, p, t)?
     s.backward(loss)?
     let params: Vec<u64> = [p]
     if decoupled {
         let opt = AdamW { lr: 0.1, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: wd }
-        let state = AdamW.init(opt, s, params.clone())
+        let state = AdamW.init(opt, s, params)
         AdamW.step(opt, mut s, params, mut state)?
     } else {
         let opt = Adam { lr: 0.1, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: wd }
-        let state = Adam.init(opt, s, params.clone())
+        let state = Adam.init(opt, s, params)
         Adam.step(opt, mut s, params, mut state)?
     }
     s.tensor(p)?
@@ -46,10 +46,10 @@ test "Conv1d forward and finite difference gradients with and without bias" {
         let grad = s.grad(pid)?
         for a in 0..base.rows() {
             for b in 0..base.cols() {
-                let plus = test_perturb(base.clone(), a, b, h)?
+                let plus = test_perturb(base, a, b, h)?
                 s.set_param(pid, plus)?
                 let lp = s.tensor(mse(mut s, Conv1d.forward(conv, mut s, x)?, target)?)?.get(0, 0)?
-                let minus = test_perturb(base.clone(), a, b, -h)?
+                let minus = test_perturb(base, a, b, -h)?
                 s.set_param(pid, minus)?
                 let lm = s.tensor(mse(mut s, Conv1d.forward(conv, mut s, x)?, target)?)?.get(0, 0)?
                 assert (grad.get(a, b)? - (lp - lm) / (2.0 * h)).abs() <= 1.0e-6
@@ -76,10 +76,10 @@ test "Conv1d forward and finite difference gradients with and without bias" {
     let x2_base = s2.tensor(x2)?
     for a in 0..x2_base.rows() {
         for b in 0..x2_base.cols() {
-            let plus = test_perturb(x2_base.clone(), a, b, h)?
+            let plus = test_perturb(x2_base, a, b, h)?
             s2.set_param(x2, plus)?
             let lp = s2.tensor(mse(mut s2, Conv1d.forward(conv2, mut s2, x2)?, t2)?)?.get(0, 0)?
-            let minus = test_perturb(x2_base.clone(), a, b, -h)?
+            let minus = test_perturb(x2_base, a, b, -h)?
             s2.set_param(x2, minus)?
             let lm = s2.tensor(mse(mut s2, Conv1d.forward(conv2, mut s2, x2)?, t2)?)?.get(0, 0)?
             assert (gx.get(a, b)? - (lp - lm) / (2.0 * h)).abs() <= 1.0e-6

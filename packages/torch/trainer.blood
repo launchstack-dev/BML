@@ -1,0 +1,1669 @@
+namespace bml.torch
+
+// Unified training loop, EMA shadow weights, EarlyStopping with best-ParamMap
+// restoration, and deterministic SplitMix64 batch augmentation primitives.
+
+priv fn snapshot_named_param_map(
+    s: Session,
+    param_names: [str],
+    param_ids: [u64],
+) -> ParamMap fails { bml.core.Error } {
+    if param_names.len() != param_ids.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: param_names.len(), rhs: param_ids.len() }
+    }
+    let entries = std.Vec.with_capacity<ParamEntry>(param_ids.len())
+    for i in 0..param_ids.len() {
+        let id = param_ids[i]
+        ensure_param(s, id)?
+        entries.push(ParamEntry {
+            name: param_names[i].clone(),
+            shape: s.nodes[id].shape.clone(),
+            values: s.nodes[id].value.to_f64_vec(),
+        })
+    }
+    ParamMap { entries }
+}
+
+@overflow(wrap)
+priv fn total_grad_l2_norm(s: Session, param_ids: [u64]) -> f64 fails { bml.core.Error } {
+    let total_sq: f64 = 0.0
+    for i in 0..param_ids.len() {
+        let id = param_ids[i]
+        ensure_param(s, id)?
+        let gv = s.nodes[id].grad.as_f64_slice() ?? []
+        let k: u64 = 0
+        let n = gv.len()
+        while k < n {
+            let v = gv[k]
+            if !v.is_finite() {
+                fail bml.core.Error.NonFinite { index: k }
+            }
+            total_sq += v * v
+            k += 1
+        }
+    }
+    total_sq.sqrt()
+}
+
+@overflow(wrap)
+priv fn scale_param_grads_in_place(
+    mut s: Session,
+    param_ids: [u64],
+    factor: f64,
+) -> () fails { bml.core.Error } {
+    let fv = std.simd.f64x4.splat(factor)
+    for i in 0..param_ids.len() {
+        let id = param_ids[i]
+        if !s.nodes[id].grad.is_empty() {
+            let gr = s.nodes[id].grad.rows()
+            let gc = s.nodes[id].grad.cols()
+            let g_vec = s.nodes[id].grad.take_f64_vec()
+            let gs = g_vec.view_of_mut()
+            let count = gs.len()
+            let k: u64 = 0
+            while k + 4 <= count {
+                let v = std.simd.f64x4.load_slice(gs, k)
+                std.simd.f64x4.store_slice(std.simd.f64x4.mul(v, fv), mut gs, k)
+                k += 4
+            }
+            while k < count {
+                gs[k] *= factor
+                k += 1
+            }
+            s.nodes[id].grad = bml.array.Array.from_vec_f64(gr, gc, move g_vec)?
+        }
+    }
+}
+
+// ============================================================================
+// 1. EarlyStopping with best-ParamMap checkpoint restoration
+// ============================================================================
+
+/// Optimization direction for monitored validation metrics.
+@derive(Copy, Eq)
+pub enum MonitorMode {
+    Min
+    Max
+}
+
+/// Early-stopping monitor that snapshots the best `ParamMap` whenever the
+/// monitored metric improves by more than `min_delta`, and restores it on demand.
+pub struct EarlyStopping {
+    pub patience: u64
+    pub min_delta: f64
+    pub mode: MonitorMode
+    priv best_val: f64
+    priv best_ep: u64
+    priv bad_epochs: u64
+    priv has_best: bool
+    priv best_map: Option<ParamMap>
+}
+
+/// Create an `EarlyStopping` monitor with `patience` (>= 1) and `min_delta >= 0`.
+pub fn EarlyStopping.new(
+    patience: u64,
+    min_delta: f64,
+    mode: MonitorMode,
+) -> EarlyStopping fails { bml.core.Error } {
+    if patience == 0 || !min_delta.is_finite() || min_delta < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    EarlyStopping {
+        patience,
+        min_delta,
+        mode,
+        best_val: 0.0,
+        best_ep: 0,
+        bad_epochs: 0,
+        has_best: false,
+        best_map: .None,
+    }
+}
+
+/// Whether `patience` non-improving epochs have elapsed.
+pub fn EarlyStopping.should_stop(es: EarlyStopping) -> bool {
+    es.has_best && es.bad_epochs >= es.patience
+}
+
+/// Best metric value observed so far (`.None` before the first observation).
+pub fn EarlyStopping.best_metric(es: EarlyStopping) -> Option<f64> {
+    if es.has_best { .Some(es.best_val) } else { .None }
+}
+
+/// 0-based epoch index at which `best_metric` was achieved.
+pub fn EarlyStopping.best_epoch(es: EarlyStopping) -> u64 {
+    es.best_ep
+}
+
+/// Clone of the best `ParamMap` snapshot if one has been recorded.
+pub fn EarlyStopping.best_param_map(es: EarlyStopping) -> Option<ParamMap> {
+    es.best_map.clone()
+}
+
+/// Observe `metric` at `epoch` paired with an explicit `ParamMap` snapshot
+/// (useful for models like `ResNet` whose `param_map` also stores BN buffers).
+/// Returns `true` when `should_stop` is reached.
+@overflow(wrap)
+pub fn EarlyStopping.observe_param_map(
+    mut es: EarlyStopping,
+    epoch: u64,
+    metric: f64,
+    snapshot: ParamMap,
+) -> bool fails { bml.core.Error } {
+    if !metric.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let improved = if !es.has_best {
+        true
+    } else {
+        match es.mode {
+            .Min => metric < es.best_val - es.min_delta,
+            .Max => metric > es.best_val + es.min_delta,
+        }
+    }
+    if improved {
+        es.best_val = metric
+        es.best_ep = epoch
+        es.bad_epochs = 0
+        es.has_best = true
+        es.best_map = .Some(snapshot.clone())
+    } else {
+        es.bad_epochs += 1
+    }
+    es.bad_epochs >= es.patience
+}
+
+/// Observe `metric` at `epoch`, snapshotting `(param_names, param_ids)` from `s`
+/// whenever the metric improves. Returns `true` when `should_stop` is reached.
+pub fn EarlyStopping.observe(
+    mut es: EarlyStopping,
+    s: Session,
+    param_names: [str],
+    param_ids: [u64],
+    epoch: u64,
+    metric: f64,
+) -> bool fails { bml.core.Error } {
+    if !metric.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let will_improve = if !es.has_best {
+        true
+    } else {
+        match es.mode {
+            .Min => metric < es.best_val - es.min_delta,
+            .Max => metric > es.best_val + es.min_delta,
+        }
+    }
+    if will_improve {
+        let snap = snapshot_named_param_map(s, param_names, param_ids)?
+        return EarlyStopping.observe_param_map(mut es, epoch, metric, snap)?
+    }
+    es.bad_epochs += 1
+    es.bad_epochs >= es.patience
+}
+
+/// Atomically restore the best recorded `ParamMap` into `(param_names, param_ids)` on `s`.
+/// Returns `true` if a best snapshot existed and was loaded.
+pub fn EarlyStopping.restore_best(
+    es: EarlyStopping,
+    mut s: Session,
+    param_names: Vec<str>,
+    param_ids: Vec<u64>,
+) -> bool fails { bml.core.Error } {
+    match es.best_map.clone() {
+        .Some(best) => {
+            Session.load_param_map(mut s, param_names, param_ids, best)?
+            true
+        }
+        .None => false,
+    }
+}
+
+// ============================================================================
+// 2. Exponential Moving Average shadow weights (EmaWeights)
+// ============================================================================
+
+/// Exponential moving average shadow weights `shadow <- decay * shadow + (1 - decay) * live`
+/// with zero-leak swap/restore helpers for validation and checkpoint export.
+pub struct EmaWeights {
+    pub decay: f64
+    priv param_ids: Vec<u64>
+    priv shadow: Vec<Vec<f64>>
+    priv backup: Vec<Vec<f64>>
+    priv updates: u64
+    priv shadow_active: bool
+}
+
+/// Initialize `EmaWeights` by copying the current values of `param_ids` on `s`.
+/// `decay` must satisfy `0.0 < decay < 1.0`.
+pub fn EmaWeights.new(
+    s: Session,
+    param_ids: [u64],
+    decay: f64,
+) -> EmaWeights fails { bml.core.Error } {
+    if !decay.is_finite() || decay <= 0.0 || decay >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    validate_unique_param_ids(s, param_ids)?
+    let ids = std.Vec.with_capacity<u64>(param_ids.len())
+    let shadow = std.Vec.with_capacity<Vec<f64>>(param_ids.len())
+    for i in 0..param_ids.len() {
+        let id = param_ids[i]
+        ids.push(id)
+        shadow.push(s.nodes[id].value.to_f64_vec())
+    }
+    EmaWeights {
+        decay,
+        param_ids: ids,
+        shadow,
+        backup: [],
+        updates: 0,
+        shadow_active: false,
+    }
+}
+
+/// Number of `update` calls applied so far.
+pub fn EmaWeights.num_updates(ema: EmaWeights) -> u64 {
+    ema.updates
+}
+
+/// Whether shadow weights are currently swapped into the live `Session`.
+pub fn EmaWeights.is_shadow_applied(ema: EmaWeights) -> bool {
+    ema.shadow_active
+}
+
+/// Update EMA shadow buffers from live parameter leaves using 4-wide SIMD FMA.
+@overflow(wrap)
+pub fn EmaWeights.update(mut ema: EmaWeights, s: Session) -> () fails { bml.core.Error } {
+    if ema.shadow_active {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    let decay = ema.decay
+    let one_minus = 1.0 - decay
+    let dv = std.simd.f64x4.splat(decay)
+    let omv = std.simd.f64x4.splat(one_minus)
+    for i in 0..ema.param_ids.len() {
+        let id = ema.param_ids[i]
+        ensure_param(s, id)?
+        let live = node_f64_slice(s, id)?
+        let sh = ema.shadow[i].view_of_mut()
+        if live.len() != sh.len() {
+            fail bml.core.Error.DimensionMismatch { lhs: sh.len(), rhs: live.len() }
+        }
+        let n = sh.len()
+        let k: u64 = 0
+        while k + 4 <= n {
+            let sv = std.simd.f64x4.load_slice(sh, k)
+            let lv = std.simd.f64x4.load_slice(live, k)
+            let next = std.simd.f64x4.fma(dv, sv, std.simd.f64x4.mul(omv, lv))
+            std.simd.f64x4.store_slice(next, mut sh, k)
+            k += 4
+        }
+        while k < n {
+            sh[k] = decay * sh[k] + one_minus * live[k]
+            k += 1
+        }
+    }
+    ema.updates += 1
+}
+
+/// Save live session parameters into internal backup buffers and load EMA shadow
+/// weights into `s` for evaluation or serialization.
+pub fn EmaWeights.apply_shadow(mut ema: EmaWeights, mut s: Session) -> () fails { bml.core.Error } {
+    if ema.shadow_active {
+        return
+    }
+    let saved = std.Vec.with_capacity<Vec<f64>>(ema.param_ids.len())
+    for i in 0..ema.param_ids.len() {
+        let id = ema.param_ids[i]
+        ensure_param(s, id)?
+        let r = s.nodes[id].value.rows()
+        let c = s.nodes[id].value.cols()
+        if r * c != ema.shadow[i].len() {
+            fail bml.core.Error.ShapeMismatch { rows: r, cols: c, len: ema.shadow[i].len() }
+        }
+        saved.push(s.nodes[id].value.to_f64_vec())
+    }
+    for i in 0..ema.param_ids.len() {
+        let id = ema.param_ids[i]
+        let r = s.nodes[id].value.rows()
+        let c = s.nodes[id].value.cols()
+        let arr = bml.array.Array.from_f64(r, c, ema.shadow[i].view_of())?
+        Session.set_param(mut s, id, arr)?
+    }
+    ema.backup = move saved
+    ema.shadow_active = true
+}
+
+/// Restore live training parameters saved by `apply_shadow`.
+pub fn EmaWeights.restore_live(mut ema: EmaWeights, mut s: Session) -> () fails { bml.core.Error } {
+    if !ema.shadow_active {
+        return
+    }
+    for i in 0..ema.param_ids.len() {
+        let id = ema.param_ids[i]
+        let r = s.nodes[id].value.rows()
+        let c = s.nodes[id].value.cols()
+        let arr = bml.array.Array.from_f64(r, c, ema.backup[i].view_of())?
+        Session.set_param(mut s, id, arr)?
+    }
+    ema.backup.clear()
+    ema.shadow_active = false
+}
+
+/// Export EMA shadow weights directly as a named `ParamMap` without mutating `s`.
+pub fn EmaWeights.to_param_map(
+    ema: EmaWeights,
+    s: Session,
+    param_names: [str],
+) -> ParamMap fails { bml.core.Error } {
+    if param_names.len() != ema.param_ids.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: param_names.len(), rhs: ema.param_ids.len() }
+    }
+    let entries = std.Vec.with_capacity<ParamEntry>(ema.param_ids.len())
+    for i in 0..ema.param_ids.len() {
+        let id = ema.param_ids[i]
+        ensure_param(s, id)?
+        entries.push(ParamEntry {
+            name: param_names[i].clone(),
+            shape: s.nodes[id].shape.clone(),
+            values: ema.shadow[i].clone(),
+        })
+    }
+    ParamMap { entries }
+}
+
+// ============================================================================
+// 3. Deterministic SplitMix64 BatchAugment primitives
+// ============================================================================
+
+/// Deterministic batch augmentation helpers for 4D NCHW images, mixup pairs,
+/// and 1D/2D audio spectrograms.
+@derive(Copy, Eq)
+pub struct BatchAugment {}
+
+priv fn sample_standard_normal(mut rng: bml.core.SplitMix64) -> f64 {
+    let u1_raw = rng.next_f64()
+    let u1 = if u1_raw < 1.0e-12 { 1.0e-12 } else { u1_raw }
+    let u2 = rng.next_f64()
+    let r = (-2.0 * u1.ln()).sqrt()
+    let theta = 6.283185307179586 * u2
+    r * theta.cos()
+}
+
+priv fn sample_gamma_marsaglia(mut rng: bml.core.SplitMix64, alpha: f64) -> f64 {
+    if alpha < 1.0 {
+        let g = sample_gamma_marsaglia(mut rng, alpha + 1.0)
+        let u_raw = rng.next_f64()
+        let u = if u_raw < 1.0e-12 { 1.0e-12 } else { u_raw }
+        return g * u.pow(1.0 / alpha)
+    }
+    let d = alpha - 1.0 / 3.0
+    let c = 1.0 / (9.0 * d).sqrt()
+    let attempts: u64 = 0
+    while attempts < 128 {
+        let x = sample_standard_normal(mut rng)
+        let v_base = 1.0 + c * x
+        if v_base > 0.0 {
+            let v = v_base * v_base * v_base
+            let u_raw = rng.next_f64()
+            let u = if u_raw < 1.0e-12 { 1.0e-12 } else { u_raw }
+            let x2 = x * x
+            if u < 1.0 - 0.0331 * x2 * x2 {
+                return d * v
+            }
+            if u.ln() < 0.5 * x2 + d * (1.0 - v + v.ln()) {
+                return d * v
+            }
+        }
+        attempts += 1
+    }
+    alpha
+}
+
+priv fn sample_beta_symmetric(mut rng: bml.core.SplitMix64, alpha: f64) -> f64 {
+    if alpha <= 0.0 {
+        return 1.0
+    }
+    let x = sample_gamma_marsaglia(mut rng, alpha)
+    let y = sample_gamma_marsaglia(mut rng, alpha)
+    let denom = x + y
+    if denom <= 0.0 || !denom.is_finite() {
+        0.5
+    } else {
+        x / denom
+    }
+}
+
+/// Zero-pad each `(C, H, W)` image in a 4D `(N, C, H, W)` batch by `pad` pixels
+/// on all four sides and crop a deterministic `(H, W)` window per sample.
+@overflow(wrap)
+pub fn BatchAugment.pad_random_crop_4d(
+    nchw: [f64],
+    batch_size: u64,
+    channels: u64,
+    height: u64,
+    width: u64,
+    pad: u64,
+    seed: u64,
+) -> Vec<f64> fails { bml.core.Error } {
+    if batch_size == 0 || channels == 0 || height == 0 || width == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    let hw = height * width
+    let chw = channels * hw
+    let total = batch_size * chw
+    if nchw.len() != total {
+        fail bml.core.Error.DimensionMismatch { lhs: total, rhs: nchw.len() }
+    }
+    if pad == 0 {
+        let out = std.Vec.filled<f64>(total, 0.0)
+        let _ = std.slice.copy_from<f64>(mut out.view_of_mut(), nchw)
+        return out
+    }
+    let out = std.Vec.filled<f64>(total, 0.0)
+    let dst = out.view_of_mut()
+    let rng = bml.core.SplitMix64.new(seed)
+    let span = 2 * pad + 1
+    for n in 0..batch_size {
+        let top = rng.next_u64() % span
+        let left = rng.next_u64() % span
+        let n_base = n * chw
+        for c in 0..channels {
+            let nc_base = n_base + c * hw
+            for oh in 0..height {
+                let ih_pad = oh + top
+                if ih_pad >= pad && ih_pad < height + pad {
+                    let ih = ih_pad - pad
+                    let src_row = nc_base + ih * width
+                    let dst_row = nc_base + oh * width
+                    let ow_lo = if pad > left { pad - left } else { 0 }
+                    let ow_hi_pad = width + pad
+                    let ow_hi = if ow_hi_pad <= left {
+                        0
+                    } else if ow_hi_pad - left < width {
+                        ow_hi_pad - left
+                    } else {
+                        width
+                    }
+                    if ow_lo < ow_hi {
+                        let iw_lo = ow_lo + left - pad
+                        let cnt = ow_hi - ow_lo
+                        let _ = std.slice.copy_from<f64>(
+                            mut dst[(dst_row + ow_lo)..(dst_row + ow_hi)],
+                            nchw[(src_row + iw_lo)..(src_row + iw_lo + cnt)],
+                        )
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Horizontally flip each sample in a 4D `(N, C, H, W)` batch independently with
+/// probability `flip_prob` (`0.0 <= flip_prob <= 1.0`).
+@overflow(wrap)
+pub fn BatchAugment.random_hflip_4d(
+    nchw: [f64],
+    batch_size: u64,
+    channels: u64,
+    height: u64,
+    width: u64,
+    flip_prob: f64,
+    seed: u64,
+) -> Vec<f64> fails { bml.core.Error } {
+    if batch_size == 0 || channels == 0 || height == 0 || width == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    if !flip_prob.is_finite() || flip_prob < 0.0 || flip_prob > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    let hw = height * width
+    let chw = channels * hw
+    let total = batch_size * chw
+    if nchw.len() != total {
+        fail bml.core.Error.DimensionMismatch { lhs: total, rhs: nchw.len() }
+    }
+    let out = std.Vec.filled<f64>(total, 0.0)
+    let dst = out.view_of_mut()
+    let rng = bml.core.SplitMix64.new(seed)
+    for n in 0..batch_size {
+        let flip = rng.next_f64() < flip_prob
+        let n_base = n * chw
+        if !flip {
+            let _ = std.slice.copy_from<f64>(
+                mut dst[n_base..(n_base + chw)],
+                nchw[n_base..(n_base + chw)],
+            )
+        } else {
+            for c in 0..channels {
+                let nc_base = n_base + c * hw
+                for h in 0..height {
+                    let row = nc_base + h * width
+                    for w in 0..width {
+                        dst[row + w] = nchw[row + (width - 1 - w)]
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Apply Cutout occlusion (`mask_h x mask_w` zero rectangle centered at a seeded
+/// coordinate per sample) across all channels of a 4D `(N, C, H, W)` batch.
+@overflow(wrap)
+pub fn BatchAugment.cutout_4d(
+    nchw: [f64],
+    batch_size: u64,
+    channels: u64,
+    height: u64,
+    width: u64,
+    mask_h: u64,
+    mask_w: u64,
+    seed: u64,
+) -> Vec<f64> fails { bml.core.Error } {
+    if batch_size == 0 || channels == 0 || height == 0 || width == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    let hw = height * width
+    let chw = channels * hw
+    let total = batch_size * chw
+    if nchw.len() != total {
+        fail bml.core.Error.DimensionMismatch { lhs: total, rhs: nchw.len() }
+    }
+    let out = std.Vec.filled<f64>(total, 0.0)
+    let dst = out.view_of_mut()
+    let _ = std.slice.copy_from<f64>(mut dst, nchw)
+    if mask_h == 0 || mask_w == 0 {
+        return out
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let half_h = mask_h / 2
+    let half_w = mask_w / 2
+    for n in 0..batch_size {
+        let cy = rng.next_u64() % height
+        let cx = rng.next_u64() % width
+        let y0 = if cy > half_h { cy - half_h } else { 0 }
+        let y1_raw = cy + (mask_h - half_h)
+        let y1 = if y1_raw < height { y1_raw } else { height }
+        let x0 = if cx > half_w { cx - half_w } else { 0 }
+        let x1_raw = cx + (mask_w - half_w)
+        let x1 = if x1_raw < width { x1_raw } else { width }
+        let n_base = n * chw
+        for c in 0..channels {
+            let nc_base = n_base + c * hw
+            for y in y0..y1 {
+                let row = nc_base + y * width
+                for x in x0..x1 {
+                    dst[row + x] = 0.0
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Mixup convex combination (`lam ~ Beta(alpha, alpha)`) over arbitrary batch-first
+/// features `x` `(batch_size, ...)` and 2D targets `(batch_size, num_classes)`.
+/// Returns `(mixed_features, mixed_targets, lam)`.
+@overflow(wrap)
+pub fn BatchAugment.mixup_batch(
+    x: [f64],
+    targets: [f64],
+    batch_size: u64,
+    num_classes: u64,
+    alpha: f64,
+    seed: u64,
+) -> (Vec<f64>, Vec<f64>, f64) fails { bml.core.Error } {
+    if batch_size == 0 || num_classes == 0 || !alpha.is_finite() || alpha < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    if x.len() == 0 || x.len() % batch_size != 0 {
+        fail bml.core.Error.DimensionMismatch { lhs: batch_size, rhs: x.len() }
+    }
+    if targets.len() != batch_size * num_classes {
+        fail bml.core.Error.DimensionMismatch { lhs: batch_size * num_classes, rhs: targets.len() }
+    }
+    let feat_stride = x.len() / batch_size
+    let rng = bml.core.SplitMix64.new(seed)
+    let lam = sample_beta_symmetric(mut rng, alpha)
+    let one_minus = 1.0 - lam
+    let perm = shuffle_indices(batch_size, rng.next_u64())
+
+    let out_x = std.Vec.filled<f64>(x.len(), 0.0)
+    let out_y = std.Vec.filled<f64>(targets.len(), 0.0)
+    let dx = out_x.view_of_mut()
+    let dy = out_y.view_of_mut()
+    let lv = std.simd.f64x4.splat(lam)
+    let omv = std.simd.f64x4.splat(one_minus)
+
+    for i in 0..batch_size {
+        let j = perm[i]
+        let xi = i * feat_stride
+        let xj = j * feat_stride
+        let k: u64 = 0
+        while k + 4 <= feat_stride {
+            let vi = std.simd.f64x4.load_slice(x, xi + k)
+            let vj = std.simd.f64x4.load_slice(x, xj + k)
+            std.simd.f64x4.store_slice(
+                std.simd.f64x4.fma(lv, vi, std.simd.f64x4.mul(omv, vj)),
+                mut dx,
+                xi + k,
+            )
+            k += 4
+        }
+        while k < feat_stride {
+            dx[xi + k] = lam * x[xi + k] + one_minus * x[xj + k]
+            k += 1
+        }
+
+        let yi = i * num_classes
+        let yj = j * num_classes
+        for c in 0..num_classes {
+            dy[yi + c] = lam * targets[yi + c] + one_minus * targets[yj + c]
+        }
+    }
+    (out_x, out_y, lam)
+}
+
+/// Mixup over batch-first features `x` and integer class `labels`, returning
+/// `(mixed_features, mixed_target_array, lam)` directly compatible with `cross_entropy_logits`.
+@overflow(wrap)
+pub fn BatchAugment.mixup_labels(
+    x: [f64],
+    labels: [u64],
+    batch_size: u64,
+    num_classes: u64,
+    alpha: f64,
+    seed: u64,
+) -> (Vec<f64>, bml.array.Array, f64) fails { bml.core.Error } {
+    if labels.len() != batch_size || batch_size == 0 || num_classes == 0 {
+        fail bml.core.Error.DimensionMismatch { lhs: batch_size, rhs: labels.len() }
+    }
+    let one_hot = std.Vec.filled<f64>(batch_size * num_classes, 0.0)
+    let oh = one_hot.view_of_mut()
+    for i in 0..batch_size {
+        if labels[i] >= num_classes {
+            fail bml.core.Error.InvalidLabels
+        }
+        oh[i * num_classes + labels[i]] = 1.0
+    }
+    let (mx, my, lam) = BatchAugment.mixup_batch(x, oh, batch_size, num_classes, alpha, seed)?
+    let y_arr = bml.array.Array.from_vec_f64(batch_size, num_classes, move my)?
+    (mx, y_arr, lam)
+}
+
+/// 1D/sequence SpecAugment over 3D `(B, T, F)` acoustic feature tensors, masking
+/// one time span `[t0, t0 + tw)` and one frequency band `[f0, f0 + fw)` per sample.
+@overflow(wrap)
+pub fn BatchAugment.spec_augment_1d(
+    btf: [f64],
+    batch_size: u64,
+    time_steps: u64,
+    freq_bins: u64,
+    max_time_mask: u64,
+    max_freq_mask: u64,
+    seed: u64,
+) -> Vec<f64> fails { bml.core.Error } {
+    if batch_size == 0 || time_steps == 0 || freq_bins == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    let tf = time_steps * freq_bins
+    let total = batch_size * tf
+    if btf.len() != total {
+        fail bml.core.Error.DimensionMismatch { lhs: total, rhs: btf.len() }
+    }
+    let out = std.Vec.filled<f64>(total, 0.0)
+    let dst = out.view_of_mut()
+    let _ = std.slice.copy_from<f64>(mut dst, btf)
+    let rng = bml.core.SplitMix64.new(seed)
+    let t_cap = if max_time_mask < time_steps { max_time_mask } else { time_steps }
+    let f_cap = if max_freq_mask < freq_bins { max_freq_mask } else { freq_bins }
+
+    for b in 0..batch_size {
+        let b_base = b * tf
+        if t_cap > 0 {
+            let tw = rng.next_u64() % (t_cap + 1)
+            if tw > 0 {
+                let t0 = rng.next_u64() % (time_steps - tw + 1)
+                for t in t0..(t0 + tw) {
+                    let row = b_base + t * freq_bins
+                    for f in 0..freq_bins {
+                        dst[row + f] = 0.0
+                    }
+                }
+            }
+        }
+        if f_cap > 0 {
+            let fw = rng.next_u64() % (f_cap + 1)
+            if fw > 0 {
+                let f0 = rng.next_u64() % (freq_bins - fw + 1)
+                for t in 0..time_steps {
+                    let row = b_base + t * freq_bins
+                    for f in f0..(f0 + fw) {
+                        dst[row + f] = 0.0
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 2D multi-mask SpecAugment (Park et al., 2019) over 4D `(B, C, F, T)` spectrograms.
+@overflow(wrap)
+pub fn BatchAugment.spec_augment_2d(
+    nchw: [f64],
+    batch_size: u64,
+    channels: u64,
+    freq_bins: u64,
+    time_steps: u64,
+    num_freq_masks: u64,
+    max_freq_mask: u64,
+    num_time_masks: u64,
+    max_time_mask: u64,
+    seed: u64,
+) -> Vec<f64> fails { bml.core.Error } {
+    if batch_size == 0 || channels == 0 || freq_bins == 0 || time_steps == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    let ft = freq_bins * time_steps
+    let cft = channels * ft
+    let total = batch_size * cft
+    if nchw.len() != total {
+        fail bml.core.Error.DimensionMismatch { lhs: total, rhs: nchw.len() }
+    }
+    let out = std.Vec.filled<f64>(total, 0.0)
+    let dst = out.view_of_mut()
+    let _ = std.slice.copy_from<f64>(mut dst, nchw)
+    let rng = bml.core.SplitMix64.new(seed)
+    let f_cap = if max_freq_mask < freq_bins { max_freq_mask } else { freq_bins }
+    let t_cap = if max_time_mask < time_steps { max_time_mask } else { time_steps }
+
+    for b in 0..batch_size {
+        let b_base = b * cft
+        for _ in 0..num_freq_masks {
+            if f_cap > 0 {
+                let fw = rng.next_u64() % (f_cap + 1)
+                if fw > 0 {
+                    let f0 = rng.next_u64() % (freq_bins - fw + 1)
+                    for c in 0..channels {
+                        let c_base = b_base + c * ft
+                        for f in f0..(f0 + fw) {
+                            let row = c_base + f * time_steps
+                            for t in 0..time_steps {
+                                dst[row + t] = 0.0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for _ in 0..num_time_masks {
+            if t_cap > 0 {
+                let tw = rng.next_u64() % (t_cap + 1)
+                if tw > 0 {
+                    let t0 = rng.next_u64() % (time_steps - tw + 1)
+                    for c in 0..channels {
+                        let c_base = b_base + c * ft
+                        for f in 0..freq_bins {
+                            let row = c_base + f * time_steps
+                            for t in t0..(t0 + tw) {
+                                dst[row + t] = 0.0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// 4. Unified Trainer (AdamW param groups, schedulers, grad accum, clipping, EMA)
+// ============================================================================
+
+/// Per-step learning-rate schedule policy for `Trainer`.
+@derive(Copy)
+pub enum LrSchedule {
+    Constant
+    WarmupCosine(WarmupCosineLr)
+    OneCycle(OneCycleLr)
+    Step(StepLr)
+    Cosine(CosineAnnealingLr)
+}
+
+/// Configuration for `Trainer`.
+pub struct FitConfig {
+    pub epochs: u64 = 10
+    pub batch_size: u64 = 32
+    pub lr: f64 = 0.001
+    pub beta1: f64 = 0.9
+    pub beta2: f64 = 0.999
+    pub eps: f64 = 1.0e-8
+    pub weight_decay: f64 = 0.01
+    pub schedule: LrSchedule = LrSchedule.Constant
+    pub grad_accum_steps: u64 = 1
+    pub max_grad_norm: f64 = 1.0
+    pub label_smoothing: f64 = 0.0
+    pub ema_decay: f64 = 0.0
+    pub patience: u64 = 0
+    pub min_delta: f64 = 0.0
+    pub seed: u64 = 42
+}
+
+/// Default `FitConfig` (`lr`, `weight_decay`, `epochs`, `batch_size`).
+pub fn FitConfig.default(lr: f64, weight_decay: f64, epochs: u64, batch_size: u64) -> FitConfig {
+    FitConfig {
+        epochs,
+        batch_size,
+        lr,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1.0e-8,
+        weight_decay,
+        schedule: LrSchedule.Constant,
+        grad_accum_steps: 1,
+        max_grad_norm: 1.0,
+        label_smoothing: 0.0,
+        ema_decay: 0.0,
+        patience: 0,
+        min_delta: 0.0,
+        seed: 42,
+    }
+}
+
+priv fn validate_fit_config(config: FitConfig) -> () fails { bml.core.Error } {
+    if config.epochs == 0 || config.batch_size == 0 || config.grad_accum_steps == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    if !config.lr.is_finite() || config.lr < 0.0
+        || !config.beta1.is_finite() || config.beta1 < 0.0 || config.beta1 >= 1.0
+        || !config.beta2.is_finite() || config.beta2 < 0.0 || config.beta2 >= 1.0
+        || !config.eps.is_finite() || config.eps <= 0.0
+        || !config.weight_decay.is_finite() || config.weight_decay < 0.0
+        || !config.max_grad_norm.is_finite() || config.max_grad_norm < 0.0
+        || !config.label_smoothing.is_finite() || config.label_smoothing < 0.0 || config.label_smoothing >= 1.0
+        || !config.ema_decay.is_finite() || config.ema_decay < 0.0 || config.ema_decay >= 1.0
+        || !config.min_delta.is_finite() || config.min_delta < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    let _ = match config.schedule {
+        .Constant => config.lr,
+        .WarmupCosine(wc) => WarmupCosineLr.lr_at(wc, 0)?,
+        .OneCycle(oc) => OneCycleLr.lr_at(oc, 0)?,
+        .Step(st) => StepLr.lr_at(st, 0)?,
+        .Cosine(ca) => CosineAnnealingLr.lr_at(ca, 0)?,
+    }
+}
+
+/// Outcome of one micro-batch `backward_and_step` or `flush_accum` call.
+@derive(Copy)
+pub struct StepResult {
+    pub stepped: bool
+    pub global_step: u64
+    pub lr: f64
+    pub grad_norm: f64
+}
+
+/// Recorded training and validation metrics for one completed epoch.
+@derive(Copy)
+pub struct EpochMetrics {
+    pub epoch: u64
+    pub train_loss: f64
+    pub train_acc: f64
+    pub val_loss: f64
+    pub val_acc: f64
+    pub lr: f64
+}
+
+/// Summary returned by `Trainer.fit_classifier` and `Trainer.fit_regression`.
+pub struct FitHistory {
+    pub epochs: Vec<EpochMetrics>
+    pub best_epoch: u64
+    pub best_val_loss: f64
+    pub stopped_early: bool
+    pub restored_best: bool
+}
+
+/// Unified stateful `Trainer` managing `TrainMode`, decoupled `AdamW` parameter
+/// groups (with automatic weight-decay exclusions), per-step learning-rate
+/// schedules, gradient accumulation with immediate micro-batch tape compaction,
+/// global L2 gradient clipping, and optional `EmaWeights` shadow weights.
+pub struct Trainer {
+    pub config: FitConfig
+    priv param_names: Vec<str>
+    priv param_ids: Vec<u64>
+    priv groups: Vec<ParamGroup>
+    priv opt_state: AdamState
+    priv ema: Option<EmaWeights>
+    priv train_mode: TrainMode
+    priv global_step: u64
+    priv accum_count: u64
+}
+
+/// Construct a `Trainer` with automatic `AdamW` weight-decay exclusions
+/// (`0.0` decay on 1D biases, LayerNorm/BatchNorm `gamma`/`beta`, `Embedding`,
+/// `cls_token`, and `pos_embed`).
+pub fn Trainer.new(
+    s: Session,
+    param_names: Vec<str>,
+    param_ids: Vec<u64>,
+    config: FitConfig,
+) -> Trainer fails { bml.core.Error } {
+    let empty_no_decay: [u64] = []
+    Trainer.with_no_decay_ids(s, param_names, param_ids, empty_no_decay, config)?
+}
+
+/// Construct a `Trainer` with automatic `AdamW` exclusions plus explicit `no_decay_ids`.
+pub fn Trainer.with_no_decay_ids(
+    s: Session,
+    param_names: Vec<str>,
+    param_ids: Vec<u64>,
+    no_decay_ids: [u64],
+    config: FitConfig,
+) -> Trainer fails { bml.core.Error } {
+    validate_fit_config(config)?
+    let groups = build_adamw_param_groups_ex(
+        s,
+        param_names.view_of(),
+        param_ids.view_of(),
+        no_decay_ids,
+        config.weight_decay,
+    )?
+    let ordered_ids = std.Vec.with_capacity<u64>(param_ids.len())
+    for g_i in 0..groups.len() {
+        for k in 0..groups[g_i].params.len() {
+            ordered_ids.push(groups[g_i].params[k])
+        }
+    }
+    let opt = AdamW {
+        lr: config.lr,
+        beta1: config.beta1,
+        beta2: config.beta2,
+        eps: config.eps,
+        weight_decay: config.weight_decay,
+    }
+    let opt_state = AdamW.init_groups(opt, s, groups.view_of())
+    let ema: Option<EmaWeights> = if config.ema_decay > 0.0 {
+        .Some(EmaWeights.new(s, param_ids.view_of(), config.ema_decay)?)
+    } else {
+        .None
+    }
+    let _ = ordered_ids
+    Trainer {
+        config: config.clone(),
+        param_names: param_names.clone(),
+        param_ids: param_ids.clone(),
+        groups,
+        opt_state,
+        ema,
+        train_mode: TrainMode.Train,
+        global_step: 0,
+        accum_count: 0,
+    }
+}
+
+/// Construct a `Trainer` from caller-supplied `ParamGroup`s.
+@overflow(wrap)
+pub fn Trainer.from_groups(
+    s: Session,
+    param_names: Vec<str>,
+    groups: Vec<ParamGroup>,
+    config: FitConfig,
+) -> Trainer fails { bml.core.Error } {
+    validate_fit_config(config)?
+    let total: u64 = 0
+    for g_i in 0..groups.len() {
+        total += groups[g_i].params.len()
+    }
+    if param_names.len() != total {
+        fail bml.core.Error.DimensionMismatch { lhs: param_names.len(), rhs: total }
+    }
+    let param_ids = std.Vec.with_capacity<u64>(total)
+    for g_i in 0..groups.len() {
+        for k in 0..groups[g_i].params.len() {
+            param_ids.push(groups[g_i].params[k])
+        }
+    }
+    validate_unique_param_ids(s, param_ids.view_of())?
+    let opt = AdamW {
+        lr: config.lr,
+        beta1: config.beta1,
+        beta2: config.beta2,
+        eps: config.eps,
+        weight_decay: config.weight_decay,
+    }
+    let opt_state = AdamW.init_groups(opt, s, groups.view_of())
+    let ema: Option<EmaWeights> = if config.ema_decay > 0.0 {
+        .Some(EmaWeights.new(s, param_ids.view_of(), config.ema_decay)?)
+    } else {
+        .None
+    }
+    Trainer {
+        config: config.clone(),
+        param_names: param_names.clone(),
+        param_ids,
+        groups: groups.clone(),
+        opt_state,
+        ema,
+        train_mode: TrainMode.Train,
+        global_step: 0,
+        accum_count: 0,
+    }
+}
+
+/// Current `TrainMode` (`Train` or `Eval`) on `trainer`.
+pub fn Trainer.mode(trainer: Trainer) -> TrainMode {
+    trainer.train_mode
+}
+
+/// Set `TrainMode` (`Train` or `Eval`) on `trainer`.
+pub fn Trainer.set_mode(mut trainer: Trainer, mode: TrainMode) {
+    trainer.train_mode = mode
+}
+
+/// Number of completed optimizer updates (`global_step`).
+pub fn Trainer.global_step(trainer: Trainer) -> u64 {
+    trainer.global_step
+}
+
+/// Number of accumulated micro-batches waiting for the next optimizer step.
+pub fn Trainer.pending_accum_steps(trainer: Trainer) -> u64 {
+    trainer.accum_count
+}
+
+/// Borrow/copy the partitioned `ParamGroup`s managed by `trainer`.
+pub fn Trainer.param_groups(trainer: Trainer) -> Vec<ParamGroup> {
+    trainer.groups.clone()
+}
+
+/// Learning rate scheduled for optimizer step `step`.
+pub fn Trainer.lr_for_step(trainer: Trainer, step: u64) -> f64 fails { bml.core.Error } {
+    match trainer.config.schedule {
+        .Constant => trainer.config.lr,
+        .WarmupCosine(wc) => WarmupCosineLr.lr_at(wc, step)?,
+        .OneCycle(oc) => OneCycleLr.lr_at(oc, step)?,
+        .Step(st) => StepLr.lr_at(st, step)?,
+        .Cosine(ca) => CosineAnnealingLr.lr_at(ca, step)?,
+    }
+}
+
+/// Learning rate for the current `global_step`.
+pub fn Trainer.current_lr(trainer: Trainer) -> f64 fails { bml.core.Error } {
+    Trainer.lr_for_step(trainer, trainer.global_step)?
+}
+
+/// Export EMA shadow weights as a `ParamMap` if EMA is enabled (`.None` otherwise).
+pub fn Trainer.ema_param_map(trainer: Trainer, s: Session) -> Option<ParamMap> fails { bml.core.Error } {
+    match trainer.ema {
+        .Some(ema) => .Some(EmaWeights.to_param_map(ema, s, trainer.param_names.view_of())?),
+        .None => .None,
+    }
+}
+
+/// Swap EMA shadow weights into `s` (no-op if `ema_decay == 0.0`).
+pub fn Trainer.apply_ema_shadow(mut trainer: Trainer, mut s: Session) -> () fails { bml.core.Error } {
+    let ema_opt = std.mem.replace(mut trainer.ema, .None)
+    if ema_opt is .Some(ema) {
+        let res = try EmaWeights.apply_shadow(mut ema, mut s)
+        trainer.ema = .Some(move ema)
+        res?
+    }
+}
+
+/// Restore live weights after `apply_ema_shadow` (no-op if `ema_decay == 0.0`).
+pub fn Trainer.restore_ema_live(mut trainer: Trainer, mut s: Session) -> () fails { bml.core.Error } {
+    let ema_opt = std.mem.replace(mut trainer.ema, .None)
+    if ema_opt is .Some(ema) {
+        let res = try EmaWeights.restore_live(mut ema, mut s)
+        trainer.ema = .Some(move ema)
+        res?
+    }
+}
+
+@overflow(wrap)
+priv fn apply_optimizer_update(
+    mut trainer: Trainer,
+    mut s: Session,
+) -> StepResult fails { bml.core.Error } {
+    let grad_norm = if trainer.config.max_grad_norm > 0.0 {
+        clip_grad_norm(mut s, trainer.param_ids.view_of(), trainer.config.max_grad_norm)?
+    } else {
+        total_grad_l2_norm(s, trainer.param_ids.view_of())?
+    };
+    let lr = Trainer.lr_for_step(trainer, trainer.global_step)?
+    let opt = AdamW {
+        lr,
+        beta1: trainer.config.beta1,
+        beta2: trainer.config.beta2,
+        eps: trainer.config.eps,
+        weight_decay: trainer.config.weight_decay,
+    }
+    AdamW.step_groups(opt, mut s, trainer.groups.view_of(), mut trainer.opt_state)?
+    let ema_opt = std.mem.replace(mut trainer.ema, .None)
+    if ema_opt is .Some(ema) {
+        let res = try EmaWeights.update(mut ema, s)
+        trainer.ema = .Some(move ema)
+        res?
+    }
+    trainer.accum_count = 0
+    trainer.global_step += 1
+    StepResult {
+        stepped: true,
+        global_step: trainer.global_step,
+        lr,
+        grad_norm,
+    }
+}
+
+/// Differentiate `loss_id` (scaled by `1 / grad_accum_steps`), compact transient
+/// tape nodes immediately so memory stays `O(1 micro-batch)`, and run clipping +
+/// `AdamW.step_groups` + `EmaWeights.update` once `grad_accum_steps` micro-batches
+/// have accumulated.
+@overflow(wrap)
+pub fn Trainer.backward_and_step(
+    mut trainer: Trainer,
+    mut s: Session,
+    loss_id: u64,
+) -> StepResult fails { bml.core.Error } {
+    valid_id(s, loss_id)?
+    if trainer.accum_count == 0 {
+        Session.zero_grad(mut s)
+    }
+    let accum = trainer.config.grad_accum_steps
+    let effective_loss = if accum > 1 {
+        let scale_leaf = Session.leaf(
+            mut s,
+            bml.array.Array.from_f64(1, 1, [1.0 / accum.to_f64()])?,
+        )?
+        mul(mut s, loss_id, scale_leaf)?
+    } else {
+        loss_id
+    };
+    Session.backward(mut s, effective_loss)?
+    Session.compact_tape(mut s)
+    trainer.accum_count += 1
+    if trainer.accum_count >= accum {
+        return apply_optimizer_update(mut trainer, mut s)?
+    }
+    let lr = Trainer.lr_for_step(trainer, trainer.global_step)?
+    StepResult {
+        stepped: false,
+        global_step: trainer.global_step,
+        lr,
+        grad_norm: 0.0,
+    }
+}
+
+/// Flush a partial trailing gradient-accumulation window (rescaling accumulated
+/// gradients by `grad_accum_steps / accum_count` so the partial window has exact
+/// mean gradient magnitude). Returns `stepped = false` when no micro-batches are pending.
+pub fn Trainer.flush_accum(
+    mut trainer: Trainer,
+    mut s: Session,
+) -> StepResult fails { bml.core.Error } {
+    if trainer.accum_count == 0 {
+        let lr = Trainer.lr_for_step(trainer, trainer.global_step)?
+        return StepResult {
+            stepped: false,
+            global_step: trainer.global_step,
+            lr,
+            grad_norm: 0.0,
+        }
+    }
+    let accum = trainer.config.grad_accum_steps
+    if trainer.accum_count < accum {
+        let rescale = accum.to_f64() / trainer.accum_count.to_f64()
+        scale_param_grads_in_place(mut s, trainer.param_ids.view_of(), rescale)?
+    }
+    apply_optimizer_update(mut trainer, mut s)?
+}
+
+@overflow(wrap)
+priv fn count_correct_slice(logits: [f64], rows: u64, cols: u64, targets: [u64]) -> u64 {
+    let correct: u64 = 0
+    for r in 0..rows {
+        let base = r * cols
+        let best_c: u64 = 0
+        let best_v = logits[base]
+        for c in 1..cols {
+            let v = logits[base + c]
+            if v > best_v {
+                best_v = v
+                best_c = c
+            }
+        }
+        if best_c == targets[r] {
+            correct += 1
+        }
+    }
+    correct
+}
+
+@overflow(wrap)
+priv fn slice_feature_batch(
+    features: bml.array.Array,
+    feature_shape: TensorShape,
+    idxs: [u64],
+) -> (TensorShape, Vec<f64>) fails { bml.core.Error } {
+    let bsz = idxs.len()
+    let f_cols = features.cols()
+    let fv = features.as_f64_slice() ?? []
+    let out = std.Vec.filled<f64>(bsz * f_cols, 0.0)
+    let dst = out.view_of_mut()
+    for k in 0..bsz {
+        let row = idxs[k]
+        let sb = row * f_cols
+        let db = k * f_cols
+        let _ = std.slice.copy_from<f64>(mut dst[db..(db + f_cols)], fv[sb..(sb + f_cols)])
+    }
+    let dims = std.Vec.with_capacity<u64>(feature_shape.ndim())
+    dims.push(bsz)
+    for d in 1..feature_shape.ndim() {
+        dims.push(feature_shape.dims[d])
+    }
+    (TensorShape.new(dims)?, out)
+}
+
+/// Evaluate `(avg_loss, accuracy)` of `forward_fn` in `TrainMode.Eval` under a
+/// leak-free `NoGradScope` (`0` leaked tape nodes, `0` one-hot allocations).
+/// Automatically evaluates EMA shadow weights when `ema_decay > 0.0` and restores
+/// live training weights before returning.
+@overflow(wrap)
+pub fn Trainer.evaluate_classifier(
+    mut trainer: Trainer,
+    mut s: Session,
+    features: bml.array.Array,
+    feature_shape: TensorShape,
+    labels: [u64],
+    forward_fn: (mut Session, u64, TrainMode, u64) -> Result<u64, bml.core.Error>,
+) -> (f64, f64) fails { bml.core.Error } {
+    let f_norm = normalize_f64(features)?
+    let f_sh = TensorShape.new(feature_shape.dims)?
+    let n = f_norm.rows()
+    if n == 0 || labels.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: labels.len() }
+    }
+    if f_sh.numel() != f_norm.len() || f_sh.dims[0] != n {
+        fail bml.core.Error.ShapeMismatch { rows: f_norm.rows(), cols: f_norm.cols(), len: f_sh.numel() }
+    }
+    let prev_mode = trainer.train_mode
+    trainer.train_mode = TrainMode.Eval
+    Trainer.apply_ema_shadow(mut trainer, mut s)?
+
+    let eval_res = try {
+        let sampler = BatchSampler.sequential(n, trainer.config.batch_size, false)?
+        let nb = BatchSampler.num_batches(sampler)
+        let weighted_loss: f64 = 0.0
+        let total_correct: u64 = 0
+        for b_idx in 0..nb {
+            let idxs = BatchSampler.batch_indices(sampler, b_idx)?
+            let bsz = idxs.len()
+            let batch_labels = std.Vec.with_capacity<u64>(bsz)
+            for k in 0..bsz {
+                batch_labels.push(labels[idxs[k]])
+            }
+            let (b_shape, b_vals) = slice_feature_batch(f_norm, f_sh, idxs.view_of())?
+            let scope = Session.enter_no_grad_scoped(mut s)
+            let batch_step = try {
+                let x_id = Session.leaf_nd(mut s, b_shape, b_vals.view_of())?
+                let logits_id = forward_fn(mut s, x_id, TrainMode.Eval, 0)?
+                let loss_id = cross_entropy_indices(
+                    mut s,
+                    logits_id,
+                    batch_labels.view_of(),
+                    trainer.config.label_smoothing,
+                )?
+                let loss_v = node_f64_slice(s, loss_id)?[0]
+                let (l_rows, l_cols) = Session.value_shape(s, logits_id)?
+                let lv = node_f64_slice(s, logits_id)?
+                let corr = count_correct_slice(lv, l_rows, l_cols, batch_labels.view_of())
+                (loss_v, corr)
+            }
+            Session.exit_no_grad_scoped(mut s, scope)
+            let (b_loss, b_corr) = batch_step?
+            weighted_loss += b_loss * bsz.to_f64()
+            total_correct += b_corr
+        }
+        (weighted_loss / n.to_f64(), total_correct.to_f64() / n.to_f64())
+    }
+
+    let restore_res = try Trainer.restore_ema_live(mut trainer, mut s)
+    trainer.train_mode = prev_mode
+    restore_res?
+    eval_res?
+}
+
+/// Full multi-epoch classification loop using `cross_entropy_indices` (integer
+/// class labels without `N x C` one-hot allocations + `label_smoothing`),
+/// `grad_accum_steps`, `max_grad_norm`, scheduled `AdamW` parameter groups,
+/// optional `EmaWeights`, and optional `EarlyStopping` best-`ParamMap` restoration.
+@overflow(wrap)
+pub fn Trainer.fit_classifier(
+    mut trainer: Trainer,
+    mut s: Session,
+    train_features: bml.array.Array,
+    train_shape: TensorShape,
+    train_labels: [u64],
+    val_features: Option<bml.array.Array>,
+    val_shape: Option<TensorShape>,
+    val_labels: [u64],
+    forward_fn: (mut Session, u64, TrainMode, u64) -> Result<u64, bml.core.Error>,
+) -> FitHistory fails { bml.core.Error } {
+    let tf_norm = normalize_f64(train_features)?
+    let tf_sh = TensorShape.new(train_shape.dims)?
+    let n_train = tf_norm.rows()
+    if n_train == 0 || train_labels.len() != n_train {
+        fail bml.core.Error.DimensionMismatch { lhs: n_train, rhs: train_labels.len() }
+    }
+    if tf_sh.numel() != tf_norm.len() || tf_sh.dims[0] != n_train {
+        fail bml.core.Error.ShapeMismatch { rows: tf_norm.rows(), cols: tf_norm.cols(), len: tf_sh.numel() }
+    }
+    let has_val = val_features.is_some()
+    if has_val && (!val_shape.is_some() || val_labels.is_empty()) {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+
+    let early_opt: Option<EarlyStopping> = if trainer.config.patience > 0 {
+        .Some(EarlyStopping.new(trainer.config.patience, trainer.config.min_delta, MonitorMode.Min)?)
+    } else {
+        .None
+    }
+
+    let history = std.Vec.with_capacity<EpochMetrics>(trainer.config.epochs)
+    let best_epoch: u64 = 0
+    let best_val_loss: f64 = 1.0e300
+
+    let stopped_early = for ep in 0..trainer.config.epochs {
+        trainer.train_mode = TrainMode.Train
+        let ep_seed = trainer.config.seed + ep * 0x9E3779B97F4A7C15u64
+        let sampler = BatchSampler.shuffled(n_train, trainer.config.batch_size, false, ep_seed)?
+        let nb = BatchSampler.num_batches(sampler)
+        let weighted_train_loss: f64 = 0.0
+        let total_train_correct: u64 = 0
+
+        for b_idx in 0..nb {
+            let idxs = BatchSampler.batch_indices(sampler, b_idx)?
+            let bsz = idxs.len()
+            let batch_labels = std.Vec.with_capacity<u64>(bsz)
+            for k in 0..bsz {
+                batch_labels.push(train_labels[idxs[k]])
+            }
+            let (b_shape, b_vals) = slice_feature_batch(tf_norm, tf_sh, idxs.view_of())?
+            let x_id = Session.leaf_nd(mut s, b_shape, b_vals.view_of())?
+            let step_seed = ep_seed ^ ((b_idx + 1) * 0xBF58476D1CE4E5B9u64)
+            let logits_id = forward_fn(mut s, x_id, TrainMode.Train, step_seed)?
+            let loss_id = cross_entropy_indices(
+                mut s,
+                logits_id,
+                batch_labels.view_of(),
+                trainer.config.label_smoothing,
+            )?
+            let loss_v = node_f64_slice(s, loss_id)?[0]
+            let (l_rows, l_cols) = Session.value_shape(s, logits_id)?
+            let lv = node_f64_slice(s, logits_id)?
+            let corr = count_correct_slice(lv, l_rows, l_cols, batch_labels.view_of())
+            weighted_train_loss += loss_v * bsz.to_f64()
+            total_train_correct += corr
+            let _ = Trainer.backward_and_step(mut trainer, mut s, loss_id)?
+        }
+        let _ = Trainer.flush_accum(mut trainer, mut s)?
+
+        let train_loss = weighted_train_loss / n_train.to_f64()
+        let train_acc = total_train_correct.to_f64() / n_train.to_f64()
+        let lr_now = Trainer.current_lr(trainer)?
+
+        let (val_loss, val_acc) = if val_features is .Some(vf) {
+            let vs = match val_shape {
+                .Some(sh) => sh,
+                .None => tf_sh,
+            }
+            Trainer.evaluate_classifier(mut trainer, mut s, vf, vs, val_labels, forward_fn)?
+        } else {
+            (train_loss, train_acc)
+        };
+
+        if val_loss < best_val_loss {
+            best_val_loss = val_loss
+            best_epoch = ep
+        }
+        history.push(EpochMetrics {
+            epoch: ep,
+            train_loss,
+            train_acc,
+            val_loss,
+            val_acc,
+            lr: lr_now,
+        })
+
+        let es_cur = std.mem.replace(mut early_opt, .None)
+        if es_cur is .Some(es) {
+            let snap = match Trainer.ema_param_map(trainer, s)? {
+                .Some(emap) => emap,
+                .None => snapshot_named_param_map(
+                    s,
+                    trainer.param_names.view_of(),
+                    trainer.param_ids.view_of(),
+                )?,
+            }
+            let stop_res = try EarlyStopping.observe_param_map(mut es, ep, val_loss, snap)
+            let should_halt = match stop_res {
+                .Ok(flag) => flag,
+                .Err(e) => {
+                    early_opt = .Some(move es)
+                    fail e
+                }
+            }
+            best_epoch = EarlyStopping.best_epoch(es)
+            best_val_loss = EarlyStopping.best_metric(es) ?? best_val_loss
+            early_opt = .Some(move es)
+            if should_halt {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+
+    let restored_best = false
+    if early_opt is .Some(es) {
+        restored_best = EarlyStopping.restore_best(
+            es,
+            mut s,
+            trainer.param_names,
+            trainer.param_ids,
+        )?
+    }
+
+    FitHistory {
+        epochs: history,
+        best_epoch,
+        best_val_loss,
+        stopped_early,
+        restored_best,
+    }
+}
+
+/// Evaluate mean MSE loss of `forward_fn` in `TrainMode.Eval` under a leak-free
+/// `NoGradScope` (`0` leaked tape nodes), automatically using EMA shadow weights
+/// when `ema_decay > 0.0`.
+@overflow(wrap)
+pub fn Trainer.evaluate_regression(
+    mut trainer: Trainer,
+    mut s: Session,
+    features: bml.array.Array,
+    feature_shape: TensorShape,
+    targets: bml.array.Array,
+    forward_fn: (mut Session, u64, TrainMode, u64) -> Result<u64, bml.core.Error>,
+) -> f64 fails { bml.core.Error } {
+    let loader = DataLoader.new_shaped(
+        features,
+        feature_shape,
+        targets,
+        trainer.config.batch_size,
+        SampleOrder.Sequential,
+        false,
+    )?
+    let n = DataLoader.num_batches(loader)
+    let prev_mode = trainer.train_mode
+    trainer.train_mode = TrainMode.Eval
+    Trainer.apply_ema_shadow(mut trainer, mut s)?
+
+    let eval_res = try {
+        let weighted_loss: f64 = 0.0
+        let total_rows: u64 = 0
+        for b_idx in 0..n {
+            let batch = DataLoader.batch_at(loader, b_idx)?
+            let bsz = batch.indices.len()
+            let scope = Session.enter_no_grad_scoped(mut s)
+            let b_res = try {
+                let (x_id, y_id) = DataBatch.to_leaves(batch, mut s)?
+                let pred_id = forward_fn(mut s, x_id, TrainMode.Eval, 0)?
+                let loss_id = mse(mut s, pred_id, y_id)?
+                node_f64_slice(s, loss_id)?[0]
+            }
+            Session.exit_no_grad_scoped(mut s, scope)
+            weighted_loss += (b_res?) * bsz.to_f64()
+            total_rows += bsz
+        }
+        weighted_loss / total_rows.to_f64()
+    }
+
+    let restore_res = try Trainer.restore_ema_live(mut trainer, mut s)
+    trainer.train_mode = prev_mode
+    restore_res?
+    eval_res?
+}
+
+/// Full multi-epoch MSE regression training loop with `grad_accum_steps`,
+/// `max_grad_norm`, scheduled `AdamW` parameter groups, optional `EmaWeights`,
+/// and optional `EarlyStopping` best-`ParamMap` restoration.
+@overflow(wrap)
+pub fn Trainer.fit_regression(
+    mut trainer: Trainer,
+    mut s: Session,
+    train_features: bml.array.Array,
+    train_shape: TensorShape,
+    train_targets: bml.array.Array,
+    val_features: Option<bml.array.Array>,
+    val_shape: Option<TensorShape>,
+    val_targets: Option<bml.array.Array>,
+    forward_fn: (mut Session, u64, TrainMode, u64) -> Result<u64, bml.core.Error>,
+) -> FitHistory fails { bml.core.Error } {
+    let tf_sh = TensorShape.new(train_shape.dims)?
+    let early_opt: Option<EarlyStopping> = if trainer.config.patience > 0 {
+        .Some(EarlyStopping.new(trainer.config.patience, trainer.config.min_delta, MonitorMode.Min)?)
+    } else {
+        .None
+    }
+    let history = std.Vec.with_capacity<EpochMetrics>(trainer.config.epochs)
+    let best_epoch: u64 = 0
+    let best_val_loss: f64 = 1.0e300
+
+    let stopped_early = for ep in 0..trainer.config.epochs {
+        trainer.train_mode = TrainMode.Train
+        let ep_seed = trainer.config.seed + ep * 0x9E3779B97F4A7C15u64
+        let loader = DataLoader.new_shaped(
+            train_features,
+            tf_sh,
+            train_targets,
+            trainer.config.batch_size,
+            SampleOrder.Shuffled(ep_seed),
+            false,
+        )?
+        let nb = DataLoader.num_batches(loader)
+        let weighted_loss: f64 = 0.0
+        let total_rows: u64 = 0
+        for b_idx in 0..nb {
+            let batch = DataLoader.batch_at(loader, b_idx)?
+            let bsz = batch.indices.len()
+            let (x_id, y_id) = DataBatch.to_leaves(batch, mut s)?
+            let step_seed = ep_seed ^ ((b_idx + 1) * 0xBF58476D1CE4E5B9u64)
+            let pred_id = forward_fn(mut s, x_id, TrainMode.Train, step_seed)?
+            let loss_id = mse(mut s, pred_id, y_id)?
+            let loss_v = node_f64_slice(s, loss_id)?[0]
+            weighted_loss += loss_v * bsz.to_f64()
+            total_rows += bsz
+            let _ = Trainer.backward_and_step(mut trainer, mut s, loss_id)?
+        }
+        let _ = Trainer.flush_accum(mut trainer, mut s)?
+
+        let train_loss = weighted_loss / total_rows.to_f64()
+        let lr_now = Trainer.current_lr(trainer)?
+        let val_loss = if val_features is .Some(vf) {
+            let vs = match val_shape {
+                .Some(sh) => sh,
+                .None => tf_sh,
+            }
+            match val_targets {
+                .Some(vt) => Trainer.evaluate_regression(mut trainer, mut s, vf, vs, vt, forward_fn)?,
+                .None => fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG },
+            }
+        } else {
+            train_loss
+        };
+
+        if val_loss < best_val_loss {
+            best_val_loss = val_loss
+            best_epoch = ep
+        }
+        history.push(EpochMetrics {
+            epoch: ep,
+            train_loss,
+            train_acc: 0.0,
+            val_loss,
+            val_acc: 0.0,
+            lr: lr_now,
+        })
+
+        let es_cur = std.mem.replace(mut early_opt, .None)
+        if es_cur is .Some(es) {
+            let snap = match Trainer.ema_param_map(trainer, s)? {
+                .Some(emap) => emap,
+                .None => snapshot_named_param_map(
+                    s,
+                    trainer.param_names.view_of(),
+                    trainer.param_ids.view_of(),
+                )?,
+            }
+            let stop_res = try EarlyStopping.observe_param_map(mut es, ep, val_loss, snap)
+            let should_halt = match stop_res {
+                .Ok(flag) => flag,
+                .Err(e) => {
+                    early_opt = .Some(move es)
+                    fail e
+                }
+            }
+            best_epoch = EarlyStopping.best_epoch(es)
+            best_val_loss = EarlyStopping.best_metric(es) ?? best_val_loss
+            early_opt = .Some(move es)
+            if should_halt {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+
+    let restored_best = false
+    if early_opt is .Some(es) {
+        restored_best = EarlyStopping.restore_best(
+            es,
+            mut s,
+            trainer.param_names,
+            trainer.param_ids,
+        )?
+    }
+
+    FitHistory {
+        epochs: history,
+        best_epoch,
+        best_val_loss,
+        stopped_early,
+        restored_best,
+    }
+}

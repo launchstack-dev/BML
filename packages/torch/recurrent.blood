@@ -40,11 +40,11 @@ priv fn stack_time_steps(mut s: Session, steps: Vec<u64>, batch: u64, hidden: u6
     if seq_len == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let acc = steps[0]
-    for t in 1..seq_len {
-        acc = concat_cols(mut s, acc, steps[t])?
+    let (r0, c0) = s.value_shape(steps[0])?
+    if r0 != batch || c0 != hidden {
+        fail bml.core.Error.ShapeMismatch { rows: batch, cols: hidden, len: r0 * c0 }
     }
-    reshape_3d(mut s, acc, batch, seq_len, hidden)?
+    stack_steps(mut s, steps.view_of())?
 }
 
 /// One Elman RNN step: `h' = act(x @ Wx + h @ Wh + b)` where `act` is `tanh` or `relu`.

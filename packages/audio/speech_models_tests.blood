@@ -496,3 +496,102 @@ test "RnntModel forward shapes, training step, greedy decode, and bit-exact BMT2
     }
     assert bad_crc
 }
+
+test "Audio P0b non-toy linear scaling: ConformerEncoder O(1) nodes in D and T, RnntModel linear T scaling, and zero-leak inference" {
+    // 1. Classifier.predict_classes zero-leak check + Trainer mode propagation.
+    let s_clf = bml.torch.Session.new()
+    let clf = Classifier.with_dropout(Classifier.new_kaiming(mut s_clf, 123, 16, 32, 5)?, 0.2)?
+    let x_clf = bml.torch.Session.leaf(
+        mut s_clf,
+        bml.array.Array.from_f64(4, 16, make_speech_features(64, 321))?,
+    )?
+    let clf_mark = bml.torch.Session.node_count(s_clf)
+    for _ in 0..5 {
+        let preds = Classifier.predict_classes(clf, mut s_clf, x_clf)?
+        assert preds.len() == 4
+        assert bml.torch.Session.node_count(s_clf) == clf_mark
+    }
+
+    // 2. Non-toy ConformerEncoder scaling across model dimension D = 64 vs D = 128 at T = 64 (2 layers)
+    //    AND across sequence length T = 64 vs T = 100 at D = 64 (2 layers).
+    //    Old per-channel conv loop emitted ~7 * D nodes per layer (~900+ nodes/layer at D=128) with O(D^2) copies.
+    //    Grouped depthwise conv1d_ex emits 1 conv node per layer: EXACT O(1) constant node count in D and T!
+    let s_d64 = bml.torch.Session.new()
+    let enc_d64 = ConformerEncoder.new(mut s_d64, 7001, 40, 64, 4, 128, 7, 2)?
+    let x_d64 = bml.torch.Session.leaf_3d(mut s_d64, 2, 64, 40, make_speech_features(2 * 64 * 40, 11))?
+    let m_d64 = bml.torch.Session.node_count(s_d64)
+    let y_d64 = ConformerEncoder.forward(enc_d64, mut s_d64, x_d64, .None)?
+    let nodes_d64_t64 = bml.torch.Session.node_count(s_d64) - m_d64
+    assert bml.torch.Session.shape_3d(s_d64, y_d64)? == (2, 64, 64)
+
+    // Also verify full backward + Trainer AdamW step succeeds cleanly at D=64, T=64.
+    let tr_cfg = bml.torch.FitConfig.default(0.001, 0.01, 1, 2)
+    let tr_conf = bml.torch.Trainer.new(
+        s_d64,
+        ConformerEncoder.param_names(enc_d64),
+        ConformerEncoder.parameters(enc_d64),
+        tr_cfg,
+    )?
+    let conf_loss = bml.torch.mean_all(mut s_d64, bml.torch.mul(mut s_d64, y_d64, y_d64)?)?
+    let conf_step = bml.torch.Trainer.backward_and_step(mut tr_conf, mut s_d64, conf_loss)?
+    assert conf_step.stepped && conf_step.grad_norm > 0.0
+
+    let s_d128 = bml.torch.Session.new()
+    let enc_d128 = ConformerEncoder.new(mut s_d128, 7002, 40, 128, 4, 256, 7, 2)?
+    let x_d128 = bml.torch.Session.leaf_3d(mut s_d128, 2, 64, 40, make_speech_features(2 * 64 * 40, 12))?
+    let m_d128 = bml.torch.Session.node_count(s_d128)
+    let y_d128 = ConformerEncoder.forward(enc_d128, mut s_d128, x_d128, .None)?
+    let nodes_d128_t64 = bml.torch.Session.node_count(s_d128) - m_d128
+    assert bml.torch.Session.shape_3d(s_d128, y_d128)? == (2, 64, 128)
+
+    let s_t100 = bml.torch.Session.new()
+    let enc_t100 = ConformerEncoder.new(mut s_t100, 7001, 40, 64, 4, 128, 7, 2)?
+    let x_t100 = bml.torch.Session.leaf_3d(mut s_t100, 2, 100, 40, make_speech_features(2 * 100 * 40, 13))?
+    let m_t100 = bml.torch.Session.node_count(s_t100)
+    let y_t100 = ConformerEncoder.forward(enc_t100, mut s_t100, x_t100, .None)?
+    let nodes_d64_t100 = bml.torch.Session.node_count(s_t100) - m_t100
+    assert bml.torch.Session.shape_3d(s_t100, y_t100)? == (2, 100, 64)
+
+    // Constant O(1) tape node count across BOTH D=64..128 AND T=64..100 (exact 128 nodes vs ~1,920+ old O(D^2) loop)!
+    assert nodes_d64_t64 == nodes_d128_t64
+    assert nodes_d64_t64 == nodes_d64_t100
+    assert nodes_d128_t64 == 128
+
+    // 3. Non-toy RnntModel scaling (D=64, U=16, T=32 vs T=64) + zero-leak greedy_decode.
+    let s_r32 = bml.torch.Session.new()
+    let rnnt32 = RnntModel.new(mut s_r32, 8081, 40, 64, 32, 64, 64, 16, 0)?
+    let xr32 = bml.torch.Session.leaf_3d(mut s_r32, 2, 32, 40, make_speech_features(2 * 32 * 40, 21))?
+
+    // Verify RnntModel.greedy_decode leaks 0 tape nodes!
+    let dec_mark = bml.torch.Session.node_count(s_r32)
+    let hyps = RnntModel.greedy_decode(rnnt32, mut s_r32, xr32, 3)?
+    assert hyps.len() == 2
+    assert bml.torch.Session.node_count(s_r32) == dec_mark
+
+    let tgt16: Vec<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 1]
+    let targets_rnnt: Vec<Vec<u64>> = [tgt16.clone(), tgt16]
+
+    // Verify RnntModel.join itself uses constant 11 tape nodes at (B=2, T=64, U+1=17, D=64).
+    let enc_dummy = bml.torch.Session.leaf_3d(mut s_r32, 2, 64, 64, make_speech_features(2 * 64 * 64, 31))?
+    let pred_dummy = bml.torch.Session.leaf_3d(mut s_r32, 2, 17, 64, make_speech_features(2 * 17 * 64, 32))?
+    let join_mark = bml.torch.Session.node_count(s_r32)
+    let j_out = RnntModel.join(rnnt32, mut s_r32, enc_dummy, pred_dummy)?
+    let join_nodes = bml.torch.Session.node_count(s_r32) - join_mark
+    assert bml.torch.Session.shape_4d(s_r32, j_out)? == (2, 64, 17, 16)
+    assert join_nodes <= 12
+
+    // Full RnntModel.forward node count scales linearly (NOT quadratically) when doubling T from 32 to 64.
+    let fwd32_mark = bml.torch.Session.node_count(s_r32)
+    let out_r32 = RnntModel.forward(rnnt32, mut s_r32, xr32, targets_rnnt)?
+    let rnnt_nodes_t32 = bml.torch.Session.node_count(s_r32) - fwd32_mark
+    assert bml.torch.Session.shape_4d(s_r32, out_r32)? == (2, 32, 17, 16)
+
+    let s_r64 = bml.torch.Session.new()
+    let rnnt64 = RnntModel.new(mut s_r64, 8081, 40, 64, 32, 64, 64, 16, 0)?
+    let xr64 = bml.torch.Session.leaf_3d(mut s_r64, 2, 64, 40, make_speech_features(2 * 64 * 40, 22))?
+    let fwd64_mark = bml.torch.Session.node_count(s_r64)
+    let out_r64 = RnntModel.forward(rnnt64, mut s_r64, xr64, targets_rnnt)?
+    let rnnt_nodes_t64 = bml.torch.Session.node_count(s_r64) - fwd64_mark
+    assert bml.torch.Session.shape_4d(s_r64, out_r64)? == (2, 64, 17, 16)
+    assert rnnt_nodes_t64 < rnnt_nodes_t32 * 2
+}

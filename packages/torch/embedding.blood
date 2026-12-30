@@ -1,41 +1,50 @@
 namespace bml.torch
 
-// Integer-indexed embedding lookup table with scatter-add reverse-mode
-// accumulation into the embedding weight matrix.
+// Integer-indexed embedding lookup table with zero-clone slice borrowing on
+// forward and scatter-add reverse-mode accumulation into the embedding weight matrix.
 
 /// Functional 1D index lookup into a 2D `(num_embeddings x embedding_dim)` node,
-/// returning a 2D `(indices.len() x embedding_dim)` node.
+/// returning a 2D `(indices.len() x embedding_dim)` node without cloning the table.
+@overflow(wrap)
 pub fn embedding(mut s: Session, weight_id: u64, indices: [u64]) -> u64 fails { bml.core.Error } {
-    if indices.len() == 0 {
+    let n_idx = indices.len()
+    if n_idx == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let w_sh = s.shape_nd(weight_id)?
-    if w_sh.ndim() != 2 {
+    valid_id(s, weight_id)?
+    if s.nodes[weight_id].shape.ndim() != 2 {
         fail bml.core.Error.InvalidConfig { code: ERR_SHAPE_RANK }
     }
-    let w = s.tensor(weight_id)?
-    let num_embeddings = w.rows()
-    let embedding_dim = w.cols()
-    let wv = w.to_f64_vec()
-    let out_vals: Vec<f64> = []
-    for k in 0..indices.len() {
-        let idx = indices[k]
-        if idx >= num_embeddings {
-            fail bml.core.Error.IndexOutOfBounds { index: idx, len: num_embeddings }
-        }
-        let base = idx * embedding_dim
-        for d in 0..embedding_dim {
-            out_vals.push(wv[base + d])
+    let (num_embeddings, embedding_dim) = s.value_shape(weight_id)?
+    for k in 0..n_idx {
+        if indices[k] >= num_embeddings {
+            fail bml.core.Error.IndexOutOfBounds { index: indices[k], len: num_embeddings }
         }
     }
-    let out = bml.array.Array.from_f64(indices.len(), embedding_dim, out_vals)?
-    let buf_id = push_index_buffer(mut s, indices)
+    let out_vals = alloc_f64_vec(mut s, n_idx * embedding_dim, false)
+    {
+        let wv = node_f64_slice(s, weight_id)?
+        let dst = out_vals.view_of_mut()
+        let k: u64 = 0
+        while k < n_idx {
+            let src_off = indices[k] * embedding_dim
+            let dst_off = k * embedding_dim
+            let _ = std.slice.copy_from<f64>(
+                mut dst[dst_off..(dst_off + embedding_dim)],
+                wv[src_off..(src_off + embedding_dim)],
+            )
+            k += 1
+        }
+    }
+    let out = bml.array.Array.from_vec_f64(n_idx, embedding_dim, move out_vals)?
+    let buf_id = if s.grad_enabled { push_index_buffer(mut s, indices) } else { 0 }
     push_node(mut s, move out, Op.Embedding(weight_id, buf_id))
 }
 
 /// Functional batched 2D `(batch_size x seq_len)` index lookup into a 2D
 /// `(num_embeddings x embedding_dim)` node, returning a 3D
-/// `(batch_size, seq_len, embedding_dim)` node.
+/// `(batch_size, seq_len, embedding_dim)` node without cloning the table.
+@overflow(wrap)
 pub fn embedding_batch(
     mut s: Session,
     weight_id: u64,
@@ -50,29 +59,35 @@ pub fn embedding_batch(
     if indices.len() != expected {
         fail bml.core.Error.ShapeMismatch { rows: batch_size, cols: seq_len, len: indices.len() }
     }
-    let w_sh = s.shape_nd(weight_id)?
-    if w_sh.ndim() != 2 {
+    valid_id(s, weight_id)?
+    if s.nodes[weight_id].shape.ndim() != 2 {
         fail bml.core.Error.InvalidConfig { code: ERR_SHAPE_RANK }
     }
-    let w = s.tensor(weight_id)?
-    let num_embeddings = w.rows()
-    let embedding_dim = w.cols()
-    let wv = w.to_f64_vec()
-    let out_vals: Vec<f64> = []
-    for k in 0..indices.len() {
-        let idx = indices[k]
-        if idx >= num_embeddings {
-            fail bml.core.Error.IndexOutOfBounds { index: idx, len: num_embeddings }
-        }
-        let base = idx * embedding_dim
-        for d in 0..embedding_dim {
-            out_vals.push(wv[base + d])
+    let (num_embeddings, embedding_dim) = s.value_shape(weight_id)?
+    for k in 0..expected {
+        if indices[k] >= num_embeddings {
+            fail bml.core.Error.IndexOutOfBounds { index: indices[k], len: num_embeddings }
         }
     }
     let out_shape = TensorShape.d3(batch_size, seq_len, embedding_dim)?
     let storage = out_shape.as_2d_storage()
-    let out = bml.array.Array.from_f64(storage.0, storage.1, out_vals)?
-    let buf_id = push_index_buffer(mut s, indices)
+    let out_vals = alloc_f64_vec(mut s, expected * embedding_dim, false)
+    {
+        let wv = node_f64_slice(s, weight_id)?
+        let dst = out_vals.view_of_mut()
+        let k: u64 = 0
+        while k < expected {
+            let src_off = indices[k] * embedding_dim
+            let dst_off = k * embedding_dim
+            let _ = std.slice.copy_from<f64>(
+                mut dst[dst_off..(dst_off + embedding_dim)],
+                wv[src_off..(src_off + embedding_dim)],
+            )
+            k += 1
+        }
+    }
+    let out = bml.array.Array.from_vec_f64(storage.0, storage.1, move out_vals)?
+    let buf_id = if s.grad_enabled { push_index_buffer(mut s, indices) } else { 0 }
     push_node_shaped(mut s, move out, move out_shape, Op.Embedding(weight_id, buf_id))
 }
 
@@ -99,12 +114,12 @@ pub fn Embedding.new(
     let rng = bml.core.SplitMix64.new(seed)
     let limit = (1.0 / embedding_dim.to_f64()).sqrt()
     let count = num_embeddings * embedding_dim
-    let values: Vec<f64> = []
+    let values = std.Vec.with_capacity<f64>(count)
     for _ in 0..count {
         let u = rng.next_f64()
         values.push((2.0 * u - 1.0) * limit)
     }
-    let w = bml.array.Array.from_f64(num_embeddings, embedding_dim, values)?
+    let w = bml.array.Array.from_vec_f64(num_embeddings, embedding_dim, move values)?
     let weight_id = Session.param(mut s, w)?
     Embedding { weight: weight_id, num_embeddings, embedding_dim }
 }
@@ -120,28 +135,25 @@ pub fn Embedding.from_weights(mut s: Session, weights: bml.array.Array) -> Embed
     Embedding { weight: weight_id, num_embeddings, embedding_dim }
 }
 
-/// Wrap an existing tracked 2D parameter node as an `Embedding`.
+/// Wrap an existing tracked 2D parameter node as an `Embedding` without cloning its buffer.
 pub fn Embedding.from_param(s: Session, weight_id: u64) -> Embedding fails { bml.core.Error } {
     ensure_param(s, weight_id)?
-    let sh = s.shape_nd(weight_id)?
-    if sh.ndim() != 2 {
+    if s.nodes[weight_id].shape.ndim() != 2 {
         fail bml.core.Error.InvalidConfig { code: ERR_SHAPE_RANK }
     }
-    let w = s.tensor(weight_id)?
-    Embedding { weight: weight_id, num_embeddings: w.rows(), embedding_dim: w.cols() }
+    let (rows, cols) = s.value_shape(weight_id)?
+    Embedding { weight: weight_id, num_embeddings: rows, embedding_dim: cols }
 }
 
 /// Tracked parameter IDs `[weight]`.
 pub fn Embedding.parameters(e: Embedding) -> Vec<u64> {
-    let out: Vec<u64> = []
-    out.push(e.weight)
-    out
+    [e.weight]
 }
 
 /// Lookup a 1D slice of token indices, returning a 2D `(len x embedding_dim)` node.
 pub fn Embedding.forward(e: Embedding, mut s: Session, indices: [u64]) -> u64 fails { bml.core.Error } {
-    let w = s.tensor(e.weight)?
-    if w.rows() != e.num_embeddings || w.cols() != e.embedding_dim {
+    let (rows, cols) = s.value_shape(e.weight)?
+    if rows != e.num_embeddings || cols != e.embedding_dim {
         fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
     }
     embedding(mut s, e.weight, indices)?
@@ -156,8 +168,8 @@ pub fn Embedding.forward_batch(
     seq_len: u64,
     indices: [u64],
 ) -> u64 fails { bml.core.Error } {
-    let w = s.tensor(e.weight)?
-    if w.rows() != e.num_embeddings || w.cols() != e.embedding_dim {
+    let (rows, cols) = s.value_shape(e.weight)?
+    if rows != e.num_embeddings || cols != e.embedding_dim {
         fail bml.core.Error.InvalidConfig { code: ERR_LAYER_SHAPE }
     }
     embedding_batch(mut s, e.weight, batch_size, seq_len, indices)?

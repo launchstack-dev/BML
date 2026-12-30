@@ -1,43 +1,65 @@
 namespace bml.torch
 
-// Dropout as a tape op over an explicit mask node. The mask holds the scale
-// that multiplies each input element (0 for dropped units, 1/keep_prob for
-// kept units in train mode), so forward is x * mask and backward multiplies
-// the upstream gradient by the same mask.
+// Dropout as a tape op over an explicit mask node, plus `TrainMode`-aware
+// functional and stateful `Dropout` module helpers.
 
-/// Train-mode dropout with an explicit mask node of the same shape as `a`.
-/// The mask entries are used verbatim as multipliers.
+/// Train-mode dropout with an explicit mask node of the same shape as `a_id`.
+/// The mask entries are used verbatim as multipliers without cloning inputs.
+@overflow(wrap)
 pub fn dropout_with_mask(mut s: Session, a_id: u64, mask_id: u64) -> u64 fails { bml.core.Error } {
-    let x = s.tensor(a_id)?
-    let m = s.tensor(mask_id)?
-    if x.rows() != m.rows() || x.cols() != m.cols() {
-        fail bml.core.Error.ShapeMismatch { rows: x.rows(), cols: x.cols(), len: m.len() }
+    let (xr, xc) = s.value_shape(a_id)?
+    let (mr, mc) = s.value_shape(mask_id)?
+    if xr != mr || xc != mc {
+        fail bml.core.Error.ShapeMismatch { rows: xr, cols: xc, len: mr * mc }
     }
-    let out = x.mul(m)?
+    let n = xr * xc
+    let ys = alloc_f64_vec(mut s, n, false)
+    {
+        let xv = node_f64_slice(s, a_id)?
+        let mv = node_f64_slice(s, mask_id)?
+        let dst = ys.view_of_mut()
+        let i: u64 = 0
+        while i + 4 <= n {
+            let va = std.simd.f64x4.load_slice(xv, i)
+            let vm = std.simd.f64x4.load_slice(mv, i)
+            std.simd.f64x4.store_slice(std.simd.f64x4.mul(va, vm), mut dst, i)
+            i += 4
+        }
+        while i < n {
+            dst[i] = xv[i] * mv[i]
+            i += 1
+        }
+    }
+    let out = bml.array.Array.from_vec_f64(xr, xc, move ys)?
     out.require_finite()?
-    let sh = unary_result_shape(s, a_id, out.rows(), out.cols())
+    let sh = unary_result_shape(s, a_id, xr, xc)
     push_node_shaped(mut s, move out, move sh, Op.Dropout(a_id, mask_id))
 }
 
 /// Train-mode dropout: draw a fresh mask from SplitMix64(seed) row-major,
 /// keeping each element with probability `keep_prob` and scaling kept
-/// elements by 1/keep_prob (inverted dropout). The generated mask is appended
-/// to the tape as a leaf so the same mask drives the backward pass.
-/// Requires 0 < keep_prob <= 1.
+/// elements by 1/keep_prob (inverted dropout). Requires `0 < keep_prob <= 1`.
+@overflow(wrap)
 pub fn dropout(mut s: Session, a_id: u64, keep_prob: f64, seed: u64) -> u64 fails { bml.core.Error } {
     if !keep_prob.is_finite() || keep_prob <= 0.0 || keep_prob > 1.0 {
         fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
     }
-    let x = s.tensor(a_id)?
+    let (rows, cols) = s.value_shape(a_id)?
+    let n = rows * cols
     let rng = bml.core.SplitMix64.new(seed)
     let scale = 1.0 / keep_prob
-    let mask_values: Vec<f64> = []
-    for _ in 0..x.len() {
-        let u = rng.next_f64()
-        mask_values.push(if u < keep_prob { scale } else { 0.0 })
+    let mask_values = alloc_f64_vec(mut s, n, false)
+    {
+        let dst = mask_values.view_of_mut()
+        let i: u64 = 0
+        while i < n {
+            let u = rng.next_f64()
+            dst[i] = if u < keep_prob { scale } else { 0.0 }
+            i += 1
+        }
     }
-    let mask = bml.array.Array.from_f64(x.rows(), x.cols(), mask_values)?
-    let mask_id = Session.leaf(mut s, mask)?
+    let mask = bml.array.Array.from_vec_f64(rows, cols, move mask_values)?
+    let mask_id = push_node(mut s, move mask, Op.Leaf)
     dropout_with_mask(mut s, a_id, mask_id)?
 }
 
@@ -46,4 +68,83 @@ pub fn dropout(mut s: Session, a_id: u64, keep_prob: f64, seed: u64) -> u64 fail
 pub fn dropout_eval(s: Session, a_id: u64) -> u64 fails { bml.core.Error } {
     valid_id(s, a_id)?
     a_id
+}
+
+/// Mode-aware functional inverted dropout parameterized by `drop_prob` in `[0.0, 1.0)`:
+/// returns `a_id` unchanged when `mode == .Eval` or `drop_prob == 0.0`, and applies
+/// inverted dropout with `keep_prob = 1.0 - drop_prob` when `mode == .Train`.
+pub fn dropout_mode(
+    mut s: Session,
+    a_id: u64,
+    drop_prob: f64,
+    mode: TrainMode,
+    seed: u64,
+) -> u64 fails { bml.core.Error } {
+    valid_id(s, a_id)?
+    if !drop_prob.is_finite() || drop_prob < 0.0 || drop_prob >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+    }
+    match mode {
+        .Eval => a_id,
+        .Train => {
+            if drop_prob == 0.0 {
+                a_id
+            } else {
+                dropout(mut s, a_id, 1.0 - drop_prob, seed)?
+            }
+        }
+    }
+}
+
+/// Stateful `TrainMode`-aware Dropout layer (`0.0 <= drop_prob < 1.0`) advancing
+/// deterministic `SplitMix64` state on each training forward pass.
+@derive(Copy)
+pub struct Dropout {
+    pub drop_prob: f64 = 0.1
+    pub seed: u64 = 0
+}
+
+/// Construct a `Dropout` module with drop probability `drop_prob` in `[0.0, 1.0)`.
+pub fn Dropout.new(drop_prob: f64, seed: u64) -> Dropout fails { bml.core.Error } {
+    if !drop_prob.is_finite() || drop_prob < 0.0 || drop_prob >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+    }
+    Dropout { drop_prob, seed }
+}
+
+/// Forward pass advancing internal `seed` deterministically when `mode == .Train`.
+pub fn Dropout.forward(
+    mut d: Dropout,
+    mut s: Session,
+    x_id: u64,
+    mode: TrainMode,
+) -> u64 fails { bml.core.Error } {
+    valid_id(s, x_id)?
+    if !d.drop_prob.is_finite() || d.drop_prob < 0.0 || d.drop_prob >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+    }
+    match mode {
+        .Eval => x_id,
+        .Train => {
+            if d.drop_prob == 0.0 {
+                x_id
+            } else {
+                let rng = bml.core.SplitMix64.new(d.seed)
+                let step_seed = rng.next_u64()
+                d.seed = rng.next_u64()
+                dropout(mut s, x_id, 1.0 - d.drop_prob, step_seed)?
+            }
+        }
+    }
+}
+
+/// Stateless mode-aware forward pass using an explicit `step_seed`.
+pub fn Dropout.forward_seeded(
+    d: Dropout,
+    mut s: Session,
+    x_id: u64,
+    mode: TrainMode,
+    step_seed: u64,
+) -> u64 fails { bml.core.Error } {
+    dropout_mode(mut s, x_id, d.drop_prob, mode, step_seed)?
 }
