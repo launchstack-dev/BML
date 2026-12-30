@@ -288,3 +288,41 @@ test "Pipeline rejects invalid stage layouts" {
     }
     assert pred_err
 }
+
+test "Pipeline transformer-only fit and FittedPipeline.transform work and round-trip bytes" {
+    let x = pipeline_linear_x()?
+    let y = pipeline_linear_y()
+    let stages: Vec<Stage> = [
+        Stage.Scaler(StandardScaler {}),
+        Stage.Scaler(StandardScaler { with_mean: false }),
+    ]
+    let pipe = Pipeline.new(stages)
+    let fp1 = pipe.fit(x, y)?
+    let fp2 = pipe.fit_unsupervised(x)?
+    let z1 = fp1.transform(x)?
+    let z2 = fp2.transform(x)?
+    assert z1.shape() == (8, 2)
+    for i in 0..8 {
+        for j in 0..2 {
+            assert std.f64.to_bits(z1.get(i, j)?) == std.f64.to_bits(z2.get(i, j)?)
+        }
+    }
+    // Reload transformer-only FittedPipeline through BMML sealed codec
+    let bytes = fp2.to_bytes()
+    let reloaded = FittedPipeline.from_bytes(bytes)?
+    let z3 = reloaded.transform(x)?
+    for i in 0..8 {
+        for j in 0..2 {
+            assert std.f64.to_bits(z1.get(i, j)?) == std.f64.to_bits(z3.get(i, j)?)
+        }
+    }
+    // Calling predict on a transformer-only pipeline fails InvalidConfig
+    let pred_err = try {
+        let _ = fp2.predict(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 4 } => true,
+        err => fail err,
+    }
+    assert pred_err
+}

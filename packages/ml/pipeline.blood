@@ -21,7 +21,8 @@ pub struct Pipeline {
     pub stages: Vec<Stage>
 }
 
-/// Fitted pipeline. `estimator` is 0 for linear/ridge and 1 for logistic.
+/// Fitted pipeline. `estimator` is 0 for linear/ridge, 1 for logistic, and
+/// 2 for transformer-only pipelines.
 pub struct FittedPipeline {
     priv stages: Vec<FittedStage>
     priv estimator: u64
@@ -73,9 +74,38 @@ pub fn Pipeline.fit(pipe: Pipeline, x: bml.array.Array, y: bml.array.Vector) -> 
             fitted_stages.push(FittedStage.Logistic(fl))
             code = 1
         }
-        Stage.Scaler(_) => fail bml.core.Error.InvalidConfig { code: 4 }
+        Stage.Scaler(s) => {
+            let fs = s.fit(cur)?
+            fitted_stages.push(FittedStage.Scaler(fs))
+            code = 2
+        }
     }
     FittedPipeline { stages: fitted_stages, estimator: code }
+}
+
+/// Fit a transformer-only Stage 1 `Pipeline` without target labels `y`.
+pub fn Pipeline.fit_unsupervised(pipe: Pipeline, x: bml.array.Array) -> FittedPipeline fails { bml.core.Error } {
+    let n = pipe.stages.len()
+    if n == 0 {
+        fail bml.core.Error.InvalidConfig { code: 4 }
+    }
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let cur = x.clone()
+    let fitted_stages: Vec<FittedStage> = []
+    for i in 0..n {
+        match pipe.stages[i] {
+            Stage.Scaler(s) => {
+                let fs = s.fit(cur)?
+                let next = fs.transform(cur)?
+                cur = next
+                fitted_stages.push(FittedStage.Scaler(fs))
+            }
+            _ => fail bml.core.Error.InvalidConfig { code: 4 },
+        }
+    }
+    FittedPipeline { stages: fitted_stages, estimator: 2 }
 }
 
 priv fn apply_scaler_stages(fp: FittedPipeline, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {

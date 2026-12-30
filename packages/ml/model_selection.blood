@@ -149,3 +149,305 @@ pub fn StratifiedKFold.split(model: StratifiedKFold, y: bml.array.Vector) -> Vec
     }
     folds
 }
+
+// ===========================================================================
+// GroupKFold
+
+/// K-fold iterator variant with non-overlapping groups.
+/// Each group appears in exactly one test fold and never straddles train/test.
+/// Groups are assigned greedily largest-first to the currently smallest fold
+/// (deterministic tie-breaking by ascending group value and fold index).
+@derive(Copy)
+pub struct GroupKFold {
+    pub n_splits: u64 = 5
+}
+
+pub fn GroupKFold.split(model: GroupKFold, groups: bml.array.Vector) -> Vec<Fold> fails { bml.core.Error } {
+    let n = groups.len()
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if model.n_splits < 2 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    check_vector_finite(groups)?
+    let gv = s4_vector_values(groups)
+    let unique_groups = s4_sorted_unique(gv)
+    let ng = unique_groups.len()
+    if ng < model.n_splits {
+        fail bml.core.Error.InvalidConfig { code: 2 }
+    }
+    let group_of: Vec<u64> = []
+    let group_counts = std.Vec.filled<u64>(ng, 0)
+    for i in 0..n {
+        let g = s4_class_index(unique_groups, gv[i]) ?? 0
+        group_of.push(g)
+        group_counts[g] += 1
+    }
+    let group_order: Vec<u64> = []
+    for g in 0..ng {
+        group_order.push(g)
+    }
+    group_order.sort_by { a, b =>
+        let ca = group_counts[a]
+        let cb = group_counts[b]
+        if ca > cb { .Less } else if ca < cb { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let fold_sizes = std.Vec.filled<u64>(model.n_splits, 0)
+    let group_fold = std.Vec.filled<u64>(ng, 0)
+    for k in 0..ng {
+        let g = group_order[k]
+        let best_f: u64 = 0
+        let best_sz = fold_sizes[0]
+        for f in 1..model.n_splits {
+            if fold_sizes[f] < best_sz {
+                best_sz = fold_sizes[f]
+                best_f = f
+            }
+        }
+        group_fold[g] = best_f
+        fold_sizes[best_f] += group_counts[g]
+    }
+    let folds: Vec<Fold> = []
+    for f in 0..model.n_splits {
+        let train: Vec<u64> = []
+        let test_idx: Vec<u64> = []
+        for i in 0..n {
+            if group_fold[group_of[i]] == f {
+                test_idx.push(i)
+            } else {
+                train.push(i)
+            }
+        }
+        folds.push(Fold { train_indices: train, test_indices: test_idx })
+    }
+    folds
+}
+
+// ===========================================================================
+// StratifiedGroupKFold
+
+/// Stratified K-fold iterator with non-overlapping groups.
+/// Keeps every group strictly within a single test fold while greedily
+/// balancing class proportions across folds.
+@derive(Copy)
+pub struct StratifiedGroupKFold {
+    pub n_splits: u64 = 5
+    pub shuffle: bool = false
+    pub seed: u64 = 0
+}
+
+pub fn StratifiedGroupKFold.split(model: StratifiedGroupKFold, y: bml.array.Vector, groups: bml.array.Vector) -> Vec<Fold> fails { bml.core.Error } {
+    let n = y.len()
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if n != groups.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: groups.len() }
+    }
+    if model.n_splits < 2 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    check_vector_finite(y)?
+    check_vector_finite(groups)?
+    let yv = s4_vector_values(y)
+    let gv = s4_vector_values(groups)
+    let classes = s4_sorted_unique(yv)
+    let nc = classes.len()
+    let unique_groups = s4_sorted_unique(gv)
+    let ng = unique_groups.len()
+    if ng < model.n_splits {
+        fail bml.core.Error.InvalidConfig { code: 2 }
+    }
+    let group_of: Vec<u64> = []
+    let group_sizes = std.Vec.filled<u64>(ng, 0)
+    let group_y_counts = std.Vec.filled<u64>(ng * nc, 0)
+    let total_y_counts = std.Vec.filled<u64>(nc, 0)
+    for i in 0..n {
+        let g = s4_class_index(unique_groups, gv[i]) ?? 0
+        let c = s4_class_index(classes, yv[i]) ?? 0
+        group_of.push(g)
+        group_sizes[g] += 1
+        group_y_counts[g * nc + c] += 1
+        total_y_counts[c] += 1
+    }
+    let group_order: Vec<u64> = []
+    for g in 0..ng {
+        group_order.push(g)
+    }
+    if model.shuffle {
+        let rng = bml.core.SplitMix64.new(model.seed)
+        let i = ng
+        while i > 1 {
+            i -= 1
+            let j = rng.next_u64() % (i + 1)
+            let tmp = group_order[i]
+            group_order[i] = group_order[j]
+            group_order[j] = tmp
+        }
+    }
+    // Compute per-group class distribution standard deviation for priority ordering.
+    let group_std: Vec<f64> = []
+    let inv_nc = 1.0 / nc.to_f64()
+    for g in 0..ng {
+        let base = g * nc
+        let sum_c: f64 = 0.0
+        for c in 0..nc { sum_c += group_y_counts[base + c].to_f64() }
+        let mean_c = sum_c * inv_nc
+        let sq: f64 = 0.0
+        for c in 0..nc {
+            let d = group_y_counts[base + c].to_f64() - mean_c
+            sq += d * d
+        }
+        group_std.push((sq * inv_nc).sqrt())
+    }
+    // Keep permutation rank as tie-breaker when shuffle is true.
+    let perm_rank = std.Vec.filled<u64>(ng, 0)
+    for pos in 0..ng {
+        perm_rank[group_order[pos]] = pos
+    }
+    group_order.sort_by { a, b =>
+        let sa = group_std[a]
+        let sb = group_std[b]
+        if sa > sb + 1e-12 {
+            .Less
+        } else if sb > sa + 1e-12 {
+            .Greater
+        } else if group_sizes[a] > group_sizes[b] {
+            .Less
+        } else if group_sizes[a] < group_sizes[b] {
+            .Greater
+        } else if perm_rank[a] < perm_rank[b] {
+            .Less
+        } else if perm_rank[a] > perm_rank[b] {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let k_splits = model.n_splits
+    let fold_y_counts = std.Vec.filled<u64>(k_splits * nc, 0)
+    let fold_sizes = std.Vec.filled<u64>(k_splits, 0)
+    let group_fold = std.Vec.filled<u64>(ng, 0)
+    let empty_folds = k_splits
+
+    for pos in 0..ng {
+        let g = group_order[pos]
+        let remaining_groups = ng - pos
+        let must_pick_empty = empty_folds > 0 && remaining_groups <= empty_folds
+        let g_base = g * nc
+        let best_f: u64 = 0
+        let best_cost: f64 = 0.0
+        let best_sz: u64 = 0
+        let have_best = false
+
+        for f in 0..k_splits {
+            if must_pick_empty && fold_sizes[f] > 0 { continue }
+            let f_base = f * nc
+            let cost: f64 = 0.0
+            for c in 0..nc {
+                let tc = total_y_counts[c].to_f64()
+                if tc > 0.0 {
+                    let fc = fold_y_counts[f_base + c].to_f64()
+                    let gc = group_y_counts[g_base + c].to_f64()
+                    cost += (2.0 * fc * gc + gc * gc) / (tc * tc)
+                }
+            }
+            if !have_best
+                || cost < best_cost - 1e-15
+                || ((cost - best_cost).abs() <= 1e-15 && fold_sizes[f] < best_sz)
+            {
+                have_best = true
+                best_f = f
+                best_cost = cost
+                best_sz = fold_sizes[f]
+            }
+        }
+        if fold_sizes[best_f] == 0 {
+            empty_folds -= 1
+        }
+        group_fold[g] = best_f
+        fold_sizes[best_f] += group_sizes[g]
+        let bf_base = best_f * nc
+        for c in 0..nc {
+            fold_y_counts[bf_base + c] += group_y_counts[g_base + c]
+        }
+    }
+
+    let folds: Vec<Fold> = []
+    for f in 0..k_splits {
+        let train: Vec<u64> = []
+        let test_idx: Vec<u64> = []
+        for i in 0..n {
+            if group_fold[group_of[i]] == f {
+                test_idx.push(i)
+            } else {
+                train.push(i)
+            }
+        }
+        folds.push(Fold { train_indices: train, test_indices: test_idx })
+    }
+    folds
+}
+
+// ===========================================================================
+// TimeSeriesSplit
+
+/// Expanding (or rolling via `max_train_size > 0`) causal temporal CV splitter.
+/// Guarantees every training index precedes every test index with at least
+/// `gap` skipped indices between the end of train and start of test.
+@derive(Copy)
+pub struct TimeSeriesSplit {
+    pub n_splits: u64 = 5
+    pub max_train_size: u64 = 0
+    pub test_size: u64 = 0
+    pub gap: u64 = 0
+}
+
+pub fn TimeSeriesSplit.split(model: TimeSeriesSplit, n_samples: u64) -> Vec<Fold> fails { bml.core.Error } {
+    if n_samples == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if model.n_splits < 2 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    let n_folds = model.n_splits + 1
+    let ts = if model.test_size > 0 {
+        model.test_size
+    } else {
+        n_samples / n_folds
+    }
+    if ts == 0 {
+        fail bml.core.Error.InvalidConfig { code: 2 }
+    }
+    let total_test = model.n_splits.checked_mul(ts) ?? 0
+    if total_test == 0 || total_test >= n_samples {
+        fail bml.core.Error.InvalidConfig { code: 2 }
+    }
+    let first_test_start = n_samples - total_test
+    if first_test_start <= model.gap {
+        fail bml.core.Error.InvalidConfig { code: 3 }
+    }
+    let folds: Vec<Fold> = []
+    for k in 0..model.n_splits {
+        let test_start = first_test_start + k * ts
+        let test_end = test_start + ts
+        let train_end = test_start - model.gap
+        let train_start = if model.max_train_size > 0 && train_end > model.max_train_size {
+            train_end - model.max_train_size
+        } else {
+            0
+        }
+        let train: Vec<u64> = []
+        for i in train_start..train_end {
+            train.push(i)
+        }
+        let test_idx: Vec<u64> = []
+        for i in test_start..test_end {
+            test_idx.push(i)
+        }
+        folds.push(Fold { train_indices: train, test_indices: test_idx })
+    }
+    folds
+}

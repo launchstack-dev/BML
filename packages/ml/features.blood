@@ -611,18 +611,39 @@ pub struct OneHotEncoder {
 }
 
 pub struct FittedOneHotEncoder {
-    priv categories: Vec<Vec<f64>>
+    priv cat_values: Vec<f64>
+    priv cat_offsets: Vec<u64>
+    priv out_offsets: Vec<u64>
     priv handle_unknown_ignore: bool
     priv drop_first: bool
     priv n_features_in: u64
     priv n_features_out_v: u64
 }
 
+priv fn ohe_find_sorted(cats: [f64], target: f64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = cats.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mv = cats[mid]
+        if mv == target {
+            return .Some(mid)
+        } else if mv < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
 pub fn OneHotEncoder.fit(model: OneHotEncoder, x: bml.array.Array) -> FittedOneHotEncoder fails { bml.core.Error } {
     validate_design_matrix(x)?
     let n = x.rows()
     let p = x.cols()
-    let categories: Vec<Vec<f64>> = []
+    let cat_values: Vec<f64> = []
+    let cat_offsets: Vec<u64> = [0]
+    let out_offsets: Vec<u64> = [0]
     let n_out: u64 = 0
     for j in 0..p {
         let col_vals: Vec<f64> = []
@@ -635,14 +656,20 @@ pub fn OneHotEncoder.fit(model: OneHotEncoder, x: bml.array.Array) -> FittedOneH
         } else {
             cats.len()
         }
+        for c in 0..cats.len() {
+            cat_values.push(cats[c])
+        }
+        cat_offsets.push(cat_values.len())
         n_out += width
-        categories.push(cats)
+        out_offsets.push(n_out)
     }
     if n_out == 0 {
         fail bml.core.Error.InvalidConfig { code: 69 }
     }
     FittedOneHotEncoder {
-        categories
+        cat_values
+        cat_offsets
+        out_offsets
         handle_unknown_ignore: model.handle_unknown_ignore
         drop_first: model.drop_first
         n_features_in: p
@@ -659,43 +686,53 @@ pub fn FittedOneHotEncoder.transform(f: FittedOneHotEncoder, x: bml.array.Array)
     s4_check_predict_x(x, f.n_features_in)?
     let rows = x.rows()
     let p = f.n_features_in
-    let out: Vec<f64> = []
+    let n_out = f.n_features_out_v
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
+    let cat_s = f.cat_values.view_of()
+    let out = std.Vec.filled<f64>(rows * n_out, 0.0)
+    let om = out.view_of_mut()
+    let start_c: u64 = if f.drop_first { 1 } else { 0 }
     for i in 0..rows {
+        let in_off = i * p
+        let out_row = i * n_out
         for j in 0..p {
-            let val = x.get(i, j)?
-            let cats = f.categories[j].clone()
-            let found = s4_class_index(cats, val)
-            match found {
+            let val = xv[in_off + j]
+            let c_lo = f.cat_offsets[j]
+            let c_hi = f.cat_offsets[j + 1]
+            let cats = cat_s[c_lo..c_hi]
+            match ohe_find_sorted(cats, val) {
                 .None => {
                     if !f.handle_unknown_ignore {
                         fail bml.core.Error.InvalidConfig { code: 70 }
                     }
-                    let start_c: u64 = if f.drop_first { 1 } else { 0 }
-                    if cats.len() > start_c {
-                        for _ in start_c..cats.len() {
-                            out.push(0.0)
-                        }
-                    }
                 }
                 .Some(idx) => {
-                    let start_c: u64 = if f.drop_first { 1 } else { 0 }
-                    if cats.len() > start_c {
-                        for c in start_c..cats.len() {
-                            out.push(if c == idx { 1.0 } else { 0.0 })
-                        }
+                    if idx >= start_c {
+                        let out_col = f.out_offsets[j] + (idx - start_c)
+                        om[out_row + out_col] = 1.0
                     }
                 }
             }
         }
     }
-    bml.array.Array.from_f64(rows, f.n_features_out_v, out)?
+    bml.array.Array.from_vec_f64(rows, n_out, move out)?
 }
 
 pub fn FittedOneHotEncoder.categories(f: FittedOneHotEncoder, col: u64) -> bml.array.Vector fails { bml.core.Error } {
     if col >= f.n_features_in {
         fail bml.core.Error.IndexOutOfBounds { index: col, len: f.n_features_in }
     }
-    bml.array.Vector.from_f64(f.categories[col].clone())
+    let lo = f.cat_offsets[col]
+    let hi = f.cat_offsets[col + 1]
+    let out: Vec<f64> = []
+    for k in lo..hi {
+        out.push(f.cat_values[k])
+    }
+    bml.array.Vector.from_f64(out)
 }
 
 pub fn FittedOneHotEncoder.n_features_out(f: FittedOneHotEncoder) -> u64 {

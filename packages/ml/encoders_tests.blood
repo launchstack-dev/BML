@@ -1,0 +1,148 @@
+namespace bml.ml
+
+test "GroupImputer fits per-group median and mean with global fallback" {
+    let nan = std.f64.NAN
+    // col 0: group id (1, 2); col 1 & col 2: numeric values with NaNs
+    let x_tr = bml.array.Array.from_f64(6, 3, [
+        1.0,  10.0, 100.0,
+        1.0,  12.0, 120.0,
+        1.0,  50.0,   nan,
+        2.0,   1.0,  10.0,
+        2.0,   3.0,  30.0,
+        2.0,   nan,  20.0,
+    ])?
+    let gi_med = (GroupImputer { group_col: 0, target_cols: [], strategy: .Median }).fit(x_tr)?
+    let z_tr = gi_med.transform(x_tr)?
+    // Group 1 median col 2 = (100 + 120) / 2 = 110.0; Group 2 median col 1 = (1 + 3) / 2 = 2.0
+    assert (z_tr.get(2, 2)? - 110.0).abs() < 1e-12
+    assert (z_tr.get(5, 1)? - 2.0).abs() < 1e-12
+
+    // Unseen group 99 and NaN group key fall back to global median of training fold
+    let x_te = bml.array.Array.from_f64(2, 3, [
+        99.0, nan, nan,
+         nan, nan, 5.0,
+    ])?
+    let z_te = gi_med.transform(x_te)?
+    // Global col 1 observed: [1, 3, 10, 12, 50] -> median 10.0
+    // Global col 2 observed: [10, 20, 30, 100, 120] -> median 30.0
+    assert (z_te.get(0, 1)? - 10.0).abs() < 1e-12
+    assert (z_te.get(0, 2)? - 30.0).abs() < 1e-12
+    assert (z_te.get(1, 1)? - 10.0).abs() < 1e-12
+    assert (z_te.get(1, 2)? - 5.0).abs() < 1e-12
+
+    let gi_mean = (GroupImputer { group_col: 0, target_cols: [1], strategy: .Mean }).fit(x_tr)?
+    let z_mean = gi_mean.transform(x_tr)?
+    assert (z_mean.get(5, 1)? - 2.0).abs() < 1e-12
+    // col 2 was not in target_cols so its NaN stays untouched
+    assert z_mean.get(2, 2)?.is_nan()
+}
+
+test "TargetEncoder inner-fold OOF has zero target leakage and smooths toward global mean" {
+    // 10 rows with two categories (10.0, 20.0) and unshuffled 5-fold inner CV:
+    // fold 0 holds out rows [0, 1]. Perturbing y[0] MUST NOT change oof[0, 0] bit-for-bit!
+    let x = bml.array.Array.from_f64(10, 1, [
+        10.0, 20.0, 10.0, 20.0, 10.0, 20.0, 10.0, 20.0, 10.0, 20.0,
+    ])?
+    let y1 = bml.array.Vector.from_f64([0.0, 10.0, 0.0, 10.0, 0.0, 10.0, 0.0, 10.0, 0.0, 10.0])
+    let y2 = bml.array.Vector.from_f64([9999.0, 10.0, 0.0, 10.0, 0.0, 10.0, 0.0, 10.0, 0.0, 10.0])
+
+    let te = TargetEncoder { smooth: 2.0, n_splits: 5, shuffle: false, seed: 0, auto_smooth: false }
+    let (fitted1, oof1) = te.fit_and_transform_oof(x, y1)?
+    let (_, oof2) = te.fit_and_transform_oof(x, y2)?
+
+    // Zero leakage proof: row 0 is held out in fold 0, so changing y[0] by +9999 leaves oof[0, 0] bit-identical!
+    assert std.f64.to_bits(oof1.get(0, 0)?) == std.f64.to_bits(oof2.get(0, 0)?)
+
+    // Verify exact Empirical Bayes formula on full fit:
+    // cat 10.0 has 5 rows of y=0.0, global mean=5.0, smooth=2.0 -> (5*0 + 2*5)/(5+2) = 10/7
+    // cat 20.0 has 5 rows of y=10.0 -> (5*10 + 2*5)/(5+2) = 60/7
+    let test_x = bml.array.Array.from_f64(3, 1, [10.0, 20.0, 999.0])?
+    let test_z = fitted1.transform(test_x)?
+    assert (test_z.get(0, 0)? - (10.0 / 7.0)).abs() < 1e-12
+    assert (test_z.get(1, 0)? - (60.0 / 7.0)).abs() < 1e-12
+    // Unseen category falls back to global mean 5.0
+    assert (test_z.get(2, 0)? - 5.0).abs() < 1e-12
+
+    // auto_smooth mode runs cleanly and preserves ordering
+    let te_auto = TargetEncoder { smooth: 0.0, n_splits: 5, shuffle: false, seed: 0, auto_smooth: true }
+    let (fa, oof_a) = te_auto.fit_and_transform_oof(x, y1)?
+    assert oof_a.get(0, 0)? < oof_a.get(1, 0)?
+    let za = fa.transform(test_x)?
+    assert za.get(0, 0)? < za.get(1, 0)?
+}
+
+test "OrdinalEncoder and FrequencyEncoder handle NaN and unseen categories" {
+    let nan = std.f64.NAN
+    let x = bml.array.Array.from_f64(5, 2, [
+        30.0, 1.0,
+        10.0, 2.0,
+        20.0, 1.0,
+        10.0, nan,
+         nan, 1.0,
+    ])?
+    let oe = (OrdinalEncoder { handle_unknown_value: true, unknown_value: -2.0, encoded_missing_value: -9.0 }).fit(x)?
+    let zo = oe.transform(bml.array.Array.from_f64(3, 2, [10.0, 2.0, 99.0, 1.0, nan, nan])?)?
+    assert zo.get(0, 0)? == 0.0 && zo.get(0, 1)? == 1.0
+    assert zo.get(1, 0)? == -2.0 && zo.get(1, 1)? == 0.0
+    assert zo.get(2, 0)? == -9.0 && zo.get(2, 1)? == -9.0
+
+    let fe = (FrequencyEncoder { normalize: true }).fit(x)?
+    let zf = fe.transform(bml.array.Array.from_f64(3, 2, [10.0, 1.0, 99.0, nan, 30.0, 2.0])?)?
+    assert (zf.get(0, 0)? - 0.4).abs() < 1e-12 && (zf.get(0, 1)? - 0.6).abs() < 1e-12
+    assert zf.get(1, 0)? == 0.0 && (zf.get(1, 1)? - 0.2).abs() < 1e-12
+    assert (zf.get(2, 0)? - 0.2).abs() < 1e-12 && (zf.get(2, 1)? - 0.2).abs() < 1e-12
+}
+
+test "CyclicalTransformer and SplineTransformer mathematical invariants" {
+    // CyclicalTransformer: hours 0, 6, 12, 18 with period 24 -> sin/cos unit circle
+    let x_hr = bml.array.Array.from_f64(4, 1, [0.0, 6.0, 12.0, 18.0])?
+    let cyc = CyclicalTransformer.uniform(24.0).fit(x_hr)?
+    assert cyc.n_features_out() == 2
+    let zc = cyc.transform(x_hr)?
+    assert zc.get(0, 0)?.abs() < 1e-12 && (zc.get(0, 1)? - 1.0).abs() < 1e-12
+    assert (zc.get(1, 0)? - 1.0).abs() < 1e-12 && zc.get(1, 1)?.abs() < 1e-12
+    assert zc.get(2, 0)?.abs() < 1e-12 && (zc.get(2, 1)? + 1.0).abs() < 1e-12
+    assert (zc.get(3, 0)? + 1.0).abs() < 1e-12 && zc.get(3, 1)?.abs() < 1e-12
+
+    // SplineTransformer: cubic B-splines with 5 knots -> 5 + 3 - 1 = 7 basis functions
+    // Partition of unity: sum_k B_k(x) == 1.0 everywhere on [x_min, x_max], including endpoints!
+    let x_sp = bml.array.Array.from_f64(9, 1, [0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0])?
+    let sp = (SplineTransformer {
+        n_knots: 5
+        degree: 3
+        knots: .Uniform
+        extrapolation: .Constant
+        include_bias: true
+    }).fit(x_sp)?
+    assert sp.n_features_out() == 7
+    let zs = sp.transform(x_sp)?
+    assert zs.shape() == (9, 7)
+    for i in 0..9 {
+        let sum_b: f64 = 0.0
+        for c in 0..7 {
+            let b = zs.get(i, c)?
+            assert b >= -1e-12 && b <= 1.0 + 1e-12
+            sum_b += b
+        }
+        assert (sum_b - 1.0).abs() < 1e-11
+    }
+
+    // Constant extrapolation clamps out-of-range queries to boundary basis values
+    let z_oob = sp.transform(bml.array.Array.from_f64(2, 1, [-5.0, 10.0])?)?
+    for c in 0..7 {
+        assert (z_oob.get(0, c)? - zs.get(0, c)?).abs() < 1e-12
+        assert (z_oob.get(1, c)? - zs.get(8, c)?).abs() < 1e-12
+    }
+
+    // Quantile knots + Linear extrapolation + include_bias=false
+    let sp_q = (SplineTransformer {
+        n_knots: 4
+        degree: 2
+        knots: .Quantile
+        extrapolation: .Linear
+        include_bias: false
+    }).fit(x_sp)?
+    assert sp_q.n_features_out() == 4
+    let zq = sp_q.transform(bml.array.Array.from_f64(2, 1, [-1.0, 5.0])?)?
+    assert zq.shape() == (2, 4)
+}

@@ -1,0 +1,122 @@
+namespace bml.ml
+
+test "ColumnTransformer combines numeric, missing, categorical, cyclical, and spline branches" {
+    let nan = std.f64.NAN
+    // 10 rows x 5 cols:
+    // col 0: numeric with NaN -> [SimpleImputer(Median), StandardScaler]
+    // col 1: categorical -> OneHotEncoder
+    // col 2: high-card category -> TargetEncoder (OOF)
+    // col 3: hour (0..24) -> CyclicalTransformer(24.0) (2 cols)
+    // col 4: nonlinear x -> SplineTransformer(n_knots=4, degree=2) (5 cols)
+    let x = bml.array.Array.from_f64(10, 5, [
+         1.0, 0.0, 10.0,  0.0, 0.0,
+         2.0, 1.0, 20.0,  6.0, 1.0,
+         nan, 0.0, 10.0, 12.0, 2.0,
+         4.0, 1.0, 20.0, 18.0, 3.0,
+         5.0, 0.0, 10.0,  0.0, 4.0,
+         6.0, 1.0, 20.0,  6.0, 0.5,
+         nan, 0.0, 10.0, 12.0, 1.5,
+         8.0, 1.0, 20.0, 18.0, 2.5,
+         9.0, 0.0, 10.0,  0.0, 3.5,
+        10.0, 1.0, 20.0,  6.0, 4.0,
+    ])?
+    let y = bml.array.Vector.from_f64([1.0, 10.0, 2.0, 12.0, 3.0, 14.0, 4.0, 16.0, 5.0, 18.0])
+
+    let ct = ColumnTransformer {
+        specs: [
+            ColumnSpec.chain([0], [.SimpleImputer(SimpleImputer { strategy: .Median }), .StandardScaler(StandardScaler {})]),
+            ColumnSpec.single([1], .OneHotEncoder(OneHotEncoder { handle_unknown_ignore: true })),
+            ColumnSpec.single([2], .TargetEncoder(TargetEncoder { smooth: 2.0, n_splits: 5, shuffle: false, seed: 0 })),
+            ColumnSpec.single([3], .CyclicalTransformer(CyclicalTransformer.uniform(24.0))),
+            ColumnSpec.single([4], .SplineTransformer(SplineTransformer { n_knots: 4, degree: 2, include_bias: true })),
+        ]
+        remainder: .Drop
+    }
+    let (fct, z_tr) = ct.fit_and_transform(x, .Some(y))?
+    // 1 + 2 + 1 + 2 + 5 = 11 output columns
+    assert fct.n_features_out() == 11
+    assert z_tr.shape() == (10, 11)
+    // Verify no NaNs remain after transform
+    for i in 0..10 {
+        for j in 0..11 {
+            assert z_tr.get(i, j)?.is_finite()
+        }
+    }
+    let z_te = fct.transform(x)?
+    assert z_te.shape() == (10, 11)
+}
+
+test "FeaturePipeline with NaN-containing X works end-to-end inside GroupKFold and KFold CV" {
+    let nan = std.f64.NAN
+    let rng = bml.core.SplitMix64.new(88)
+    let n: u64 = 60
+    let x_vals = std.Vec.with_capacity<f64>(n * 4)
+    let y_vals = std.Vec.with_capacity<f64>(n)
+    let g_vals = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let grp = (i / 6).to_f64()
+        let x0 = if (i % 5) == 0 { nan } else { rng.next_f64() * 4.0 - 2.0 }
+        let x1 = if (i % 2) == 0 { 10.0 } else { 20.0 }
+        let x2 = (i % 24).to_f64()
+        x_vals.push(grp)
+        x_vals.push(x0)
+        x_vals.push(x1)
+        x_vals.push(x2)
+        let x0_eff = if x0.is_nan() { 0.0 } else { x0 }
+        let cat_eff = if x1 == 10.0 { -3.0 } else { 4.0 }
+        y_vals.push(2.0 * x0_eff + cat_eff + 0.5 * grp)
+        g_vals.push(grp)
+    }
+    let x = bml.array.Array.from_vec_f64(n, 4, move x_vals)?
+    let y = bml.array.Vector.from_vec_f64(move y_vals)
+    let groups = bml.array.Vector.from_vec_f64(move g_vals)
+
+    // Pipeline 1: GroupImputer + ColumnTransformer(RobustScaler + FrequencyEncoder + Cyclical) + Ridge
+    let pipe_ridge = FeaturePipeline.with_estimator(
+        [
+            .Step(.GroupImputer(GroupImputer { group_col: 0, target_cols: [1], strategy: .Median })),
+            .ColumnTransformer(ColumnTransformer {
+                specs: [
+                    ColumnSpec.single([0, 1], .RobustScaler(RobustScaler {})),
+                    ColumnSpec.single([2], .TargetEncoder(TargetEncoder { smooth: 5.0, n_splits: 4, shuffle: true, seed: 1 })),
+                    ColumnSpec.single([3], .CyclicalTransformer(CyclicalTransformer.uniform(24.0))),
+                ]
+                remainder: .Drop
+            }),
+        ],
+        .Ridge(Ridge { alpha: 1.0 }),
+    )
+    let folds = (GroupKFold { n_splits: 5 }).split(groups)?
+    let scores = cross_val_score_feature_pipeline(pipe_ridge, x, y, folds)?
+    assert scores.len() == 5
+    assert scores.mean()? > 0.70
+
+    // Pipeline 2: HistGradientBoostingRegressor directly consuming NaN X inside KFold CV
+    let pipe_hgb = FeaturePipeline.estimator_only(
+        .HistGradientBoostingRegressor(HistGradientBoostingRegressor {
+            n_estimators: 35
+            learning_rate: 0.15
+            max_leaves: 10
+            min_samples_leaf: 3
+            l2_regularization: 0.5
+            seed: 42
+        }),
+    )
+    let kfolds = (KFold { n_splits: 3, shuffle: true, seed: 7 }).split(n)?
+    let hgb_scores = cross_val_score_feature_pipeline(pipe_hgb, x, y, kfolds)?
+    assert hgb_scores.mean()? > 0.80
+
+    // Transformer-only FeaturePipeline works via fit_unsupervised + transform
+    let trans_only = FeaturePipeline.transformer([
+        .Step(.SimpleImputer(SimpleImputer { strategy: .Mean })),
+        .Step(.MinMaxScaler(MinMaxScaler {})),
+    ])
+    let ft = trans_only.fit_unsupervised(x)?
+    let z = ft.transform(x)?
+    assert z.shape() == (n, 4)
+    for i in 0..n {
+        for j in 0..4 {
+            assert z.get(i, j)? >= -1e-12 && z.get(i, j)? <= 1.0 + 1e-12
+        }
+    }
+}

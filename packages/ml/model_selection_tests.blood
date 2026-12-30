@@ -277,3 +277,127 @@ test "model selection: StratifiedKFold shuffle determinism and errors" {
     }
     assert non_finite
 }
+
+test "model selection: GroupKFold keeps groups strictly disjoint and balanced" {
+    // 5 groups of sizes 4, 3, 2, 2, 1 (total 12 samples) across 3 folds.
+    let groups = bml.array.Vector.from_f64([
+        10.0, 10.0, 10.0, 10.0,
+        20.0, 20.0, 20.0,
+        30.0, 30.0,
+        40.0, 40.0,
+        50.0,
+    ])
+    let folds = (GroupKFold { n_splits: 3 }).split(groups)?
+    assert folds.len() == 3
+    for f in 0..3 {
+        assert folds[f].test_indices.len() == 4
+        assert folds[f].train_indices.len() == 8
+        // Verify zero group overlap between train and test.
+        for ti in 0..folds[f].test_indices.len() {
+            let tg = groups.get(folds[f].test_indices[ti])?
+            for tr in 0..folds[f].train_indices.len() {
+                assert groups.get(folds[f].train_indices[tr])? != tg
+            }
+        }
+    }
+    for i in 0..12 {
+        let seen: u64 = 0
+        for f in 0..3 {
+            if msf_has(folds[f].test_indices, i) { seen += 1 }
+        }
+        assert seen == 1
+    }
+
+    // Too few unique groups fails InvalidConfig
+    let two_groups = bml.array.Vector.from_f64([1.0, 1.0, 2.0, 2.0])
+    let too_few = try {
+        let _ = (GroupKFold { n_splits: 3 }).split(two_groups)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 2 } => true,
+        err => fail err,
+    }
+    assert too_few
+}
+
+test "model selection: StratifiedGroupKFold preserves group disjointness and class balance" {
+    // 6 groups of size 2: 3 pure class-0 groups, 3 pure class-1 groups -> 3 folds get 1 of each!
+    let y = bml.array.Vector.from_f64([
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+    ])
+    let groups = bml.array.Vector.from_f64([
+        1.0, 1.0, 2.0, 2.0, 3.0, 3.0,
+        4.0, 4.0, 5.0, 5.0, 6.0, 6.0,
+    ])
+    let folds = (StratifiedGroupKFold { n_splits: 3, shuffle: false, seed: 0 }).split(y, groups)?
+    assert folds.len() == 3
+    for f in 0..3 {
+        assert folds[f].test_indices.len() == 4
+        assert msf_count_label(y, folds[f].test_indices, 0.0) == 2
+        assert msf_count_label(y, folds[f].test_indices, 1.0) == 2
+        for ti in 0..folds[f].test_indices.len() {
+            let tg = groups.get(folds[f].test_indices[ti])?
+            for tr in 0..folds[f].train_indices.len() {
+                assert groups.get(folds[f].train_indices[tr])? != tg
+            }
+        }
+    }
+
+    // Seeded shuffle determinism
+    let s1 = (StratifiedGroupKFold { n_splits: 3, shuffle: true, seed: 77 }).split(y, groups)?
+    let s2 = (StratifiedGroupKFold { n_splits: 3, shuffle: true, seed: 77 }).split(y, groups)?
+    for f in 0..3 {
+        assert s1[f].test_indices.len() == s2[f].test_indices.len()
+        for k in 0..s1[f].test_indices.len() {
+            assert s1[f].test_indices[k] == s2[f].test_indices[k]
+        }
+    }
+
+    // Mismatched y/groups length fails DimensionMismatch
+    let bad_len = try {
+        let _ = (StratifiedGroupKFold { n_splits: 2 }).split(y, bml.array.Vector.from_f64([1.0, 2.0]))?
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 12, rhs: 2 } => true,
+        err => fail err,
+    }
+    assert bad_len
+}
+
+test "model selection: TimeSeriesSplit expanding, rolling max_train_size, and gap" {
+    let folds = (TimeSeriesSplit { n_splits: 3 }).split(10)?
+    assert folds.len() == 3
+    // n_samples=10, n_splits=3 -> test_size=2, test starts at 4, 6, 8
+    assert folds[0].train_indices.len() == 4 && folds[0].test_indices.len() == 2
+    assert folds[0].train_indices[3] == 3 && folds[0].test_indices[0] == 4
+    assert folds[1].train_indices.len() == 6 && folds[1].test_indices.len() == 2
+    assert folds[1].train_indices[5] == 5 && folds[1].test_indices[0] == 6
+    assert folds[2].train_indices.len() == 8 && folds[2].test_indices.len() == 2
+    assert folds[2].train_indices[7] == 7 && folds[2].test_indices[0] == 8
+
+    // Rolling window with max_train_size=3 and gap=1
+    let rolling = (TimeSeriesSplit { n_splits: 3, max_train_size: 3, test_size: 2, gap: 1 }).split(12)?
+    assert rolling.len() == 3
+    // test_starts: 6, 8, 10; train_ends: 5, 7, 9; train_starts: 2, 4, 6
+    assert rolling[0].train_indices[0] == 2 && rolling[0].train_indices[2] == 4 && rolling[0].test_indices[0] == 6
+    assert rolling[1].train_indices[0] == 4 && rolling[1].train_indices[2] == 6 && rolling[1].test_indices[0] == 8
+    assert rolling[2].train_indices[0] == 6 && rolling[2].train_indices[2] == 8 && rolling[2].test_indices[0] == 10
+    for f in 0..3 {
+        assert rolling[f].train_indices.len() == 3
+        assert rolling[f].test_indices.len() == 2
+        let last_tr = rolling[f].train_indices[rolling[f].train_indices.len() - 1]
+        let first_te = rolling[f].test_indices[0]
+        assert last_tr + 1 < first_te
+    }
+
+    // Gap too large fails InvalidConfig
+    let bad_gap = try {
+        let _ = (TimeSeriesSplit { n_splits: 3, test_size: 2, gap: 4 }).split(10)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 3 } => true,
+        err => fail err,
+    }
+    assert bad_gap
+}

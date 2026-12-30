@@ -813,6 +813,115 @@ pub fn RandomForestClassifier.fit(model: RandomForestClassifier, x: bml.array.Ar
     }
 }
 
+struct RfClsTreeResult {
+    nodes: Vec<TreeNode>
+    node_probs: Vec<f64>
+    importances: Vec<f64>
+}
+
+struct RfRegTreeResult {
+    nodes: Vec<TreeNode>
+    importances: Vec<f64>
+}
+
+/// Deterministic parallel `RandomForestClassifier` fit over `std.tasks.Tasks`.
+/// Produces bit-identical IEEE-754 output across `Tasks.Deterministic` (1T),
+/// `PoolTasks` (multi-core), and sequential `RandomForestClassifier.fit`.
+pub fn RandomForestClassifier.fit_par(
+    model: RandomForestClassifier,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedRandomForestClassifier needs { std.tasks.Tasks } fails { bml.core.Error } {
+    if model.n_estimators == 0 {
+        fail bml.core.Error.InvalidConfig { code: 40 }
+    }
+    if model.criterion > 1 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    tree_check_shared(model.min_samples_split, model.min_samples_leaf)?
+    validate_targets(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    let k_feat = ens_resolve_max_features(p, model.max_features)?
+    let yv = s4_vector_values(y)
+    let classes = s4_sorted_unique(yv)
+    let nc = classes.len()
+    let y_class: Vec<u64> = []
+    for i in 0..n {
+        let idx: u64 = 0
+        for c in 0..nc {
+            if classes[c] == yv[i] {
+                idx = c
+            }
+        }
+        y_class.push(idx)
+    }
+    let x_col = tree_extract_colmajor(x)
+    let xcs = x_col.view_of()
+    let global_order = tree_presort_columns(xcs, n, p)
+    let gos = global_order.view_of()
+    let ycs = y_class.view_of()
+    let cs = classes.view_of()
+    let seed = model.seed
+    let criterion = model.criterion
+    let max_depth = model.max_depth
+    let min_samples_split = model.min_samples_split
+    let min_samples_leaf = model.min_samples_leaf
+
+    let tree_ids = std.Vec.with_capacity<u64>(model.n_estimators)
+    for t in 0..model.n_estimators { tree_ids.push(t) }
+    let results = std.tasks.par_map(tree_ids.view_of(), { t =>
+        let rng = bml.core.SplitMix64.new(seed.wrapping_add(t))
+        let sample_mult = std.Vec.filled<u64>(n, 0)
+        let unique_samples = std.Vec.with_capacity<u64>(n)
+        let active_mult = std.Vec.filled<u64>(n, 0)
+        let work_cls = std.Vec.filled<ClsItem>(n, ClsItem { x: 0.0, cls: 0, w: 0 })
+        let counts = std.Vec.filled<u64>(nc, 0)
+        let left_counts = std.Vec.filled<u64>(nc, 0)
+        let right_counts = std.Vec.filled<u64>(nc, 0)
+        let _ = ens_bootstrap_counts(n, n, mut rng, mut sample_mult.view_of_mut(), mut unique_samples)
+        let n_u = unique_samples.len()
+        let (nodes, nprobs, imp) = ens_fit_tree_classifier(
+            xcs,
+            gos,
+            n,
+            p,
+            ycs,
+            cs,
+            mut unique_samples.view_of_mut(),
+            n_u,
+            sample_mult.view_of(),
+            criterion,
+            max_depth,
+            min_samples_split,
+            min_samples_leaf,
+            k_feat,
+            mut rng,
+            mut active_mult.view_of_mut(),
+            mut work_cls.view_of_mut(),
+            mut counts.view_of_mut(),
+            mut left_counts.view_of_mut(),
+            mut right_counts.view_of_mut()
+        )
+        RfClsTreeResult { nodes, node_probs: nprobs, importances: imp }
+    })
+    let trees: Vec<Vec<TreeNode>> = []
+    let tree_probs: Vec<Vec<f64>> = []
+    let imp_acc = std.Vec.filled<f64>(p, 0.0)
+    for res in move results {
+        for j in 0..p { imp_acc[j] += res.importances[j] }
+        trees.push(move res.nodes)
+        tree_probs.push(move res.node_probs)
+    }
+    FittedRandomForestClassifier {
+        trees
+        tree_probs
+        classes
+        n_features: p
+        importances: ens_normalize_importances(imp_acc)
+    }
+}
+
 pub fn FittedRandomForestClassifier.predict(f: FittedRandomForestClassifier, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
     ens_forest_vote_predict(f.trees, f.tree_probs, f.classes, f.n_features, x)?
 }
@@ -882,6 +991,76 @@ pub fn RandomForestRegressor.fit(model: RandomForestRegressor, x: bml.array.Arra
         let norm_imp = ens_normalize_importances(raw_imp.view_of())
         for j in 0..p { imp_acc[j] += norm_imp[j] }
         trees.push(move nodes)
+    }
+    FittedRandomForestRegressor {
+        trees
+        n_features: p
+        importances: ens_normalize_importances(imp_acc)
+    }
+}
+
+/// Deterministic parallel `RandomForestRegressor` fit over `std.tasks.Tasks`.
+/// Produces bit-identical IEEE-754 output across `Tasks.Deterministic` (1T),
+/// `PoolTasks` (multi-core), and sequential `RandomForestRegressor.fit`.
+pub fn RandomForestRegressor.fit_par(
+    model: RandomForestRegressor,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedRandomForestRegressor needs { std.tasks.Tasks } fails { bml.core.Error } {
+    if model.n_estimators == 0 {
+        fail bml.core.Error.InvalidConfig { code: 40 }
+    }
+    tree_check_shared(model.min_samples_split, model.min_samples_leaf)?
+    validate_targets(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    let k_feat = ens_resolve_max_features(p, model.max_features)?
+    let yv = s4_vector_values(y)
+    let x_col = tree_extract_colmajor(x)
+    let xcs = x_col.view_of()
+    let global_order = tree_presort_columns(xcs, n, p)
+    let gos = global_order.view_of()
+    let ys = yv.view_of()
+    let seed = model.seed
+    let max_depth = model.max_depth
+    let min_samples_split = model.min_samples_split
+    let min_samples_leaf = model.min_samples_leaf
+
+    let tree_ids = std.Vec.with_capacity<u64>(model.n_estimators)
+    for t in 0..model.n_estimators { tree_ids.push(t) }
+    let results = std.tasks.par_map(tree_ids.view_of(), { t =>
+        let rng = bml.core.SplitMix64.new(seed.wrapping_add(t))
+        let sample_mult = std.Vec.filled<u64>(n, 0)
+        let unique_samples = std.Vec.with_capacity<u64>(n)
+        let active_mult = std.Vec.filled<u64>(n, 0)
+        let work_reg = std.Vec.filled<RegItem>(n, RegItem { x: 0.0, wy: 0.0, w: 0 })
+        let _ = ens_bootstrap_counts(n, n, mut rng, mut sample_mult.view_of_mut(), mut unique_samples)
+        let n_u = unique_samples.len()
+        let (nodes, raw_imp) = ens_fit_tree_regressor(
+            xcs,
+            gos,
+            n,
+            p,
+            ys,
+            mut unique_samples.view_of_mut(),
+            n_u,
+            sample_mult.view_of(),
+            max_depth,
+            min_samples_split,
+            min_samples_leaf,
+            k_feat,
+            mut rng,
+            mut active_mult.view_of_mut(),
+            mut work_reg.view_of_mut()
+        )
+        let norm_imp = ens_normalize_importances(raw_imp.view_of())
+        RfRegTreeResult { nodes, importances: norm_imp }
+    })
+    let trees: Vec<Vec<TreeNode>> = []
+    let imp_acc = std.Vec.filled<f64>(p, 0.0)
+    for res in move results {
+        for j in 0..p { imp_acc[j] += res.importances[j] }
+        trees.push(move res.nodes)
     }
     FittedRandomForestRegressor {
         trees

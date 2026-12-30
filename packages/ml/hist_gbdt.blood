@@ -1,0 +1,2753 @@
+namespace bml.ml
+
+// Modern histogram second-order gradient boosted decision trees (LightGBM /
+// scikit-learn HistGradientBoosting style):
+// - 256-bin u8 quantile binning (exact empirical quantiles for n <= 2048,
+//   streaming `sketch.Kll` for n > 2048) with bin 255 reserved for `NaN`
+// - Learned optimal left/right missing-value routing per split
+// - Parent-minus-smaller-child (grad, hess, count) histogram subtraction
+// - Leaf-wise best-first `max_leaves` growth with optional `max_depth` cap
+// - Second-order Newton leaf weights `-G / (H + l2_regularization)`
+// - Subsample and feature colsample via explicit `bml.core.SplitMix64`
+// - Optional validation split + `n_iter_no_change` early stopping with best
+//   iteration restoration
+// - Sealed `BMW3` / `BML1` persistence and deterministic `std.tasks` `fit_par`
+
+priv const HIST_MISSING_BIN: u8 = 255u8
+priv const HIST_NUM_BINS: u64 = 256u64
+priv const HIST_KLL_THRESHOLD: u64 = 2048u64
+priv const W3C_TAG_HIST_GBDT_REG: u32 = 16u32
+priv const W3C_TAG_HIST_GBDT_CLF: u32 = 17u32
+
+/// Regression loss function for `HistGradientBoostingRegressor`.
+@derive(Copy)
+pub enum HistLoss {
+    SquaredError
+    Huber { delta: f64 }
+}
+
+/// Histogram-based second-order gradient boosting regressor supporting MSE and
+/// Huber losses, native `NaN` routing, leaf-wise growth, and early stopping.
+pub struct HistGradientBoostingRegressor {
+    pub loss: HistLoss = .SquaredError
+    pub n_estimators: u64 = 100
+    pub learning_rate: f64 = 0.1
+    pub max_leaves: u64 = 31
+    pub max_depth: u64 = 0
+    pub max_bins: u64 = 255
+    pub l2_regularization: f64 = 0.0
+    pub min_samples_leaf: u64 = 20
+    pub min_hessian_leaf: f64 = 1e-3
+    pub min_split_gain: f64 = 0.0
+    pub subsample: f64 = 1.0
+    pub colsample_bytree: f64 = 1.0
+    pub validation_fraction: f64 = 0.0
+    pub n_iter_no_change: u64 = 0
+    pub tol: f64 = 1e-7
+    pub seed: u64 = 0
+}
+
+/// Histogram-based second-order gradient boosting classifier supporting binary
+/// and multiclass log-loss with calibrated `predict_proba` and native `NaN`
+/// routing.
+pub struct HistGradientBoostingClassifier {
+    pub n_estimators: u64 = 100
+    pub learning_rate: f64 = 0.1
+    pub max_leaves: u64 = 31
+    pub max_depth: u64 = 0
+    pub max_bins: u64 = 255
+    pub l2_regularization: f64 = 0.0
+    pub min_samples_leaf: u64 = 20
+    pub min_hessian_leaf: f64 = 1e-3
+    pub min_split_gain: f64 = 0.0
+    pub subsample: f64 = 1.0
+    pub colsample_bytree: f64 = 1.0
+    pub validation_fraction: f64 = 0.0
+    pub n_iter_no_change: u64 = 0
+    pub tol: f64 = 1e-7
+    pub seed: u64 = 0
+}
+
+@derive(Copy)
+struct HistTreeNode {
+    is_leaf: bool
+    missing_go_left: bool
+    feature: u64
+    threshold: f64
+    left: u64
+    right: u64
+    value: f64
+}
+
+@derive(Copy)
+struct HistTreeConfig {
+    max_leaves: u64
+    max_depth: u64
+    l2_regularization: f64
+    min_samples_leaf: u64
+    min_hessian_leaf: f64
+    min_split_gain: f64
+}
+
+@derive(Copy)
+struct HistSplitCandidate {
+    found: bool
+    missing_go_left: bool
+    feature: u64
+    bin: u64
+    threshold: f64
+    gain: f64
+}
+
+struct HistFeatureBin {
+    g: Vec<f64>
+    h: Vec<f64>
+    c: Vec<u64>
+    best: HistSplitCandidate
+}
+
+struct HistLeafEntry {
+    node_id: u64
+    start: u64
+    end: u64
+    depth: u64
+    sum_g: f64
+    sum_h: f64
+    count: u64
+    hist: Vec<HistFeatureBin>
+    best: HistSplitCandidate
+}
+
+struct HistBinMapper {
+    thresholds: Vec<f64>
+    thresh_offsets: Vec<u64>
+    n_bins: Vec<u64>
+}
+
+/// Fitted histogram gradient boosting regressor.
+pub struct FittedHistGradientBoostingRegressor {
+    priv trees: Vec<Vec<HistTreeNode>>
+    priv init_prediction_v: f64
+    priv learning_rate_v: f64
+    priv n_features_v: u64
+    priv n_iter_v: u64
+    priv best_iteration_v: u64
+    priv importances_v: Vec<f64>
+}
+
+/// Fitted histogram gradient boosting classifier.
+pub struct FittedHistGradientBoostingClassifier {
+    priv trees: Vec<Vec<HistTreeNode>>
+    priv init_raw_v: Vec<f64>
+    priv classes_v: Vec<f64>
+    priv learning_rate_v: f64
+    priv n_features_v: u64
+    priv n_iter_v: u64
+    priv best_iteration_v: u64
+    priv importances_v: Vec<f64>
+}
+
+// ===========================================================================
+// Validation and math helpers
+
+priv fn hist_validate_common(
+    n_estimators: u64,
+    learning_rate: f64,
+    max_leaves: u64,
+    max_bins: u64,
+    l2_regularization: f64,
+    min_samples_leaf: u64,
+    min_hessian_leaf: f64,
+    min_split_gain: f64,
+    subsample: f64,
+    colsample_bytree: f64,
+    validation_fraction: f64,
+    tol: f64,
+) -> () fails { bml.core.Error } {
+    if n_estimators == 0 {
+        fail bml.core.Error.InvalidConfig { code: 40 }
+    }
+    if !learning_rate.is_finite() || learning_rate <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 43 }
+    }
+    if max_leaves < 2 {
+        fail bml.core.Error.InvalidConfig { code: 44 }
+    }
+    if max_bins < 2 || max_bins > 255 {
+        fail bml.core.Error.InvalidConfig { code: 45 }
+    }
+    if !l2_regularization.is_finite() || l2_regularization < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 46 }
+    }
+    if min_samples_leaf < 1 {
+        fail bml.core.Error.InvalidConfig { code: 47 }
+    }
+    if !min_hessian_leaf.is_finite() || min_hessian_leaf < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 48 }
+    }
+    if !min_split_gain.is_finite() || min_split_gain < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 49 }
+    }
+    if !subsample.is_finite() || subsample <= 0.0 || subsample > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 50 }
+    }
+    if !colsample_bytree.is_finite() || colsample_bytree <= 0.0 || colsample_bytree > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 51 }
+    }
+    if !validation_fraction.is_finite() || validation_fraction < 0.0 || validation_fraction >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 52 }
+    }
+    if !tol.is_finite() || tol < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 53 }
+    }
+}
+
+@inline(always)
+priv fn hist_sigmoid(z: f64) -> f64 {
+    if z >= 0.0 {
+        1.0 / (1.0 + (-z).exp())
+    } else {
+        let e = z.exp()
+        e / (1.0 + e)
+    }
+}
+
+@inline(always)
+priv fn hist_leaf_weight(sum_g: f64, sum_h: f64, l2_reg: f64) -> f64 {
+    let denom = sum_h + l2_reg
+    if denom <= 1e-30 {
+        0.0
+    } else {
+        -sum_g / denom
+    }
+}
+
+@inline(always)
+priv fn hist_empty_split() -> HistSplitCandidate {
+    HistSplitCandidate {
+        found: false
+        missing_go_left: true
+        feature: 0
+        bin: 0
+        threshold: 0.0
+        gain: 0.0
+    }
+}
+
+// ===========================================================================
+// 256-bin u8 quantile mapper (exact empirical quantiles or sketch.Kll)
+
+priv fn hist_dedup_strictly_increasing(values: [f64], max_val: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..values.len() {
+        let v = values[i]
+        if v.is_finite() && v < max_val {
+            if out.len() == 0 || v > out[out.len() - 1] {
+                out.push(v)
+            }
+        }
+    }
+    out
+}
+
+priv fn hist_column_thresholds(
+    col_finite: [f64],
+    max_bins: u64,
+    seed: u64,
+) -> Vec<f64> fails { bml.core.Error } {
+    let m = col_finite.len()
+    if m <= 1 {
+        return []
+    }
+    if m > HIST_KLL_THRESHOLD {
+        let kll = try {
+            sketch.Kll.new(200u16, seed)?
+        } catch {
+            err => {
+                let _ = err
+                fail bml.core.Error.InvalidConfig { code: 55 }
+            }
+        }
+        try {
+            kll.add_slice(col_finite)?
+        } catch {
+            err => {
+                let _ = err
+                fail bml.core.Error.InvalidConfig { code: 55 }
+            }
+        }
+        let max_v = try {
+            kll.max()?
+        } catch {
+            err => {
+                let _ = err
+                fail bml.core.Error.InvalidConfig { code: 55 }
+            }
+        }
+        let min_v = try {
+            kll.min()?
+        } catch {
+            err => {
+                let _ = err
+                fail bml.core.Error.InvalidConfig { code: 55 }
+            }
+        }
+        if min_v == max_v {
+            return []
+        }
+        let n_cuts = max_bins - 1
+        let qs = std.Vec.with_capacity<f64>(n_cuts)
+        let denom = max_bins.to_f64()
+        for k in 0..n_cuts {
+            qs.push((k + 1).to_f64() / denom)
+        }
+        let raw_q = try {
+            kll.quantiles(qs.view_of())?
+        } catch {
+            err => {
+                let _ = err
+                fail bml.core.Error.InvalidConfig { code: 55 }
+            }
+        }
+        return hist_dedup_strictly_increasing(raw_q.view_of(), max_v)
+    }
+
+    let sorted = col_finite.to_vec()
+    std.slice.sort_unstable_by<f64>(mut sorted.view_of_mut(), { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    let min_v = sorted[0]
+    let max_v = sorted[m - 1]
+    if min_v == max_v {
+        return []
+    }
+    let uniq: Vec<f64> = [sorted[0]]
+    for i in 1..m {
+        if sorted[i] > uniq[uniq.len() - 1] {
+            uniq.push(sorted[i])
+        }
+    }
+    if uniq.len() <= max_bins {
+        let mids = std.Vec.with_capacity<f64>(uniq.len() - 1)
+        for k in 0..(uniq.len() - 1) {
+            mids.push(tree_split_midpoint(uniq[k], uniq[k + 1]))
+        }
+        return mids
+    }
+    let n_cuts = max_bins - 1
+    let cuts = std.Vec.with_capacity<f64>(n_cuts)
+    let denom = max_bins.to_f64()
+    let last_idx = (m - 1).to_f64()
+    for k in 0..n_cuts {
+        let pos = ((k + 1).to_f64() / denom) * last_idx
+        let lo = pos.floor().to_u64()
+        let hi = if lo + 1 < m { lo + 1 } else { m - 1 }
+        let frac = pos - lo.to_f64()
+        let v = sorted[lo] + frac * (sorted[hi] - sorted[lo])
+        cuts.push(v)
+    }
+    hist_dedup_strictly_increasing(cuts.view_of(), max_v)
+}
+
+@inline(always)
+priv fn hist_find_bin(thresholds: [f64], value: f64) -> u8 {
+    if value.is_nan() {
+        return HIST_MISSING_BIN
+    }
+    let lo: u64 = 0
+    let hi = thresholds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if value <= thresholds[mid] {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    lo.to_u8()
+}
+
+priv fn hist_fit_and_bin(
+    x_col: [f64],
+    n: u64,
+    p: u64,
+    max_bins: u64,
+    seed: u64,
+) -> (HistBinMapper, Vec<u8>) fails { bml.core.Error } {
+    let thresholds: Vec<f64> = []
+    let thresh_offsets: Vec<u64> = [0]
+    let n_bins: Vec<u64> = []
+    let x_binned = std.Vec.filled<u8>(p * n, 0u8)
+    let bm = x_binned.view_of_mut()
+
+    for j in 0..p {
+        let col_base = j * n
+        let finite_vals = std.Vec.with_capacity<f64>(n)
+        for i in 0..n {
+            let v = x_col[col_base + i]
+            if !v.is_nan() {
+                finite_vals.push(v)
+            }
+        }
+        let col_thresh = hist_column_thresholds(finite_vals.view_of(), max_bins, seed ^ (j.wrapping_mul(0x9E3779B97F4A7C15u64)))?
+        let t_lo = thresholds.len()
+        for t in 0..col_thresh.len() {
+            thresholds.push(col_thresh[t])
+        }
+        let t_hi = thresholds.len()
+        thresh_offsets.push(t_hi)
+        n_bins.push(col_thresh.len() + 1)
+        let ts = thresholds.view_of()[t_lo..t_hi]
+        for i in 0..n {
+            bm[col_base + i] = hist_find_bin(ts, x_col[col_base + i])
+        }
+    }
+    (HistBinMapper { thresholds, thresh_offsets, n_bins }, x_binned)
+}
+
+// ===========================================================================
+// Per-feature histogram construction, subtraction, and split evaluation
+
+priv fn hist_eval_feature_split(
+    feature: u64,
+    n_bins_f: u64,
+    thresholds_f: [f64],
+    g: [f64],
+    h: [f64],
+    c: [u64],
+    sum_g: f64,
+    sum_h: f64,
+    count: u64,
+    config: HistTreeConfig,
+) -> HistSplitCandidate {
+    let best = hist_empty_split()
+    let l2 = config.l2_regularization
+    let min_n = config.min_samples_leaf
+    let min_h = config.min_hessian_leaf
+    let min_gain = config.min_split_gain
+    let parent_denom = sum_h + l2
+    if parent_denom <= 1e-30 {
+        return best
+    }
+    let parent_score = (sum_g * sum_g) / parent_denom
+
+    let g_nan = g[255]
+    let h_nan = h[255]
+    let c_nan = c[255]
+    let g_fin = sum_g - g_nan
+    let h_fin = sum_h - h_nan
+    let c_fin = count - c_nan
+
+    let gl: f64 = 0.0
+    let hl: f64 = 0.0
+    let cl: u64 = 0
+
+    let max_b = if n_bins_f > 0 { n_bins_f - 1 } else { 0 }
+    for b in 0..max_b {
+        gl += g[b]
+        hl += h[b]
+        cl += c[b]
+        let gr = g_fin - gl
+        let hr = h_fin - hl
+        let cr = c_fin - cl
+
+        if c_nan == 0 {
+            if cl >= min_n && cr >= min_n && hl >= min_h && hr >= min_h {
+                let gain = 0.5 * ((gl * gl) / (hl + l2) + (gr * gr) / (hr + l2) - parent_score) - min_gain
+                if gain > 0.0 && (!best.found || gain > best.gain + 1e-15) {
+                    best = HistSplitCandidate {
+                        found: true
+                        missing_go_left: cl >= cr
+                        feature
+                        bin: b
+                        threshold: thresholds_f[b]
+                        gain
+                    }
+                }
+            }
+        } else {
+            // Option A: route NaN to LEFT
+            let gl_a = gl + g_nan
+            let hl_a = hl + h_nan
+            let cl_a = cl + c_nan
+            if cl_a >= min_n && cr >= min_n && hl_a >= min_h && hr >= min_h {
+                let gain_a = 0.5 * ((gl_a * gl_a) / (hl_a + l2) + (gr * gr) / (hr + l2) - parent_score) - min_gain
+                if gain_a > 0.0 && (!best.found || gain_a > best.gain + 1e-15) {
+                    best = HistSplitCandidate {
+                        found: true
+                        missing_go_left: true
+                        feature
+                        bin: b
+                        threshold: thresholds_f[b]
+                        gain: gain_a
+                    }
+                }
+            }
+            // Option B: route NaN to RIGHT
+            let gr_b = gr + g_nan
+            let hr_b = hr + h_nan
+            let cr_b = cr + c_nan
+            if cl >= min_n && cr_b >= min_n && hl >= min_h && hr_b >= min_h {
+                let gain_b = 0.5 * ((gl * gl) / (hl + l2) + (gr_b * gr_b) / (hr_b + l2) - parent_score) - min_gain
+                if gain_b > 0.0 && (!best.found || gain_b > best.gain + 1e-15) {
+                    best = HistSplitCandidate {
+                        found: true
+                        missing_go_left: false
+                        feature
+                        bin: b
+                        threshold: thresholds_f[b]
+                        gain: gain_b
+                    }
+                }
+            }
+        }
+    }
+
+    // Pure missingness split: all finite values go left (<= f64::MAX), NaN goes right.
+    if c_nan >= min_n && c_fin >= min_n && h_nan >= min_h && h_fin >= min_h {
+        let gain_m = 0.5 * ((g_fin * g_fin) / (h_fin + l2) + (g_nan * g_nan) / (h_nan + l2) - parent_score) - min_gain
+        if gain_m > 0.0 && (!best.found || gain_m > best.gain + 1e-15) {
+            best = HistSplitCandidate {
+                found: true
+                missing_go_left: false
+                feature
+                bin: max_b
+                threshold: std.f64.MAX
+                gain: gain_m
+            }
+        }
+    }
+
+    best
+}
+
+priv fn hist_build_feature(
+    feature: u64,
+    n_bins_f: u64,
+    thresholds_f: [f64],
+    x_binned_col: [u8],
+    grad: [f64],
+    hess: [f64],
+    samples: [u64],
+    sum_g: f64,
+    sum_h: f64,
+    count: u64,
+    config: HistTreeConfig,
+) -> HistFeatureBin {
+    let g = std.Vec.filled<f64>(HIST_NUM_BINS, 0.0)
+    let h = std.Vec.filled<f64>(HIST_NUM_BINS, 0.0)
+    let c = std.Vec.filled<u64>(HIST_NUM_BINS, 0)
+    let gm = g.view_of_mut()
+    let hm = h.view_of_mut()
+    let cm = c.view_of_mut()
+    let t: u64 = 0
+    let m = samples.len()
+    while t < m {
+        let idx = samples[t]
+        let b = x_binned_col[idx].to_u64()
+        gm[b] += grad[idx]
+        hm[b] += hess[idx]
+        cm[b] += 1
+        t += 1
+    }
+    let best = hist_eval_feature_split(
+        feature,
+        n_bins_f,
+        thresholds_f,
+        g.view_of(),
+        h.view_of(),
+        c.view_of(),
+        sum_g,
+        sum_h,
+        count,
+        config,
+    )
+    HistFeatureBin { g, h, c, best }
+}
+
+priv fn hist_subtract_feature(
+    feature: u64,
+    n_bins_f: u64,
+    thresholds_f: [f64],
+    parent_g: [f64],
+    parent_h: [f64],
+    parent_c: [u64],
+    small_g: [f64],
+    small_h: [f64],
+    small_c: [u64],
+    sum_g: f64,
+    sum_h: f64,
+    count: u64,
+    config: HistTreeConfig,
+) -> HistFeatureBin {
+    let g = std.Vec.filled<f64>(HIST_NUM_BINS, 0.0)
+    let h = std.Vec.filled<f64>(HIST_NUM_BINS, 0.0)
+    let c = std.Vec.filled<u64>(HIST_NUM_BINS, 0)
+    let gm = g.view_of_mut()
+    let hm = h.view_of_mut()
+    let cm = c.view_of_mut()
+    for b in 0..HIST_NUM_BINS {
+        let cb = parent_c[b] - small_c[b]
+        cm[b] = cb
+        if cb == 0 {
+            gm[b] = 0.0
+            hm[b] = 0.0
+        } else {
+            gm[b] = parent_g[b] - small_g[b]
+            let hb = parent_h[b] - small_h[b]
+            hm[b] = if hb > 0.0 { hb } else { 0.0 }
+        }
+    }
+    let best = hist_eval_feature_split(
+        feature,
+        n_bins_f,
+        thresholds_f,
+        g.view_of(),
+        h.view_of(),
+        c.view_of(),
+        sum_g,
+        sum_h,
+        count,
+        config,
+    )
+    HistFeatureBin { g, h, c, best }
+}
+
+priv fn hist_pick_best_across_features(hist: [HistFeatureBin]) -> HistSplitCandidate {
+    let best = hist_empty_split()
+    for fi in 0..hist.len() {
+        let cand = hist[fi].best
+        if cand.found && (!best.found || cand.gain > best.gain + 1e-15) {
+            best = cand
+        }
+    }
+    best
+}
+
+priv fn hist_build_node_seq(
+    x_binned: [u8],
+    n: u64,
+    mapper: HistBinMapper,
+    active_feats: [u64],
+    grad: [f64],
+    hess: [f64],
+    samples: [u64],
+    sum_g: f64,
+    sum_h: f64,
+    count: u64,
+    config: HistTreeConfig,
+) -> (Vec<HistFeatureBin>, HistSplitCandidate) {
+    let k_feat = active_feats.len()
+    let bins = std.Vec.with_capacity<HistFeatureBin>(k_feat)
+    let ts_all = mapper.thresholds.view_of()
+    for fi in 0..k_feat {
+        let j = active_feats[fi]
+        let t_lo = mapper.thresh_offsets[j]
+        let t_hi = mapper.thresh_offsets[j + 1]
+        let col_base = j * n
+        let fb = hist_build_feature(
+            j,
+            mapper.n_bins[j],
+            ts_all[t_lo..t_hi],
+            x_binned[col_base..(col_base + n)],
+            grad,
+            hess,
+            samples,
+            sum_g,
+            sum_h,
+            count,
+            config,
+        )
+        bins.push(move fb)
+    }
+    let best = hist_pick_best_across_features(bins.view_of())
+    (bins, best)
+}
+
+priv fn hist_subtract_node_seq(
+    mapper: HistBinMapper,
+    active_feats: [u64],
+    parent_hist: [HistFeatureBin],
+    small_hist: [HistFeatureBin],
+    sum_g: f64,
+    sum_h: f64,
+    count: u64,
+    config: HistTreeConfig,
+) -> (Vec<HistFeatureBin>, HistSplitCandidate) {
+    let k_feat = active_feats.len()
+    let bins = std.Vec.with_capacity<HistFeatureBin>(k_feat)
+    let ts_all = mapper.thresholds.view_of()
+    for fi in 0..k_feat {
+        let j = active_feats[fi]
+        let t_lo = mapper.thresh_offsets[j]
+        let t_hi = mapper.thresh_offsets[j + 1]
+        let fb = hist_subtract_feature(
+            j,
+            mapper.n_bins[j],
+            ts_all[t_lo..t_hi],
+            parent_hist[fi].g.view_of(),
+            parent_hist[fi].h.view_of(),
+            parent_hist[fi].c.view_of(),
+            small_hist[fi].g.view_of(),
+            small_hist[fi].h.view_of(),
+            small_hist[fi].c.view_of(),
+            sum_g,
+            sum_h,
+            count,
+            config,
+        )
+        bins.push(move fb)
+    }
+    let best = hist_pick_best_across_features(bins.view_of())
+    (bins, best)
+}
+
+priv fn hist_build_node_par(
+    x_binned: [u8],
+    n: u64,
+    mapper: HistBinMapper,
+    active_feats: [u64],
+    grad: [f64],
+    hess: [f64],
+    samples: [u64],
+    sum_g: f64,
+    sum_h: f64,
+    count: u64,
+    config: HistTreeConfig,
+) -> (Vec<HistFeatureBin>, HistSplitCandidate) needs { std.tasks.Tasks } {
+    let k_feat = active_feats.len()
+    let ts_all = mapper.thresholds.view_of()
+    let to_all = mapper.thresh_offsets.view_of()
+    let nb_all = mapper.n_bins.view_of()
+    let feat_slots = std.Vec.with_capacity<u64>(k_feat)
+    for fi in 0..k_feat { feat_slots.push(fi) }
+    let bins = std.tasks.par_map(feat_slots.view_of(), { fi =>
+        let j = active_feats[fi]
+        let t_lo = to_all[j]
+        let t_hi = to_all[j + 1]
+        let col_base = j * n
+        hist_build_feature(
+            j,
+            nb_all[j],
+            ts_all[t_lo..t_hi],
+            x_binned[col_base..(col_base + n)],
+            grad,
+            hess,
+            samples,
+            sum_g,
+            sum_h,
+            count,
+            config,
+        )
+    })
+    let best = hist_pick_best_across_features(bins.view_of())
+    (bins, best)
+}
+
+priv fn hist_subtract_node_par(
+    mapper: HistBinMapper,
+    active_feats: [u64],
+    parent_hist: [HistFeatureBin],
+    small_hist: [HistFeatureBin],
+    sum_g: f64,
+    sum_h: f64,
+    count: u64,
+    config: HistTreeConfig,
+) -> (Vec<HistFeatureBin>, HistSplitCandidate) needs { std.tasks.Tasks } {
+    let k_feat = active_feats.len()
+    let ts_all = mapper.thresholds.view_of()
+    let to_all = mapper.thresh_offsets.view_of()
+    let nb_all = mapper.n_bins.view_of()
+    let feat_slots = std.Vec.with_capacity<u64>(k_feat)
+    for fi in 0..k_feat { feat_slots.push(fi) }
+    let bins = std.tasks.par_map(feat_slots.view_of(), { fi =>
+        let j = active_feats[fi]
+        let t_lo = to_all[j]
+        let t_hi = to_all[j + 1]
+        hist_subtract_feature(
+            j,
+            nb_all[j],
+            ts_all[t_lo..t_hi],
+            parent_hist[fi].g.view_of(),
+            parent_hist[fi].h.view_of(),
+            parent_hist[fi].c.view_of(),
+            small_hist[fi].g.view_of(),
+            small_hist[fi].h.view_of(),
+            small_hist[fi].c.view_of(),
+            sum_g,
+            sum_h,
+            count,
+            config,
+        )
+    })
+    let best = hist_pick_best_across_features(bins.view_of())
+    (bins, best)
+}
+
+// ===========================================================================
+// Leaf-wise best-first tree builder (sequential and parallel share exact math)
+
+priv fn hist_partition_samples(
+    x_binned_col: [u8],
+    grad: [f64],
+    hess: [f64],
+    mut samples: [u64],
+    start: u64,
+    end: u64,
+    split_bin: u8,
+    missing_go_left: bool,
+) -> (u64, f64, f64, f64, f64) {
+    let mid = start
+    let gl: f64 = 0.0
+    let hl: f64 = 0.0
+    let gr: f64 = 0.0
+    let hr: f64 = 0.0
+    let t = start
+    while t < end {
+        let idx = samples[t]
+        let b = x_binned_col[idx]
+        let go_left = if b == HIST_MISSING_BIN {
+            missing_go_left
+        } else {
+            b <= split_bin
+        }
+        if go_left {
+            gl += grad[idx]
+            hl += hess[idx]
+            let tmp = samples[mid]
+            samples[mid] = idx
+            samples[t] = tmp
+            mid += 1
+        } else {
+            gr += grad[idx]
+            hr += hess[idx]
+        }
+        t += 1
+    }
+    (mid, gl, hl, gr, hr)
+}
+
+priv fn hist_select_best_leaf(leaves: [HistLeafEntry]) -> Option<u64> {
+    let found = false
+    let best_pos: u64 = 0
+    let best_gain: f64 = 0.0
+    let best_node: u64 = 0
+    for i in 0..leaves.len() {
+        let sp = leaves[i].best
+        if sp.found {
+            if !found
+                || sp.gain > best_gain + 1e-15
+                || ((sp.gain - best_gain).abs() <= 1e-15 && leaves[i].node_id < best_node)
+            {
+                found = true
+                best_pos = i
+                best_gain = sp.gain
+                best_node = leaves[i].node_id
+            }
+        }
+    }
+    if found { .Some(best_pos) } else { .None }
+}
+
+priv fn hist_fit_tree_seq(
+    x_binned: [u8],
+    n: u64,
+    p: u64,
+    mapper: HistBinMapper,
+    active_feats: [u64],
+    grad: [f64],
+    hess: [f64],
+    mut samples: [u64],
+    n_sub: u64,
+    config: HistTreeConfig,
+) -> (Vec<HistTreeNode>, Vec<f64>) {
+    let importances = std.Vec.filled<f64>(p, 0.0)
+    let sum_g: f64 = 0.0
+    let sum_h: f64 = 0.0
+    for t in 0..n_sub {
+        let idx = samples[t]
+        sum_g += grad[idx]
+        sum_h += hess[idx]
+    }
+    let root_val = hist_leaf_weight(sum_g, sum_h, config.l2_regularization)
+    let nodes: Vec<HistTreeNode> = [HistTreeNode {
+        is_leaf: true
+        missing_go_left: true
+        feature: 0
+        threshold: 0.0
+        left: 0
+        right: 0
+        value: root_val
+    }]
+    let can_split_root = n_sub >= 2 * config.min_samples_leaf && sum_h >= 2.0 * config.min_hessian_leaf
+    if !can_split_root {
+        return (nodes, importances)
+    }
+
+    let (root_hist, root_best) = hist_build_node_seq(
+        x_binned,
+        n,
+        mapper,
+        active_feats,
+        grad,
+        hess,
+        samples[0..n_sub],
+        sum_g,
+        sum_h,
+        n_sub,
+        config,
+    )
+    let leaves: Vec<HistLeafEntry> = [HistLeafEntry {
+        node_id: 0
+        start: 0
+        end: n_sub
+        depth: 0
+        sum_g
+        sum_h
+        count: n_sub
+        hist: root_hist
+        best: root_best
+    }]
+    let n_leaves: u64 = 1
+
+    while n_leaves < config.max_leaves {
+        let pick_opt = hist_select_best_leaf(leaves.view_of())
+        let pos = match pick_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        let leaf = leaves.swap_remove(pos) ?? break
+        let sp = leaf.best
+        let col_base = sp.feature * n
+        let (mid, gl, hl, gr, hr) = hist_partition_samples(
+            x_binned[col_base..(col_base + n)],
+            grad,
+            hess,
+            mut samples,
+            leaf.start,
+            leaf.end,
+            sp.bin.to_u8(),
+            sp.missing_go_left,
+        )
+        let n_left = mid - leaf.start
+        let n_right = leaf.end - mid
+        if n_left < config.min_samples_leaf || n_right < config.min_samples_leaf || hl < config.min_hessian_leaf || hr < config.min_hessian_leaf {
+            continue
+        }
+        let left_id = nodes.len()
+        nodes.push(HistTreeNode {
+            is_leaf: true
+            missing_go_left: true
+            feature: 0
+            threshold: 0.0
+            left: 0
+            right: 0
+            value: hist_leaf_weight(gl, hl, config.l2_regularization)
+        })
+        let right_id = nodes.len()
+        nodes.push(HistTreeNode {
+            is_leaf: true
+            missing_go_left: true
+            feature: 0
+            threshold: 0.0
+            left: 0
+            right: 0
+            value: hist_leaf_weight(gr, hr, config.l2_regularization)
+        })
+        nodes[leaf.node_id] = HistTreeNode {
+            is_leaf: false
+            missing_go_left: sp.missing_go_left
+            feature: sp.feature
+            threshold: sp.threshold
+            left: left_id
+            right: right_id
+            value: 0.0
+        }
+        importances[sp.feature] += sp.gain
+        n_leaves += 1
+        if n_leaves >= config.max_leaves {
+            break
+        }
+        let next_depth = leaf.depth + 1
+        if config.max_depth > 0 && next_depth >= config.max_depth {
+            continue
+        }
+        let left_can = n_left >= 2 * config.min_samples_leaf && hl >= 2.0 * config.min_hessian_leaf
+        let right_can = n_right >= 2 * config.min_samples_leaf && hr >= 2.0 * config.min_hessian_leaf
+        if !left_can && !right_can {
+            continue
+        }
+        if n_left <= n_right {
+            let (left_hist, left_best) = hist_build_node_seq(
+                x_binned,
+                n,
+                mapper,
+                active_feats,
+                grad,
+                hess,
+                samples[leaf.start..mid],
+                gl,
+                hl,
+                n_left,
+                config,
+            )
+            if right_can {
+                let (right_hist, right_best) = hist_subtract_node_seq(
+                    mapper,
+                    active_feats,
+                    leaf.hist.view_of(),
+                    left_hist.view_of(),
+                    gr,
+                    hr,
+                    n_right,
+                    config,
+                )
+                if right_best.found {
+                    leaves.push(HistLeafEntry {
+                        node_id: right_id
+                        start: mid
+                        end: leaf.end
+                        depth: next_depth
+                        sum_g: gr
+                        sum_h: hr
+                        count: n_right
+                        hist: right_hist
+                        best: right_best
+                    })
+                }
+            }
+            if left_can && left_best.found {
+                leaves.push(HistLeafEntry {
+                    node_id: left_id
+                    start: leaf.start
+                    end: mid
+                    depth: next_depth
+                    sum_g: gl
+                    sum_h: hl
+                    count: n_left
+                    hist: left_hist
+                    best: left_best
+                })
+            }
+        } else {
+            let (right_hist, right_best) = hist_build_node_seq(
+                x_binned,
+                n,
+                mapper,
+                active_feats,
+                grad,
+                hess,
+                samples[mid..leaf.end],
+                gr,
+                hr,
+                n_right,
+                config,
+            )
+            if left_can {
+                let (left_hist, left_best) = hist_subtract_node_seq(
+                    mapper,
+                    active_feats,
+                    leaf.hist.view_of(),
+                    right_hist.view_of(),
+                    gl,
+                    hl,
+                    n_left,
+                    config,
+                )
+                if left_best.found {
+                    leaves.push(HistLeafEntry {
+                        node_id: left_id
+                        start: leaf.start
+                        end: mid
+                        depth: next_depth
+                        sum_g: gl
+                        sum_h: hl
+                        count: n_left
+                        hist: left_hist
+                        best: left_best
+                    })
+                }
+            }
+            if right_can && right_best.found {
+                leaves.push(HistLeafEntry {
+                    node_id: right_id
+                    start: mid
+                    end: leaf.end
+                    depth: next_depth
+                    sum_g: gr
+                    sum_h: hr
+                    count: n_right
+                    hist: right_hist
+                    best: right_best
+                })
+            }
+        }
+    }
+    (nodes, importances)
+}
+
+priv fn hist_fit_tree_par(
+    x_binned: [u8],
+    n: u64,
+    p: u64,
+    mapper: HistBinMapper,
+    active_feats: [u64],
+    grad: [f64],
+    hess: [f64],
+    mut samples: [u64],
+    n_sub: u64,
+    config: HistTreeConfig,
+) -> (Vec<HistTreeNode>, Vec<f64>) needs { std.tasks.Tasks } {
+    let importances = std.Vec.filled<f64>(p, 0.0)
+    let sum_g: f64 = 0.0
+    let sum_h: f64 = 0.0
+    for t in 0..n_sub {
+        let idx = samples[t]
+        sum_g += grad[idx]
+        sum_h += hess[idx]
+    }
+    let root_val = hist_leaf_weight(sum_g, sum_h, config.l2_regularization)
+    let nodes: Vec<HistTreeNode> = [HistTreeNode {
+        is_leaf: true
+        missing_go_left: true
+        feature: 0
+        threshold: 0.0
+        left: 0
+        right: 0
+        value: root_val
+    }]
+    let can_split_root = n_sub >= 2 * config.min_samples_leaf && sum_h >= 2.0 * config.min_hessian_leaf
+    if !can_split_root {
+        return (nodes, importances)
+    }
+
+    let (root_hist, root_best) = hist_build_node_par(
+        x_binned,
+        n,
+        mapper,
+        active_feats,
+        grad,
+        hess,
+        samples[0..n_sub],
+        sum_g,
+        sum_h,
+        n_sub,
+        config,
+    )
+    let leaves: Vec<HistLeafEntry> = [HistLeafEntry {
+        node_id: 0
+        start: 0
+        end: n_sub
+        depth: 0
+        sum_g
+        sum_h
+        count: n_sub
+        hist: root_hist
+        best: root_best
+    }]
+    let n_leaves: u64 = 1
+
+    while n_leaves < config.max_leaves {
+        let pick_opt = hist_select_best_leaf(leaves.view_of())
+        let pos = match pick_opt {
+            .Some(v) => v,
+            .None => break,
+        }
+        let leaf = leaves.swap_remove(pos) ?? break
+        let sp = leaf.best
+        let col_base = sp.feature * n
+        let (mid, gl, hl, gr, hr) = hist_partition_samples(
+            x_binned[col_base..(col_base + n)],
+            grad,
+            hess,
+            mut samples,
+            leaf.start,
+            leaf.end,
+            sp.bin.to_u8(),
+            sp.missing_go_left,
+        )
+        let n_left = mid - leaf.start
+        let n_right = leaf.end - mid
+        if n_left < config.min_samples_leaf || n_right < config.min_samples_leaf || hl < config.min_hessian_leaf || hr < config.min_hessian_leaf {
+            continue
+        }
+        let left_id = nodes.len()
+        nodes.push(HistTreeNode {
+            is_leaf: true
+            missing_go_left: true
+            feature: 0
+            threshold: 0.0
+            left: 0
+            right: 0
+            value: hist_leaf_weight(gl, hl, config.l2_regularization)
+        })
+        let right_id = nodes.len()
+        nodes.push(HistTreeNode {
+            is_leaf: true
+            missing_go_left: true
+            feature: 0
+            threshold: 0.0
+            left: 0
+            right: 0
+            value: hist_leaf_weight(gr, hr, config.l2_regularization)
+        })
+        nodes[leaf.node_id] = HistTreeNode {
+            is_leaf: false
+            missing_go_left: sp.missing_go_left
+            feature: sp.feature
+            threshold: sp.threshold
+            left: left_id
+            right: right_id
+            value: 0.0
+        }
+        importances[sp.feature] += sp.gain
+        n_leaves += 1
+        if n_leaves >= config.max_leaves {
+            break
+        }
+        let next_depth = leaf.depth + 1
+        if config.max_depth > 0 && next_depth >= config.max_depth {
+            continue
+        }
+        let left_can = n_left >= 2 * config.min_samples_leaf && hl >= 2.0 * config.min_hessian_leaf
+        let right_can = n_right >= 2 * config.min_samples_leaf && hr >= 2.0 * config.min_hessian_leaf
+        if !left_can && !right_can {
+            continue
+        }
+        if n_left <= n_right {
+            let (left_hist, left_best) = hist_build_node_par(
+                x_binned,
+                n,
+                mapper,
+                active_feats,
+                grad,
+                hess,
+                samples[leaf.start..mid],
+                gl,
+                hl,
+                n_left,
+                config,
+            )
+            if right_can {
+                let (right_hist, right_best) = hist_subtract_node_par(
+                    mapper,
+                    active_feats,
+                    leaf.hist.view_of(),
+                    left_hist.view_of(),
+                    gr,
+                    hr,
+                    n_right,
+                    config,
+                )
+                if right_best.found {
+                    leaves.push(HistLeafEntry {
+                        node_id: right_id
+                        start: mid
+                        end: leaf.end
+                        depth: next_depth
+                        sum_g: gr
+                        sum_h: hr
+                        count: n_right
+                        hist: right_hist
+                        best: right_best
+                    })
+                }
+            }
+            if left_can && left_best.found {
+                leaves.push(HistLeafEntry {
+                    node_id: left_id
+                    start: leaf.start
+                    end: mid
+                    depth: next_depth
+                    sum_g: gl
+                    sum_h: hl
+                    count: n_left
+                    hist: left_hist
+                    best: left_best
+                })
+            }
+        } else {
+            let (right_hist, right_best) = hist_build_node_par(
+                x_binned,
+                n,
+                mapper,
+                active_feats,
+                grad,
+                hess,
+                samples[mid..leaf.end],
+                gr,
+                hr,
+                n_right,
+                config,
+            )
+            if left_can {
+                let (left_hist, left_best) = hist_subtract_node_par(
+                    mapper,
+                    active_feats,
+                    leaf.hist.view_of(),
+                    right_hist.view_of(),
+                    gl,
+                    hl,
+                    n_left,
+                    config,
+                )
+                if left_best.found {
+                    leaves.push(HistLeafEntry {
+                        node_id: left_id
+                        start: leaf.start
+                        end: mid
+                        depth: next_depth
+                        sum_g: gl
+                        sum_h: hl
+                        count: n_left
+                        hist: left_hist
+                        best: left_best
+                    })
+                }
+            }
+            if right_can && right_best.found {
+                leaves.push(HistLeafEntry {
+                    node_id: right_id
+                    start: mid
+                    end: leaf.end
+                    depth: next_depth
+                    sum_g: gr
+                    sum_h: hr
+                    count: n_right
+                    hist: right_hist
+                    best: right_best
+                })
+            }
+        }
+    }
+    (nodes, importances)
+}
+
+@inline(always)
+priv fn hist_eval_tree_row(nodes: [HistTreeNode], xv: [f64], row_off: u64) -> f64 {
+    loop (cur: u64 = 0) {
+        let nd = nodes[cur]
+        if nd.is_leaf {
+            break nd.value
+        }
+        let v = xv[row_off + nd.feature]
+        let go_left = if v.is_nan() {
+            nd.missing_go_left
+        } else {
+            v <= nd.threshold
+        }
+        if go_left {
+            continue(nd.left)
+        } else {
+            continue(nd.right)
+        }
+    }
+}
+
+// ===========================================================================
+// Sampling, validation splitting, and loss computation helpers
+
+priv fn hist_draw_subsample(n: u64, subsample: f64, mut rng: bml.core.SplitMix64, mut out: [u64]) -> u64 {
+    if subsample >= 1.0 {
+        for i in 0..n { out[i] = i }
+        return n
+    }
+    let raw = (n.to_f64() * subsample).floor().to_u64()
+    let m = if raw < 1 { 1 } else if raw > n { n } else { raw }
+    let pool = std.Vec.with_capacity<u64>(n)
+    for i in 0..n { pool.push(i) }
+    for i in 0..m {
+        let pick = i + (rng.next_u64() % (n - i))
+        let tmp = pool[i]
+        pool[i] = pool[pick]
+        pool[pick] = tmp
+    }
+    for i in 0..m { out[i] = pool[i] }
+    std.slice.sort_u64(mut out[0..m])
+    m
+}
+
+priv fn hist_draw_colsample(p: u64, colsample: f64, mut rng: bml.core.SplitMix64) -> Vec<u64> {
+    if colsample >= 1.0 {
+        let all = std.Vec.with_capacity<u64>(p)
+        for j in 0..p { all.push(j) }
+        return all
+    }
+    let raw = (p.to_f64() * colsample).floor().to_u64()
+    let k = if raw < 1 { 1 } else if raw > p { p } else { raw }
+    ens_sample_features(p, k, mut rng)
+}
+
+priv fn hist_split_train_val_reg(n: u64, val_frac: f64, seed: u64) -> (Vec<u64>, Vec<u64>) fails { bml.core.Error } {
+    if val_frac <= 0.0 {
+        let tr = std.Vec.with_capacity<u64>(n)
+        for i in 0..n { tr.push(i) }
+        return (tr, [])
+    }
+    if n < 2 {
+        fail bml.core.Error.InvalidConfig { code: 52 }
+    }
+    let raw_val = (n.to_f64() * val_frac).ceil().to_u64()
+    let n_val = if raw_val < 1 { 1 } else if raw_val >= n { n - 1 } else { raw_val }
+    let order = std.Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    let rng = bml.core.SplitMix64.new(seed ^ 0x56414C53504C4954u64)
+    let i = n
+    while i > 1 {
+        i -= 1
+        let j = rng.next_u64() % (i + 1)
+        let tmp = order[i]
+        order[i] = order[j]
+        order[j] = tmp
+    }
+    let n_tr = n - n_val
+    let tr = std.Vec.with_capacity<u64>(n_tr)
+    let va = std.Vec.with_capacity<u64>(n_val)
+    for k in 0..n_tr { tr.push(order[k]) }
+    for k in n_tr..n { va.push(order[k]) }
+    std.slice.sort_u64(mut tr.view_of_mut())
+    std.slice.sort_u64(mut va.view_of_mut())
+    (tr, va)
+}
+
+priv fn hist_split_train_val_cls(y_class: [u64], nc: u64, val_frac: f64, seed: u64) -> (Vec<u64>, Vec<u64>) fails { bml.core.Error } {
+    let n = y_class.len()
+    if val_frac <= 0.0 {
+        let tr = std.Vec.with_capacity<u64>(n)
+        for i in 0..n { tr.push(i) }
+        return (tr, [])
+    }
+    if n < 2 {
+        fail bml.core.Error.InvalidConfig { code: 52 }
+    }
+    let tr: Vec<u64> = []
+    let va: Vec<u64> = []
+    let rng = bml.core.SplitMix64.new(seed ^ 0x56414C53504C4954u64)
+    for c in 0..nc {
+        let members: Vec<u64> = []
+        for i in 0..n {
+            if y_class[i] == c { members.push(i) }
+        }
+        let m = members.len()
+        if m == 0 { continue }
+        let i = m
+        while i > 1 {
+            i -= 1
+            let j = rng.next_u64() % (i + 1)
+            let tmp = members[i]
+            members[i] = members[j]
+            members[j] = tmp
+        }
+        let raw_v = (m.to_f64() * val_frac).ceil().to_u64()
+        let nv = if m == 1 {
+            0
+        } else if raw_v < 1 {
+            1
+        } else if raw_v >= m {
+            m - 1
+        } else {
+            raw_v
+        }
+        let nt = m - nv
+        for k in 0..nt { tr.push(members[k]) }
+        for k in nt..m { va.push(members[k]) }
+    }
+    if tr.len() == 0 || va.len() == 0 {
+        return hist_split_train_val_reg(n, val_frac, seed)?
+    }
+    std.slice.sort_u64(mut tr.view_of_mut())
+    std.slice.sort_u64(mut va.view_of_mut())
+    (tr, va)
+}
+
+priv fn hist_extract_subset_col_and_row(
+    x: bml.array.Array,
+    indices: [u64],
+) -> (Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    let m = indices.len()
+    let p = x.cols()
+    let row_major = std.Vec.with_capacity<f64>(m * p)
+    let col_major = std.Vec.filled<f64>(m * p, 0.0)
+    let cm = col_major.view_of_mut()
+    for i in 0..m {
+        let r = indices[i]
+        for j in 0..p {
+            let v = x.get(r, j)?
+            row_major.push(v)
+            cm[j * m + i] = v
+        }
+    }
+    (row_major, col_major)
+}
+
+priv fn hist_reg_loss_value(loss: HistLoss, pred: [f64], target: [f64]) -> f64 {
+    let n = pred.len()
+    if n == 0 { return 0.0 }
+    let acc: f64 = 0.0
+    match loss {
+        .SquaredError => {
+            for i in 0..n {
+                let r = pred[i] - target[i]
+                acc += 0.5 * r * r
+            }
+        }
+        .Huber { delta } => {
+            for i in 0..n {
+                let a = (pred[i] - target[i]).abs()
+                if a <= delta {
+                    acc += 0.5 * a * a
+                } else {
+                    acc += delta * (a - 0.5 * delta)
+                }
+            }
+        }
+    }
+    acc / n.to_f64()
+}
+
+priv fn hist_reg_grad_hess(
+    loss: HistLoss,
+    pred: [f64],
+    target: [f64],
+    mut grad: [f64],
+    mut hess: [f64],
+) {
+    let n = pred.len()
+    match loss {
+        .SquaredError => {
+            for i in 0..n {
+                grad[i] = pred[i] - target[i]
+                hess[i] = 1.0
+            }
+        }
+        .Huber { delta } => {
+            for i in 0..n {
+                let r = pred[i] - target[i]
+                let a = r.abs()
+                if a <= delta {
+                    grad[i] = r
+                } else if r > 0.0 {
+                    grad[i] = delta
+                } else {
+                    grad[i] = -delta
+                }
+                hess[i] = 1.0
+            }
+        }
+    }
+}
+
+priv fn hist_bin_logloss(raw: [f64], y_cls: [u64]) -> f64 {
+    let n = raw.len()
+    if n == 0 { return 0.0 }
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let z = raw[i]
+        let y01 = if y_cls[i] == 1 { 1.0 } else { 0.0 }
+        // log(1 + exp(z)) - y * z (overflow-safe)
+        let log1p_ez = if z >= 0.0 { z + (1.0 + (-z).exp()).ln() } else { (1.0 + z.exp()).ln() }
+        acc += log1p_ez - y01 * z
+    }
+    acc / n.to_f64()
+}
+
+priv fn hist_multi_logloss(raw: [f64], y_cls: [u64], nc: u64) -> f64 {
+    let n = y_cls.len()
+    if n == 0 { return 0.0 }
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let base = i * nc
+        let max_z = raw[base]
+        for c in 1..nc {
+            let z = raw[base + c]
+            if z > max_z { max_z = z }
+        }
+        let sum_e: f64 = 0.0
+        for c in 0..nc {
+            sum_e += (raw[base + c] - max_z).exp()
+        }
+        let lse = max_z + sum_e.ln()
+        acc += lse - raw[base + y_cls[i]]
+    }
+    acc / n.to_f64()
+}
+
+// ===========================================================================
+// HistGradientBoostingRegressor: fit and fit_par
+
+priv fn hist_reg_validate(model: HistGradientBoostingRegressor) -> () fails { bml.core.Error } {
+    match model.loss {
+        .SquaredError => {}
+        .Huber { delta } => {
+            if !delta.is_finite() || delta <= 0.0 {
+                fail bml.core.Error.InvalidConfig { code: 54 }
+            }
+        }
+    }
+    hist_validate_common(
+        model.n_estimators,
+        model.learning_rate,
+        model.max_leaves,
+        model.max_bins,
+        model.l2_regularization,
+        model.min_samples_leaf,
+        model.min_hessian_leaf,
+        model.min_split_gain,
+        model.subsample,
+        model.colsample_bytree,
+        model.validation_fraction,
+        model.tol,
+    )?
+}
+
+priv fn hist_reg_init_pred(loss: HistLoss, y_tr: [f64]) -> f64 fails { bml.core.Error } {
+    let v = bml.array.Vector.from_f64(y_tr.to_vec())
+    match loss {
+        .SquaredError => v.mean()?,
+        .Huber { delta: _ } => bml.sci.median(v)?,
+    }
+}
+
+pub fn HistGradientBoostingRegressor.fit(
+    model: HistGradientBoostingRegressor,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedHistGradientBoostingRegressor fails { bml.core.Error } {
+    hist_reg_validate(model)?
+    validate_targets_allow_nan_x(x, y)?
+    let n_total = x.rows()
+    let p = x.cols()
+    let (tr_idx, val_idx) = hist_split_train_val_reg(n_total, model.validation_fraction, model.seed)?
+    let n_tr = tr_idx.len()
+    let n_val = val_idx.len()
+    let (x_tr_row, x_tr_col) = hist_extract_subset_col_and_row(x, tr_idx.view_of())?
+    let (x_val_row, _): (Vec<f64>, Vec<f64>) = if n_val > 0 {
+        hist_extract_subset_col_and_row(x, val_idx.view_of())?
+    } else {
+        let ea: Vec<f64> = []
+        let eb: Vec<f64> = []
+        (ea, eb)
+    }
+    let y_tr = std.Vec.with_capacity<f64>(n_tr)
+    for i in 0..n_tr { y_tr.push(y.get(tr_idx[i])?) }
+    let y_val = std.Vec.with_capacity<f64>(n_val)
+    for i in 0..n_val { y_val.push(y.get(val_idx[i])?) }
+
+    let (mapper, x_binned) = hist_fit_and_bin(x_tr_col.view_of(), n_tr, p, model.max_bins, model.seed)?
+    let init_pred = hist_reg_init_pred(model.loss, y_tr.view_of())?
+    let cur_tr = std.Vec.filled<f64>(n_tr, init_pred)
+    let cur_val = std.Vec.filled<f64>(n_val, init_pred)
+    let grad = std.Vec.filled<f64>(n_tr, 0.0)
+    let hess = std.Vec.filled<f64>(n_tr, 1.0)
+    let samples = std.Vec.filled<u64>(n_tr, 0)
+    let tree_config = HistTreeConfig {
+        max_leaves: model.max_leaves
+        max_depth: model.max_depth
+        l2_regularization: model.l2_regularization
+        min_samples_leaf: model.min_samples_leaf
+        min_hessian_leaf: model.min_hessian_leaf
+        min_split_gain: model.min_split_gain
+    }
+
+    let trees: Vec<Vec<HistTreeNode>> = []
+    let tree_imps: Vec<Vec<f64>> = []
+    let rng = bml.core.SplitMix64.new(model.seed)
+    let use_early = model.n_iter_no_change > 0
+    let best_loss: f64 = std.f64.INFINITY
+    let best_iter: u64 = 0
+    let no_improve: u64 = 0
+
+    for iter in 0..model.n_estimators {
+        hist_reg_grad_hess(model.loss, cur_tr.view_of(), y_tr.view_of(), mut grad.view_of_mut(), mut hess.view_of_mut())
+        let n_sub = hist_draw_subsample(n_tr, model.subsample, mut rng, mut samples.view_of_mut())
+        let active_feats = hist_draw_colsample(p, model.colsample_bytree, mut rng)
+        let (nodes, imp) = hist_fit_tree_seq(
+            x_binned.view_of(),
+            n_tr,
+            p,
+            mapper,
+            active_feats.view_of(),
+            grad.view_of(),
+            hess.view_of(),
+            mut samples.view_of_mut(),
+            n_sub,
+            tree_config,
+        )
+        let ns = nodes.view_of()
+        let xtr_s = x_tr_row.view_of()
+        let ctm = cur_tr.view_of_mut()
+        for i in 0..n_tr {
+            ctm[i] += model.learning_rate * hist_eval_tree_row(ns, xtr_s, i * p)
+        }
+        if n_val > 0 {
+            let xva_s = x_val_row.view_of()
+            let cvm = cur_val.view_of_mut()
+            for i in 0..n_val {
+                cvm[i] += model.learning_rate * hist_eval_tree_row(ns, xva_s, i * p)
+            }
+        }
+        trees.push(move nodes)
+        tree_imps.push(move imp)
+        if use_early {
+            let monitor = if n_val > 0 {
+                hist_reg_loss_value(model.loss, cur_val.view_of(), y_val.view_of())
+            } else {
+                hist_reg_loss_value(model.loss, cur_tr.view_of(), y_tr.view_of())
+            }
+            if iter == 0 || monitor < best_loss - model.tol {
+                best_loss = monitor
+                best_iter = iter + 1
+                no_improve = 0
+            } else {
+                no_improve += 1
+                if no_improve >= model.n_iter_no_change {
+                    break
+                }
+            }
+        } else {
+            best_iter = iter + 1
+        }
+    }
+
+    let kept = if use_early && best_iter > 0 && best_iter < trees.len() { best_iter } else { trees.len() }
+    let kept_trees: Vec<Vec<HistTreeNode>> = []
+    let imp_acc = std.Vec.filled<f64>(p, 0.0)
+    let k_idx: u64 = 0
+    for nd in move trees {
+        if k_idx < kept {
+            kept_trees.push(move nd)
+        }
+        k_idx += 1
+    }
+    for t in 0..kept {
+        for j in 0..p { imp_acc[j] += tree_imps[t][j] }
+    }
+    FittedHistGradientBoostingRegressor {
+        trees: kept_trees
+        init_prediction_v: init_pred
+        learning_rate_v: model.learning_rate
+        n_features_v: p
+        n_iter_v: kept
+        best_iteration_v: kept
+        importances_v: ens_normalize_importances(imp_acc.view_of())
+    }
+}
+
+/// Deterministic parallel `HistGradientBoostingRegressor` fit over `std.tasks.Tasks`.
+/// Produces bit-identical IEEE-754 output across `Tasks.Deterministic` (1T),
+/// `PoolTasks` (multi-core), and sequential `HistGradientBoostingRegressor.fit`.
+pub fn HistGradientBoostingRegressor.fit_par(
+    model: HistGradientBoostingRegressor,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedHistGradientBoostingRegressor needs { std.tasks.Tasks } fails { bml.core.Error } {
+    hist_reg_validate(model)?
+    validate_targets_allow_nan_x(x, y)?
+    let n_total = x.rows()
+    let p = x.cols()
+    let (tr_idx, val_idx) = hist_split_train_val_reg(n_total, model.validation_fraction, model.seed)?
+    let n_tr = tr_idx.len()
+    let n_val = val_idx.len()
+    let (x_tr_row, x_tr_col) = hist_extract_subset_col_and_row(x, tr_idx.view_of())?
+    let (x_val_row, _): (Vec<f64>, Vec<f64>) = if n_val > 0 {
+        hist_extract_subset_col_and_row(x, val_idx.view_of())?
+    } else {
+        let ea: Vec<f64> = []
+        let eb: Vec<f64> = []
+        (ea, eb)
+    }
+    let y_tr = std.Vec.with_capacity<f64>(n_tr)
+    for i in 0..n_tr { y_tr.push(y.get(tr_idx[i])?) }
+    let y_val = std.Vec.with_capacity<f64>(n_val)
+    for i in 0..n_val { y_val.push(y.get(val_idx[i])?) }
+
+    let (mapper, x_binned) = hist_fit_and_bin(x_tr_col.view_of(), n_tr, p, model.max_bins, model.seed)?
+    let init_pred = hist_reg_init_pred(model.loss, y_tr.view_of())?
+    let cur_tr = std.Vec.filled<f64>(n_tr, init_pred)
+    let cur_val = std.Vec.filled<f64>(n_val, init_pred)
+    let grad = std.Vec.filled<f64>(n_tr, 0.0)
+    let hess = std.Vec.filled<f64>(n_tr, 1.0)
+    let samples = std.Vec.filled<u64>(n_tr, 0)
+    let tree_config = HistTreeConfig {
+        max_leaves: model.max_leaves
+        max_depth: model.max_depth
+        l2_regularization: model.l2_regularization
+        min_samples_leaf: model.min_samples_leaf
+        min_hessian_leaf: model.min_hessian_leaf
+        min_split_gain: model.min_split_gain
+    }
+
+    let trees: Vec<Vec<HistTreeNode>> = []
+    let tree_imps: Vec<Vec<f64>> = []
+    let rng = bml.core.SplitMix64.new(model.seed)
+    let use_early = model.n_iter_no_change > 0
+    let best_loss: f64 = std.f64.INFINITY
+    let best_iter: u64 = 0
+    let no_improve: u64 = 0
+
+    for iter in 0..model.n_estimators {
+        hist_reg_grad_hess(model.loss, cur_tr.view_of(), y_tr.view_of(), mut grad.view_of_mut(), mut hess.view_of_mut())
+        let n_sub = hist_draw_subsample(n_tr, model.subsample, mut rng, mut samples.view_of_mut())
+        let active_feats = hist_draw_colsample(p, model.colsample_bytree, mut rng)
+        let (nodes, imp) = hist_fit_tree_par(
+            x_binned.view_of(),
+            n_tr,
+            p,
+            mapper,
+            active_feats.view_of(),
+            grad.view_of(),
+            hess.view_of(),
+            mut samples.view_of_mut(),
+            n_sub,
+            tree_config,
+        )
+        let ns = nodes.view_of()
+        let xtr_s = x_tr_row.view_of()
+        let ctm = cur_tr.view_of_mut()
+        for i in 0..n_tr {
+            ctm[i] += model.learning_rate * hist_eval_tree_row(ns, xtr_s, i * p)
+        }
+        if n_val > 0 {
+            let xva_s = x_val_row.view_of()
+            let cvm = cur_val.view_of_mut()
+            for i in 0..n_val {
+                cvm[i] += model.learning_rate * hist_eval_tree_row(ns, xva_s, i * p)
+            }
+        }
+        trees.push(move nodes)
+        tree_imps.push(move imp)
+        if use_early {
+            let monitor = if n_val > 0 {
+                hist_reg_loss_value(model.loss, cur_val.view_of(), y_val.view_of())
+            } else {
+                hist_reg_loss_value(model.loss, cur_tr.view_of(), y_tr.view_of())
+            }
+            if iter == 0 || monitor < best_loss - model.tol {
+                best_loss = monitor
+                best_iter = iter + 1
+                no_improve = 0
+            } else {
+                no_improve += 1
+                if no_improve >= model.n_iter_no_change {
+                    break
+                }
+            }
+        } else {
+            best_iter = iter + 1
+        }
+    }
+
+    let kept = if use_early && best_iter > 0 && best_iter < trees.len() { best_iter } else { trees.len() }
+    let kept_trees: Vec<Vec<HistTreeNode>> = []
+    let imp_acc = std.Vec.filled<f64>(p, 0.0)
+    let k_idx: u64 = 0
+    for nd in move trees {
+        if k_idx < kept {
+            kept_trees.push(move nd)
+        }
+        k_idx += 1
+    }
+    for t in 0..kept {
+        for j in 0..p { imp_acc[j] += tree_imps[t][j] }
+    }
+    FittedHistGradientBoostingRegressor {
+        trees: kept_trees
+        init_prediction_v: init_pred
+        learning_rate_v: model.learning_rate
+        n_features_v: p
+        n_iter_v: kept
+        best_iteration_v: kept
+        importances_v: ens_normalize_importances(imp_acc.view_of())
+    }
+}
+
+pub fn FittedHistGradientBoostingRegressor.predict(
+    f: FittedHistGradientBoostingRegressor,
+    x: bml.array.Array,
+) -> bml.array.Vector fails { bml.core.Error } {
+    check_predict_x_allow_nan(x, f.n_features_v)?
+    let rows = x.rows()
+    let p = f.n_features_v
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
+    let out = std.Vec.with_capacity<f64>(rows)
+    for i in 0..rows {
+        let row_off = i * p
+        let acc = f.init_prediction_v
+        for t in 0..f.trees.len() {
+            acc += f.learning_rate_v * hist_eval_tree_row(f.trees[t].view_of(), xv, row_off)
+        }
+        out.push(acc)
+    }
+    bml.array.Vector.from_vec_f64(move out)
+}
+
+pub fn FittedHistGradientBoostingRegressor.score(
+    f: FittedHistGradientBoostingRegressor,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    r2_score(y, pred)?
+}
+
+pub fn FittedHistGradientBoostingRegressor.feature_importances(f: FittedHistGradientBoostingRegressor) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.importances_v.clone())
+}
+
+pub fn FittedHistGradientBoostingRegressor.init_prediction(f: FittedHistGradientBoostingRegressor) -> f64 {
+    f.init_prediction_v
+}
+
+pub fn FittedHistGradientBoostingRegressor.n_estimators(f: FittedHistGradientBoostingRegressor) -> u64 {
+    f.trees.len()
+}
+
+pub fn FittedHistGradientBoostingRegressor.n_iter(f: FittedHistGradientBoostingRegressor) -> u64 {
+    f.n_iter_v
+}
+
+pub fn FittedHistGradientBoostingRegressor.best_iteration(f: FittedHistGradientBoostingRegressor) -> u64 {
+    f.best_iteration_v
+}
+
+// ===========================================================================
+// HistGradientBoostingClassifier: binary and multiclass log-loss
+
+priv fn hist_clf_init_raw(y_tr_cls: [u64], nc: u64) -> Vec<f64> {
+    let n = y_tr_cls.len()
+    let nf = n.to_f64()
+    let eps = 1e-15
+    if nc == 2 {
+        let pos: u64 = 0
+        for i in 0..n {
+            if y_tr_cls[i] == 1 { pos += 1 }
+        }
+        let p1 = pos.to_f64() / nf
+        let p_clip = if p1 < eps { eps } else if p1 > 1.0 - eps { 1.0 - eps } else { p1 }
+        return [(p_clip / (1.0 - p_clip)).ln()]
+    }
+    let counts = std.Vec.filled<u64>(nc, 0)
+    for i in 0..n { counts[y_tr_cls[i]] += 1 }
+    let raw = std.Vec.with_capacity<f64>(nc)
+    let sum_r: f64 = 0.0
+    for c in 0..nc {
+        let pc = counts[c].to_f64() / nf
+        let p_clip = if pc < eps { eps } else { pc }
+        let lp = p_clip.ln()
+        raw.push(lp)
+        sum_r += lp
+    }
+    let mean_r = sum_r / nc.to_f64()
+    for c in 0..nc { raw[c] -= mean_r }
+    raw
+}
+
+pub fn HistGradientBoostingClassifier.fit(
+    model: HistGradientBoostingClassifier,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedHistGradientBoostingClassifier fails { bml.core.Error } {
+    hist_validate_common(
+        model.n_estimators,
+        model.learning_rate,
+        model.max_leaves,
+        model.max_bins,
+        model.l2_regularization,
+        model.min_samples_leaf,
+        model.min_hessian_leaf,
+        model.min_split_gain,
+        model.subsample,
+        model.colsample_bytree,
+        model.validation_fraction,
+        model.tol,
+    )?
+    validate_targets_allow_nan_x(x, y)?
+    let n_total = x.rows()
+    let p = x.cols()
+    let yv = s4_vector_values(y)
+    let classes = s4_sorted_unique(yv)
+    let nc = classes.len()
+    if nc < 2 {
+        fail bml.core.Error.InvalidLabels
+    }
+    let y_all_cls = std.Vec.with_capacity<u64>(n_total)
+    for i in 0..n_total {
+        y_all_cls.push(s4_class_index(classes.view_of(), yv[i]) ?? 0)
+    }
+
+    let (tr_idx, val_idx) = hist_split_train_val_cls(y_all_cls.view_of(), nc, model.validation_fraction, model.seed)?
+    let n_tr = tr_idx.len()
+    let n_val = val_idx.len()
+    let (x_tr_row, x_tr_col) = hist_extract_subset_col_and_row(x, tr_idx.view_of())?
+    let (x_val_row, _): (Vec<f64>, Vec<f64>) = if n_val > 0 {
+        hist_extract_subset_col_and_row(x, val_idx.view_of())?
+    } else {
+        let ea: Vec<f64> = []
+        let eb: Vec<f64> = []
+        (ea, eb)
+    }
+    let y_tr_cls = std.Vec.with_capacity<u64>(n_tr)
+    for i in 0..n_tr { y_tr_cls.push(y_all_cls[tr_idx[i]]) }
+    let y_val_cls = std.Vec.with_capacity<u64>(n_val)
+    for i in 0..n_val { y_val_cls.push(y_all_cls[val_idx[i]]) }
+
+    let (mapper, x_binned) = hist_fit_and_bin(x_tr_col.view_of(), n_tr, p, model.max_bins, model.seed)?
+    let init_raw = hist_clf_init_raw(y_tr_cls.view_of(), nc)
+    let k_trees_per_iter: u64 = if nc == 2 { 1 } else { nc }
+
+    let raw_tr = std.Vec.filled<f64>(n_tr * k_trees_per_iter, 0.0)
+    let raw_val = std.Vec.filled<f64>(n_val * k_trees_per_iter, 0.0)
+    for i in 0..n_tr {
+        for k in 0..k_trees_per_iter { raw_tr[i * k_trees_per_iter + k] = init_raw[k] }
+    }
+    for i in 0..n_val {
+        for k in 0..k_trees_per_iter { raw_val[i * k_trees_per_iter + k] = init_raw[k] }
+    }
+
+    let grad = std.Vec.filled<f64>(n_tr, 0.0)
+    let hess = std.Vec.filled<f64>(n_tr, 1.0)
+    let probs_multi = if nc > 2 { std.Vec.filled<f64>(n_tr * nc, 0.0) } else { [] }
+    let samples = std.Vec.filled<u64>(n_tr, 0)
+    let tree_config = HistTreeConfig {
+        max_leaves: model.max_leaves
+        max_depth: model.max_depth
+        l2_regularization: model.l2_regularization
+        min_samples_leaf: model.min_samples_leaf
+        min_hessian_leaf: model.min_hessian_leaf
+        min_split_gain: model.min_split_gain
+    }
+
+    let trees: Vec<Vec<HistTreeNode>> = []
+    let iter_imps: Vec<Vec<f64>> = []
+    let rng = bml.core.SplitMix64.new(model.seed)
+    let use_early = model.n_iter_no_change > 0
+    let best_loss: f64 = std.f64.INFINITY
+    let best_iter: u64 = 0
+    let no_improve: u64 = 0
+
+    for iter in 0..model.n_estimators {
+        let iter_imp = std.Vec.filled<f64>(p, 0.0)
+        if nc == 2 {
+            let gm = grad.view_of_mut()
+            let hm = hess.view_of_mut()
+            for i in 0..n_tr {
+                let pr = hist_sigmoid(raw_tr[i])
+                let y01 = if y_tr_cls[i] == 1 { 1.0 } else { 0.0 }
+                gm[i] = pr - y01
+                let h_val = pr * (1.0 - pr)
+                hm[i] = if h_val > 1e-16 { h_val } else { 1e-16 }
+            }
+            let n_sub = hist_draw_subsample(n_tr, model.subsample, mut rng, mut samples.view_of_mut())
+            let active_feats = hist_draw_colsample(p, model.colsample_bytree, mut rng)
+            let (nodes, imp) = hist_fit_tree_seq(
+                x_binned.view_of(),
+                n_tr,
+                p,
+                mapper,
+                active_feats.view_of(),
+                grad.view_of(),
+                hess.view_of(),
+                mut samples.view_of_mut(),
+                n_sub,
+                tree_config,
+            )
+            let ns = nodes.view_of()
+            let xtr_s = x_tr_row.view_of()
+            let rtm = raw_tr.view_of_mut()
+            for i in 0..n_tr {
+                rtm[i] += model.learning_rate * hist_eval_tree_row(ns, xtr_s, i * p)
+            }
+            if n_val > 0 {
+                let xva_s = x_val_row.view_of()
+                let rvm = raw_val.view_of_mut()
+                for i in 0..n_val {
+                    rvm[i] += model.learning_rate * hist_eval_tree_row(ns, xva_s, i * p)
+                }
+            }
+            for j in 0..p { iter_imp[j] += imp[j] }
+            trees.push(move nodes)
+        } else {
+            // Precompute softmax probabilities for all training rows once per iteration.
+            let pm = probs_multi.view_of_mut()
+            for i in 0..n_tr {
+                let base = i * nc
+                let max_z = raw_tr[base]
+                for c in 1..nc {
+                    let z = raw_tr[base + c]
+                    if z > max_z { max_z = z }
+                }
+                let sum_e: f64 = 0.0
+                for c in 0..nc {
+                    let e = (raw_tr[base + c] - max_z).exp()
+                    pm[base + c] = e
+                    sum_e += e
+                }
+                let inv_e = 1.0 / sum_e
+                for c in 0..nc { pm[base + c] *= inv_e }
+            }
+            let n_sub = hist_draw_subsample(n_tr, model.subsample, mut rng, mut samples.view_of_mut())
+            let sub_base = samples.view_of()[0..n_sub].to_vec()
+            let active_feats = hist_draw_colsample(p, model.colsample_bytree, mut rng)
+            for c in 0..nc {
+                let gm = grad.view_of_mut()
+                let hm = hess.view_of_mut()
+                let ps = probs_multi.view_of()
+                for i in 0..n_tr {
+                    let pr = ps[i * nc + c]
+                    let y01 = if y_tr_cls[i] == c { 1.0 } else { 0.0 }
+                    gm[i] = pr - y01
+                    let h_val = 2.0 * pr * (1.0 - pr)
+                    hm[i] = if h_val > 1e-16 { h_val } else { 1e-16 }
+                }
+                let sm = samples.view_of_mut()
+                for t in 0..n_sub { sm[t] = sub_base[t] }
+                let (nodes, imp) = hist_fit_tree_seq(
+                    x_binned.view_of(),
+                    n_tr,
+                    p,
+                    mapper,
+                    active_feats.view_of(),
+                    grad.view_of(),
+                    hess.view_of(),
+                    mut samples.view_of_mut(),
+                    n_sub,
+                    tree_config,
+                )
+                let ns = nodes.view_of()
+                let xtr_s = x_tr_row.view_of()
+                let rtm = raw_tr.view_of_mut()
+                for i in 0..n_tr {
+                    rtm[i * nc + c] += model.learning_rate * hist_eval_tree_row(ns, xtr_s, i * p)
+                }
+                if n_val > 0 {
+                    let xva_s = x_val_row.view_of()
+                    let rvm = raw_val.view_of_mut()
+                    for i in 0..n_val {
+                        rvm[i * nc + c] += model.learning_rate * hist_eval_tree_row(ns, xva_s, i * p)
+                    }
+                }
+                for j in 0..p { iter_imp[j] += imp[j] }
+                trees.push(move nodes)
+            }
+        }
+        iter_imps.push(move iter_imp)
+        if use_early {
+            let monitor = if n_val > 0 {
+                if nc == 2 {
+                    hist_bin_logloss(raw_val.view_of(), y_val_cls.view_of())
+                } else {
+                    hist_multi_logloss(raw_val.view_of(), y_val_cls.view_of(), nc)
+                }
+            } else if nc == 2 {
+                hist_bin_logloss(raw_tr.view_of(), y_tr_cls.view_of())
+            } else {
+                hist_multi_logloss(raw_tr.view_of(), y_tr_cls.view_of(), nc)
+            }
+            if iter == 0 || monitor < best_loss - model.tol {
+                best_loss = monitor
+                best_iter = iter + 1
+                no_improve = 0
+            } else {
+                no_improve += 1
+                if no_improve >= model.n_iter_no_change {
+                    break
+                }
+            }
+        } else {
+            best_iter = iter + 1
+        }
+    }
+
+    let total_iters = iter_imps.len()
+    let kept_iters = if use_early && best_iter > 0 && best_iter < total_iters { best_iter } else { total_iters }
+    let kept_tree_count = kept_iters * k_trees_per_iter
+    let kept_trees: Vec<Vec<HistTreeNode>> = []
+    let k_idx: u64 = 0
+    for nd in move trees {
+        if k_idx < kept_tree_count {
+            kept_trees.push(move nd)
+        }
+        k_idx += 1
+    }
+    let imp_acc = std.Vec.filled<f64>(p, 0.0)
+    for t in 0..kept_iters {
+        for j in 0..p { imp_acc[j] += iter_imps[t][j] }
+    }
+    FittedHistGradientBoostingClassifier {
+        trees: kept_trees
+        init_raw_v: init_raw
+        classes_v: classes
+        learning_rate_v: model.learning_rate
+        n_features_v: p
+        n_iter_v: kept_iters
+        best_iteration_v: kept_iters
+        importances_v: ens_normalize_importances(imp_acc.view_of())
+    }
+}
+
+/// Deterministic parallel `HistGradientBoostingClassifier` fit over `std.tasks.Tasks`.
+/// Produces bit-identical IEEE-754 output across `Tasks.Deterministic` (1T),
+/// `PoolTasks` (multi-core), and sequential `HistGradientBoostingClassifier.fit`.
+pub fn HistGradientBoostingClassifier.fit_par(
+    model: HistGradientBoostingClassifier,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedHistGradientBoostingClassifier needs { std.tasks.Tasks } fails { bml.core.Error } {
+    hist_validate_common(
+        model.n_estimators,
+        model.learning_rate,
+        model.max_leaves,
+        model.max_bins,
+        model.l2_regularization,
+        model.min_samples_leaf,
+        model.min_hessian_leaf,
+        model.min_split_gain,
+        model.subsample,
+        model.colsample_bytree,
+        model.validation_fraction,
+        model.tol,
+    )?
+    validate_targets_allow_nan_x(x, y)?
+    let n_total = x.rows()
+    let p = x.cols()
+    let yv = s4_vector_values(y)
+    let classes = s4_sorted_unique(yv)
+    let nc = classes.len()
+    if nc < 2 {
+        fail bml.core.Error.InvalidLabels
+    }
+    let y_all_cls = std.Vec.with_capacity<u64>(n_total)
+    for i in 0..n_total {
+        y_all_cls.push(s4_class_index(classes.view_of(), yv[i]) ?? 0)
+    }
+
+    let (tr_idx, val_idx) = hist_split_train_val_cls(y_all_cls.view_of(), nc, model.validation_fraction, model.seed)?
+    let n_tr = tr_idx.len()
+    let n_val = val_idx.len()
+    let (x_tr_row, x_tr_col) = hist_extract_subset_col_and_row(x, tr_idx.view_of())?
+    let (x_val_row, _): (Vec<f64>, Vec<f64>) = if n_val > 0 {
+        hist_extract_subset_col_and_row(x, val_idx.view_of())?
+    } else {
+        let ea: Vec<f64> = []
+        let eb: Vec<f64> = []
+        (ea, eb)
+    }
+    let y_tr_cls = std.Vec.with_capacity<u64>(n_tr)
+    for i in 0..n_tr { y_tr_cls.push(y_all_cls[tr_idx[i]]) }
+    let y_val_cls = std.Vec.with_capacity<u64>(n_val)
+    for i in 0..n_val { y_val_cls.push(y_all_cls[val_idx[i]]) }
+
+    let (mapper, x_binned) = hist_fit_and_bin(x_tr_col.view_of(), n_tr, p, model.max_bins, model.seed)?
+    let init_raw = hist_clf_init_raw(y_tr_cls.view_of(), nc)
+    let k_trees_per_iter: u64 = if nc == 2 { 1 } else { nc }
+
+    let raw_tr = std.Vec.filled<f64>(n_tr * k_trees_per_iter, 0.0)
+    let raw_val = std.Vec.filled<f64>(n_val * k_trees_per_iter, 0.0)
+    for i in 0..n_tr {
+        for k in 0..k_trees_per_iter { raw_tr[i * k_trees_per_iter + k] = init_raw[k] }
+    }
+    for i in 0..n_val {
+        for k in 0..k_trees_per_iter { raw_val[i * k_trees_per_iter + k] = init_raw[k] }
+    }
+
+    let grad = std.Vec.filled<f64>(n_tr, 0.0)
+    let hess = std.Vec.filled<f64>(n_tr, 1.0)
+    let probs_multi = if nc > 2 { std.Vec.filled<f64>(n_tr * nc, 0.0) } else { [] }
+    let samples = std.Vec.filled<u64>(n_tr, 0)
+    let tree_config = HistTreeConfig {
+        max_leaves: model.max_leaves
+        max_depth: model.max_depth
+        l2_regularization: model.l2_regularization
+        min_samples_leaf: model.min_samples_leaf
+        min_hessian_leaf: model.min_hessian_leaf
+        min_split_gain: model.min_split_gain
+    }
+
+    let trees: Vec<Vec<HistTreeNode>> = []
+    let iter_imps: Vec<Vec<f64>> = []
+    let rng = bml.core.SplitMix64.new(model.seed)
+    let use_early = model.n_iter_no_change > 0
+    let best_loss: f64 = std.f64.INFINITY
+    let best_iter: u64 = 0
+    let no_improve: u64 = 0
+
+    for iter in 0..model.n_estimators {
+        let iter_imp = std.Vec.filled<f64>(p, 0.0)
+        if nc == 2 {
+            let gm = grad.view_of_mut()
+            let hm = hess.view_of_mut()
+            for i in 0..n_tr {
+                let pr = hist_sigmoid(raw_tr[i])
+                let y01 = if y_tr_cls[i] == 1 { 1.0 } else { 0.0 }
+                gm[i] = pr - y01
+                let h_val = pr * (1.0 - pr)
+                hm[i] = if h_val > 1e-16 { h_val } else { 1e-16 }
+            }
+            let n_sub = hist_draw_subsample(n_tr, model.subsample, mut rng, mut samples.view_of_mut())
+            let active_feats = hist_draw_colsample(p, model.colsample_bytree, mut rng)
+            let (nodes, imp) = hist_fit_tree_par(
+                x_binned.view_of(),
+                n_tr,
+                p,
+                mapper,
+                active_feats.view_of(),
+                grad.view_of(),
+                hess.view_of(),
+                mut samples.view_of_mut(),
+                n_sub,
+                tree_config,
+            )
+            let ns = nodes.view_of()
+            let xtr_s = x_tr_row.view_of()
+            let rtm = raw_tr.view_of_mut()
+            for i in 0..n_tr {
+                rtm[i] += model.learning_rate * hist_eval_tree_row(ns, xtr_s, i * p)
+            }
+            if n_val > 0 {
+                let xva_s = x_val_row.view_of()
+                let rvm = raw_val.view_of_mut()
+                for i in 0..n_val {
+                    rvm[i] += model.learning_rate * hist_eval_tree_row(ns, xva_s, i * p)
+                }
+            }
+            for j in 0..p { iter_imp[j] += imp[j] }
+            trees.push(move nodes)
+        } else {
+            let pm = probs_multi.view_of_mut()
+            for i in 0..n_tr {
+                let base = i * nc
+                let max_z = raw_tr[base]
+                for c in 1..nc {
+                    let z = raw_tr[base + c]
+                    if z > max_z { max_z = z }
+                }
+                let sum_e: f64 = 0.0
+                for c in 0..nc {
+                    let e = (raw_tr[base + c] - max_z).exp()
+                    pm[base + c] = e
+                    sum_e += e
+                }
+                let inv_e = 1.0 / sum_e
+                for c in 0..nc { pm[base + c] *= inv_e }
+            }
+            let n_sub = hist_draw_subsample(n_tr, model.subsample, mut rng, mut samples.view_of_mut())
+            let sub_base = samples.view_of()[0..n_sub].to_vec()
+            let active_feats = hist_draw_colsample(p, model.colsample_bytree, mut rng)
+            for c in 0..nc {
+                let gm = grad.view_of_mut()
+                let hm = hess.view_of_mut()
+                let ps = probs_multi.view_of()
+                for i in 0..n_tr {
+                    let pr = ps[i * nc + c]
+                    let y01 = if y_tr_cls[i] == c { 1.0 } else { 0.0 }
+                    gm[i] = pr - y01
+                    let h_val = 2.0 * pr * (1.0 - pr)
+                    hm[i] = if h_val > 1e-16 { h_val } else { 1e-16 }
+                }
+                let sm = samples.view_of_mut()
+                for t in 0..n_sub { sm[t] = sub_base[t] }
+                let (nodes, imp) = hist_fit_tree_par(
+                    x_binned.view_of(),
+                    n_tr,
+                    p,
+                    mapper,
+                    active_feats.view_of(),
+                    grad.view_of(),
+                    hess.view_of(),
+                    mut samples.view_of_mut(),
+                    n_sub,
+                    tree_config,
+                )
+                let ns = nodes.view_of()
+                let xtr_s = x_tr_row.view_of()
+                let rtm = raw_tr.view_of_mut()
+                for i in 0..n_tr {
+                    rtm[i * nc + c] += model.learning_rate * hist_eval_tree_row(ns, xtr_s, i * p)
+                }
+                if n_val > 0 {
+                    let xva_s = x_val_row.view_of()
+                    let rvm = raw_val.view_of_mut()
+                    for i in 0..n_val {
+                        rvm[i * nc + c] += model.learning_rate * hist_eval_tree_row(ns, xva_s, i * p)
+                    }
+                }
+                for j in 0..p { iter_imp[j] += imp[j] }
+                trees.push(move nodes)
+            }
+        }
+        iter_imps.push(move iter_imp)
+        if use_early {
+            let monitor = if n_val > 0 {
+                if nc == 2 {
+                    hist_bin_logloss(raw_val.view_of(), y_val_cls.view_of())
+                } else {
+                    hist_multi_logloss(raw_val.view_of(), y_val_cls.view_of(), nc)
+                }
+            } else if nc == 2 {
+                hist_bin_logloss(raw_tr.view_of(), y_tr_cls.view_of())
+            } else {
+                hist_multi_logloss(raw_tr.view_of(), y_tr_cls.view_of(), nc)
+            }
+            if iter == 0 || monitor < best_loss - model.tol {
+                best_loss = monitor
+                best_iter = iter + 1
+                no_improve = 0
+            } else {
+                no_improve += 1
+                if no_improve >= model.n_iter_no_change {
+                    break
+                }
+            }
+        } else {
+            best_iter = iter + 1
+        }
+    }
+
+    let total_iters = iter_imps.len()
+    let kept_iters = if use_early && best_iter > 0 && best_iter < total_iters { best_iter } else { total_iters }
+    let kept_tree_count = kept_iters * k_trees_per_iter
+    let kept_trees: Vec<Vec<HistTreeNode>> = []
+    let k_idx: u64 = 0
+    for nd in move trees {
+        if k_idx < kept_tree_count {
+            kept_trees.push(move nd)
+        }
+        k_idx += 1
+    }
+    let imp_acc = std.Vec.filled<f64>(p, 0.0)
+    for t in 0..kept_iters {
+        for j in 0..p { imp_acc[j] += iter_imps[t][j] }
+    }
+    FittedHistGradientBoostingClassifier {
+        trees: kept_trees
+        init_raw_v: init_raw
+        classes_v: classes
+        learning_rate_v: model.learning_rate
+        n_features_v: p
+        n_iter_v: kept_iters
+        best_iteration_v: kept_iters
+        importances_v: ens_normalize_importances(imp_acc.view_of())
+    }
+}
+
+pub fn FittedHistGradientBoostingClassifier.decision_function(
+    f: FittedHistGradientBoostingClassifier,
+    x: bml.array.Array,
+) -> bml.array.Array fails { bml.core.Error } {
+    check_predict_x_allow_nan(x, f.n_features_v)?
+    let rows = x.rows()
+    let p = f.n_features_v
+    let nc = f.classes_v.len()
+    let k_raw: u64 = if nc == 2 { 1 } else { nc }
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
+    let out = std.Vec.with_capacity<f64>(rows * k_raw)
+    if nc == 2 {
+        for i in 0..rows {
+            let row_off = i * p
+            let acc = f.init_raw_v[0]
+            for t in 0..f.trees.len() {
+                acc += f.learning_rate_v * hist_eval_tree_row(f.trees[t].view_of(), xv, row_off)
+            }
+            out.push(acc)
+        }
+    } else {
+        let scores = std.Vec.filled<f64>(nc, 0.0)
+        for i in 0..rows {
+            let row_off = i * p
+            let sm = scores.view_of_mut()
+            for c in 0..nc { sm[c] = f.init_raw_v[c] }
+            for iter in 0..f.n_iter_v {
+                let t_base = iter * nc
+                for c in 0..nc {
+                    sm[c] += f.learning_rate_v * hist_eval_tree_row(f.trees[t_base + c].view_of(), xv, row_off)
+                }
+            }
+            for c in 0..nc { out.push(sm[c]) }
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, k_raw, move out)?
+}
+
+pub fn FittedHistGradientBoostingClassifier.predict_proba(
+    f: FittedHistGradientBoostingClassifier,
+    x: bml.array.Array,
+) -> bml.array.Array fails { bml.core.Error } {
+    let raw = f.decision_function(x)?
+    let rows = raw.rows()
+    let nc = f.classes_v.len()
+    let out = std.Vec.with_capacity<f64>(rows * nc)
+    if nc == 2 {
+        for i in 0..rows {
+            let p1 = hist_sigmoid(raw.get(i, 0)?)
+            out.push(1.0 - p1)
+            out.push(p1)
+        }
+    } else {
+        let row_e = std.Vec.filled<f64>(nc, 0.0)
+        for i in 0..rows {
+            let max_z = raw.get(i, 0)?
+            for c in 1..nc {
+                let z = raw.get(i, c)?
+                if z > max_z { max_z = z }
+            }
+            let sum_e: f64 = 0.0
+            let em = row_e.view_of_mut()
+            for c in 0..nc {
+                let e = (raw.get(i, c)? - max_z).exp()
+                em[c] = e
+                sum_e += e
+            }
+            let inv_e = 1.0 / sum_e
+            for c in 0..nc { out.push(em[c] * inv_e) }
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, nc, move out)?
+}
+
+pub fn FittedHistGradientBoostingClassifier.predict(
+    f: FittedHistGradientBoostingClassifier,
+    x: bml.array.Array,
+) -> bml.array.Vector fails { bml.core.Error } {
+    let proba = f.predict_proba(x)?
+    let rows = proba.rows()
+    let nc = f.classes_v.len()
+    let ps = match proba.as_f64_slice() {
+        .Some(s) => s,
+        .None => [],
+    }
+    let out = std.Vec.with_capacity<f64>(rows)
+    for i in 0..rows {
+        let best = tree_argmax_proba(ps, i * nc, nc)
+        out.push(f.classes_v[best])
+    }
+    bml.array.Vector.from_vec_f64(move out)
+}
+
+pub fn FittedHistGradientBoostingClassifier.score(
+    f: FittedHistGradientBoostingClassifier,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    accuracy_score(y, pred)?
+}
+
+pub fn FittedHistGradientBoostingClassifier.feature_importances(f: FittedHistGradientBoostingClassifier) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.importances_v.clone())
+}
+
+pub fn FittedHistGradientBoostingClassifier.classes(f: FittedHistGradientBoostingClassifier) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.classes_v.clone())
+}
+
+pub fn FittedHistGradientBoostingClassifier.n_estimators(f: FittedHistGradientBoostingClassifier) -> u64 {
+    f.n_iter_v
+}
+
+pub fn FittedHistGradientBoostingClassifier.n_iter(f: FittedHistGradientBoostingClassifier) -> u64 {
+    f.n_iter_v
+}
+
+pub fn FittedHistGradientBoostingClassifier.best_iteration(f: FittedHistGradientBoostingClassifier) -> u64 {
+    f.best_iteration_v
+}
+
+// ===========================================================================
+// Sealed BMW3 / BML1 persistence for HistGradientBoostingRegressor & Classifier
+
+priv fn w3c_encode_hist_trees(mut out: Vec<u8>, trees: [Vec<HistTreeNode>]) {
+    bml.core.push_u64_le(mut out, trees.len())
+    for t in 0..trees.len() {
+        let nodes = trees[t].view_of()
+        bml.core.push_u64_le(mut out, nodes.len())
+        for idx in 0..nodes.len() {
+            let nd = nodes[idx]
+            out.push(if nd.is_leaf { 1u8 } else { 0u8 })
+            out.push(if nd.missing_go_left { 1u8 } else { 0u8 })
+            bml.core.push_u64_le(mut out, nd.feature)
+            w3c_push_f64(mut out, nd.threshold)
+            bml.core.push_u64_le(mut out, nd.left)
+            bml.core.push_u64_le(mut out, nd.right)
+            w3c_push_f64(mut out, nd.value)
+        }
+    }
+}
+
+priv fn w3c_decode_hist_trees(
+    bytes: [u8],
+    start: u64,
+    n_features: u64,
+    expected_trees: u64,
+) -> (Vec<Vec<HistTreeNode>>, u64) fails { bml.core.Error } {
+    let at = start
+    let n_trees = w3c_read_u64(bytes, at)?
+    at += 8
+    let remaining = bytes.len() - at
+    if n_trees == 0 || n_trees != expected_trees || n_trees > remaining / 50 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let trees: Vec<Vec<HistTreeNode>> = []
+    for _ in 0..n_trees {
+        let count = w3c_read_u64(bytes, at)?
+        at += 8
+        let rem = bytes.len() - at
+        if count == 0 || count > rem / 42 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let nodes = std.Vec.with_capacity<HistTreeNode>(count)
+        for idx in 0..count {
+            let is_leaf = w3c_read_bool(bytes, at)?
+            at += 1
+            let missing_go_left = w3c_read_bool(bytes, at)?
+            at += 1
+            let feature = w3c_read_u64(bytes, at)?
+            at += 8
+            let threshold = w3c_read_f64(bytes, at)?
+            at += 8
+            let left = w3c_read_u64(bytes, at)?
+            at += 8
+            let right = w3c_read_u64(bytes, at)?
+            at += 8
+            let value = w3c_read_f64(bytes, at)?
+            at += 8
+            if !threshold.is_finite() || !value.is_finite() {
+                fail bml.core.Error.InvalidFormat
+            }
+            if !is_leaf {
+                if feature >= n_features {
+                    fail bml.core.Error.InvalidFormat
+                }
+                if left <= idx || right <= idx || left >= count || right >= count || left == right {
+                    fail bml.core.Error.InvalidFormat
+                }
+            }
+            nodes.push(HistTreeNode {
+                is_leaf
+                missing_go_left
+                feature
+                threshold
+                left
+                right
+                value
+            })
+        }
+        trees.push(move nodes)
+    }
+    (trees, at)
+}
+
+pub fn FittedHistGradientBoostingRegressor.to_bytes(f: FittedHistGradientBoostingRegressor) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    w3c_write_header(mut payload, W3C_TAG_HIST_GBDT_REG)
+    w3c_push_f64(mut payload, f.init_prediction_v)
+    w3c_push_f64(mut payload, f.learning_rate_v)
+    bml.core.push_u64_le(mut payload, f.n_features_v)
+    bml.core.push_u64_le(mut payload, f.n_iter_v)
+    bml.core.push_u64_le(mut payload, f.best_iteration_v)
+    w3c_encode_f64_vec(mut payload, f.importances_v.view_of())
+    w3c_encode_hist_trees(mut payload, f.trees.view_of())
+    w3c_seal_payload(payload.view_of())
+}
+
+pub fn FittedHistGradientBoostingRegressor.from_bytes(bytes: [u8]) -> FittedHistGradientBoostingRegressor fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    let at = w3c_check_header(payload.view_of(), W3C_TAG_HIST_GBDT_REG)?
+    let init_prediction_v = w3c_read_f64(payload.view_of(), at)?
+    at += 8
+    let learning_rate_v = w3c_read_f64(payload.view_of(), at)?
+    at += 8
+    let n_features_v = w3c_read_u64(payload.view_of(), at)?
+    at += 8
+    let n_iter_v = w3c_read_u64(payload.view_of(), at)?
+    at += 8
+    let best_iteration_v = w3c_read_u64(payload.view_of(), at)?
+    at += 8
+    if !init_prediction_v.is_finite() || !learning_rate_v.is_finite() || learning_rate_v <= 0.0 || n_features_v == 0 || n_iter_v == 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let (importances_v, next1) = w3c_decode_f64_vec(payload.view_of(), at)?
+    at = next1
+    w3c_check_importances(importances_v.view_of(), n_features_v)?
+    let (trees, next2) = w3c_decode_hist_trees(payload.view_of(), at, n_features_v, n_iter_v)?
+    if next2 != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    FittedHistGradientBoostingRegressor {
+        trees
+        init_prediction_v
+        learning_rate_v
+        n_features_v
+        n_iter_v
+        best_iteration_v
+        importances_v
+    }
+}
+
+pub fn FittedHistGradientBoostingClassifier.to_bytes(f: FittedHistGradientBoostingClassifier) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    w3c_write_header(mut payload, W3C_TAG_HIST_GBDT_CLF)
+    w3c_push_f64(mut payload, f.learning_rate_v)
+    bml.core.push_u64_le(mut payload, f.n_features_v)
+    bml.core.push_u64_le(mut payload, f.n_iter_v)
+    bml.core.push_u64_le(mut payload, f.best_iteration_v)
+    w3c_encode_f64_vec(mut payload, f.classes_v.view_of())
+    w3c_encode_f64_vec(mut payload, f.init_raw_v.view_of())
+    w3c_encode_f64_vec(mut payload, f.importances_v.view_of())
+    w3c_encode_hist_trees(mut payload, f.trees.view_of())
+    w3c_seal_payload(payload.view_of())
+}
+
+pub fn FittedHistGradientBoostingClassifier.from_bytes(bytes: [u8]) -> FittedHistGradientBoostingClassifier fails { bml.core.Error } {
+    let payload = bml.core.unseal(bytes)?
+    let at = w3c_check_header(payload.view_of(), W3C_TAG_HIST_GBDT_CLF)?
+    let learning_rate_v = w3c_read_f64(payload.view_of(), at)?
+    at += 8
+    let n_features_v = w3c_read_u64(payload.view_of(), at)?
+    at += 8
+    let n_iter_v = w3c_read_u64(payload.view_of(), at)?
+    at += 8
+    let best_iteration_v = w3c_read_u64(payload.view_of(), at)?
+    at += 8
+    if !learning_rate_v.is_finite() || learning_rate_v <= 0.0 || n_features_v == 0 || n_iter_v == 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let (classes_v, next1) = w3c_decode_f64_vec(payload.view_of(), at)?
+    at = next1
+    w3c_check_sorted_classes(classes_v.view_of(), 2)?
+    let nc = classes_v.len()
+    let k_raw: u64 = if nc == 2 { 1 } else { nc }
+    let (init_raw_v, next2) = w3c_decode_f64_vec(payload.view_of(), at)?
+    at = next2
+    if init_raw_v.len() != k_raw || !w3c_all_finite(init_raw_v.view_of()) {
+        fail bml.core.Error.InvalidFormat
+    }
+    let (importances_v, next3) = w3c_decode_f64_vec(payload.view_of(), at)?
+    at = next3
+    w3c_check_importances(importances_v.view_of(), n_features_v)?
+    let expected_trees = n_iter_v.checked_mul(k_raw) ?? 0
+    if expected_trees == 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let (trees, next4) = w3c_decode_hist_trees(payload.view_of(), at, n_features_v, expected_trees)?
+    if next4 != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    FittedHistGradientBoostingClassifier {
+        trees
+        init_raw_v
+        classes_v
+        learning_rate_v
+        n_features_v
+        n_iter_v
+        best_iteration_v
+        importances_v
+    }
+}

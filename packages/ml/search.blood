@@ -3,32 +3,31 @@ namespace bml.ml
 /// Evaluate a `Pipeline` across `KFold` splits, refitting all pipeline stages
 /// inside each training fold and scoring on the corresponding held-out fold.
 pub fn cross_val_score(pipe: Pipeline, x: bml.array.Array, y: bml.array.Vector, cv: KFold) -> bml.array.Vector fails { bml.core.Error } {
-    validate_targets(x, y)?
+    validate_targets_allow_nan_x(x, y)?
     let folds = cv.split(x.rows())?
-    let scores: Vec<f64> = []
-    for f in 0..folds.len() {
-        let fold = folds[f].clone()
-        let x_tr = gather_rows(x, fold.train_indices)?
-        let y_tr = gather_values(y, fold.train_indices)?
-        let x_te = gather_rows(x, fold.test_indices)?
-        let y_te = gather_values(y, fold.test_indices)?
-        let fitted = pipe.fit(x_tr, y_tr)?
-        scores.push(fitted.score(x_te, y_te)?)
-    }
-    bml.array.Vector.from_f64(scores)
+    cross_val_score_folds(pipe, x, y, folds)?
 }
 
 /// Evaluate a `Pipeline` across `StratifiedKFold` splits.
 pub fn cross_val_score_stratified(pipe: Pipeline, x: bml.array.Array, y: bml.array.Vector, cv: StratifiedKFold) -> bml.array.Vector fails { bml.core.Error } {
-    validate_targets(x, y)?
+    validate_targets_allow_nan_x(x, y)?
     let folds = cv.split(y)?
+    cross_val_score_folds(pipe, x, y, folds)?
+}
+
+/// Evaluate a `Pipeline` across arbitrary precomputed CV `folds` (e.g. `KFold`,
+/// `StratifiedKFold`, `GroupKFold`, `StratifiedGroupKFold`, `TimeSeriesSplit`).
+pub fn cross_val_score_folds(pipe: Pipeline, x: bml.array.Array, y: bml.array.Vector, folds: [Fold]) -> bml.array.Vector fails { bml.core.Error } {
+    validate_targets_allow_nan_x(x, y)?
+    if folds.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
     let scores: Vec<f64> = []
     for f in 0..folds.len() {
-        let fold = folds[f].clone()
-        let x_tr = gather_rows(x, fold.train_indices)?
-        let y_tr = gather_values(y, fold.train_indices)?
-        let x_te = gather_rows(x, fold.test_indices)?
-        let y_te = gather_values(y, fold.test_indices)?
+        let x_tr = gather_rows(x, folds[f].train_indices)?
+        let y_tr = gather_values(y, folds[f].train_indices)?
+        let x_te = gather_rows(x, folds[f].test_indices)?
+        let y_te = gather_values(y, folds[f].test_indices)?
         let fitted = pipe.fit(x_tr, y_tr)?
         scores.push(fitted.score(x_te, y_te)?)
     }
@@ -133,7 +132,7 @@ priv fn gs_prepare_fold(
 }
 
 pub fn GridSearchCV.fit(gs: GridSearchCV, x: bml.array.Array, y: bml.array.Vector) -> FittedGridSearchCV fails { bml.core.Error } {
-    validate_targets(x, y)?
+    validate_targets_allow_nan_x(x, y)?
     let folds = gs.cv.split(x.rows())?
     let n_folds = folds.len().to_f64()
 

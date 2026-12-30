@@ -1,0 +1,1501 @@
+namespace bml.ml
+
+// Probability calibration, convex simplex blending, and out-of-fold stacking:
+// - Metrics: `rmsle_score`, `brier_score_loss`, `multiclass_log_loss`, `multiclass_brier_score`
+// - `CalibratedClassifierCV`: out-of-fold Platt sigmoid and PAVA isotonic calibration
+// - `SimplexBlender`: non-negative simplex-constrained blending (w >= 0, sum w = 1)
+//   over MSE, RMSLE, Brier, and LogLoss that provably matches or beats every
+//   single constituent model on OOF loss
+// - `StackingRegressor` and `StackingClassifier`: out-of-fold stacking over
+//   arbitrary `FeaturePipeline` constituents with simplex or linear meta-learners
+
+// ===========================================================================
+// 1. Additional calibration and blending metrics
+
+/// Root mean squared logarithmic error: `sqrt(mean((ln(1 + max(y_pred, 0)) - ln(1 + y_true))^2))`.
+/// Requires `y_true >= 0.0`. Predictions below `0.0` are clamped to `0.0`.
+pub fn rmsle_score(y_true: bml.array.Vector, y_pred: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    met_check_pair(y_true, y_pred)?
+    let n = y_true.len()
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let yt = y_true.get(i)?
+        if yt < 0.0 {
+            fail bml.core.Error.InvalidConfig { code: 12 }
+        }
+        let yp_raw = y_pred.get(i)?
+        let yp = if yp_raw > 0.0 { yp_raw } else { 0.0 }
+        let d = (1.0 + yp).ln() - (1.0 + yt).ln()
+        acc += d * d
+    }
+    (acc / n.to_f64()).sqrt()
+}
+
+/// Binary Brier score loss `mean((y_prob - y_01)^2)` where the positive class
+/// is the larger sorted label in `y_true`.
+pub fn brier_score_loss(y_true: bml.array.Vector, y_prob: bml.array.Vector) -> f64 fails { bml.core.Error } {
+    met_check_pair(y_true, y_prob)?
+    let labels = s4_sorted_unique(met_values(y_true))
+    if labels.len() < 2 {
+        fail bml.core.Error.InvalidLabels
+    }
+    if labels.len() > 2 {
+        fail bml.core.Error.UnsupportedMulticlass
+    }
+    let positive = labels[1]
+    let n = y_true.len()
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let p = y_prob.get(i)?
+        if p < 0.0 || p > 1.0 {
+            fail bml.core.Error.InvalidConfig { code: 11 }
+        }
+        let y01 = if y_true.get(i)? == positive { 1.0 } else { 0.0 }
+        let d = p - y01
+        acc += d * d
+    }
+    acc / n.to_f64()
+}
+
+/// Multiclass (or binary) log-loss over `(n, K)` probability matrix `proba`
+/// aligned with sorted `classes`.
+pub fn multiclass_log_loss(
+    y_true: bml.array.Vector,
+    proba: bml.array.Array,
+    classes: [f64],
+) -> f64 fails { bml.core.Error } {
+    let n = y_true.len()
+    let nc = classes.len()
+    if n == 0 || nc < 2 {
+        fail bml.core.Error.InvalidLabels
+    }
+    if proba.rows() != n || proba.cols() != nc {
+        fail bml.core.Error.ShapeMismatch { rows: proba.rows(), cols: proba.cols(), len: n }
+    }
+    check_vector_finite(y_true)?
+    check_array_finite(proba)?
+    let eps = 1e-15
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let c_idx = match s4_class_index(classes, y_true.get(i)?) {
+            .Some(c) => c,
+            .None => fail bml.core.Error.InvalidLabels,
+        }
+        let p_raw = proba.get(i, c_idx)?
+        if p_raw < 0.0 || p_raw > 1.0 {
+            fail bml.core.Error.InvalidConfig { code: 11 }
+        }
+        let p = if p_raw < eps { eps } else if p_raw > 1.0 - eps { 1.0 - eps } else { p_raw }
+        acc -= p.ln()
+    }
+    acc / n.to_f64()
+}
+
+/// Multiclass (or binary) Brier score `mean_i sum_c (proba[i, c] - I(y_i == c))^2`.
+pub fn multiclass_brier_score(
+    y_true: bml.array.Vector,
+    proba: bml.array.Array,
+    classes: [f64],
+) -> f64 fails { bml.core.Error } {
+    let n = y_true.len()
+    let nc = classes.len()
+    if n == 0 || nc < 2 {
+        fail bml.core.Error.InvalidLabels
+    }
+    if proba.rows() != n || proba.cols() != nc {
+        fail bml.core.Error.ShapeMismatch { rows: proba.rows(), cols: proba.cols(), len: n }
+    }
+    check_vector_finite(y_true)?
+    check_array_finite(proba)?
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let c_idx = match s4_class_index(classes, y_true.get(i)?) {
+            .Some(c) => c,
+            .None => fail bml.core.Error.InvalidLabels,
+        }
+        for c in 0..nc {
+            let p = proba.get(i, c)?
+            if p < 0.0 || p > 1.0 {
+                fail bml.core.Error.InvalidConfig { code: 11 }
+            }
+            let target = if c == c_idx { 1.0 } else { 0.0 }
+            let d = p - target
+            acc += d * d
+        }
+    }
+    acc / n.to_f64()
+}
+
+// ===========================================================================
+// 2. CalibratedClassifierCV (out-of-fold Platt sigmoid & isotonic calibration)
+
+/// Post-hoc probability calibration method for `CalibratedClassifierCV`.
+@derive(Copy, Eq, Show)
+pub enum CalibrationMethod {
+    Sigmoid
+    Isotonic
+}
+
+/// Out-of-fold classifier probability calibration (Platt sigmoid or PAVA
+/// isotonic) over any `FeaturePipeline` classifier.
+pub struct CalibratedClassifierCV {
+    pub estimator: FeaturePipeline
+    pub method: CalibrationMethod = .Sigmoid
+    pub n_splits: u64 = 5
+    pub shuffle: bool = false
+    pub seed: u64 = 0
+}
+
+@derive(Copy)
+struct PlattParams {
+    slope: f64
+    intercept: f64
+}
+
+enum OneCalibrator {
+    Platt(PlattParams)
+    Iso(FittedIsotonicRegression)
+}
+
+pub struct FittedCalibratedClassifierCV {
+    priv fold_models: Vec<FittedFeaturePipeline>
+    priv calibrators: Vec<OneCalibrator>
+    priv classes_v: Vec<f64>
+    priv use_decision_fn: bool
+    priv n_features_in: u64
+    priv oof_proba_v: Vec<f64>
+    priv n_oof_rows: u64
+}
+
+@inline(always)
+priv fn cal_clip_prob(p: f64) -> f64 {
+    let eps = 1e-12
+    if p < eps { eps } else if p > 1.0 - eps { 1.0 - eps } else { p }
+}
+
+@inline(always)
+priv fn cal_logit(p: f64) -> f64 {
+    let pc = cal_clip_prob(p)
+    (pc / (1.0 - pc)).ln()
+}
+
+/// Fit Platt sigmoid `sigmoid(slope * s + intercept)` with Lin-Lin-Weng target
+/// smoothing using damped Newton-Raphson with small L2 ridge for stability.
+priv fn cal_fit_platt(scores: [f64], y01: [f64]) -> PlattParams {
+    let n = scores.len()
+    let n_pos: f64 = 0.0
+    for i in 0..n {
+        if y01[i] > 0.5 { n_pos += 1.0 }
+    }
+    let n_neg = n.to_f64() - n_pos
+    let t_pos = (n_pos + 1.0) / (n_pos + 2.0)
+    let t_neg = 1.0 / (n_neg + 2.0)
+
+    let a: f64 = 1.0
+    let b: f64 = ((n_pos + 1.0) / (n_neg + 1.0)).ln()
+    let reg: f64 = 1e-6
+
+    let cur_obj: f64 = 0.0
+    for i in 0..n {
+        let t = if y01[i] > 0.5 { t_pos } else { t_neg }
+        let z = a * scores[i] + b
+        let lse = if z >= 0.0 { z + (1.0 + (-z).exp()).ln() } else { (1.0 + z.exp()).ln() }
+        cur_obj += lse - t * z
+    }
+    cur_obj += 0.5 * reg * (a * a + b * b)
+
+    for _ in 0..100 {
+        let g0: f64 = reg * a
+        let g1: f64 = reg * b
+        let h00: f64 = reg
+        let h01: f64 = 0.0
+        let h11: f64 = reg
+        for i in 0..n {
+            let s = scores[i]
+            let t = if y01[i] > 0.5 { t_pos } else { t_neg }
+            let p = hist_sigmoid(a * s + b)
+            let d = p - t
+            let w = p * (1.0 - p)
+            let ww = if w > 1e-12 { w } else { 1e-12 }
+            g0 += d * s
+            g1 += d
+            h00 += ww * s * s
+            h01 += ww * s
+            h11 += ww
+        }
+        if g0.abs() < 1e-9 && g1.abs() < 1e-9 {
+            break
+        }
+        let det = h00 * h11 - h01 * h01
+        if det <= 1e-20 || !det.is_finite() {
+            break
+        }
+        let da = -(h11 * g0 - h01 * g1) / det
+        let db = -(-h01 * g0 + h00 * g1) / det
+
+        let step: f64 = 1.0
+        let accepted = for _ls in 0..30 {
+            let na = a + step * da
+            let nb = b + step * db
+            let obj: f64 = 0.5 * reg * (na * na + nb * nb)
+            for i in 0..n {
+                let t = if y01[i] > 0.5 { t_pos } else { t_neg }
+                let z = na * scores[i] + nb
+                let lse = if z >= 0.0 { z + (1.0 + (-z).exp()).ln() } else { (1.0 + z.exp()).ln() }
+                obj += lse - t * z
+            }
+            if obj.is_finite() && obj < cur_obj {
+                a = na
+                b = nb
+                cur_obj = obj
+                break true
+            }
+            step *= 0.5
+        } else {
+            false
+        }
+        if !accepted {
+            break
+        }
+    }
+    PlattParams { slope: a, intercept: b }
+}
+
+priv fn cal_eval_one(cal: OneCalibrator, score: f64) -> f64 fails { bml.core.Error } {
+    match cal {
+        .Platt(p) => hist_sigmoid(p.slope * score + p.intercept),
+        .Iso(iso) => {
+            let v = iso.predict(bml.array.Vector.from_f64([score]))?
+            v.get(0)?
+        }
+    }
+}
+
+priv fn cal_extract_model_scores(
+    fp: FittedFeaturePipeline,
+    x: bml.array.Array,
+    classes: [f64],
+    method: CalibrationMethod,
+) -> (Vec<f64>, bool) fails { bml.core.Error } {
+    let rows = x.rows()
+    let nc = classes.len()
+    let k_scores: u64 = if nc == 2 { 1 } else { nc }
+    // Try predict_proba first; fall back to decision_function for binary SVM.
+    let proba_opt: Option<bml.array.Array> = try {
+        .Some(fp.predict_proba(x)?)
+    } catch {
+        bml.core.Error.InvalidConfig { code: 4 } => .None,
+        err => fail err,
+    }
+    match proba_opt {
+        .Some(proba) => {
+            let model_classes = fp.classes()?.to_f64_vec()
+            let scores = std.Vec.filled<f64>(rows * k_scores, 0.0)
+            let sm = scores.view_of_mut()
+            if nc == 2 {
+                let pos_col = match s4_class_index(model_classes.view_of(), classes[1]) {
+                    .Some(c) => c,
+                    .None => fail bml.core.Error.InvalidLabels,
+                }
+                for i in 0..rows {
+                    let p1 = proba.get(i, pos_col)?
+                    sm[i] = match method {
+                        .Sigmoid => cal_logit(p1),
+                        .Isotonic => p1,
+                    }
+                }
+            } else {
+                for i in 0..rows {
+                    for c in 0..nc {
+                        let p_c = match s4_class_index(model_classes.view_of(), classes[c]) {
+                            .Some(mc) => proba.get(i, mc)?,
+                            .None => 0.0,
+                        }
+                        sm[i * nc + c] = match method {
+                            .Sigmoid => cal_logit(p_c),
+                            .Isotonic => p_c,
+                        }
+                    }
+                }
+            }
+            (scores, false)
+        }
+        .None => {
+            if nc != 2 {
+                fail bml.core.Error.UnsupportedMulticlass
+            }
+            let dec = fp.decision_function(x)?
+            let scores = std.Vec.with_capacity<f64>(rows)
+            for i in 0..rows { scores.push(dec.get(i)?) }
+            (scores, true)
+        }
+    }
+}
+
+priv fn cal_scores_to_proba(
+    scores: [f64],
+    rows: u64,
+    nc: u64,
+    calibrators: [OneCalibrator],
+) -> Vec<f64> fails { bml.core.Error } {
+    let out = std.Vec.with_capacity<f64>(rows * nc)
+    if nc == 2 {
+        for i in 0..rows {
+            let p1 = cal_eval_one(calibrators[0], scores[i])?
+            let p1c = if p1 < 0.0 { 0.0 } else if p1 > 1.0 { 1.0 } else { p1 }
+            out.push(1.0 - p1c)
+            out.push(p1c)
+        }
+    } else {
+        let row_p = std.Vec.filled<f64>(nc, 0.0)
+        for i in 0..rows {
+            let sum_p: f64 = 0.0
+            let rpm = row_p.view_of_mut()
+            for c in 0..nc {
+                let pc = cal_eval_one(calibrators[c], scores[i * nc + c])?
+                let pcc = if pc < 0.0 { 0.0 } else if pc > 1.0 { 1.0 } else { pc }
+                rpm[c] = pcc
+                sum_p += pcc
+            }
+            if sum_p <= 1e-15 {
+                let unif = 1.0 / nc.to_f64()
+                for _ in 0..nc { out.push(unif) }
+            } else {
+                let inv = 1.0 / sum_p
+                for c in 0..nc { out.push(rpm[c] * inv) }
+            }
+        }
+    }
+    out
+}
+
+pub fn CalibratedClassifierCV.fit_with_folds(
+    model: CalibratedClassifierCV,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+    folds: [Fold],
+) -> FittedCalibratedClassifierCV fails { bml.core.Error } {
+    validate_targets_allow_nan_x(x, y)?
+    if folds.len() < 2 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    let n = x.rows()
+    let p = x.cols()
+    let yv = s4_vector_values(y)
+    let classes = s4_sorted_unique(yv.view_of())
+    let nc = classes.len()
+    if nc < 2 {
+        fail bml.core.Error.InvalidLabels
+    }
+    let k_scores: u64 = if nc == 2 { 1 } else { nc }
+    let oof_scores = std.Vec.filled<f64>(n * k_scores, 0.0)
+    let seen = std.Vec.filled<bool>(n, false)
+    let fold_models: Vec<FittedFeaturePipeline> = []
+    let used_dec = false
+
+    for f in 0..folds.len() {
+        let x_tr = gather_rows(x, folds[f].train_indices)?
+        let y_tr = gather_values(y, folds[f].train_indices)?
+        let x_va = gather_rows(x, folds[f].test_indices)?
+        let fitted = model.estimator.fit(x_tr, y_tr)?
+        let (va_scores, is_dec) = cal_extract_model_scores(fitted, x_va, classes.view_of(), model.method)?
+        if f == 0 { used_dec = is_dec }
+        let n_va = folds[f].test_indices.len()
+        let osm = oof_scores.view_of_mut()
+        for k in 0..n_va {
+            let dst = folds[f].test_indices[k]
+            seen[dst] = true
+            for c in 0..k_scores {
+                osm[dst * k_scores + c] = va_scores[k * k_scores + c]
+            }
+        }
+        fold_models.push(fitted)
+    }
+
+    // Collect only rows that received out-of-fold predictions (all n for KFold/StratifiedKFold).
+    let cal_rows: Vec<u64> = []
+    for i in 0..n {
+        if seen[i] { cal_rows.push(i) }
+    }
+    let n_cal = cal_rows.len()
+    if n_cal < 2 {
+        fail bml.core.Error.InvalidConfig { code: 90 }
+    }
+
+    let calibrators: Vec<OneCalibrator> = []
+    for c in 0..k_scores {
+        let target_cls = if nc == 2 { classes[1] } else { classes[c] }
+        let s_col = std.Vec.with_capacity<f64>(n_cal)
+        let y_col = std.Vec.with_capacity<f64>(n_cal)
+        for k in 0..n_cal {
+            let r = cal_rows[k]
+            s_col.push(oof_scores[r * k_scores + c])
+            y_col.push(if yv[r] == target_cls { 1.0 } else { 0.0 })
+        }
+        match model.method {
+            .Sigmoid => {
+                calibrators.push(.Platt(cal_fit_platt(s_col.view_of(), y_col.view_of())))
+            }
+            .Isotonic => {
+                let iso = (IsotonicRegression {
+                    increasing: true
+                    has_bounds: true
+                    y_min: 0.0
+                    y_max: 1.0
+                    out_of_bounds: .Clip
+                }).fit(bml.array.Vector.from_vec_f64(move s_col), bml.array.Vector.from_vec_f64(move y_col))?
+                calibrators.push(.Iso(iso))
+            }
+        }
+    }
+
+    let oof_proba = cal_scores_to_proba(oof_scores.view_of(), n, nc, calibrators.view_of())?
+    FittedCalibratedClassifierCV {
+        fold_models
+        calibrators
+        classes_v: classes
+        use_decision_fn: used_dec
+        n_features_in: p
+        oof_proba_v: oof_proba
+        n_oof_rows: n
+    }
+}
+
+pub fn CalibratedClassifierCV.fit(
+    model: CalibratedClassifierCV,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedCalibratedClassifierCV fails { bml.core.Error } {
+    validate_targets_allow_nan_x(x, y)?
+    let folds = (StratifiedKFold {
+        n_splits: model.n_splits
+        shuffle: model.shuffle
+        seed: model.seed
+    }).split(y)?
+    model.fit_with_folds(x, y, folds.view_of())?
+}
+
+pub fn FittedCalibratedClassifierCV.predict_proba(
+    f: FittedCalibratedClassifierCV,
+    x: bml.array.Array,
+) -> bml.array.Array fails { bml.core.Error } {
+    check_predict_x_allow_nan(x, f.n_features_in)?
+    let rows = x.rows()
+    let nc = f.classes_v.len()
+    let k_scores: u64 = if nc == 2 { 1 } else { nc }
+    let n_folds = f.fold_models.len()
+    let method = match f.calibrators[0] {
+        .Platt(_) => CalibrationMethod.Sigmoid,
+        .Iso(_) => CalibrationMethod.Isotonic,
+    }
+    let avg_scores = std.Vec.filled<f64>(rows * k_scores, 0.0)
+    let asm = avg_scores.view_of_mut()
+    for m in 0..n_folds {
+        let (sc, _) = cal_extract_model_scores(f.fold_models[m], x, f.classes_v.view_of(), method)?
+        for idx in 0..(rows * k_scores) {
+            asm[idx] += sc[idx]
+        }
+    }
+    let inv_f = 1.0 / n_folds.to_f64()
+    for idx in 0..(rows * k_scores) {
+        asm[idx] *= inv_f
+    }
+    let out = cal_scores_to_proba(avg_scores.view_of(), rows, nc, f.calibrators.view_of())?
+    bml.array.Array.from_vec_f64(rows, nc, move out)?
+}
+
+pub fn FittedCalibratedClassifierCV.predict(
+    f: FittedCalibratedClassifierCV,
+    x: bml.array.Array,
+) -> bml.array.Vector fails { bml.core.Error } {
+    let proba = f.predict_proba(x)?
+    let rows = proba.rows()
+    let nc = f.classes_v.len()
+    let ps = match proba.as_f64_slice() {
+        .Some(s) => s,
+        .None => [],
+    }
+    let out = std.Vec.with_capacity<f64>(rows)
+    for i in 0..rows {
+        let best = tree_argmax_proba(ps, i * nc, nc)
+        out.push(f.classes_v[best])
+    }
+    bml.array.Vector.from_vec_f64(move out)
+}
+
+pub fn FittedCalibratedClassifierCV.score(
+    f: FittedCalibratedClassifierCV,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    accuracy_score(y, pred)?
+}
+
+pub fn FittedCalibratedClassifierCV.classes(f: FittedCalibratedClassifierCV) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.classes_v.clone())
+}
+
+pub fn FittedCalibratedClassifierCV.oof_proba(f: FittedCalibratedClassifierCV) -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(f.n_oof_rows, f.classes_v.len(), f.oof_proba_v.clone())?
+}
+
+// ===========================================================================
+// 3. SimplexBlender (non-negative simplex weights summing to 1)
+
+/// Objective minimized by `SimplexBlender`.
+@derive(Copy, Eq, Show)
+pub enum BlendLoss {
+    Mse
+    Rmsle
+    Brier
+    LogLoss
+}
+
+/// Convex / monotone simplex blender finding `w >= 0`, `sum(w) = 1` over `M`
+/// out-of-fold constituent predictions such that the blended loss is provably
+/// `<= min_m loss_m` (never worse than the best single constituent model).
+@derive(Copy)
+pub struct SimplexBlender {
+    pub loss: BlendLoss = .Mse
+    pub max_iter: u64 = 500
+    pub tol: f64 = 1e-12
+}
+
+pub struct FittedSimplexBlender {
+    priv weights_v: Vec<f64>
+    priv loss_kind: BlendLoss
+    priv best_loss_v: f64
+    priv best_single_loss_v: f64
+    priv constituent_losses_v: Vec<f64>
+    priv n_models_v: u64
+    priv n_classes_v: u64
+}
+
+/// Exact Euclidean projection onto the probability simplex `{w >= 0, sum w = 1}`
+/// (Duchi et al. 2008).
+priv fn simplex_project(v: [f64]) -> Vec<f64> {
+    let m = v.len()
+    if m == 1 {
+        return [1.0]
+    }
+    let u = v.to_vec()
+    std.slice.sort_unstable_by<f64>(mut u.view_of_mut(), { a, b =>
+        if a > b { .Less } else if a < b { .Greater } else { .Equal }
+    })
+    let cssv: f64 = 0.0
+    let rho: u64 = 0
+    let cssv_rho: f64 = 0.0
+    for j in 0..m {
+        cssv += u[j]
+        let t = (cssv - 1.0) / (j + 1).to_f64()
+        if u[j] - t > 0.0 {
+            rho = j
+            cssv_rho = cssv
+        }
+    }
+    let theta = (cssv_rho - 1.0) / (rho + 1).to_f64()
+    let w = std.Vec.with_capacity<f64>(m)
+    let sum_w: f64 = 0.0
+    for j in 0..m {
+        let val = v[j] - theta
+        let clamped = if val > 0.0 { val } else { 0.0 }
+        w.push(clamped)
+        sum_w += clamped
+    }
+    if sum_w > 0.0 {
+        let inv = 1.0 / sum_w
+        for j in 0..m { w[j] *= inv }
+    } else {
+        let unif = 1.0 / m.to_f64()
+        for j in 0..m { w[j] = unif }
+    }
+    w
+}
+
+/// Evaluate loss and gradient wrt weights `w` for scalar/binary `(n, m)` matrix `p_mat`.
+priv fn simplex_eval_scalar(
+    loss: BlendLoss,
+    p_mat: [f64],
+    y: [f64],
+    n: u64,
+    m: u64,
+    w: [f64],
+) -> (f64, Vec<f64>) {
+    let grad = std.Vec.filled<f64>(m, 0.0)
+    let gm = grad.view_of_mut()
+    let inv_n = 1.0 / n.to_f64()
+    let eps = 1e-15
+    match loss {
+        .Mse | .Brier => {
+            let acc: f64 = 0.0
+            for i in 0..n {
+                let row = i * m
+                let pred: f64 = 0.0
+                for k in 0..m { pred += w[k] * p_mat[row + k] }
+                let diff = pred - y[i]
+                acc += diff * diff
+                let g_scale = 2.0 * diff * inv_n
+                for k in 0..m { gm[k] += g_scale * p_mat[row + k] }
+            }
+            (acc * inv_n, grad)
+        }
+        .Rmsle => {
+            let acc: f64 = 0.0
+            for i in 0..n {
+                let row = i * m
+                let pred_raw: f64 = 0.0
+                for k in 0..m { pred_raw += w[k] * p_mat[row + k] }
+                let pred = if pred_raw > 0.0 { pred_raw } else { 0.0 }
+                let diff = (1.0 + pred).ln() - (1.0 + y[i]).ln()
+                acc += diff * diff
+                if pred_raw > 0.0 {
+                    let g_scale = (2.0 * diff * inv_n) / (1.0 + pred)
+                    for k in 0..m { gm[k] += g_scale * p_mat[row + k] }
+                }
+            }
+            let msle = acc * inv_n
+            let rmsle = msle.sqrt()
+            if rmsle > 1e-15 {
+                let inv_2r = 0.5 / rmsle
+                for k in 0..m { gm[k] *= inv_2r }
+            }
+            (rmsle, grad)
+        }
+        .LogLoss => {
+            let acc: f64 = 0.0
+            for i in 0..n {
+                let row = i * m
+                let pr_raw: f64 = 0.0
+                for k in 0..m { pr_raw += w[k] * p_mat[row + k] }
+                let pr = if pr_raw < eps { eps } else if pr_raw > 1.0 - eps { 1.0 - eps } else { pr_raw }
+                let yi = y[i]
+                acc -= yi * pr.ln() + (1.0 - yi) * (1.0 - pr).ln()
+                let g_scale = ((1.0 - yi) / (1.0 - pr) - yi / pr) * inv_n
+                for k in 0..m { gm[k] += g_scale * p_mat[row + k] }
+            }
+            (acc * inv_n, grad)
+        }
+    }
+}
+
+/// Evaluate loss and gradient wrt weights `w` for multiclass `m` probability arrays
+/// packed as `[m * n * nc]` (`p_flat[(k * n + i) * nc + c]`).
+priv fn simplex_eval_multiclass(
+    loss: BlendLoss,
+    p_flat: [f64],
+    y_cls: [u64],
+    n: u64,
+    m: u64,
+    nc: u64,
+    w: [f64],
+) -> (f64, Vec<f64>) {
+    let grad = std.Vec.filled<f64>(m, 0.0)
+    let gm = grad.view_of_mut()
+    let inv_n = 1.0 / n.to_f64()
+    let stride = n * nc
+    let eps = 1e-15
+    match loss {
+        .LogLoss => {
+            let acc: f64 = 0.0
+            for i in 0..n {
+                let ci = y_cls[i]
+                let p_true: f64 = 0.0
+                for k in 0..m {
+                    p_true += w[k] * p_flat[k * stride + i * nc + ci]
+                }
+                let pc = if p_true < eps { eps } else if p_true > 1.0 - eps { 1.0 - eps } else { p_true }
+                acc -= pc.ln()
+                let g_scale = -inv_n / pc
+                for k in 0..m {
+                    gm[k] += g_scale * p_flat[k * stride + i * nc + ci]
+                }
+            }
+            (acc * inv_n, grad)
+        }
+        _ => {
+            // Multiclass Brier (or MSE on one-hot targets)
+            let acc: f64 = 0.0
+            for i in 0..n {
+                let ci = y_cls[i]
+                for c in 0..nc {
+                    let pred: f64 = 0.0
+                    for k in 0..m {
+                        pred += w[k] * p_flat[k * stride + i * nc + c]
+                    }
+                    let target = if c == ci { 1.0 } else { 0.0 }
+                    let diff = pred - target
+                    acc += diff * diff
+                    let g_scale = 2.0 * diff * inv_n
+                    for k in 0..m {
+                        gm[k] += g_scale * p_flat[k * stride + i * nc + c]
+                    }
+                }
+            }
+            (acc * inv_n, grad)
+        }
+    }
+}
+
+priv fn simplex_pgd_scalar(
+    loss: BlendLoss,
+    p_mat: [f64],
+    y: [f64],
+    n: u64,
+    m: u64,
+    init_w: [f64],
+    max_iter: u64,
+    tol: f64,
+) -> (Vec<f64>, f64) {
+    let w = init_w.to_vec()
+    let (cur_loss, cur_grad) = simplex_eval_scalar(loss, p_mat, y, n, m, w.view_of())
+    let step: f64 = 1.0
+    for _ in 0..max_iter {
+        let accepted = false
+        let try_step = step
+        for _ls in 0..35 {
+            let cand_raw = std.Vec.with_capacity<f64>(m)
+            for k in 0..m { cand_raw.push(w[k] - try_step * cur_grad[k]) }
+            let cand = simplex_project(cand_raw.view_of())
+            let (cand_loss, cand_grad) = simplex_eval_scalar(loss, p_mat, y, n, m, cand.view_of())
+            if cand_loss.is_finite() && cand_loss < cur_loss - 1e-16 {
+                let delta = cur_loss - cand_loss
+                w = cand
+                cur_loss = cand_loss
+                cur_grad = cand_grad
+                step = if try_step * 1.5 < 10.0 { try_step * 1.5 } else { 10.0 }
+                accepted = true
+                if delta <= tol {
+                    return (w, cur_loss)
+                }
+                break
+            }
+            try_step *= 0.5
+        }
+        if !accepted {
+            break
+        }
+    }
+    (w, cur_loss)
+}
+
+priv fn simplex_pgd_multiclass(
+    loss: BlendLoss,
+    p_flat: [f64],
+    y_cls: [u64],
+    n: u64,
+    m: u64,
+    nc: u64,
+    init_w: [f64],
+    max_iter: u64,
+    tol: f64,
+) -> (Vec<f64>, f64) {
+    let w = init_w.to_vec()
+    let (cur_loss, cur_grad) = simplex_eval_multiclass(loss, p_flat, y_cls, n, m, nc, w.view_of())
+    let step: f64 = 1.0
+    for _ in 0..max_iter {
+        let accepted = false
+        let try_step = step
+        for _ls in 0..35 {
+            let cand_raw = std.Vec.with_capacity<f64>(m)
+            for k in 0..m { cand_raw.push(w[k] - try_step * cur_grad[k]) }
+            let cand = simplex_project(cand_raw.view_of())
+            let (cand_loss, cand_grad) = simplex_eval_multiclass(loss, p_flat, y_cls, n, m, nc, cand.view_of())
+            if cand_loss.is_finite() && cand_loss < cur_loss - 1e-16 {
+                let delta = cur_loss - cand_loss
+                w = cand
+                cur_loss = cand_loss
+                cur_grad = cand_grad
+                step = if try_step * 1.5 < 10.0 { try_step * 1.5 } else { 10.0 }
+                accepted = true
+                if delta <= tol {
+                    return (w, cur_loss)
+                }
+                break
+            }
+            try_step *= 0.5
+        }
+        if !accepted {
+            break
+        }
+    }
+    (w, cur_loss)
+}
+
+pub fn SimplexBlender.fit(
+    model: SimplexBlender,
+    oof_preds: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedSimplexBlender fails { bml.core.Error } {
+    validate_targets(oof_preds, y)?
+    if model.max_iter == 0 || !model.tol.is_finite() || model.tol < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 96 }
+    }
+    let n = oof_preds.rows()
+    let m = oof_preds.cols()
+    let p_mat = oof_preds.to_f64_vec()
+    let y_raw = s4_vector_values(y)
+
+    // Prepare target vector according to loss kind.
+    let y_eff = std.Vec.with_capacity<f64>(n)
+    match model.loss {
+        .Mse => {
+            for i in 0..n { y_eff.push(y_raw[i]) }
+        }
+        .Rmsle => {
+            for i in 0..n {
+                if y_raw[i] < 0.0 {
+                    fail bml.core.Error.InvalidConfig { code: 12 }
+                }
+                y_eff.push(y_raw[i])
+            }
+        }
+        .Brier | .LogLoss => {
+            let labels = s4_sorted_unique(y_raw.view_of())
+            if labels.len() != 2 {
+                fail bml.core.Error.InvalidLabels
+            }
+            let pos = labels[1]
+            for i in 0..n {
+                y_eff.push(if y_raw[i] == pos { 1.0 } else { 0.0 })
+            }
+            for idx in 0..(n * m) {
+                if p_mat[idx] < 0.0 || p_mat[idx] > 1.0 {
+                    fail bml.core.Error.InvalidConfig { code: 11 }
+                }
+            }
+        }
+    }
+
+    // Evaluate all pure vertices e_0 .. e_{m-1} first so best_loss <= min_k loss_k is guaranteed.
+    let constituent_losses = std.Vec.with_capacity<f64>(m)
+    let best_single_idx: u64 = 0
+    let best_single_loss: f64 = std.f64.INFINITY
+    for k in 0..m {
+        let ek = std.Vec.filled<f64>(m, 0.0)
+        ek[k] = 1.0
+        let (lk, _) = simplex_eval_scalar(model.loss, p_mat.view_of(), y_eff.view_of(), n, m, ek.view_of())
+        constituent_losses.push(lk)
+        if lk < best_single_loss {
+            best_single_loss = lk
+            best_single_idx = k
+        }
+    }
+
+    let best_w = std.Vec.filled<f64>(m, 0.0)
+    best_w[best_single_idx] = 1.0
+    let best_loss = best_single_loss
+
+    if m > 1 {
+        // Start 1: from best single constituent vertex
+        let (w1, l1) = simplex_pgd_scalar(model.loss, p_mat.view_of(), y_eff.view_of(), n, m, best_w.view_of(), model.max_iter, model.tol)
+        if l1 < best_loss {
+            best_w = w1
+            best_loss = l1
+        }
+        // Start 2: from uniform 1/M simplex centroid
+        let unif = std.Vec.filled<f64>(m, 1.0 / m.to_f64())
+        let (w2, l2) = simplex_pgd_scalar(model.loss, p_mat.view_of(), y_eff.view_of(), n, m, unif.view_of(), model.max_iter, model.tol)
+        if l2 < best_loss {
+            best_w = w2
+            best_loss = l2
+        }
+    }
+
+    FittedSimplexBlender {
+        weights_v: best_w
+        loss_kind: model.loss
+        best_loss_v: best_loss
+        best_single_loss_v: best_single_loss
+        constituent_losses_v: constituent_losses
+        n_models_v: m
+        n_classes_v: 1
+    }
+}
+
+/// Fit simplex blend weights over `M` multiclass `(n, K)` probability arrays
+/// optimizing `.LogLoss` or `.Brier` so blended loss `<= min_m loss_m`.
+pub fn SimplexBlender.fit_multiclass(
+    model: SimplexBlender,
+    oof_probas: [bml.array.Array],
+    y: bml.array.Vector,
+    classes: [f64],
+) -> FittedSimplexBlender fails { bml.core.Error } {
+    let m = oof_probas.len()
+    let n = y.len()
+    let nc = classes.len()
+    if m == 0 || n == 0 || nc < 2 {
+        fail bml.core.Error.InvalidConfig { code: 96 }
+    }
+    if model.max_iter == 0 || !model.tol.is_finite() || model.tol < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 96 }
+    }
+    check_vector_finite(y)?
+    let y_cls = std.Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        match s4_class_index(classes, y.get(i)?) {
+            .Some(c) => y_cls.push(c),
+            .None => fail bml.core.Error.InvalidLabels,
+        }
+    }
+    let p_flat = std.Vec.with_capacity<f64>(m * n * nc)
+    for k in 0..m {
+        if oof_probas[k].rows() != n || oof_probas[k].cols() != nc {
+            fail bml.core.Error.ShapeMismatch { rows: oof_probas[k].rows(), cols: oof_probas[k].cols(), len: n }
+        }
+        check_array_finite(oof_probas[k])?
+        for i in 0..n {
+            for c in 0..nc {
+                let v = oof_probas[k].get(i, c)?
+                if v < 0.0 || v > 1.0 {
+                    fail bml.core.Error.InvalidConfig { code: 11 }
+                }
+                p_flat.push(v)
+            }
+        }
+    }
+
+    let constituent_losses = std.Vec.with_capacity<f64>(m)
+    let best_single_idx: u64 = 0
+    let best_single_loss: f64 = std.f64.INFINITY
+    for k in 0..m {
+        let ek = std.Vec.filled<f64>(m, 0.0)
+        ek[k] = 1.0
+        let (lk, _) = simplex_eval_multiclass(model.loss, p_flat.view_of(), y_cls.view_of(), n, m, nc, ek.view_of())
+        constituent_losses.push(lk)
+        if lk < best_single_loss {
+            best_single_loss = lk
+            best_single_idx = k
+        }
+    }
+
+    let best_w = std.Vec.filled<f64>(m, 0.0)
+    best_w[best_single_idx] = 1.0
+    let best_loss = best_single_loss
+
+    if m > 1 {
+        let (w1, l1) = simplex_pgd_multiclass(model.loss, p_flat.view_of(), y_cls.view_of(), n, m, nc, best_w.view_of(), model.max_iter, model.tol)
+        if l1 < best_loss {
+            best_w = w1
+            best_loss = l1
+        }
+        let unif = std.Vec.filled<f64>(m, 1.0 / m.to_f64())
+        let (w2, l2) = simplex_pgd_multiclass(model.loss, p_flat.view_of(), y_cls.view_of(), n, m, nc, unif.view_of(), model.max_iter, model.tol)
+        if l2 < best_loss {
+            best_w = w2
+            best_loss = l2
+        }
+    }
+
+    FittedSimplexBlender {
+        weights_v: best_w
+        loss_kind: model.loss
+        best_loss_v: best_loss
+        best_single_loss_v: best_single_loss
+        constituent_losses_v: constituent_losses
+        n_models_v: m
+        n_classes_v: nc
+    }
+}
+
+pub fn FittedSimplexBlender.predict(
+    f: FittedSimplexBlender,
+    preds: bml.array.Array,
+) -> bml.array.Vector fails { bml.core.Error } {
+    s4_check_predict_x(preds, f.n_models_v)?
+    let rows = preds.rows()
+    let m = f.n_models_v
+    let out = std.Vec.with_capacity<f64>(rows)
+    for i in 0..rows {
+        let acc: f64 = 0.0
+        for k in 0..m {
+            acc += f.weights_v[k] * preds.get(i, k)?
+        }
+        out.push(acc)
+    }
+    bml.array.Vector.from_vec_f64(move out)
+}
+
+pub fn FittedSimplexBlender.predict_proba(
+    f: FittedSimplexBlender,
+    probas: [bml.array.Array],
+) -> bml.array.Array fails { bml.core.Error } {
+    if probas.len() != f.n_models_v || probas.len() == 0 {
+        fail bml.core.Error.DimensionMismatch { lhs: probas.len(), rhs: f.n_models_v }
+    }
+    let rows = probas[0].rows()
+    let nc = probas[0].cols()
+    if rows == 0 || nc != f.n_classes_v {
+        fail bml.core.Error.DimensionMismatch { lhs: nc, rhs: f.n_classes_v }
+    }
+    for k in 0..f.n_models_v {
+        if probas[k].rows() != rows || probas[k].cols() != nc {
+            fail bml.core.Error.ShapeMismatch { rows: probas[k].rows(), cols: probas[k].cols(), len: rows }
+        }
+        check_array_finite(probas[k])?
+    }
+    let out = std.Vec.with_capacity<f64>(rows * nc)
+    for i in 0..rows {
+        for c in 0..nc {
+            let acc: f64 = 0.0
+            for k in 0..f.n_models_v {
+                acc += f.weights_v[k] * probas[k].get(i, c)?
+            }
+            out.push(acc)
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, nc, move out)?
+}
+
+pub fn FittedSimplexBlender.weights(f: FittedSimplexBlender) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.weights_v.clone())
+}
+
+pub fn FittedSimplexBlender.best_loss(f: FittedSimplexBlender) -> f64 {
+    f.best_loss_v
+}
+
+pub fn FittedSimplexBlender.best_single_loss(f: FittedSimplexBlender) -> f64 {
+    f.best_single_loss_v
+}
+
+pub fn FittedSimplexBlender.constituent_losses(f: FittedSimplexBlender) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.constituent_losses_v.clone())
+}
+
+// ===========================================================================
+// 4. StackingRegressor & StackingClassifier (strict OOF meta-learning)
+
+/// Meta-learner choice for `StackingRegressor`.
+@derive(Copy)
+pub enum StackingRegressionMeta {
+    Simplex { loss: BlendLoss }
+    Ridge(Ridge)
+}
+
+/// Meta-learner choice for `StackingClassifier`.
+@derive(Copy)
+pub enum StackingClassificationMeta {
+    Simplex { loss: BlendLoss }
+    Logistic(LogisticRegression)
+}
+
+/// Out-of-fold stacking regressor combining diverse `FeaturePipeline` base
+/// models via a simplex blender or Ridge meta-learner.
+pub struct StackingRegressor {
+    pub estimators: Vec<FeaturePipeline>
+    pub cv: KFold = KFold { n_splits: 5, shuffle: false, seed: 0 }
+    pub meta: StackingRegressionMeta = .Simplex { loss: .Mse }
+}
+
+enum FittedStackRegMeta {
+    Simplex(FittedSimplexBlender)
+    Ridge(FittedLinear)
+}
+
+pub struct FittedStackingRegressor {
+    priv base_models: Vec<FittedFeaturePipeline>
+    priv meta: FittedStackRegMeta
+    priv oof_mat_v: Vec<f64>
+    priv n_oof_rows: u64
+    priv n_features_in: u64
+    priv oof_loss_v: f64
+    priv best_single_oof_loss_v: f64
+}
+
+pub fn StackingRegressor.fit_with_folds(
+    model: StackingRegressor,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+    folds: [Fold],
+) -> FittedStackingRegressor fails { bml.core.Error } {
+    validate_targets_allow_nan_x(x, y)?
+    let m = model.estimators.len()
+    if m == 0 || folds.len() < 2 {
+        fail bml.core.Error.InvalidConfig { code: 97 }
+    }
+    let n = x.rows()
+    let p = x.cols()
+    let oof_mat = std.Vec.filled<f64>(n * m, 0.0)
+    let seen = std.Vec.filled<bool>(n, false)
+
+    for f in 0..folds.len() {
+        let x_tr = gather_rows(x, folds[f].train_indices)?
+        let y_tr = gather_values(y, folds[f].train_indices)?
+        let x_va = gather_rows(x, folds[f].test_indices)?
+        let n_va = folds[f].test_indices.len()
+        let om = oof_mat.view_of_mut()
+        for k in 0..m {
+            let fitted = model.estimators[k].fit(x_tr, y_tr)?
+            let pred = fitted.predict(x_va)?
+            for t in 0..n_va {
+                let dst = folds[f].test_indices[t]
+                seen[dst] = true
+                om[dst * m + k] = pred.get(t)?
+            }
+        }
+    }
+
+    // Collect rows covered by OOF folds (all n for KFold/GroupKFold; test union for TimeSeriesSplit).
+    let oof_rows: Vec<u64> = []
+    for i in 0..n {
+        if seen[i] { oof_rows.push(i) }
+    }
+    let n_oof = oof_rows.len()
+    if n_oof == 0 {
+        fail bml.core.Error.InvalidConfig { code: 97 }
+    }
+    let meta_x_vals = std.Vec.with_capacity<f64>(n_oof * m)
+    let meta_y_vals = std.Vec.with_capacity<f64>(n_oof)
+    for r_i in 0..n_oof {
+        let r = oof_rows[r_i]
+        meta_y_vals.push(y.get(r)?)
+        for k in 0..m {
+            meta_x_vals.push(oof_mat[r * m + k])
+        }
+    }
+    let meta_x = bml.array.Array.from_vec_f64(n_oof, m, move meta_x_vals)?
+    let meta_y = bml.array.Vector.from_vec_f64(move meta_y_vals)
+
+    let (fitted_meta, oof_loss, best_single_loss) = match model.meta {
+        .Simplex { loss } => {
+            let sb = (SimplexBlender { loss }).fit(meta_x, meta_y)?
+            let bl = sb.best_loss()
+            let bsl = sb.best_single_loss()
+            (FittedStackRegMeta.Simplex(sb), bl, bsl)
+        }
+        .Ridge(ridge) => {
+            let fr = ridge.fit(meta_x, meta_y)?
+            let meta_pred = fr.predict(meta_x)?
+            let bl = mean_squared_error(meta_y, meta_pred)?
+            let bsl: f64 = std.f64.INFINITY
+            for k in 0..m {
+                let col_k = meta_x.column(k)?
+                let lk = mean_squared_error(meta_y, col_k)?
+                if lk < bsl { bsl = lk }
+            }
+            (FittedStackRegMeta.Ridge(fr), bl, bsl)
+        }
+    }
+
+    // Refit all base estimators on the full dataset for test-time inference.
+    let base_models: Vec<FittedFeaturePipeline> = []
+    for k in 0..m {
+        base_models.push(model.estimators[k].fit(x, y)?)
+    }
+
+    FittedStackingRegressor {
+        base_models
+        meta: fitted_meta
+        oof_mat_v: oof_mat
+        n_oof_rows: n
+        n_features_in: p
+        oof_loss_v: oof_loss
+        best_single_oof_loss_v: best_single_loss
+    }
+}
+
+pub fn StackingRegressor.fit(
+    model: StackingRegressor,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedStackingRegressor fails { bml.core.Error } {
+    validate_targets_allow_nan_x(x, y)?
+    let folds = model.cv.split(x.rows())?
+    model.fit_with_folds(x, y, folds.view_of())?
+}
+
+pub fn FittedStackingRegressor.predict(
+    f: FittedStackingRegressor,
+    x: bml.array.Array,
+) -> bml.array.Vector fails { bml.core.Error } {
+    check_predict_x_allow_nan(x, f.n_features_in)?
+    let rows = x.rows()
+    let m = f.base_models.len()
+    let base_preds = std.Vec.filled<f64>(rows * m, 0.0)
+    let bpm = base_preds.view_of_mut()
+    for k in 0..m {
+        let pk = f.base_models[k].predict(x)?
+        for i in 0..rows {
+            bpm[i * m + k] = pk.get(i)?
+        }
+    }
+    let meta_x = bml.array.Array.from_vec_f64(rows, m, move base_preds)?
+    match f.meta {
+        .Simplex(sb) => sb.predict(meta_x)?,
+        .Ridge(fr) => fr.predict(meta_x)?,
+    }
+}
+
+pub fn FittedStackingRegressor.score(
+    f: FittedStackingRegressor,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    r2_score(y, pred)?
+}
+
+pub fn FittedStackingRegressor.weights(f: FittedStackingRegressor) -> bml.array.Vector {
+    match f.meta {
+        .Simplex(sb) => sb.weights(),
+        .Ridge(fr) => fr.coefficients(),
+    }
+}
+
+pub fn FittedStackingRegressor.oof_predictions(f: FittedStackingRegressor) -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(f.n_oof_rows, f.base_models.len(), f.oof_mat_v.clone())?
+}
+
+pub fn FittedStackingRegressor.oof_loss(f: FittedStackingRegressor) -> f64 {
+    f.oof_loss_v
+}
+
+pub fn FittedStackingRegressor.best_single_oof_loss(f: FittedStackingRegressor) -> f64 {
+    f.best_single_oof_loss_v
+}
+
+/// Out-of-fold stacking classifier combining diverse probabilistic
+/// `FeaturePipeline` models via simplex blending (binary or multiclass) or
+/// binary Logistic meta-learning.
+pub struct StackingClassifier {
+    pub estimators: Vec<FeaturePipeline>
+    pub n_splits: u64 = 5
+    pub shuffle: bool = false
+    pub seed: u64 = 0
+    pub meta: StackingClassificationMeta = .Simplex { loss: .LogLoss }
+}
+
+enum FittedStackClsMeta {
+    Simplex(FittedSimplexBlender)
+    Logistic(FittedLogistic)
+}
+
+pub struct FittedStackingClassifier {
+    priv base_models: Vec<FittedFeaturePipeline>
+    priv meta: FittedStackClsMeta
+    priv classes_v: Vec<f64>
+    priv n_features_in: u64
+    priv oof_loss_v: f64
+    priv best_single_oof_loss_v: f64
+}
+
+priv fn stack_align_proba(
+    fp: FittedFeaturePipeline,
+    x: bml.array.Array,
+    classes: [f64],
+) -> bml.array.Array fails { bml.core.Error } {
+    let raw_p = fp.predict_proba(x)?
+    let model_classes = fp.classes()?.to_f64_vec()
+    let rows = raw_p.rows()
+    let nc = classes.len()
+    let out = std.Vec.with_capacity<f64>(rows * nc)
+    for i in 0..rows {
+        for c in 0..nc {
+            match s4_class_index(model_classes.view_of(), classes[c]) {
+                .Some(mc) => out.push(raw_p.get(i, mc)?),
+                .None => out.push(0.0),
+            }
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, nc, move out)?
+}
+
+pub fn StackingClassifier.fit_with_folds(
+    model: StackingClassifier,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+    folds: [Fold],
+) -> FittedStackingClassifier fails { bml.core.Error } {
+    validate_targets_allow_nan_x(x, y)?
+    let m = model.estimators.len()
+    if m == 0 || folds.len() < 2 {
+        fail bml.core.Error.InvalidConfig { code: 97 }
+    }
+    let n = x.rows()
+    let p = x.cols()
+    let yv = s4_vector_values(y)
+    let classes = s4_sorted_unique(yv.view_of())
+    let nc = classes.len()
+    if nc < 2 {
+        fail bml.core.Error.InvalidLabels
+    }
+
+    let oof_bufs: Vec<Vec<f64>> = []
+    for _ in 0..m {
+        oof_bufs.push(std.Vec.filled<f64>(n * nc, 0.0))
+    }
+    let seen = std.Vec.filled<bool>(n, false)
+
+    for f in 0..folds.len() {
+        let x_tr = gather_rows(x, folds[f].train_indices)?
+        let y_tr = gather_values(y, folds[f].train_indices)?
+        let x_va = gather_rows(x, folds[f].test_indices)?
+        let n_va = folds[f].test_indices.len()
+        for k in 0..m {
+            let fitted = model.estimators[k].fit(x_tr, y_tr)?
+            let proba = stack_align_proba(fitted, x_va, classes.view_of())?
+            let buf = oof_bufs[k].view_of_mut()
+            for t in 0..n_va {
+                let dst = folds[f].test_indices[t]
+                seen[dst] = true
+                for c in 0..nc {
+                    buf[dst * nc + c] = proba.get(t, c)?
+                }
+            }
+        }
+    }
+
+    let oof_rows: Vec<u64> = []
+    for i in 0..n {
+        if seen[i] { oof_rows.push(i) }
+    }
+    let n_oof = oof_rows.len()
+    if n_oof == 0 {
+        fail bml.core.Error.InvalidConfig { code: 97 }
+    }
+    let meta_y_vals = std.Vec.with_capacity<f64>(n_oof)
+    for ri in 0..n_oof { meta_y_vals.push(yv[oof_rows[ri]]) }
+    let meta_y = bml.array.Vector.from_vec_f64(move meta_y_vals)
+
+    let oof_arrays: Vec<bml.array.Array> = []
+    for k in 0..m {
+        let sub = std.Vec.with_capacity<f64>(n_oof * nc)
+        for ri in 0..n_oof {
+            let r = oof_rows[ri]
+            for c in 0..nc { sub.push(oof_bufs[k][r * nc + c]) }
+        }
+        oof_arrays.push(bml.array.Array.from_vec_f64(n_oof, nc, move sub)?)
+    }
+
+    let (fitted_meta, oof_loss, best_single_loss) = match model.meta {
+        .Simplex { loss } => {
+            let sb = (SimplexBlender { loss }).fit_multiclass(oof_arrays.view_of(), meta_y, classes.view_of())?
+            let bl = sb.best_loss()
+            let bsl = sb.best_single_loss()
+            (FittedStackClsMeta.Simplex(sb), bl, bsl)
+        }
+        .Logistic(lg) => {
+            if nc != 2 {
+                fail bml.core.Error.UnsupportedMulticlass
+            }
+            let pos_mat = std.Vec.with_capacity<f64>(n_oof * m)
+            for ri in 0..n_oof {
+                for k in 0..m {
+                    pos_mat.push(oof_arrays[k].get(ri, 1)?)
+                }
+            }
+            let meta_x = bml.array.Array.from_vec_f64(n_oof, m, move pos_mat)?
+            let fl = lg.fit(meta_x, meta_y)?
+            let p_meta = fl.predict_proba(meta_x)?
+            let bl = multiclass_log_loss(meta_y, p_meta, classes.view_of())?
+            let bsl: f64 = std.f64.INFINITY
+            for k in 0..m {
+                let lk = multiclass_log_loss(meta_y, oof_arrays[k], classes.view_of())?
+                if lk < bsl { bsl = lk }
+            }
+            (FittedStackClsMeta.Logistic(fl), bl, bsl)
+        }
+    }
+
+    let base_models: Vec<FittedFeaturePipeline> = []
+    for k in 0..m {
+        base_models.push(model.estimators[k].fit(x, y)?)
+    }
+
+    FittedStackingClassifier {
+        base_models
+        meta: fitted_meta
+        classes_v: classes
+        n_features_in: p
+        oof_loss_v: oof_loss
+        best_single_oof_loss_v: best_single_loss
+    }
+}
+
+pub fn StackingClassifier.fit(
+    model: StackingClassifier,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedStackingClassifier fails { bml.core.Error } {
+    validate_targets_allow_nan_x(x, y)?
+    let folds = (StratifiedKFold {
+        n_splits: model.n_splits
+        shuffle: model.shuffle
+        seed: model.seed
+    }).split(y)?
+    model.fit_with_folds(x, y, folds.view_of())?
+}
+
+pub fn FittedStackingClassifier.predict_proba(
+    f: FittedStackingClassifier,
+    x: bml.array.Array,
+) -> bml.array.Array fails { bml.core.Error } {
+    check_predict_x_allow_nan(x, f.n_features_in)?
+    let rows = x.rows()
+    let m = f.base_models.len()
+    let probas: Vec<bml.array.Array> = []
+    for k in 0..m {
+        probas.push(stack_align_proba(f.base_models[k], x, f.classes_v.view_of())?)
+    }
+    match f.meta {
+        .Simplex(sb) => sb.predict_proba(probas.view_of())?,
+        .Logistic(fl) => {
+            let pos_mat = std.Vec.with_capacity<f64>(rows * m)
+            for i in 0..rows {
+                for k in 0..m {
+                    pos_mat.push(probas[k].get(i, 1)?)
+                }
+            }
+            let meta_x = bml.array.Array.from_vec_f64(rows, m, move pos_mat)?
+            fl.predict_proba(meta_x)?
+        }
+    }
+}
+
+pub fn FittedStackingClassifier.predict(
+    f: FittedStackingClassifier,
+    x: bml.array.Array,
+) -> bml.array.Vector fails { bml.core.Error } {
+    let proba = f.predict_proba(x)?
+    let rows = proba.rows()
+    let nc = f.classes_v.len()
+    let ps = match proba.as_f64_slice() {
+        .Some(s) => s,
+        .None => [],
+    }
+    let out = std.Vec.with_capacity<f64>(rows)
+    for i in 0..rows {
+        let best = tree_argmax_proba(ps, i * nc, nc)
+        out.push(f.classes_v[best])
+    }
+    bml.array.Vector.from_vec_f64(move out)
+}
+
+pub fn FittedStackingClassifier.score(
+    f: FittedStackingClassifier,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> f64 fails { bml.core.Error } {
+    let pred = f.predict(x)?
+    accuracy_score(y, pred)?
+}
+
+pub fn FittedStackingClassifier.classes(f: FittedStackingClassifier) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.classes_v.clone())
+}
+
+pub fn FittedStackingClassifier.weights(f: FittedStackingClassifier) -> bml.array.Vector {
+    match f.meta {
+        .Simplex(sb) => sb.weights(),
+        .Logistic(fl) => fl.coefficients(),
+    }
+}
+
+pub fn FittedStackingClassifier.oof_loss(f: FittedStackingClassifier) -> f64 {
+    f.oof_loss_v
+}
+
+pub fn FittedStackingClassifier.best_single_oof_loss(f: FittedStackingClassifier) -> f64 {
+    f.best_single_oof_loss_v
+}

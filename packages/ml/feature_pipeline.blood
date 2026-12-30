@@ -1,0 +1,765 @@
+namespace bml.ml
+
+// Open composable feature transformation and modeling workflow:
+// - `FeatureStep`: all scalers, imputers, OOF/categorical encoders, cyclical,
+//   spline, polynomial, feature selectors, passthrough, and drop
+// - `ColumnTransformer`: per-column-subset multi-step pipelines with remainder
+//   handling and zero-leakage inner-fold OOF `TargetEncoder`
+// - `FeaturePipeline`: arbitrary chain of `ColumnTransformer` / `FeatureStep`
+//   stages with an optional estimator (or transformer-only)
+
+/// Single feature transformation step usable in `ColumnTransformer` or `FeaturePipeline`.
+pub enum FeatureStep {
+    StandardScaler(StandardScaler)
+    MinMaxScaler(MinMaxScaler)
+    RobustScaler(RobustScaler)
+    SimpleImputer(SimpleImputer)
+    GroupImputer(GroupImputer)
+    TargetEncoder(TargetEncoder)
+    OrdinalEncoder(OrdinalEncoder)
+    FrequencyEncoder(FrequencyEncoder)
+    OneHotEncoder(OneHotEncoder)
+    CyclicalTransformer(CyclicalTransformer)
+    SplineTransformer(SplineTransformer)
+    PolynomialFeatures(PolynomialFeatures)
+    VarianceThreshold(VarianceThreshold)
+    SelectKBest(SelectKBest)
+    Passthrough
+    Drop
+}
+
+/// Fitted counterpart to `FeatureStep`.
+pub enum FittedFeatureStep {
+    StandardScaler(FittedScaler)
+    MinMaxScaler(FittedMinMaxScaler)
+    RobustScaler(FittedRobustScaler)
+    SimpleImputer(FittedSimpleImputer)
+    GroupImputer(FittedGroupImputer)
+    TargetEncoder(FittedTargetEncoder)
+    OrdinalEncoder(FittedOrdinalEncoder)
+    FrequencyEncoder(FittedFrequencyEncoder)
+    OneHotEncoder(FittedOneHotEncoder)
+    CyclicalTransformer(FittedCyclicalTransformer)
+    SplineTransformer(FittedSplineTransformer)
+    PolynomialFeatures(FittedPolynomialFeatures)
+    VarianceThreshold(FittedVarianceThreshold)
+    SelectKBest(FittedSelectKBest)
+    Passthrough { n_features: u64 }
+    Drop
+}
+
+/// Remainder column policy for `ColumnTransformer`.
+@derive(Copy, Eq, Show)
+pub enum ColumnRemainder {
+    Drop
+    Passthrough
+}
+
+/// Column subset specification paired with an ordered chain of `FeatureStep`s.
+pub struct ColumnSpec {
+    pub columns: Vec<u64>
+    pub steps: Vec<FeatureStep>
+}
+
+pub fn ColumnSpec.single(columns: Vec<u64>, step: FeatureStep) -> ColumnSpec {
+    ColumnSpec { columns: columns.clone(), steps: [step.clone()] }
+}
+
+pub fn ColumnSpec.chain(columns: Vec<u64>, steps: Vec<FeatureStep>) -> ColumnSpec {
+    ColumnSpec { columns: columns.clone(), steps: steps.clone() }
+}
+
+/// Heterogeneous column-subset transformer combining parallel branches via
+/// horizontal concatenation. Inside `fit_and_transform`, `TargetEncoder` stages
+/// return strictly out-of-fold inner-CV encoded training columns while saving
+/// full-fold encoders for test/validation `transform`.
+pub struct ColumnTransformer {
+    pub specs: Vec<ColumnSpec>
+    pub remainder: ColumnRemainder = .Drop
+}
+
+struct FittedColumnBranch {
+    columns: Vec<u64>
+    steps: Vec<FittedFeatureStep>
+    dropped: bool
+}
+
+pub struct FittedColumnTransformer {
+    priv branches: Vec<FittedColumnBranch>
+    priv remainder_cols: Vec<u64>
+    priv n_features_in: u64
+    priv n_features_out_v: u64
+}
+
+/// Stage inside a `FeaturePipeline`.
+pub enum PipelineStage {
+    ColumnTransformer(ColumnTransformer)
+    Step(FeatureStep)
+}
+
+enum FittedPipelineStage {
+    ColumnTransformer(FittedColumnTransformer)
+    Step(FittedFeatureStep)
+}
+
+/// Final estimator supported by `FeaturePipeline`.
+pub enum PipelineEstimator {
+    Linear(LinearRegression)
+    Ridge(Ridge)
+    Lasso(Lasso)
+    ElasticNet(ElasticNet)
+    Huber(HuberRegressor)
+    Logistic(LogisticRegression)
+    OneVsRestLogistic(OneVsRestLogistic)
+    SvmClassifier(SvmClassifier)
+    SvmRegressor(SvmRegressor)
+    DecisionTreeClassifier(DecisionTreeClassifier)
+    DecisionTreeRegressor(DecisionTreeRegressor)
+    RandomForestClassifier(RandomForestClassifier)
+    RandomForestRegressor(RandomForestRegressor)
+    GradientBoostingRegressor(GradientBoostingRegressor)
+    HistGradientBoostingRegressor(HistGradientBoostingRegressor)
+    HistGradientBoostingClassifier(HistGradientBoostingClassifier)
+    KNeighborsClassifier(KNeighborsClassifier)
+    KNeighborsRegressor(KNeighborsRegressor)
+}
+
+enum FittedPipelineEstimator {
+    Linear(FittedLinear)
+    Logistic(FittedLogistic)
+    OneVsRestLogistic(FittedOneVsRestLogistic)
+    SvmClassifier(FittedSvmClassifier)
+    SvmRegressor(FittedSvmRegressor)
+    DecisionTreeClassifier(FittedDecisionTreeClassifier)
+    DecisionTreeRegressor(FittedDecisionTreeRegressor)
+    RandomForestClassifier(FittedRandomForestClassifier)
+    RandomForestRegressor(FittedRandomForestRegressor)
+    GradientBoostingRegressor(FittedGradientBoostingRegressor)
+    HistGradientBoostingRegressor(FittedHistGradientBoostingRegressor)
+    HistGradientBoostingClassifier(FittedHistGradientBoostingClassifier)
+    KNeighborsClassifier(FittedKNeighborsClassifier)
+    KNeighborsRegressor(FittedKNeighborsRegressor)
+}
+
+/// Composable feature engineering and modeling pipeline.
+/// Supports transformer-only mode (`estimator: .None`) as well as supervised
+/// pipelines ending in any `PipelineEstimator`.
+pub struct FeaturePipeline {
+    pub stages: Vec<PipelineStage>
+    pub estimator: Option<PipelineEstimator>
+}
+
+pub struct FittedFeaturePipeline {
+    priv stages: Vec<FittedPipelineStage>
+    priv estimator: Option<FittedPipelineEstimator>
+    priv n_features_in: u64
+}
+
+// ===========================================================================
+// Column slicing and horizontal concatenation helpers (NaN-preserving)
+
+priv fn fp_select_columns_allow_nan(x: bml.array.Array, cols: [u64]) -> bml.array.Array fails { bml.core.Error } {
+    let rows = x.rows()
+    let p = x.cols()
+    let k = cols.len()
+    if k == 0 {
+        fail bml.core.Error.InvalidConfig { code: 83 }
+    }
+    for c in 0..k {
+        if cols[c] >= p {
+            fail bml.core.Error.IndexOutOfBounds { index: cols[c], len: p }
+        }
+    }
+    let out = std.Vec.with_capacity<f64>(rows * k)
+    for i in 0..rows {
+        for c in 0..k {
+            out.push(x.get(i, cols[c])?)
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, k, move out)?
+}
+
+priv fn fp_hstack(blocks: [bml.array.Array]) -> bml.array.Array fails { bml.core.Error } {
+    if blocks.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: 84 }
+    }
+    let rows = blocks[0].rows()
+    let total_cols: u64 = 0
+    for b in 0..blocks.len() {
+        if blocks[b].rows() != rows {
+            fail bml.core.Error.DimensionMismatch { lhs: blocks[b].rows(), rhs: rows }
+        }
+        total_cols += blocks[b].cols()
+    }
+    if total_cols == 0 {
+        fail bml.core.Error.InvalidConfig { code: 84 }
+    }
+    let out = std.Vec.with_capacity<f64>(rows * total_cols)
+    for i in 0..rows {
+        for b in 0..blocks.len() {
+            let cols_b = blocks[b].cols()
+            for j in 0..cols_b {
+                out.push(blocks[b].get(i, j)?)
+            }
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, total_cols, move out)?
+}
+
+// ===========================================================================
+// FeatureStep fit / transform dispatch
+
+priv fn fp_fit_step(
+    step: FeatureStep,
+    x: bml.array.Array,
+    y_opt: Option<bml.array.Vector>,
+) -> (FittedFeatureStep, Option<bml.array.Array>) fails { bml.core.Error } {
+    match step {
+        .StandardScaler(s) => {
+            let f = s.fit(x)?
+            let z = f.transform(x)?
+            (.StandardScaler(f), .Some(z))
+        }
+        .MinMaxScaler(s) => {
+            let f = s.fit(x)?
+            let z = f.transform(x)?
+            (.MinMaxScaler(f), .Some(z))
+        }
+        .RobustScaler(s) => {
+            let f = s.fit(x)?
+            let z = f.transform(x)?
+            (.RobustScaler(f), .Some(z))
+        }
+        .SimpleImputer(s) => {
+            let f = s.fit(x)?
+            let z = f.transform(x)?
+            (.SimpleImputer(f), .Some(z))
+        }
+        .GroupImputer(s) => {
+            let f = s.fit(x)?
+            let z = f.transform(x)?
+            (.GroupImputer(f), .Some(z))
+        }
+        .TargetEncoder(s) => {
+            match y_opt {
+                .Some(y) => {
+                    let (f, oof) = s.fit_and_transform_oof(x, y)?
+                    (.TargetEncoder(f), .Some(oof))
+                }
+                .None => fail bml.core.Error.InvalidConfig { code: 85 },
+            }
+        }
+        .OrdinalEncoder(s) => {
+            let f = s.fit(x)?
+            let z = f.transform(x)?
+            (.OrdinalEncoder(f), .Some(z))
+        }
+        .FrequencyEncoder(s) => {
+            let f = s.fit(x)?
+            let z = f.transform(x)?
+            (.FrequencyEncoder(f), .Some(z))
+        }
+        .OneHotEncoder(s) => {
+            let f = s.fit(x)?
+            let z = f.transform(x)?
+            (.OneHotEncoder(f), .Some(z))
+        }
+        .CyclicalTransformer(s) => {
+            let f = s.fit(x)?
+            let z = f.transform(x)?
+            (.CyclicalTransformer(f), .Some(z))
+        }
+        .SplineTransformer(s) => {
+            let f = s.fit(x)?
+            let z = f.transform(x)?
+            (.SplineTransformer(f), .Some(z))
+        }
+        .PolynomialFeatures(s) => {
+            let f = s.fit(x)?
+            let z = f.transform(x)?
+            (.PolynomialFeatures(f), .Some(z))
+        }
+        .VarianceThreshold(s) => {
+            let f = s.fit(x)?
+            let z = f.transform(x)?
+            (.VarianceThreshold(f), .Some(z))
+        }
+        .SelectKBest(s) => {
+            match y_opt {
+                .Some(y) => {
+                    let f = s.fit(x, y)?
+                    let z = f.transform(x)?
+                    (.SelectKBest(f), .Some(z))
+                }
+                .None => fail bml.core.Error.InvalidConfig { code: 85 },
+            }
+        }
+        .Passthrough => {
+            validate_design_matrix_allow_nan(x)?
+            (.Passthrough { n_features: x.cols() }, .Some(x.clone()))
+        }
+        .Drop => {
+            validate_design_matrix_allow_nan(x)?
+            (.Drop, .None)
+        }
+    }
+}
+
+priv fn fp_transform_step(step: FittedFeatureStep, x: bml.array.Array) -> Option<bml.array.Array> fails { bml.core.Error } {
+    match step {
+        .StandardScaler(f) => .Some(f.transform(x)?),
+        .MinMaxScaler(f) => .Some(f.transform(x)?),
+        .RobustScaler(f) => .Some(f.transform(x)?),
+        .SimpleImputer(f) => .Some(f.transform(x)?),
+        .GroupImputer(f) => .Some(f.transform(x)?),
+        .TargetEncoder(f) => .Some(f.transform(x)?),
+        .OrdinalEncoder(f) => .Some(f.transform(x)?),
+        .FrequencyEncoder(f) => .Some(f.transform(x)?),
+        .OneHotEncoder(f) => .Some(f.transform(x)?),
+        .CyclicalTransformer(f) => .Some(f.transform(x)?),
+        .SplineTransformer(f) => .Some(f.transform(x)?),
+        .PolynomialFeatures(f) => .Some(f.transform(x)?),
+        .VarianceThreshold(f) => .Some(f.transform(x)?),
+        .SelectKBest(f) => .Some(f.transform(x)?),
+        .Passthrough { n_features } => {
+            check_predict_x_allow_nan(x, n_features)?
+            .Some(x.clone())
+        }
+        .Drop => .None,
+    }
+}
+
+// ===========================================================================
+// ColumnTransformer
+
+pub fn ColumnTransformer.fit_and_transform(
+    ct: ColumnTransformer,
+    x: bml.array.Array,
+    y_opt: Option<bml.array.Vector>,
+) -> (FittedColumnTransformer, bml.array.Array) fails { bml.core.Error } {
+    validate_design_matrix_allow_nan(x)?
+    let p = x.cols()
+    let used = std.Vec.filled<bool>(p, false)
+    let branches: Vec<FittedColumnBranch> = []
+    let blocks: Vec<bml.array.Array> = []
+
+    for bi in 0..ct.specs.len() {
+        let cols = ct.specs[bi].columns.clone()
+        if cols.len() == 0 {
+            fail bml.core.Error.InvalidConfig { code: 83 }
+        }
+        for c in 0..cols.len() {
+            if cols[c] >= p {
+                fail bml.core.Error.IndexOutOfBounds { index: cols[c], len: p }
+            }
+            used[cols[c]] = true
+        }
+        let sub = fp_select_columns_allow_nan(x, cols.view_of())?
+        let fitted_steps: Vec<FittedFeatureStep> = []
+        let dropped = false
+        let cur = sub
+        let n_steps = ct.specs[bi].steps.len()
+        if n_steps == 0 {
+            fitted_steps.push(.Passthrough { n_features: cur.cols() })
+        } else {
+            for si in 0..n_steps {
+                let (fs, out_opt) = fp_fit_step(ct.specs[bi].steps[si], cur, y_opt)?
+                fitted_steps.push(fs)
+                match out_opt {
+                    .Some(next) => { cur = next }
+                    .None => {
+                        dropped = true
+                        break
+                    }
+                }
+            }
+        }
+        if !dropped {
+            blocks.push(cur)
+        }
+        branches.push(FittedColumnBranch { columns: cols, steps: fitted_steps, dropped })
+    }
+
+    let remainder_cols: Vec<u64> = []
+    match ct.remainder {
+        .Passthrough => {
+            for j in 0..p {
+                if !used[j] { remainder_cols.push(j) }
+            }
+            if remainder_cols.len() > 0 {
+                blocks.push(fp_select_columns_allow_nan(x, remainder_cols.view_of())?)
+            }
+        }
+        .Drop => {}
+    }
+
+    let transformed = fp_hstack(blocks.view_of())?
+    let n_out = transformed.cols()
+    let fitted = FittedColumnTransformer {
+        branches
+        remainder_cols
+        n_features_in: p
+        n_features_out_v: n_out
+    }
+    (fitted, transformed)
+}
+
+pub fn ColumnTransformer.fit(
+    ct: ColumnTransformer,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedColumnTransformer fails { bml.core.Error } {
+    validate_targets_allow_nan_x(x, y)?
+    let (fitted, _) = ct.fit_and_transform(x, .Some(y.clone()))?
+    fitted
+}
+
+pub fn ColumnTransformer.fit_unsupervised(
+    ct: ColumnTransformer,
+    x: bml.array.Array,
+) -> FittedColumnTransformer fails { bml.core.Error } {
+    let (fitted, _) = ct.fit_and_transform(x, .None)?
+    fitted
+}
+
+pub fn ColumnTransformer.fit_transform(
+    ct: ColumnTransformer,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> bml.array.Array fails { bml.core.Error } {
+    validate_targets_allow_nan_x(x, y)?
+    let (_, out) = ct.fit_and_transform(x, .Some(y.clone()))?
+    out
+}
+
+pub fn ColumnTransformer.fit_transform_unsupervised(
+    ct: ColumnTransformer,
+    x: bml.array.Array,
+) -> bml.array.Array fails { bml.core.Error } {
+    let (_, out) = ct.fit_and_transform(x, .None)?
+    out
+}
+
+pub fn FittedColumnTransformer.transform(
+    f: FittedColumnTransformer,
+    x: bml.array.Array,
+) -> bml.array.Array fails { bml.core.Error } {
+    check_predict_x_allow_nan(x, f.n_features_in)?
+    let blocks: Vec<bml.array.Array> = []
+    for bi in 0..f.branches.len() {
+        if f.branches[bi].dropped { continue }
+        let cur = fp_select_columns_allow_nan(x, f.branches[bi].columns.view_of())?
+        let keep = for si in 0..f.branches[bi].steps.len() {
+            match fp_transform_step(f.branches[bi].steps[si], cur)? {
+                .Some(next) => { cur = next }
+                .None => break false,
+            }
+        } else {
+            true
+        }
+        if keep {
+            blocks.push(cur)
+        }
+    }
+    if f.remainder_cols.len() > 0 {
+        blocks.push(fp_select_columns_allow_nan(x, f.remainder_cols.view_of())?)
+    }
+    fp_hstack(blocks.view_of())?
+}
+
+pub fn FittedColumnTransformer.n_features_out(f: FittedColumnTransformer) -> u64 {
+    f.n_features_out_v
+}
+
+// ===========================================================================
+// FeaturePipeline
+
+pub fn FeaturePipeline.transformer(stages: Vec<PipelineStage>) -> FeaturePipeline {
+    FeaturePipeline { stages: stages.clone(), estimator: .None }
+}
+
+pub fn FeaturePipeline.with_estimator(stages: Vec<PipelineStage>, estimator: PipelineEstimator) -> FeaturePipeline {
+    FeaturePipeline { stages: stages.clone(), estimator: .Some(estimator.clone()) }
+}
+
+pub fn FeaturePipeline.estimator_only(estimator: PipelineEstimator) -> FeaturePipeline {
+    FeaturePipeline { stages: [], estimator: .Some(estimator.clone()) }
+}
+
+priv fn fp_fit_estimator(
+    est: PipelineEstimator,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedPipelineEstimator fails { bml.core.Error } {
+    match est {
+        .Linear(m) => .Linear(m.fit(x, y)?),
+        .Ridge(m) => .Linear(m.fit(x, y)?),
+        .Lasso(m) => .Linear(m.fit(x, y)?),
+        .ElasticNet(m) => .Linear(m.fit(x, y)?),
+        .Huber(m) => .Linear(m.fit(x, y)?),
+        .Logistic(m) => .Logistic(m.fit(x, y)?),
+        .OneVsRestLogistic(m) => .OneVsRestLogistic(m.fit(x, y)?),
+        .SvmClassifier(m) => .SvmClassifier(m.fit(x, y)?),
+        .SvmRegressor(m) => .SvmRegressor(m.fit(x, y)?),
+        .DecisionTreeClassifier(m) => .DecisionTreeClassifier(m.fit(x, y)?),
+        .DecisionTreeRegressor(m) => .DecisionTreeRegressor(m.fit(x, y)?),
+        .RandomForestClassifier(m) => .RandomForestClassifier(m.fit(x, y)?),
+        .RandomForestRegressor(m) => .RandomForestRegressor(m.fit(x, y)?),
+        .GradientBoostingRegressor(m) => .GradientBoostingRegressor(m.fit(x, y)?),
+        .HistGradientBoostingRegressor(m) => .HistGradientBoostingRegressor(m.fit(x, y)?),
+        .HistGradientBoostingClassifier(m) => .HistGradientBoostingClassifier(m.fit(x, y)?),
+        .KNeighborsClassifier(m) => .KNeighborsClassifier(m.fit(x, y)?),
+        .KNeighborsRegressor(m) => .KNeighborsRegressor(m.fit(x, y)?),
+    }
+}
+
+pub fn FeaturePipeline.fit(
+    pipe: FeaturePipeline,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedFeaturePipeline fails { bml.core.Error } {
+    if pipe.stages.len() == 0 && pipe.estimator is .None {
+        fail bml.core.Error.InvalidConfig { code: 4 }
+    }
+    validate_targets_allow_nan_x(x, y)?
+    let p_in = x.cols()
+    let cur = x.clone()
+    let y_opt: Option<bml.array.Vector> = .Some(y.clone())
+    let fitted_stages: Vec<FittedPipelineStage> = []
+    for i in 0..pipe.stages.len() {
+        match pipe.stages[i] {
+            .ColumnTransformer(ct) => {
+                let (fct, next) = ct.fit_and_transform(cur, y_opt)?
+                cur = next
+                fitted_stages.push(.ColumnTransformer(fct))
+            }
+            .Step(st) => {
+                let (fst, out_opt) = fp_fit_step(st, cur, y_opt)?
+                match out_opt {
+                    .Some(next) => {
+                        cur = next
+                        fitted_stages.push(.Step(fst))
+                    }
+                    .None => fail bml.core.Error.InvalidConfig { code: 84 },
+                }
+            }
+        }
+    }
+    let fitted_est: Option<FittedPipelineEstimator> = match pipe.estimator {
+        .Some(est) => .Some(fp_fit_estimator(est, cur, y)?),
+        .None => .None,
+    }
+    FittedFeaturePipeline {
+        stages: fitted_stages
+        estimator: fitted_est
+        n_features_in: p_in
+    }
+}
+
+pub fn FeaturePipeline.fit_unsupervised(
+    pipe: FeaturePipeline,
+    x: bml.array.Array,
+) -> FittedFeaturePipeline fails { bml.core.Error } {
+    if pipe.stages.len() == 0 || pipe.estimator is .Some(_) {
+        fail bml.core.Error.InvalidConfig { code: 4 }
+    }
+    validate_design_matrix_allow_nan(x)?
+    let p_in = x.cols()
+    let cur = x.clone()
+    let fitted_stages: Vec<FittedPipelineStage> = []
+    for i in 0..pipe.stages.len() {
+        match pipe.stages[i] {
+            .ColumnTransformer(ct) => {
+                let (fct, next) = ct.fit_and_transform(cur, .None)?
+                cur = next
+                fitted_stages.push(.ColumnTransformer(fct))
+            }
+            .Step(st) => {
+                let (fst, out_opt) = fp_fit_step(st, cur, .None)?
+                match out_opt {
+                    .Some(next) => {
+                        cur = next
+                        fitted_stages.push(.Step(fst))
+                    }
+                    .None => fail bml.core.Error.InvalidConfig { code: 84 },
+                }
+            }
+        }
+    }
+    FittedFeaturePipeline {
+        stages: fitted_stages
+        estimator: .None
+        n_features_in: p_in
+    }
+}
+
+/// Apply all fitted feature transformation stages to `x` (works whether or not
+/// a final estimator is attached).
+pub fn FittedFeaturePipeline.transform_features(
+    fp: FittedFeaturePipeline,
+    x: bml.array.Array,
+) -> bml.array.Array fails { bml.core.Error } {
+    check_predict_x_allow_nan(x, fp.n_features_in)?
+    let cur = x.clone()
+    for i in 0..fp.stages.len() {
+        match fp.stages[i] {
+            .ColumnTransformer(fct) => {
+                cur = fct.transform(cur)?
+            }
+            .Step(fst) => {
+                match fp_transform_step(fst, cur)? {
+                    .Some(next) => { cur = next }
+                    .None => fail bml.core.Error.InvalidConfig { code: 84 },
+                }
+            }
+        }
+    }
+    cur
+}
+
+/// Transform `x` through a transformer-only `FittedFeaturePipeline`.
+pub fn FittedFeaturePipeline.transform(
+    fp: FittedFeaturePipeline,
+    x: bml.array.Array,
+) -> bml.array.Array fails { bml.core.Error } {
+    if fp.estimator is .Some(_) {
+        fail bml.core.Error.InvalidConfig { code: 5 }
+    }
+    fp.transform_features(x)?
+}
+
+pub fn FittedFeaturePipeline.predict(
+    fp: FittedFeaturePipeline,
+    x: bml.array.Array,
+) -> bml.array.Vector fails { bml.core.Error } {
+    let z = fp.transform_features(x)?
+    match fp.estimator {
+        .Some(est) => match est {
+            .Linear(m) => m.predict(z)?,
+            .Logistic(m) => m.predict(z)?,
+            .OneVsRestLogistic(m) => m.predict(z)?,
+            .SvmClassifier(m) => m.predict(z)?,
+            .SvmRegressor(m) => m.predict(z)?,
+            .DecisionTreeClassifier(m) => m.predict(z)?,
+            .DecisionTreeRegressor(m) => m.predict(z)?,
+            .RandomForestClassifier(m) => m.predict(z)?,
+            .RandomForestRegressor(m) => m.predict(z)?,
+            .GradientBoostingRegressor(m) => m.predict(z)?,
+            .HistGradientBoostingRegressor(m) => m.predict(z)?,
+            .HistGradientBoostingClassifier(m) => m.predict(z)?,
+            .KNeighborsClassifier(m) => m.predict(z)?,
+            .KNeighborsRegressor(m) => m.predict(z)?,
+        },
+        .None => fail bml.core.Error.InvalidConfig { code: 4 },
+    }
+}
+
+pub fn FittedFeaturePipeline.predict_proba(
+    fp: FittedFeaturePipeline,
+    x: bml.array.Array,
+) -> bml.array.Array fails { bml.core.Error } {
+    let z = fp.transform_features(x)?
+    match fp.estimator {
+        .Some(est) => match est {
+            .Logistic(m) => m.predict_proba(z)?,
+            .OneVsRestLogistic(m) => m.predict_proba(z)?,
+            .DecisionTreeClassifier(m) => m.predict_proba(z)?,
+            .RandomForestClassifier(m) => m.predict_proba(z)?,
+            .HistGradientBoostingClassifier(m) => m.predict_proba(z)?,
+            .KNeighborsClassifier(m) => m.predict_proba(z)?,
+            _ => fail bml.core.Error.InvalidConfig { code: 4 },
+        },
+        .None => fail bml.core.Error.InvalidConfig { code: 4 },
+    }
+}
+
+pub fn FittedFeaturePipeline.decision_function(
+    fp: FittedFeaturePipeline,
+    x: bml.array.Array,
+) -> bml.array.Vector fails { bml.core.Error } {
+    let z = fp.transform_features(x)?
+    match fp.estimator {
+        .Some(est) => match est {
+            .Logistic(m) => m.decision_function(z)?,
+            .SvmClassifier(m) => m.decision_function(z)?,
+            .HistGradientBoostingClassifier(m) => {
+                let raw = m.decision_function(z)?
+                if raw.cols() != 1 {
+                    fail bml.core.Error.UnsupportedMulticlass
+                }
+                raw.column(0)?
+            }
+            _ => fail bml.core.Error.InvalidConfig { code: 4 },
+        },
+        .None => fail bml.core.Error.InvalidConfig { code: 4 },
+    }
+}
+
+pub fn FittedFeaturePipeline.classes(fp: FittedFeaturePipeline) -> bml.array.Vector fails { bml.core.Error } {
+    match fp.estimator {
+        .Some(est) => match est {
+            .Logistic(m) => m.classes(),
+            .OneVsRestLogistic(m) => m.classes(),
+            .SvmClassifier(m) => m.classes(),
+            .DecisionTreeClassifier(m) => m.classes(),
+            .RandomForestClassifier(m) => m.classes(),
+            .HistGradientBoostingClassifier(m) => m.classes(),
+            .KNeighborsClassifier(m) => m.classes(),
+            _ => fail bml.core.Error.InvalidConfig { code: 4 },
+        },
+        .None => fail bml.core.Error.InvalidConfig { code: 4 },
+    }
+}
+
+pub fn FittedFeaturePipeline.score(
+    fp: FittedFeaturePipeline,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> f64 fails { bml.core.Error } {
+    let z = fp.transform_features(x)?
+    match fp.estimator {
+        .Some(est) => match est {
+            .Linear(m) => m.score(z, y)?,
+            .Logistic(m) => m.score(z, y)?,
+            .OneVsRestLogistic(m) => m.score(z, y)?,
+            .SvmClassifier(m) => m.score(z, y)?,
+            .SvmRegressor(m) => m.score(z, y)?,
+            .DecisionTreeClassifier(m) => m.score(z, y)?,
+            .DecisionTreeRegressor(m) => m.score(z, y)?,
+            .RandomForestClassifier(m) => m.score(z, y)?,
+            .RandomForestRegressor(m) => m.score(z, y)?,
+            .GradientBoostingRegressor(m) => m.score(z, y)?,
+            .HistGradientBoostingRegressor(m) => m.score(z, y)?,
+            .HistGradientBoostingClassifier(m) => m.score(z, y)?,
+            .KNeighborsClassifier(m) => m.score(z, y)?,
+            .KNeighborsRegressor(m) => m.score(z, y)?,
+        },
+        .None => fail bml.core.Error.InvalidConfig { code: 4 },
+    }
+}
+
+/// Evaluate a `FeaturePipeline` across precomputed CV `folds` (`KFold`,
+/// `StratifiedKFold`, `GroupKFold`, `StratifiedGroupKFold`, `TimeSeriesSplit`).
+/// Permits `NaN` in `X` so fold-internal imputers or `HistGradientBoosting*`
+/// execute with zero leakage.
+pub fn cross_val_score_feature_pipeline(
+    pipe: FeaturePipeline,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+    folds: [Fold],
+) -> bml.array.Vector fails { bml.core.Error } {
+    validate_targets_allow_nan_x(x, y)?
+    if folds.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: 1 }
+    }
+    let scores = std.Vec.with_capacity<f64>(folds.len())
+    for f in 0..folds.len() {
+        let x_tr = gather_rows(x, folds[f].train_indices)?
+        let y_tr = gather_values(y, folds[f].train_indices)?
+        let x_te = gather_rows(x, folds[f].test_indices)?
+        let y_te = gather_values(y, folds[f].test_indices)?
+        let fitted = pipe.fit(x_tr, y_tr)?
+        scores.push(fitted.score(x_te, y_te)?)
+    }
+    bml.array.Vector.from_vec_f64(move scores)
+}

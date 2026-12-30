@@ -53,6 +53,16 @@ priv fn gather_values(v: bml.array.Vector, indices: [u64]) -> bml.array.Vector f
     }
 }
 
+/// Gather selected rows from a design matrix `x` (preserves `NaN` entries and dtype).
+pub fn split_rows(x: bml.array.Array, indices: [u64]) -> bml.array.Array fails { bml.core.Error } {
+    gather_rows(x, indices)?
+}
+
+/// Gather selected elements from a vector `v` (preserves dtype).
+pub fn split_vector(v: bml.array.Vector, indices: [u64]) -> bml.array.Vector fails { bml.core.Error } {
+    gather_values(v, indices)?
+}
+
 pub fn train_test_split(x: bml.array.Array, y: bml.array.Vector, test_size: f64 = 0.2, shuffle: bool = true, seed: u64 = 0) -> Split fails { bml.core.Error } {
     if !test_size.is_finite() || test_size <= 0.0 || test_size >= 1.0 {
         fail bml.core.Error.InvalidConfig { code: 7 }
@@ -63,7 +73,7 @@ pub fn train_test_split(x: bml.array.Array, y: bml.array.Vector, test_size: f64 
     if x.rows() == 0 || x.cols() == 0 {
         fail bml.core.Error.EmptyInput
     }
-    check_array_finite(x)?
+    check_array_allow_nan(x)?
     check_vector_finite(y)?
     let n = x.rows()
     if n < 2 {

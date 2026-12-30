@@ -289,7 +289,7 @@ pub fn FittedLogistic.from_bytes(bytes: [u8]) -> FittedLogistic fails { bml.core
 pub fn FittedPipeline.to_bytes(fp: FittedPipeline) -> Vec<u8> {
     let payload: Vec<u8> = []
     write_header(mut payload, CODEC_TAG_PIPELINE)
-    let est: u8 = if fp.estimator == 0 { 0 } else { 1 }
+    let est: u8 = if fp.estimator == 0 { 0u8 } else if fp.estimator == 1 { 1u8 } else { 2u8 }
     payload.push(est)
     bml.core.push_u64_le(mut payload, fp.stages.len())
     for st in fp.stages {
@@ -319,7 +319,7 @@ pub fn FittedPipeline.from_bytes(bytes: [u8]) -> FittedPipeline fails { bml.core
     need_bytes(payload, at, 9)?
     let est_byte = payload[at]
     at += 1
-    if est_byte != 0 && est_byte != 1 {
+    if est_byte != 0 && est_byte != 1 && est_byte != 2 {
         fail bml.core.Error.InvalidFormat
     }
     let estimator = est_byte.to_u64()
@@ -367,9 +367,16 @@ pub fn FittedPipeline.from_bytes(bytes: [u8]) -> FittedPipeline fails { bml.core
             }
             _ => {}
         }
-    } else {
+    } else if estimator == 1 {
         match stages[n - 1] {
             FittedStage.Logistic(_) => {
+                last_ok = true
+            }
+            _ => {}
+        }
+    } else {
+        match stages[n - 1] {
+            FittedStage.Scaler(_) => {
                 last_ok = true
             }
             _ => {}

@@ -1,0 +1,468 @@
+namespace bml.ml
+
+priv fn hgb_make_reg_dataset(n: u64, seed: u64) -> (bml.array.Array, bml.array.Vector) fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let p: u64 = 6
+    let x_vals = std.Vec.with_capacity<f64>(n * p)
+    let y_vals = std.Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        let f0 = rng.next_f64() * 4.0 - 2.0
+        let f1 = rng.next_f64() * 4.0 - 2.0
+        let f2 = rng.next_f64() * 2.0 - 1.0
+        let f3 = rng.next_f64() * 2.0 - 1.0
+        let f4 = rng.next_f64() * 2.0 - 1.0
+        let f5 = rng.next_f64() * 2.0 - 1.0
+        x_vals.push(f0)
+        x_vals.push(f1)
+        x_vals.push(f2)
+        x_vals.push(f3)
+        x_vals.push(f4)
+        x_vals.push(f5)
+        y_vals.push(2.0 * f0 * f0 - 1.5 * f1 + (if f2 > 0.0 { 3.0 } else { -2.0 }) + 0.3 * f3)
+    }
+    (bml.array.Array.from_vec_f64(n, p, move x_vals)?, bml.array.Vector.from_vec_f64(move y_vals))
+}
+
+priv fn hgb_make_cls_dataset(n: u64, n_classes: u64, seed: u64) -> (bml.array.Array, bml.array.Vector) fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let p: u64 = 6
+    let x_vals = std.Vec.with_capacity<f64>(n * p)
+    let y_vals = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let cls = i % n_classes
+        let cx = if cls == 0 { -2.0 } else if cls == 1 { 2.0 } else { 0.0 }
+        let cy = if cls == 0 { -1.5 } else if cls == 1 { -1.5 } else { 2.5 }
+        x_vals.push(cx + (rng.next_f64() - 0.5) * 1.4)
+        x_vals.push(cy + (rng.next_f64() - 0.5) * 1.4)
+        x_vals.push(rng.next_f64() * 2.0 - 1.0)
+        x_vals.push(rng.next_f64() * 2.0 - 1.0)
+        x_vals.push(rng.next_f64() * 2.0 - 1.0)
+        x_vals.push(rng.next_f64() * 2.0 - 1.0)
+        y_vals.push(cls.to_f64())
+    }
+    (bml.array.Array.from_vec_f64(n, p, move x_vals)?, bml.array.Vector.from_vec_f64(move y_vals))
+}
+
+test "HistGradientBoostingRegressor MSE and Huber outlier robustness" {
+    let (x_tr, y_tr) = hgb_make_reg_dataset(180, 101)?
+    let (x_te, y_te) = hgb_make_reg_dataset(60, 202)?
+
+    let mse_model = (HistGradientBoostingRegressor {
+        loss: .SquaredError
+        n_estimators: 60
+        learning_rate: 0.12
+        max_leaves: 15
+        min_samples_leaf: 5
+        l2_regularization: 1.0
+        seed: 7
+    }).fit(x_tr, y_tr)?
+    assert mse_model.score(x_tr, y_tr)? > 0.96
+    assert mse_model.score(x_te, y_te)? > 0.85
+    let imp = mse_model.feature_importances()
+    assert (imp.sum() - 1.0).abs() < 1e-12
+    assert imp.get(0)? + imp.get(1)? + imp.get(2)? > 0.85
+
+    // Inject severe outliers into 8% of training targets: Huber must beat MSE on clean test MAE.
+    let y_corrupt_vals = y_tr.to_f64_vec()
+    let k: u64 = 0
+    while k < 180 {
+        y_corrupt_vals[k] += 200.0
+        k += 13
+    }
+    let y_corrupt = bml.array.Vector.from_vec_f64(move y_corrupt_vals)
+
+    let mse_corrupt = (HistGradientBoostingRegressor {
+        loss: .SquaredError
+        n_estimators: 50
+        learning_rate: 0.1
+        max_leaves: 15
+        min_samples_leaf: 5
+        l2_regularization: 1.0
+        seed: 7
+    }).fit(x_tr, y_corrupt)?
+    let huber_corrupt = (HistGradientBoostingRegressor {
+        loss: .Huber { delta: 1.35 }
+        n_estimators: 50
+        learning_rate: 0.1
+        max_leaves: 15
+        min_samples_leaf: 5
+        l2_regularization: 1.0
+        seed: 7
+    }).fit(x_tr, y_corrupt)?
+
+    let mae_mse = mean_absolute_error(y_te, mse_corrupt.predict(x_te)?)?
+    let mae_huber = mean_absolute_error(y_te, huber_corrupt.predict(x_te)?)?
+    assert mae_huber < mae_mse * 0.5
+}
+
+test "HistGradientBoosting learns optimal NaN left and right routing" {
+    // Feature 0: NaN indicates target +10.0, finite [-1, 1] indicates -5.0.
+    // Feature 1: NaN indicates class 1 when paired with low x0; both directions exercised.
+    let nan = std.f64.NAN
+    let rng = bml.core.SplitMix64.new(55)
+    let n: u64 = 120
+    let x_vals = std.Vec.with_capacity<f64>(n * 2)
+    let y_reg_vals = std.Vec.with_capacity<f64>(n)
+    let y_cls_vals = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let missing0 = (i % 3) == 0
+        let v0 = if missing0 { nan } else { rng.next_f64() * 2.0 - 1.0 }
+        let v1 = if (i % 4) == 0 { nan } else { rng.next_f64() * 2.0 - 1.0 }
+        x_vals.push(v0)
+        x_vals.push(v1)
+        let target = if missing0 { 10.0 } else if v0 > 0.0 { 2.0 } else { -6.0 }
+        y_reg_vals.push(target)
+        y_cls_vals.push(if missing0 || v0 > 0.2 { 1.0 } else { 0.0 })
+    }
+    let x = bml.array.Array.from_vec_f64(n, 2, move x_vals)?
+    let y_reg = bml.array.Vector.from_vec_f64(move y_reg_vals)
+    let y_cls = bml.array.Vector.from_vec_f64(move y_cls_vals)
+
+    let reg = (HistGradientBoostingRegressor {
+        n_estimators: 30
+        learning_rate: 0.2
+        max_leaves: 8
+        min_samples_leaf: 4
+        seed: 1
+    }).fit(x, y_reg)?
+    assert reg.score(x, y_reg)? > 0.99
+
+    let clf = (HistGradientBoostingClassifier {
+        n_estimators: 30
+        learning_rate: 0.2
+        max_leaves: 8
+        min_samples_leaf: 4
+        seed: 1
+    }).fit(x, y_cls)?
+    assert clf.score(x, y_cls)? > 0.97
+
+    // Infinity must still fail NonFinite even though NaN is permitted.
+    let x_inf = bml.array.Array.from_f64(4, 2, [1.0, 2.0, std.f64.INFINITY, 3.0, 4.0, 5.0, 6.0, 7.0])?
+    let y4 = bml.array.Vector.from_f64([0.0, 1.0, 0.0, 1.0])
+    let inf_err = try {
+        let _ = (HistGradientBoostingRegressor { n_estimators: 5, min_samples_leaf: 1 }).fit(x_inf, y4)?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 2 } => true,
+        err => fail err,
+    }
+    assert inf_err
+}
+
+test "HistGradientBoostingClassifier binary and multiclass log-loss and calibrated probabilities" {
+    // Binary classification
+    let (xb_tr, yb_tr) = hgb_make_cls_dataset(140, 2, 11)?
+    let (xb_te, yb_te) = hgb_make_cls_dataset(60, 2, 12)?
+    let bin_clf = (HistGradientBoostingClassifier {
+        n_estimators: 40
+        learning_rate: 0.15
+        max_leaves: 15
+        min_samples_leaf: 5
+        l2_regularization: 1.0
+        seed: 3
+    }).fit(xb_tr, yb_tr)?
+    assert bin_clf.score(xb_te, yb_te)? > 0.95
+    let pb = bin_clf.predict_proba(xb_te)?
+    assert pb.shape() == (60, 2)
+    let p1_vec = std.Vec.with_capacity<f64>(60)
+    for i in 0..60 {
+        let p0 = pb.get(i, 0)?
+        let p1 = pb.get(i, 1)?
+        assert p0 >= 0.0 && p0 <= 1.0 && p1 >= 0.0 && p1 <= 1.0
+        assert (p0 + p1 - 1.0).abs() < 1e-12
+        p1_vec.push(p1)
+    }
+    assert log_loss(yb_te, bml.array.Vector.from_vec_f64(move p1_vec))? < 0.2
+
+    // 3-class multiclass classification
+    let (xm_tr, ym_tr) = hgb_make_cls_dataset(180, 3, 21)?
+    let (xm_te, ym_te) = hgb_make_cls_dataset(90, 3, 22)?
+    let multi_clf = (HistGradientBoostingClassifier {
+        n_estimators: 40
+        learning_rate: 0.15
+        max_leaves: 15
+        min_samples_leaf: 5
+        l2_regularization: 1.0
+        seed: 5
+    }).fit(xm_tr, ym_tr)?
+    assert multi_clf.score(xm_te, ym_te)? > 0.93
+    let pm = multi_clf.predict_proba(xm_te)?
+    assert pm.shape() == (90, 3)
+    for i in 0..90 {
+        let s = pm.get(i, 0)? + pm.get(i, 1)? + pm.get(i, 2)?
+        assert (s - 1.0).abs() < 1e-12
+    }
+}
+
+test "HistGradientBoosting early stopping restores best iteration and subsample/colsample are seeded" {
+    let (x, y) = hgb_make_reg_dataset(160, 77)?
+    let es = (HistGradientBoostingRegressor {
+        n_estimators: 200
+        learning_rate: 0.25
+        max_leaves: 31
+        min_samples_leaf: 3
+        l2_regularization: 0.1
+        subsample: 0.8
+        colsample_bytree: 0.75
+        validation_fraction: 0.25
+        n_iter_no_change: 5
+        tol: 1e-4
+        seed: 42
+    }).fit(x, y)?
+    assert es.n_iter() < 200
+    assert es.best_iteration() == es.n_iter()
+    assert es.n_estimators() == es.best_iteration()
+    assert es.score(x, y)? > 0.85
+
+    // Same seed gives bit-identical predictions under subsample & colsample
+    let es2 = (HistGradientBoostingRegressor {
+        n_estimators: 200
+        learning_rate: 0.25
+        max_leaves: 31
+        min_samples_leaf: 3
+        l2_regularization: 0.1
+        subsample: 0.8
+        colsample_bytree: 0.75
+        validation_fraction: 0.25
+        n_iter_no_change: 5
+        tol: 1e-4
+        seed: 42
+    }).fit(x, y)?
+    let p1 = es.predict(x)?
+    let p2 = es2.predict(x)?
+    for i in 0..160 {
+        assert std.f64.to_bits(p1.get(i)?) == std.f64.to_bits(p2.get(i)?)
+    }
+}
+
+test "HistGradientBoosting KLL streaming quantile binning works for N > 2048" {
+    let (x, y) = hgb_make_reg_dataset(2300, 303)?
+    let model = (HistGradientBoostingRegressor {
+        n_estimators: 25
+        learning_rate: 0.15
+        max_leaves: 15
+        max_bins: 64
+        min_samples_leaf: 10
+        l2_regularization: 1.0
+        seed: 9
+    }).fit(x, y)?
+    assert model.score(x, y)? > 0.90
+}
+
+test "HistGradientBoosting fit_par is bit-identical across sequential, Deterministic 1T, and PoolTasks" {
+    let (x_reg, y_reg) = hgb_make_reg_dataset(200, 404)?
+    let reg_config = HistGradientBoostingRegressor {
+        loss: .SquaredError
+        n_estimators: 30
+        learning_rate: 0.12
+        max_leaves: 15
+        max_depth: 5
+        min_samples_leaf: 5
+        l2_regularization: 1.0
+        subsample: 0.85
+        colsample_bytree: 0.8
+        seed: 19
+    }
+    let r_seq = reg_config.fit(x_reg, y_reg)?
+    let r_1t = provide { std.tasks.Tasks.Deterministic } { reg_config.fit_par(x_reg, y_reg)? }
+    let r_mt = provide { std.tasks.PoolTasks } { reg_config.fit_par(x_reg, y_reg)? }
+    let pr_seq = r_seq.predict(x_reg)?
+    let pr_1t = r_1t.predict(x_reg)?
+    let pr_mt = r_mt.predict(x_reg)?
+    for i in 0..200 {
+        let bs = std.f64.to_bits(pr_seq.get(i)?)
+        assert bs == std.f64.to_bits(pr_1t.get(i)?)
+        assert bs == std.f64.to_bits(pr_mt.get(i)?)
+    }
+    for j in 0..6 {
+        let bs = std.f64.to_bits(r_seq.feature_importances().get(j)?)
+        assert bs == std.f64.to_bits(r_1t.feature_importances().get(j)?)
+        assert bs == std.f64.to_bits(r_mt.feature_importances().get(j)?)
+    }
+
+    let (x_cls, y_cls) = hgb_make_cls_dataset(180, 3, 505)?
+    let clf_config = HistGradientBoostingClassifier {
+        n_estimators: 20
+        learning_rate: 0.15
+        max_leaves: 15
+        max_depth: 4
+        min_samples_leaf: 5
+        l2_regularization: 1.0
+        subsample: 0.85
+        colsample_bytree: 0.8
+        seed: 29
+    }
+    let c_seq = clf_config.fit(x_cls, y_cls)?
+    let c_1t = provide { std.tasks.Tasks.Deterministic } { clf_config.fit_par(x_cls, y_cls)? }
+    let c_mt = provide { std.tasks.PoolTasks } { clf_config.fit_par(x_cls, y_cls)? }
+    let pc_seq = c_seq.predict_proba(x_cls)?
+    let pc_1t = c_1t.predict_proba(x_cls)?
+    let pc_mt = c_mt.predict_proba(x_cls)?
+    for i in 0..180 {
+        for c in 0..3 {
+            let bs = std.f64.to_bits(pc_seq.get(i, c)?)
+            assert bs == std.f64.to_bits(pc_1t.get(i, c)?)
+            assert bs == std.f64.to_bits(pc_mt.get(i, c)?)
+        }
+    }
+}
+
+test "HistGradientBoosting sealed BMW3 persistence round trip and corruption rejection" {
+    let (x_reg, y_reg) = hgb_make_reg_dataset(100, 606)?
+    let reg = (HistGradientBoostingRegressor {
+        n_estimators: 20
+        learning_rate: 0.15
+        max_leaves: 10
+        min_samples_leaf: 4
+        l2_regularization: 0.5
+        seed: 13
+    }).fit(x_reg, y_reg)?
+    let reg_bytes = reg.to_bytes()
+    let reg2 = FittedHistGradientBoostingRegressor.from_bytes(reg_bytes)?
+    assert reg2.n_iter() == reg.n_iter()
+    assert reg2.best_iteration() == reg.best_iteration()
+    assert std.f64.to_bits(reg2.init_prediction()) == std.f64.to_bits(reg.init_prediction())
+    let p1 = reg.predict(x_reg)?
+    let p2 = reg2.predict(x_reg)?
+    for i in 0..100 {
+        assert std.f64.to_bits(p1.get(i)?) == std.f64.to_bits(p2.get(i)?)
+    }
+
+    let (x_cls, y_cls) = hgb_make_cls_dataset(120, 3, 707)?
+    let clf = (HistGradientBoostingClassifier {
+        n_estimators: 15
+        learning_rate: 0.15
+        max_leaves: 10
+        min_samples_leaf: 4
+        l2_regularization: 0.5
+        seed: 17
+    }).fit(x_cls, y_cls)?
+    let clf_bytes = clf.to_bytes()
+    let clf2 = FittedHistGradientBoostingClassifier.from_bytes(clf_bytes)?
+    let cp1 = clf.predict_proba(x_cls)?
+    let cp2 = clf2.predict_proba(x_cls)?
+    for i in 0..120 {
+        for c in 0..3 {
+            assert std.f64.to_bits(cp1.get(i, c)?) == std.f64.to_bits(cp2.get(i, c)?)
+        }
+    }
+
+    // CRC bit flip -> ChecksumMismatch
+    let bad_crc = reg_bytes.clone()
+    bad_crc[bad_crc.len() - 1] ^= 1
+    let crc_err = try {
+        let _ = FittedHistGradientBoostingRegressor.from_bytes(bad_crc)?
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch => true,
+        err => fail err,
+    }
+    assert crc_err
+
+    // Truncation -> InvalidFormat
+    let trunc_err = try {
+        let _ = FittedHistGradientBoostingRegressor.from_bytes(reg_bytes.slice(0, reg_bytes.len() - 5))?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        err => fail err,
+    }
+    assert trunc_err
+
+    // Cross-tag rejection -> InvalidFormat
+    let cross_err = try {
+        let _ = FittedHistGradientBoostingRegressor.from_bytes(clf_bytes)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        err => fail err,
+    }
+    assert cross_err
+
+    // Trailing byte inside resealed payload -> InvalidFormat
+    let payload = bml.core.unseal(clf_bytes)?
+    let trailing = payload.clone()
+    trailing.push(0u8)
+    let resealed: Vec<u8> = []
+    bml.core.seal(trailing, mut resealed)
+    let trail_err = try {
+        let _ = FittedHistGradientBoostingClassifier.from_bytes(resealed)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true,
+        err => fail err,
+    }
+    assert trail_err
+}
+
+test "HistGradientBoosting histogram subtraction matches direct construction and classifier early stopping works" {
+    let (x, y_reg) = hgb_make_reg_dataset(120, 808)?
+    let x_col = tree_extract_colmajor(x)
+    let (mapper, x_binned) = hist_fit_and_bin(x_col.view_of(), 120, 6, 32, 0)?
+    let grad = std.Vec.with_capacity<f64>(120)
+    let hess = std.Vec.with_capacity<f64>(120)
+    for i in 0..120 {
+        grad.push(y_reg.get(i)? - 1.0)
+        hess.push(1.0 + (i % 3).to_f64() * 0.25)
+    }
+    let all_s: Vec<u64> = []
+    let small_s: Vec<u64> = []
+    let large_s: Vec<u64> = []
+    let sum_g: f64 = 0.0
+    let sum_h: f64 = 0.0
+    let small_g: f64 = 0.0
+    let small_h: f64 = 0.0
+    for i in 0..120 {
+        all_s.push(i)
+        sum_g += grad[i]
+        sum_h += hess[i]
+        if i < 40 {
+            small_s.push(i)
+            small_g += grad[i]
+            small_h += hess[i]
+        } else {
+            large_s.push(i)
+        }
+    }
+    let tree_config = HistTreeConfig {
+        max_leaves: 15
+        max_depth: 0
+        l2_regularization: 1.0
+        min_samples_leaf: 5
+        min_hessian_leaf: 1e-3
+        min_split_gain: 0.0
+    }
+    let feats: Vec<u64> = [0, 1, 2, 3, 4, 5]
+    let (p_hist, _) = hist_build_node_seq(x_binned.view_of(), 120, mapper, feats.view_of(), grad.view_of(), hess.view_of(), all_s.view_of(), sum_g, sum_h, 120, tree_config)
+    let (s_hist, _) = hist_build_node_seq(x_binned.view_of(), 120, mapper, feats.view_of(), grad.view_of(), hess.view_of(), small_s.view_of(), small_g, small_h, 40, tree_config)
+    let (sub_hist, sub_best) = hist_subtract_node_seq(mapper, feats.view_of(), p_hist.view_of(), s_hist.view_of(), sum_g - small_g, sum_h - small_h, 80, tree_config)
+    let (dir_hist, dir_best) = hist_build_node_seq(x_binned.view_of(), 120, mapper, feats.view_of(), grad.view_of(), hess.view_of(), large_s.view_of(), sum_g - small_g, sum_h - small_h, 80, tree_config)
+    for fi in 0..6 {
+        for b in 0..256 {
+            assert sub_hist[fi].c[b] == dir_hist[fi].c[b]
+            assert (sub_hist[fi].g[b] - dir_hist[fi].g[b]).abs() < 1e-11
+            assert (sub_hist[fi].h[b] - dir_hist[fi].h[b]).abs() < 1e-11
+        }
+    }
+    assert sub_best.found == dir_best.found
+    assert sub_best.feature == dir_best.feature
+    assert sub_best.bin == dir_best.bin
+    assert (sub_best.gain - dir_best.gain).abs() < 1e-10
+
+    // Classifier early stopping restores best iteration
+    let (xc, yc) = hgb_make_cls_dataset(180, 2, 909)?
+    let clf_es = (HistGradientBoostingClassifier {
+        n_estimators: 200
+        learning_rate: 0.25
+        max_leaves: 15
+        min_samples_leaf: 4
+        l2_regularization: 0.5
+        validation_fraction: 0.25
+        n_iter_no_change: 5
+        tol: 1e-4
+        seed: 5
+    }).fit(xc, yc)?
+    assert clf_es.n_iter() < 200
+    assert clf_es.best_iteration() == clf_es.n_iter()
+    assert clf_es.score(xc, yc)? > 0.90
+}

@@ -1,0 +1,211 @@
+namespace bml.ml
+
+test "SimplexBlender optimizes simplex weights and matches or beats every constituent across all 4 losses" {
+    // 1. MSE: model 0 = y + noise_a, model 1 = y - noise_a, model 2 = terrible bias -> optimal blend ~[0.5, 0.5, 0.0]
+    let n: u64 = 40
+    let y_reg_v = std.Vec.with_capacity<f64>(n)
+    let p_mse_v = std.Vec.with_capacity<f64>(n * 3)
+    for i in 0..n {
+        let yt = 10.0 + i.to_f64() * 0.5
+        let err = if (i % 2) == 0 { 2.0 } else { -2.0 }
+        y_reg_v.push(yt)
+        p_mse_v.push(yt + err)
+        p_mse_v.push(yt - err)
+        p_mse_v.push(yt + 8.0)
+    }
+    let y_reg = bml.array.Vector.from_vec_f64(move y_reg_v)
+    let p_mse = bml.array.Array.from_vec_f64(n, 3, move p_mse_v)?
+
+    let sb_mse = (SimplexBlender { loss: .Mse }).fit(p_mse, y_reg)?
+    let w_mse = sb_mse.weights()
+    assert (w_mse.sum() - 1.0).abs() < 1e-12
+    for k in 0..3 { assert w_mse.get(k)? >= 0.0 }
+    assert sb_mse.best_loss() <= sb_mse.best_single_loss()
+    assert sb_mse.best_loss() < 1e-8
+    assert (w_mse.get(0)? - 0.5).abs() < 1e-4 && (w_mse.get(1)? - 0.5).abs() < 1e-4
+
+    // 2. RMSLE: non-negative targets with complementary errors
+    let sb_rmsle = (SimplexBlender { loss: .Rmsle }).fit(p_mse, y_reg)?
+    let w_rmsle = sb_rmsle.weights()
+    assert (w_rmsle.sum() - 1.0).abs() < 1e-12
+    for k in 0..3 { assert w_rmsle.get(k)? >= 0.0 }
+    assert sb_rmsle.best_loss() <= sb_rmsle.best_single_loss()
+    assert sb_rmsle.best_loss() < 0.01
+
+    // 3. Binary Brier & LogLoss: model 0 accurate on first half, model 1 on second half, model 2 inverted
+    let y_bin_v = std.Vec.with_capacity<f64>(20)
+    let p_bin_v = std.Vec.with_capacity<f64>(20 * 3)
+    for i in 0..20 {
+        let y01 = if (i % 2) == 0 { 0.0 } else { 1.0 }
+        y_bin_v.push(y01)
+        let m0 = if i < 10 { if y01 > 0.5 { 0.92 } else { 0.08 } } else { 0.5 }
+        let m1 = if i >= 10 { if y01 > 0.5 { 0.92 } else { 0.08 } } else { 0.5 }
+        let m2 = if y01 > 0.5 { 0.1 } else { 0.9 }
+        p_bin_v.push(m0)
+        p_bin_v.push(m1)
+        p_bin_v.push(m2)
+    }
+    let y_bin = bml.array.Vector.from_vec_f64(move y_bin_v)
+    let p_bin = bml.array.Array.from_vec_f64(20, 3, move p_bin_v)?
+
+    let sb_brier = (SimplexBlender { loss: .Brier }).fit(p_bin, y_bin)?
+    assert (sb_brier.weights().sum() - 1.0).abs() < 1e-12
+    assert sb_brier.best_loss() < sb_brier.best_single_loss()
+    assert sb_brier.weights().get(2)? < 1e-4
+
+    let sb_ll = (SimplexBlender { loss: .LogLoss }).fit(p_bin, y_bin)?
+    assert (sb_ll.weights().sum() - 1.0).abs() < 1e-12
+    assert sb_ll.best_loss() < sb_ll.best_single_loss()
+    assert sb_ll.weights().get(2)? < 1e-4
+}
+
+test "CalibratedClassifierCV Sigmoid and Isotonic improve held-out probability calibration" {
+    // Generate noisy binary dataset where an unconstrained DecisionTreeClassifier is overconfident (0/1 leaves).
+    let rng = bml.core.SplitMix64.new(919)
+    let n_tr: u64 = 160
+    let n_te: u64 = 80
+    let x_tr_v = std.Vec.with_capacity<f64>(n_tr * 3)
+    let y_tr_v = std.Vec.with_capacity<f64>(n_tr)
+    for _ in 0..n_tr {
+        let a = rng.next_f64() * 4.0 - 2.0
+        let b = rng.next_f64() * 4.0 - 2.0
+        let c = rng.next_f64() * 2.0 - 1.0
+        x_tr_v.push(a); x_tr_v.push(b); x_tr_v.push(c)
+        let p_true = hist_sigmoid(1.2 * a - 0.8 * b)
+        y_tr_v.push(if rng.next_f64() < p_true { 1.0 } else { 0.0 })
+    }
+    let x_te_v = std.Vec.with_capacity<f64>(n_te * 3)
+    let y_te_v = std.Vec.with_capacity<f64>(n_te)
+    for _ in 0..n_te {
+        let a = rng.next_f64() * 4.0 - 2.0
+        let b = rng.next_f64() * 4.0 - 2.0
+        let c = rng.next_f64() * 2.0 - 1.0
+        x_te_v.push(a); x_te_v.push(b); x_te_v.push(c)
+        let p_true = hist_sigmoid(1.2 * a - 0.8 * b)
+        y_te_v.push(if rng.next_f64() < p_true { 1.0 } else { 0.0 })
+    }
+    let x_tr = bml.array.Array.from_vec_f64(n_tr, 3, move x_tr_v)?
+    let y_tr = bml.array.Vector.from_vec_f64(move y_tr_v)
+    let x_te = bml.array.Array.from_vec_f64(n_te, 3, move x_te_v)?
+    let y_te = bml.array.Vector.from_vec_f64(move y_te_v)
+
+    let base_tree = FeaturePipeline.estimator_only(.DecisionTreeClassifier(DecisionTreeClassifier { max_depth: 5 }))
+    let raw_fit = base_tree.fit(x_tr, y_tr)?
+    let raw_p = raw_fit.predict_proba(x_te)?
+    let raw_ll = multiclass_log_loss(y_te, raw_p, [0.0, 1.0])?
+
+    let cal_sig = (CalibratedClassifierCV {
+        estimator: FeaturePipeline.estimator_only(.DecisionTreeClassifier(DecisionTreeClassifier { max_depth: 5 }))
+        method: .Sigmoid
+        n_splits: 5
+        shuffle: true
+        seed: 7
+    }).fit(x_tr, y_tr)?
+    let sig_p = cal_sig.predict_proba(x_te)?
+    let sig_ll = multiclass_log_loss(y_te, sig_p, [0.0, 1.0])?
+    assert sig_ll < raw_ll
+    for i in 0..n_te {
+        assert (sig_p.get(i, 0)? + sig_p.get(i, 1)? - 1.0).abs() < 1e-12
+    }
+
+    let cal_iso = (CalibratedClassifierCV {
+        estimator: FeaturePipeline.estimator_only(.DecisionTreeClassifier(DecisionTreeClassifier { max_depth: 5 }))
+        method: .Isotonic
+        n_splits: 5
+        shuffle: true
+        seed: 7
+    }).fit(x_tr, y_tr)?
+    let iso_p = cal_iso.predict_proba(x_te)?
+    let iso_ll = multiclass_log_loss(y_te, iso_p, [0.0, 1.0])?
+    assert iso_ll < raw_ll
+
+    // Also verify calibration on binary SVM (which uses decision_function, not predict_proba)
+    let cal_svm = (CalibratedClassifierCV {
+        estimator: FeaturePipeline.with_estimator(
+            [.Step(.StandardScaler(StandardScaler {}))],
+            .SvmClassifier(SvmClassifier { C: 1.0, kernel: .Linear, max_iter: 200 }),
+        )
+        method: .Sigmoid
+        n_splits: 4
+        shuffle: true
+        seed: 3
+    }).fit(x_tr, y_tr)?
+    let svm_p = cal_svm.predict_proba(x_te)?
+    assert svm_p.shape() == (n_te, 2)
+    assert cal_svm.score(x_te, y_te)? > 0.65
+}
+
+test "StackingRegressor and StackingClassifier OOF simplex stacking matches or beats every constituent" {
+    // Regression: y = 3*x0 + 2*x1^2 (linear Ridge excels on linear part, HistGBDT excels on non-linear part)
+    let rng = bml.core.SplitMix64.new(31415)
+    let n: u64 = 120
+    let x_v = std.Vec.with_capacity<f64>(n * 3)
+    let y_reg_v = std.Vec.with_capacity<f64>(n)
+    let y_cls_v = std.Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        let a = rng.next_f64() * 4.0 - 2.0
+        let b = rng.next_f64() * 4.0 - 2.0
+        let c = rng.next_f64() * 2.0 - 1.0
+        x_v.push(a); x_v.push(b); x_v.push(c)
+        let target = 3.0 * a + 2.0 * b * b + 0.5 * c + 10.0
+        y_reg_v.push(target)
+        let cls = if a + b < -1.0 { 0.0 } else if a + b < 1.0 { 1.0 } else { 2.0 }
+        y_cls_v.push(cls)
+    }
+    let x = bml.array.Array.from_vec_f64(n, 3, move x_v)?
+    let y_reg = bml.array.Vector.from_vec_f64(move y_reg_v)
+    let y_cls = bml.array.Vector.from_vec_f64(move y_cls_v)
+
+    let stack_reg = (StackingRegressor {
+        estimators: [
+            FeaturePipeline.with_estimator([.Step(.StandardScaler(StandardScaler {}))], .Ridge(Ridge { alpha: 1.0 })),
+            FeaturePipeline.estimator_only(.HistGradientBoostingRegressor(HistGradientBoostingRegressor {
+                n_estimators: 30
+                learning_rate: 0.15
+                max_leaves: 10
+                min_samples_leaf: 4
+                l2_regularization: 1.0
+                seed: 1
+            })),
+            FeaturePipeline.estimator_only(.RandomForestRegressor(RandomForestRegressor { n_estimators: 15, max_depth: 5, seed: 2 })),
+        ]
+        cv: KFold { n_splits: 4, shuffle: true, seed: 11 }
+        meta: .Simplex { loss: .Mse }
+    }).fit(x, y_reg)?
+
+    assert stack_reg.oof_loss() <= stack_reg.best_single_oof_loss()
+    let w_reg = stack_reg.weights()
+    assert (w_reg.sum() - 1.0).abs() < 1e-12
+    assert stack_reg.score(x, y_reg)? > 0.90
+
+    // Multiclass StackingClassifier (3 classes) optimizing LogLoss on probability simplex
+    let stack_cls = (StackingClassifier {
+        estimators: [
+            FeaturePipeline.with_estimator([.Step(.StandardScaler(StandardScaler {}))], .OneVsRestLogistic(OneVsRestLogistic { C: 2.0 })),
+            FeaturePipeline.estimator_only(.HistGradientBoostingClassifier(HistGradientBoostingClassifier {
+                n_estimators: 25
+                learning_rate: 0.15
+                max_leaves: 10
+                min_samples_leaf: 4
+                l2_regularization: 1.0
+                seed: 1
+            })),
+            FeaturePipeline.estimator_only(.RandomForestClassifier(RandomForestClassifier { n_estimators: 15, max_depth: 5, seed: 2 })),
+        ]
+        n_splits: 4
+        shuffle: true
+        seed: 13
+        meta: .Simplex { loss: .LogLoss }
+    }).fit(x, y_cls)?
+
+    assert stack_cls.oof_loss() <= stack_cls.best_single_oof_loss()
+    let w_cls = stack_cls.weights()
+    assert (w_cls.sum() - 1.0).abs() < 1e-12
+    let probs = stack_cls.predict_proba(x)?
+    assert probs.shape() == (n, 3)
+    for i in 0..n {
+        let s = probs.get(i, 0)? + probs.get(i, 1)? + probs.get(i, 2)?
+        assert (s - 1.0).abs() < 1e-12
+    }
+    assert stack_cls.score(x, y_cls)? > 0.90
+}

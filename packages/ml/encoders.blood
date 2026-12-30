@@ -1,0 +1,927 @@
+namespace bml.ml
+
+// Fold-fitted tabular encoders and feature transformers:
+// - GroupImputer (grouped median / mean imputation by group key column)
+// - TargetEncoder (inner-fold OOF Empirical Bayes smoothed target encoding)
+// - OrdinalEncoder (zero-clone flat category table + NaN / unknown handling)
+// - FrequencyEncoder (zero-clone category count / proportion encoding)
+// - CyclicalTransformer (sin/cos periodic feature encoding)
+// - SplineTransformer (Cox-de Boor B-spline basis expansion)
+
+priv const ENC_TWO_PI: f64 = 6.28318530717958647692
+
+// ===========================================================================
+// 1. GroupImputer
+
+/// Imputation statistic for `GroupImputer`.
+@derive(Copy, Eq, Show)
+pub enum GroupImputeStrategy {
+    Mean
+    Median
+}
+
+/// Fold-fitted grouped imputer replacing `NaN` entries in `target_cols` with
+/// the per-group mean or median keyed by `group_col`, falling back to the
+/// training-fold global statistic for unseen groups or missing keys.
+/// When `target_cols` is empty, all columns except `group_col` are imputed.
+pub struct GroupImputer {
+    pub group_col: u64 = 0
+    pub target_cols: Vec<u64> = []
+    pub strategy: GroupImputeStrategy = .Median
+}
+
+pub struct FittedGroupImputer {
+    priv group_col: u64
+    priv target_cols: Vec<u64>
+    priv group_keys: Vec<f64>
+    priv global_stats: Vec<f64>
+    priv group_stats: Vec<f64>
+    priv n_features: u64
+}
+
+priv fn enc_stat_mean_or_median(values: [f64], strategy: GroupImputeStrategy) -> f64 fails { bml.core.Error } {
+    if values.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: 74 }
+    }
+    let v = bml.array.Vector.from_f64(values.to_vec())
+    match strategy {
+        .Mean => v.mean()?,
+        .Median => bml.sci.median(v)?,
+    }
+}
+
+pub fn GroupImputer.fit(model: GroupImputer, x: bml.array.Array) -> FittedGroupImputer fails { bml.core.Error } {
+    validate_design_matrix_allow_nan(x)?
+    let n = x.rows()
+    let p = x.cols()
+    if model.group_col >= p {
+        fail bml.core.Error.IndexOutOfBounds { index: model.group_col, len: p }
+    }
+    let targets: Vec<u64> = []
+    if model.target_cols.len() == 0 {
+        for j in 0..p {
+            if j != model.group_col {
+                targets.push(j)
+            }
+        }
+    } else {
+        for k in 0..model.target_cols.len() {
+            let col = model.target_cols[k]
+            if col >= p {
+                fail bml.core.Error.IndexOutOfBounds { index: col, len: p }
+            }
+            targets.push(col)
+        }
+    }
+    if targets.len() == 0 {
+        fail bml.core.Error.InvalidConfig { code: 75 }
+    }
+
+    let raw_keys: Vec<f64> = []
+    for i in 0..n {
+        let g = x.get(i, model.group_col)?
+        if !g.is_nan() {
+            raw_keys.push(g)
+        }
+    }
+    let group_keys = s4_sorted_unique(raw_keys.view_of())
+    let ng = group_keys.len()
+    let nt = targets.len()
+
+    let global_stats = std.Vec.with_capacity<f64>(nt)
+    let group_stats = std.Vec.filled<f64>(ng * nt, std.f64.NAN)
+    let gsm = group_stats.view_of_mut()
+
+    for ti in 0..nt {
+        let col = targets[ti]
+        let all_obs: Vec<f64> = []
+        for i in 0..n {
+            let v = x.get(i, col)?
+            if !v.is_nan() {
+                all_obs.push(v)
+            }
+        }
+        let g_stat = enc_stat_mean_or_median(all_obs.view_of(), model.strategy)?
+        global_stats.push(g_stat)
+
+        for gi in 0..ng {
+            let key = group_keys[gi]
+            let grp_obs: Vec<f64> = []
+            for i in 0..n {
+                let gv = x.get(i, model.group_col)?
+                if !gv.is_nan() && gv == key {
+                    let v = x.get(i, col)?
+                    if !v.is_nan() {
+                        grp_obs.push(v)
+                    }
+                }
+            }
+            if grp_obs.len() > 0 {
+                gsm[gi * nt + ti] = enc_stat_mean_or_median(grp_obs.view_of(), model.strategy)?
+            }
+        }
+    }
+
+    FittedGroupImputer {
+        group_col: model.group_col
+        target_cols: targets
+        group_keys
+        global_stats
+        group_stats
+        n_features: p
+    }
+}
+
+pub fn GroupImputer.fit_transform(model: GroupImputer, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x)?
+    f.transform(x)?
+}
+
+pub fn FittedGroupImputer.transform(f: FittedGroupImputer, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    check_predict_x_allow_nan(x, f.n_features)?
+    let rows = x.rows()
+    let p = f.n_features
+    let nt = f.target_cols.len()
+    // Build fast O(1) lookup table from column index -> target slot (or p if not targeted).
+    let col_to_slot = std.Vec.filled<u64>(p, p)
+    for ti in 0..nt {
+        col_to_slot[f.target_cols[ti]] = ti
+    }
+    let keys_s = f.group_keys.view_of()
+    let out = std.Vec.with_capacity<f64>(rows * p)
+    for i in 0..rows {
+        let gv = x.get(i, f.group_col)?
+        let g_idx: Option<u64> = if gv.is_nan() { .None } else { ohe_find_sorted(keys_s, gv) }
+        for j in 0..p {
+            let v = x.get(i, j)?
+            let slot = col_to_slot[j]
+            if slot < p && v.is_nan() {
+                let fill = match g_idx {
+                    .Some(gi) => {
+                        let candidate = f.group_stats[gi * nt + slot]
+                        if candidate.is_nan() { f.global_stats[slot] } else { candidate }
+                    }
+                    .None => f.global_stats[slot],
+                }
+                out.push(fill)
+            } else {
+                out.push(v)
+            }
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, p, move out)?
+}
+
+pub fn FittedGroupImputer.global_statistics(f: FittedGroupImputer) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.global_stats.clone())
+}
+
+// ===========================================================================
+// 2. TargetEncoder (inner-fold OOF Empirical Bayes smoothed target encoding)
+
+/// Empirical Bayes smoothed target encoder with strictly out-of-fold inner CV
+/// during `fit_transform` / `fit_and_transform_oof` (zero target leakage).
+/// `encoded_c = (n_c * mean_c + m * global_mean) / (n_c + m)`.
+/// When `auto_smooth` is true, `m = var_within_c / var_global` per category.
+@derive(Copy)
+pub struct TargetEncoder {
+    pub smooth: f64 = 10.0
+    pub n_splits: u64 = 5
+    pub shuffle: bool = true
+    pub seed: u64 = 0
+    pub auto_smooth: bool = false
+}
+
+pub struct FittedTargetEncoder {
+    priv cat_values: Vec<f64>
+    priv cat_encodings: Vec<f64>
+    priv cat_offsets: Vec<u64>
+    priv global_mean_v: f64
+    priv n_features_in: u64
+}
+
+priv fn te_validate(model: TargetEncoder) -> () fails { bml.core.Error } {
+    if !model.smooth.is_finite() || model.smooth < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 76 }
+    }
+    if model.n_splits < 2 {
+        fail bml.core.Error.InvalidConfig { code: 77 }
+    }
+}
+
+priv fn te_fit_full(
+    model: TargetEncoder,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedTargetEncoder fails { bml.core.Error } {
+    let n = x.rows()
+    let p = x.cols()
+    let yv = s4_vector_values(y)
+    let global_mean = y.mean()?
+    let var_global: f64 = 0.0
+    if model.auto_smooth {
+        let sq: f64 = 0.0
+        for i in 0..n {
+            let d = yv[i] - global_mean
+            sq += d * d
+        }
+        var_global = sq / n.to_f64()
+    }
+
+    let cat_values: Vec<f64> = []
+    let cat_encodings: Vec<f64> = []
+    let cat_offsets: Vec<u64> = [0]
+
+    for j in 0..p {
+        let col_finite: Vec<f64> = []
+        for i in 0..n {
+            let v = x.get(i, j)?
+            if !v.is_nan() {
+                col_finite.push(v)
+            }
+        }
+        let cats = s4_sorted_unique(col_finite.view_of())
+        let k = cats.len()
+        let sums = std.Vec.filled<f64>(k, 0.0)
+        let counts = std.Vec.filled<u64>(k, 0)
+        let cs = cats.view_of()
+        for i in 0..n {
+            let v = x.get(i, j)?
+            if !v.is_nan() {
+                if ohe_find_sorted(cs, v) is .Some(ci) {
+                    sums[ci] += yv[i]
+                    counts[ci] += 1
+                }
+            }
+        }
+        let sq_within = if model.auto_smooth { std.Vec.filled<f64>(k, 0.0) } else { [] }
+        if model.auto_smooth {
+            for i in 0..n {
+                let v = x.get(i, j)?
+                if !v.is_nan() {
+                    if ohe_find_sorted(cs, v) is .Some(ci) {
+                        let mean_c = sums[ci] / counts[ci].to_f64()
+                        let d = yv[i] - mean_c
+                        sq_within[ci] += d * d
+                    }
+                }
+            }
+        }
+        for ci in 0..k {
+            let nc = counts[ci].to_f64()
+            let mean_c = sums[ci] / nc
+            let m = if model.auto_smooth {
+                if var_global > 1e-15 {
+                    (sq_within[ci] / nc) / var_global
+                } else {
+                    0.0
+                }
+            } else {
+                model.smooth
+            }
+            let enc = (nc * mean_c + m * global_mean) / (nc + m)
+            cat_values.push(cats[ci])
+            cat_encodings.push(enc)
+        }
+        cat_offsets.push(cat_values.len())
+    }
+
+    FittedTargetEncoder {
+        cat_values
+        cat_encodings
+        cat_offsets
+        global_mean_v: global_mean
+        n_features_in: p
+    }
+}
+
+pub fn TargetEncoder.fit(
+    model: TargetEncoder,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> FittedTargetEncoder fails { bml.core.Error } {
+    te_validate(model)?
+    validate_targets_allow_nan_x(x, y)?
+    te_fit_full(model, x, y)?
+}
+
+/// Fit the full-data `FittedTargetEncoder` (for validation/test transform) AND
+/// compute strictly out-of-fold inner-CV encoded training features so row `i`
+/// never uses `y[i]`.
+pub fn TargetEncoder.fit_and_transform_oof(
+    model: TargetEncoder,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> (FittedTargetEncoder, bml.array.Array) fails { bml.core.Error } {
+    te_validate(model)?
+    validate_targets_allow_nan_x(x, y)?
+    let n = x.rows()
+    let p = x.cols()
+    if n < 2 {
+        fail bml.core.Error.InvalidConfig { code: 77 }
+    }
+    let full = te_fit_full(model, x, y)?
+    let eff_splits = if model.n_splits > n { n } else { model.n_splits }
+    let folds = (KFold { n_splits: eff_splits, shuffle: model.shuffle, seed: model.seed }).split(n)?
+    let oof = std.Vec.filled<f64>(n * p, 0.0)
+    let om = oof.view_of_mut()
+    for f in 0..folds.len() {
+        let x_tr = gather_rows(x, folds[f].train_indices)?
+        let y_tr = gather_values(y, folds[f].train_indices)?
+        let x_va = gather_rows(x, folds[f].test_indices)?
+        let fold_enc = te_fit_full(model, x_tr, y_tr)?
+        let va_enc = fold_enc.transform(x_va)?
+        let n_va = folds[f].test_indices.len()
+        for k in 0..n_va {
+            let dst_row = folds[f].test_indices[k] * p
+            for j in 0..p {
+                om[dst_row + j] = va_enc.get(k, j)?
+            }
+        }
+    }
+    (full, bml.array.Array.from_vec_f64(n, p, move oof)?)
+}
+
+/// Strictly out-of-fold inner-CV target encoding on training data `(x, y)`.
+pub fn TargetEncoder.fit_transform(
+    model: TargetEncoder,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+) -> bml.array.Array fails { bml.core.Error } {
+    let (_, oof) = model.fit_and_transform_oof(x, y)?
+    oof
+}
+
+pub fn FittedTargetEncoder.transform(f: FittedTargetEncoder, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    check_predict_x_allow_nan(x, f.n_features_in)?
+    let rows = x.rows()
+    let p = f.n_features_in
+    let cat_s = f.cat_values.view_of()
+    let enc_s = f.cat_encodings.view_of()
+    let out = std.Vec.with_capacity<f64>(rows * p)
+    for i in 0..rows {
+        for j in 0..p {
+            let v = x.get(i, j)?
+            if v.is_nan() {
+                out.push(f.global_mean_v)
+            } else {
+                let lo = f.cat_offsets[j]
+                let hi = f.cat_offsets[j + 1]
+                match ohe_find_sorted(cat_s[lo..hi], v) {
+                    .Some(idx) => out.push(enc_s[lo + idx]),
+                    .None => out.push(f.global_mean_v),
+                }
+            }
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, p, move out)?
+}
+
+pub fn FittedTargetEncoder.global_mean(f: FittedTargetEncoder) -> f64 {
+    f.global_mean_v
+}
+
+// ===========================================================================
+// 3. OrdinalEncoder (zero-clone flat category table)
+
+/// Encode sorted numeric categorical columns into integer codes `0..K_j-1`.
+/// Handles `NaN` via `encoded_missing_value` and unseen categories via
+/// `unknown_value` when `handle_unknown_value` is true.
+@derive(Copy)
+pub struct OrdinalEncoder {
+    pub handle_unknown_value: bool = false
+    pub unknown_value: f64 = -1.0
+    pub encoded_missing_value: f64 = -1.0
+}
+
+pub struct FittedOrdinalEncoder {
+    priv cat_values: Vec<f64>
+    priv cat_offsets: Vec<u64>
+    priv handle_unknown_value: bool
+    priv unknown_value: f64
+    priv encoded_missing_value: f64
+    priv n_features_in: u64
+}
+
+pub fn OrdinalEncoder.fit(model: OrdinalEncoder, x: bml.array.Array) -> FittedOrdinalEncoder fails { bml.core.Error } {
+    if model.handle_unknown_value && !model.unknown_value.is_finite() && !model.unknown_value.is_nan() {
+        fail bml.core.Error.InvalidConfig { code: 78 }
+    }
+    if !model.encoded_missing_value.is_finite() && !model.encoded_missing_value.is_nan() {
+        fail bml.core.Error.InvalidConfig { code: 78 }
+    }
+    validate_design_matrix_allow_nan(x)?
+    let n = x.rows()
+    let p = x.cols()
+    let cat_values: Vec<f64> = []
+    let cat_offsets: Vec<u64> = [0]
+    for j in 0..p {
+        let col_finite: Vec<f64> = []
+        for i in 0..n {
+            let v = x.get(i, j)?
+            if !v.is_nan() {
+                col_finite.push(v)
+            }
+        }
+        let cats = s4_sorted_unique(col_finite.view_of())
+        for c in 0..cats.len() {
+            cat_values.push(cats[c])
+        }
+        cat_offsets.push(cat_values.len())
+    }
+    FittedOrdinalEncoder {
+        cat_values
+        cat_offsets
+        handle_unknown_value: model.handle_unknown_value
+        unknown_value: model.unknown_value
+        encoded_missing_value: model.encoded_missing_value
+        n_features_in: p
+    }
+}
+
+pub fn OrdinalEncoder.fit_transform(model: OrdinalEncoder, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x)?
+    f.transform(x)?
+}
+
+pub fn FittedOrdinalEncoder.transform(f: FittedOrdinalEncoder, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    check_predict_x_allow_nan(x, f.n_features_in)?
+    let rows = x.rows()
+    let p = f.n_features_in
+    let cat_s = f.cat_values.view_of()
+    let out = std.Vec.with_capacity<f64>(rows * p)
+    for i in 0..rows {
+        for j in 0..p {
+            let v = x.get(i, j)?
+            if v.is_nan() {
+                out.push(f.encoded_missing_value)
+            } else {
+                let lo = f.cat_offsets[j]
+                let hi = f.cat_offsets[j + 1]
+                match ohe_find_sorted(cat_s[lo..hi], v) {
+                    .Some(idx) => out.push(idx.to_f64()),
+                    .None => {
+                        if !f.handle_unknown_value {
+                            fail bml.core.Error.InvalidConfig { code: 70 }
+                        }
+                        out.push(f.unknown_value)
+                    }
+                }
+            }
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, p, move out)?
+}
+
+pub fn FittedOrdinalEncoder.categories(f: FittedOrdinalEncoder, col: u64) -> bml.array.Vector fails { bml.core.Error } {
+    if col >= f.n_features_in {
+        fail bml.core.Error.IndexOutOfBounds { index: col, len: f.n_features_in }
+    }
+    let lo = f.cat_offsets[col]
+    let hi = f.cat_offsets[col + 1]
+    let out: Vec<f64> = []
+    for k in lo..hi { out.push(f.cat_values[k]) }
+    bml.array.Vector.from_f64(out)
+}
+
+// ===========================================================================
+// 4. FrequencyEncoder (zero-clone flat category table)
+
+/// Encode each categorical column by its training-set frequency (proportion
+/// when `normalize` is true, raw count when false). Unseen categories map to `0.0`.
+@derive(Copy)
+pub struct FrequencyEncoder {
+    pub normalize: bool = true
+}
+
+pub struct FittedFrequencyEncoder {
+    priv cat_values: Vec<f64>
+    priv cat_freqs: Vec<f64>
+    priv cat_offsets: Vec<u64>
+    priv missing_freq: Vec<f64>
+    priv n_features_in: u64
+}
+
+pub fn FrequencyEncoder.fit(model: FrequencyEncoder, x: bml.array.Array) -> FittedFrequencyEncoder fails { bml.core.Error } {
+    validate_design_matrix_allow_nan(x)?
+    let n = x.rows()
+    let p = x.cols()
+    let inv_n = if model.normalize { 1.0 / n.to_f64() } else { 1.0 }
+    let cat_values: Vec<f64> = []
+    let cat_freqs: Vec<f64> = []
+    let cat_offsets: Vec<u64> = [0]
+    let missing_freq = std.Vec.with_capacity<f64>(p)
+
+    for j in 0..p {
+        let col_finite: Vec<f64> = []
+        let nan_cnt: u64 = 0
+        for i in 0..n {
+            let v = x.get(i, j)?
+            if v.is_nan() {
+                nan_cnt += 1
+            } else {
+                col_finite.push(v)
+            }
+        }
+        missing_freq.push(nan_cnt.to_f64() * inv_n)
+        let cats = s4_sorted_unique(col_finite.view_of())
+        let k = cats.len()
+        let counts = std.Vec.filled<u64>(k, 0)
+        let cs = cats.view_of()
+        for i in 0..col_finite.len() {
+            if ohe_find_sorted(cs, col_finite[i]) is .Some(ci) {
+                counts[ci] += 1
+            }
+        }
+        for ci in 0..k {
+            cat_values.push(cats[ci])
+            cat_freqs.push(counts[ci].to_f64() * inv_n)
+        }
+        cat_offsets.push(cat_values.len())
+    }
+    FittedFrequencyEncoder {
+        cat_values
+        cat_freqs
+        cat_offsets
+        missing_freq
+        n_features_in: p
+    }
+}
+
+pub fn FrequencyEncoder.fit_transform(model: FrequencyEncoder, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x)?
+    f.transform(x)?
+}
+
+pub fn FittedFrequencyEncoder.transform(f: FittedFrequencyEncoder, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    check_predict_x_allow_nan(x, f.n_features_in)?
+    let rows = x.rows()
+    let p = f.n_features_in
+    let cat_s = f.cat_values.view_of()
+    let freq_s = f.cat_freqs.view_of()
+    let out = std.Vec.with_capacity<f64>(rows * p)
+    for i in 0..rows {
+        for j in 0..p {
+            let v = x.get(i, j)?
+            if v.is_nan() {
+                out.push(f.missing_freq[j])
+            } else {
+                let lo = f.cat_offsets[j]
+                let hi = f.cat_offsets[j + 1]
+                match ohe_find_sorted(cat_s[lo..hi], v) {
+                    .Some(idx) => out.push(freq_s[lo + idx]),
+                    .None => out.push(0.0),
+                }
+            }
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, p, move out)?
+}
+
+// ===========================================================================
+// 5. CyclicalTransformer (sin/cos periodic encoding)
+
+/// Encode periodic numeric features into `[sin(2*pi*x/period), cos(2*pi*x/period)]`
+/// pairs (2 output columns per input column).
+/// If `periods` has length 1, that period is broadcast to every column;
+/// otherwise `periods.len()` must match `x.cols()`.
+pub struct CyclicalTransformer {
+    pub periods: Vec<f64> = []
+}
+
+pub struct FittedCyclicalTransformer {
+    priv periods_v: Vec<f64>
+    priv n_features_in: u64
+}
+
+pub fn CyclicalTransformer.uniform(period: f64) -> CyclicalTransformer {
+    CyclicalTransformer { periods: [period] }
+}
+
+pub fn CyclicalTransformer.fit(model: CyclicalTransformer, x: bml.array.Array) -> FittedCyclicalTransformer fails { bml.core.Error } {
+    validate_design_matrix(x)?
+    let p = x.cols()
+    let np = model.periods.len()
+    if np == 0 || (np != 1 && np != p) {
+        fail bml.core.Error.InvalidConfig { code: 79 }
+    }
+    let resolved = std.Vec.with_capacity<f64>(p)
+    for j in 0..p {
+        let per = if np == 1 { model.periods[0] } else { model.periods[j] }
+        if !per.is_finite() || per <= 0.0 {
+            fail bml.core.Error.InvalidConfig { code: 79 }
+        }
+        resolved.push(per)
+    }
+    FittedCyclicalTransformer {
+        periods_v: resolved
+        n_features_in: p
+    }
+}
+
+pub fn CyclicalTransformer.fit_transform(model: CyclicalTransformer, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x)?
+    f.transform(x)?
+}
+
+pub fn FittedCyclicalTransformer.transform(f: FittedCyclicalTransformer, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features_in)?
+    let rows = x.rows()
+    let p = f.n_features_in
+    let out = std.Vec.with_capacity<f64>(rows * p * 2)
+    for i in 0..rows {
+        for j in 0..p {
+            let angle = ENC_TWO_PI * x.get(i, j)? / f.periods_v[j]
+            out.push(angle.sin())
+            out.push(angle.cos())
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, p * 2, move out)?
+}
+
+pub fn FittedCyclicalTransformer.n_features_out(f: FittedCyclicalTransformer) -> u64 {
+    f.n_features_in * 2
+}
+
+// ===========================================================================
+// 6. SplineTransformer (Cox-de Boor B-spline basis expansion)
+
+/// Knot placement strategy for `SplineTransformer`.
+@derive(Copy, Eq, Show)
+pub enum SplineKnots {
+    Uniform
+    Quantile
+}
+
+/// Out-of-range extrapolation policy for `SplineTransformer`.
+@derive(Copy, Eq, Show)
+pub enum SplineExtrapolation {
+    Constant
+    Linear
+    Continue
+}
+
+/// Univariate B-spline basis transformer expanding each numeric feature into
+/// `n_knots + degree - 1` basis functions (or one fewer when `include_bias`
+/// is false). Basis functions form a partition of unity on `[x_min, x_max]`.
+@derive(Copy)
+pub struct SplineTransformer {
+    pub n_knots: u64 = 5
+    pub degree: u64 = 3
+    pub knots: SplineKnots = .Uniform
+    pub extrapolation: SplineExtrapolation = .Constant
+    pub include_bias: bool = true
+}
+
+pub struct FittedSplineTransformer {
+    priv knots_flat: Vec<f64>
+    priv knot_len_per_feat: u64
+    priv x_mins: Vec<f64>
+    priv x_maxs: Vec<f64>
+    priv degree: u64
+    priv extrapolation: SplineExtrapolation
+    priv include_bias: bool
+    priv n_features_in: u64
+    priv n_splines_per_feat: u64
+    priv n_out_per_feat: u64
+}
+
+/// Evaluate all `n_splines = knots.len() - degree - 1` B-spline basis values
+/// of order `degree` at `x` using Cox-de Boor recursion.
+priv fn spline_eval_basis(knots: [f64], degree: u64, x: f64, x_max: f64) -> Vec<f64> {
+    let m_knots = knots.len()
+    let n_basis_0 = m_knots - 1
+    let vals = std.Vec.filled<f64>(n_basis_0, 0.0)
+    // Locate active degree-0 interval.
+    let active: u64 = 0
+    let found = for i in 0..n_basis_0 {
+        let t0 = knots[i]
+        let t1 = knots[i + 1]
+        if t1 > t0 && x >= t0 && x < t1 {
+            active = i
+            break true
+        }
+    } else {
+        false
+    }
+    if !found {
+        // Right boundary or exterior continuation: clamp active index to the
+        // last non-degenerate interior span (or first span if below knots[0]).
+        if x >= x_max {
+            let idx = m_knots - 1 - degree
+            while idx > 0 && knots[idx] <= knots[idx - 1] {
+                idx -= 1
+            }
+            if idx > 0 { active = idx - 1 } else { active = 0 }
+        } else {
+            let idx = degree
+            while idx + 1 < m_knots && knots[idx + 1] <= knots[idx] {
+                idx += 1
+            }
+            active = idx
+        }
+    }
+    vals[active] = 1.0
+
+    for d in 1..(degree + 1) {
+        let n_cur = m_knots - 1 - d
+        let next = std.Vec.filled<f64>(n_cur, 0.0)
+        for i in 0..n_cur {
+            let left_term: f64 = 0.0
+            let denom_l = knots[i + d] - knots[i]
+            if denom_l > 0.0 && vals[i] != 0.0 {
+                left_term = ((x - knots[i]) / denom_l) * vals[i]
+            }
+            let right_term: f64 = 0.0
+            let denom_r = knots[i + d + 1] - knots[i + 1]
+            if denom_r > 0.0 && vals[i + 1] != 0.0 {
+                right_term = ((knots[i + d + 1] - x) / denom_r) * vals[i + 1]
+            }
+            next[i] = left_term + right_term
+        }
+        vals = next
+    }
+    vals
+}
+
+/// Evaluate exact first derivative of each degree-`d` B-spline basis at `x`.
+priv fn spline_eval_deriv(knots: [f64], degree: u64, x: f64, x_max: f64) -> Vec<f64> {
+    let n_out = knots.len() - degree - 1
+    if degree == 0 {
+        return std.Vec.filled<f64>(n_out, 0.0)
+    }
+    let lower = spline_eval_basis(knots, degree - 1, x, x_max)
+    let df = degree.to_f64()
+    let deriv = std.Vec.filled<f64>(n_out, 0.0)
+    for i in 0..n_out {
+        let t1: f64 = 0.0
+        let dl = knots[i + degree] - knots[i]
+        if dl > 0.0 {
+            t1 = (df / dl) * lower[i]
+        }
+        let t2: f64 = 0.0
+        let dr = knots[i + degree + 1] - knots[i + 1]
+        if dr > 0.0 {
+            t2 = (df / dr) * lower[i + 1]
+        }
+        deriv[i] = t1 - t2
+    }
+    deriv
+}
+
+pub fn SplineTransformer.fit(model: SplineTransformer, x: bml.array.Array) -> FittedSplineTransformer fails { bml.core.Error } {
+    if model.n_knots < 2 || model.degree == 0 || model.degree > 5 {
+        fail bml.core.Error.InvalidConfig { code: 82 }
+    }
+    validate_design_matrix(x)?
+    let n = x.rows()
+    let p = x.cols()
+    let k = model.n_knots
+    let d = model.degree
+    let knot_len = k + 2 * d
+    let n_splines = k + d - 1
+    let n_out_per_feat = if model.include_bias { n_splines } else { n_splines - 1 }
+    if n_out_per_feat == 0 {
+        fail bml.core.Error.InvalidConfig { code: 82 }
+    }
+
+    let knots_flat = std.Vec.with_capacity<f64>(p * knot_len)
+    let x_mins = std.Vec.with_capacity<f64>(p)
+    let x_maxs = std.Vec.with_capacity<f64>(p)
+
+    for j in 0..p {
+        let col = x.column(j)?
+        let lo = x.get(0, j)?
+        let hi = lo
+        for i in 1..n {
+            let v = x.get(i, j)?
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        let base_knots = std.Vec.with_capacity<f64>(k)
+        if hi <= lo {
+            let span = 1.0
+            for t in 0..k {
+                base_knots.push(lo + span * t.to_f64() / (k - 1).to_f64())
+            }
+            hi = lo + span
+        } else {
+            match model.knots {
+                .Uniform => {
+                    let step = (hi - lo) / (k - 1).to_f64()
+                    for t in 0..k {
+                        if t + 1 == k {
+                            base_knots.push(hi)
+                        } else {
+                            base_knots.push(lo + step * t.to_f64())
+                        }
+                    }
+                }
+                .Quantile => {
+                    for t in 0..k {
+                        let q = t.to_f64() / (k - 1).to_f64()
+                        base_knots.push(bml.sci.quantile(col, q)?)
+                    }
+                    // Ensure strictly non-zero endpoint spacing if quantiles collapsed.
+                    if base_knots[k - 1] <= base_knots[0] {
+                        let step = (hi - lo) / (k - 1).to_f64()
+                        for t in 0..k { base_knots[t] = lo + step * t.to_f64() }
+                    }
+                }
+            }
+        }
+        x_mins.push(base_knots[0])
+        x_maxs.push(base_knots[k - 1])
+        let h_left = base_knots[1] - base_knots[0]
+        let step_l = if h_left > 1e-12 { h_left } else { (base_knots[k - 1] - base_knots[0]) / (k - 1).to_f64() }
+        let h_right = base_knots[k - 1] - base_knots[k - 2]
+        let step_r = if h_right > 1e-12 { h_right } else { (base_knots[k - 1] - base_knots[0]) / (k - 1).to_f64() }
+
+        // Extended uniform boundary knot padding matching scikit-learn SplineTransformer.
+        let left_pad = d
+        while left_pad > 0 {
+            knots_flat.push(base_knots[0] - left_pad.to_f64() * step_l)
+            left_pad -= 1
+        }
+        for t in 0..k {
+            knots_flat.push(base_knots[t])
+        }
+        for r in 1..(d + 1) {
+            knots_flat.push(base_knots[k - 1] + r.to_f64() * step_r)
+        }
+    }
+
+    FittedSplineTransformer {
+        knots_flat
+        knot_len_per_feat: knot_len
+        x_mins
+        x_maxs
+        degree: d
+        extrapolation: model.extrapolation
+        include_bias: model.include_bias
+        n_features_in: p
+        n_splines_per_feat: n_splines
+        n_out_per_feat
+    }
+}
+
+pub fn SplineTransformer.fit_transform(model: SplineTransformer, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let f = model.fit(x)?
+    f.transform(x)?
+}
+
+pub fn FittedSplineTransformer.transform(f: FittedSplineTransformer, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features_in)?
+    let rows = x.rows()
+    let p = f.n_features_in
+    let n_out = p * f.n_out_per_feat
+    let kf = f.knots_flat.view_of()
+    let kl = f.knot_len_per_feat
+    let out = std.Vec.with_capacity<f64>(rows * n_out)
+
+    for i in 0..rows {
+        for j in 0..p {
+            let v = x.get(i, j)?
+            let lo = f.x_mins[j]
+            let hi = f.x_maxs[j]
+            let knots_j = kf[(j * kl)..((j + 1) * kl)]
+            let basis = if v < lo {
+                match f.extrapolation {
+                    .Constant => spline_eval_basis(knots_j, f.degree, lo, hi),
+                    .Linear => {
+                        let b0 = spline_eval_basis(knots_j, f.degree, lo, hi)
+                        let d0 = spline_eval_deriv(knots_j, f.degree, lo, hi)
+                        let dx = v - lo
+                        let res = std.Vec.with_capacity<f64>(f.n_splines_per_feat)
+                        for m in 0..f.n_splines_per_feat { res.push(b0[m] + dx * d0[m]) }
+                        res
+                    }
+                    .Continue => spline_eval_basis(knots_j, f.degree, v, hi),
+                }
+            } else if v > hi {
+                match f.extrapolation {
+                    .Constant => spline_eval_basis(knots_j, f.degree, hi, hi),
+                    .Linear => {
+                        let b1 = spline_eval_basis(knots_j, f.degree, hi, hi)
+                        let d1 = spline_eval_deriv(knots_j, f.degree, hi, hi)
+                        let dx = v - hi
+                        let res = std.Vec.with_capacity<f64>(f.n_splines_per_feat)
+                        for m in 0..f.n_splines_per_feat { res.push(b1[m] + dx * d1[m]) }
+                        res
+                    }
+                    .Continue => spline_eval_basis(knots_j, f.degree, v, hi),
+                }
+            } else {
+                spline_eval_basis(knots_j, f.degree, v, hi)
+            }
+            for m in 0..f.n_out_per_feat {
+                out.push(basis[m])
+            }
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, n_out, move out)?
+}
+
+pub fn FittedSplineTransformer.n_features_out(f: FittedSplineTransformer) -> u64 {
+    f.n_features_in * f.n_out_per_feat
+}
