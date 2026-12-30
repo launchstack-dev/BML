@@ -1,6 +1,7 @@
 {
   "description": "Pinned versions of non-Stage-1 oracle environments. Each package is installed in its own dev-only venv; Python runtime never uses these.",
   "packages": {
+    "python": "3.12",
     "torch": "2.16.0+cpu",
     "pandas": "3.1.2",
     "statsmodels": "0.15.0",

@@ -1,0 +1,35 @@
+namespace bml.array
+
+/// Neumaier compensated sum in input order, widening f32 samples to f64.
+/// Use sum() for SIMD throughput. Compensation does not prevent overflow.
+pub fn Vector.stable_sum(v: Vector) -> f64 {
+    let total: f64 = 0.0
+    let correction: f64 = 0.0
+    for i in 0..v.len() {
+        let x = v.get(i) ?? 0.0
+        let next = total + x
+        if std.f64.is_finite(next) {
+            if total.abs() >= x.abs() { correction += (total - next) + x }
+            else { correction += (x - next) + total }
+        }
+        total = next
+    }
+    total + correction
+}
+
+test "stable_sum preserves residuals under repeated cancellation" {
+    let data: Vec<f64> = []
+    for _ in 0..1024 {
+        data.push(1e16)
+        data.push(1.0)
+        data.push(-1e16)
+        data.push(1.0)
+    }
+    assert Vector.from_f64(data).stable_sum() == 2048.0
+    assert Vector.from_f32([1e20f32, 1.0f32, -1e20f32]).stable_sum() == 1.0
+    assert Vector.from_f64([]).stable_sum() == 0.0
+    let inf = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    assert Vector.from_f64([1.0, inf]).stable_sum() == inf
+    let x = Vector.from_f64([inf, -inf]).stable_sum()
+    assert x != x
+}

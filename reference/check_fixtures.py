@@ -333,6 +333,7 @@ NUMERIC_CORE_IDS = {
     "array/ndarray_views_slice_permute_transpose",
     "array/ndarray_axis_reductions_3d",
     "array/ndarray_nonfinite_masks",
+    "array/stable_sum",
     "array/ndarray_boolean_mask_and_where",
     "array/ndarray_integer_take_and_argsort",
     "linalg/lstsq_overdetermined_and_matrix",
