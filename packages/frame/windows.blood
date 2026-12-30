@@ -47,76 +47,86 @@ priv fn validate_expanding_params(min_periods: u64) -> () fails { bml.core.Error
     }
 }
 
+// Combine a suffix of the preceding block with a prefix of the current
+// block. Each row participates in at most two passes, including null rows.
+@derive(Copy)
+priv struct WindowPart {
+    count: u64 = 0
+    value: f64 = 0.0
+    offset: f64 = 0.0
+    m2: f64 = 0.0
+}
+
+@inline
+priv fn combine_parts(a: WindowPart, b: WindowPart, stat: WinStat) -> WindowPart {
+    if a.count == 0 { return b }
+    if b.count == 0 { return a }
+    let count = a.count + b.count
+    let result = WindowPart { count, value: a.value }
+    match stat {
+        .Std => {
+            // Store means relative to the first sample to retain small
+            // deviations on large offsets. Merge centered sums of squares.
+            let delta = (b.value - a.value) + (b.offset - a.offset)
+            let fraction = b.count.to_f64() / count.to_f64()
+            result.offset = a.offset + fraction * delta
+            result.m2 = a.m2 + b.m2 + (fraction * delta) * delta * a.count.to_f64()
+        }
+        .Min => { if b.value < a.value { result.value = b.value } }
+        .Max => { if b.value > a.value { result.value = b.value } }
+        _ => {
+            let total = a.value + b.value
+            if std.f64.is_finite(total) {
+                let correction = if a.value.abs() >= b.value.abs() { (a.value - total) + b.value } else { (b.value - total) + a.value }
+                result.offset = a.offset + b.offset + correction
+            }
+            result.value = total
+        }
+    }
+    result
+}
+
 priv fn window_compute(c: Column, window_opt: Option<u64>, min_periods: u64, stat: WinStat, out_name: str) -> Column fails { bml.core.Error } {
     let parts = col_f64_complete(c)?
     let vals = parts.0
     let mask = parts.1
     let n = c.len
+    let width = match window_opt { .Some(w) => w, .None => n }
     let out: Vec<f64> = []
     let out_valid: Vec<bool> = []
-    for i in 0..n {
-        let start: u64 = match window_opt {
-            .Some(w) => if i + 1 >= w { i + 1 - w } else { 0 }
-            .None => 0
-        }
-        let count: u64 = 0
-        let sum: f64 = 0.0
-        let lo: f64 = 0.0
-        let hi: f64 = 0.0
-        for k in start..(i + 1) {
-            if mask[k] {
-                let x = vals[k]
-                if count == 0 {
-                    lo = x
-                    hi = x
-                } else {
-                    if x < lo { lo = x }
-                    if x > hi { hi = x }
-                }
-                sum += x
-                count += 1
+    let suffixes: Vec<WindowPart> = []
+    let start = 0u64
+    while start < n {
+        let size = if width < n - start { width } else { n - start }
+        suffixes.clear()
+        if start > 0 {
+            let suffix = WindowPart {}
+            // Reverse storage puts the shortest suffix first (length zero).
+            suffixes.push(suffix)
+            for j in 1..width {
+                let k = start - j
+                if mask[k] { suffix = combine_parts(WindowPart { count: 1, value: vals[k] }, suffix, stat) }
+                suffixes.push(suffix)
             }
         }
-        if count < min_periods || count == 0 {
-            out.push(0.0)
-            out_valid.push(false)
-        } else {
-            match stat {
-                .Sum => {
-                    out.push(sum)
-                    out_valid.push(true)
-                }
-                .Mean => {
-                    out.push(sum / count.to_f64())
-                    out_valid.push(true)
-                }
-                .Min => {
-                    out.push(lo)
-                    out_valid.push(true)
-                }
-                .Max => {
-                    out.push(hi)
-                    out_valid.push(true)
-                }
-                .Std => {
-                    if count < 2 {
-                        out.push(0.0)
-                        out_valid.push(false)
-                    } else {
-                        let mean = sum / count.to_f64()
-                        let ss: f64 = 0.0
-                        for k in start..(i + 1) {
-                            if mask[k] {
-                                let d = vals[k] - mean
-                                ss += d * d
-                            }
-                        }
-                        out.push((ss / (count - 1).to_f64()).sqrt())
-                        out_valid.push(true)
-                    }
-                }
+        let prefix = WindowPart {}
+        for j in 0..size {
+            let i = start + j
+            if mask[i] { prefix = combine_parts(prefix, WindowPart { count: 1, value: vals[i] }, stat) }
+            let part = if start == 0 { prefix } else { combine_parts(suffixes[width - 1 - j], prefix, stat) }
+            let valid = part.count >= min_periods && (stat != .Std || part.count >= 2)
+            out_valid.push(valid)
+            if !valid { out.push(0.0) }
+            else {
+                out.push(match stat {
+                    .Mean => (part.value + part.offset) / part.count.to_f64(),
+                    .Sum => part.value + part.offset,
+                    .Std => (part.m2 / (part.count - 1).to_f64()).sqrt(),
+                    _ => part.value,
+                })
             }
         }
+        start += size
     }
     Column.from_f64_masked(out_name, out, out_valid)?
 }

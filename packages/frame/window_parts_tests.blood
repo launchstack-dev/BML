@@ -1,0 +1,57 @@
+namespace bml.frame
+
+test "rolling blocks agree with direct windows across masks and partial blocks" {
+    let xs: [f64; 11] = [4.0, -1.0, 8.0, 7.0, 3.0, -2.0, 2.0, 9.0, 3.0, 5.0, 6.0]
+    let mask: [bool; 11] = [false, true, true, false, false, true, true, true, false, true, true]
+    let c = Column.from_f64_masked("x", xs, mask)?
+    for w in 1u64..14 {
+        for m in 1..(w + 1) {
+            let sums = rolling_sum(c, w, m)?
+            let means = rolling_mean(c, w, m)?
+            let stds = rolling_std(c, w, m)?
+            let mins = rolling_min(c, w, m)?
+            let maxs = rolling_max(c, w, m)?
+            for i in 0..xs.len() {
+                let begin = if i + 1 > w { i + 1 - w } else { 0 }
+                let count = 0u64
+                let sum: f64 = 0.0
+                let lo: f64 = 100.0
+                let hi: f64 = -100.0
+                for j in begin..(i + 1) {
+                    if mask[j] {
+                        count += 1
+                        sum += xs[j]
+                        if xs[j] < lo { lo = xs[j] }
+                        if xs[j] > hi { hi = xs[j] }
+                    }
+                }
+                assert sums.is_null(i)? == (count < m)
+                assert means.is_null(i)? == (count < m)
+                assert mins.is_null(i)? == (count < m)
+                assert maxs.is_null(i)? == (count < m)
+                assert stds.is_null(i)? == (count < m || count < 2)
+                if count >= m {
+                    let mean = sum / count.to_f64()
+                    assert sums.get_f64(i)? == sum
+                    assert means.get_f64(i)? == mean
+                    assert mins.get_f64(i)? == lo
+                    assert maxs.get_f64(i)? == hi
+                    if count >= 2 {
+                        let ss: f64 = 0.0
+                        for j in begin..(i + 1) {
+                            if mask[j] { let d = xs[j] - mean; ss += d * d }
+                        }
+                        assert (stds.get_f64(i)? - (ss / (count - 1).to_f64()).sqrt()).abs() < 1e-12
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "window moments retain small deviations on large offsets" {
+    let c = Column.from_f64("x", [1e16, 1e16 + 2.0, 1e16, 1e16 + 2.0])
+    let r = rolling_std(c, 2, 2)?
+    for i in 1u64..4 { assert r.get_f64(i)? == 2.0f64.sqrt() }
+    assert expanding_std(c, 2)?.get_f64(1)? == 2.0f64.sqrt()
+}
