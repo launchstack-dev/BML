@@ -1,6 +1,6 @@
 # Architecture
 
-Blood AI is a pure Blood machine learning stack. The design starts from Blood's language model rather than porting Python library signatures. The pinned compiler is Blood 0.0.25, which is pre-1.0 and has no compatibility promise across compiler releases.
+Blood AI is a pure Blood machine learning stack. The design starts from Blood's language model rather than porting Python library signatures. The pinned compiler is Blood 0.0.26, which is pre-1.0 and has no compatibility promise across compiler releases.
 
 ## Design constraints from Blood
 
@@ -10,7 +10,7 @@ Blood AI is a pure Blood machine learning stack. The design starts from Blood's 
 - No implicit sharing and no garbage collector. Ownership and copies are explicit.
 - Closures are second class and cannot be stored in fields. Pipelines, metrics, and optimizers therefore use closed enums and generics, not callback fields.
 - Failures are explicit with `fails { ... }` and `?`. Typed errors are values, not exceptions.
-- No central package registry. Dependencies use workspace paths or `source: .Blood` declarations pinned to `anomalyco/blood@v0.0.25` in the tracked `package.lock` (10 verified entries: 7 zero-FFI default packages `blas`, `arrow`, `parquet`, `csv`, `gguf`, `image`, `flac`, transitive `lz4` and `snappy`, and opt-in `gpu` for `bml.gpu`).
+- No central package registry. Dependencies use workspace paths or `source: .Blood` declarations pinned to `anomalyco/blood@v0.0.26` in the tracked `package.lock` (15 verified entries: 11 zero-FFI default packages `blas`, `arrow`, `parquet`, `csv`, `gguf`, `image`, `flac`, `audio`, `bitmap`, `sketch`, `ffv1`, plus `lz4` and `snappy`, opt-in `gpu` for `bml.gpu`, and test-only `verify`).
 - Workspace members are declared in `workspace.blood` as `members: ["packages/*"]`.
 
 ## Package layers
@@ -53,7 +53,7 @@ Rules:
 
 - Dependencies point downward only. There are no cycles between packages.
 - Numerical packages declare `caps: []`. They do not read files, use clocks, spawn processes, or touch the network.
-- Official zero-FFI `caps: []` `.Blood` packages from `anomalyco/blood@v0.0.25` (`blas`, `arrow`, `parquet`, `csv`, `gguf`, `image`, `flac`, transitive `lz4` and `snappy`, plus `gpu` in opt-in `bml.gpu`) are consumed via `source: .Blood` and pinned in `package.lock` (10 locked entries); FFI/scheduler packages (`blas.cblas`, `kmeans`) stay outside default `bml.*` dependencies.
+- Official zero-FFI `caps: []` `.Blood` packages from `anomalyco/blood@v0.0.26` (`blas`, `arrow`, `parquet`, `csv`, `gguf`, `image`, `flac`, `audio`, `bitmap`, `sketch`, `ffv1`, `lz4`, `snappy`, plus `gpu` in opt-in `bml.gpu` and test-only `verify`) are consumed via `source: .Blood` and pinned in `package.lock` (15 locked entries); FFI/scheduler packages (`blas.cblas`, `kmeans`) stay outside default `bml.*` dependencies.
 - `Array.matmul` and `Array.matvec` execute pure-Blood BLIS-style `6x8` `f64x4` SIMD FMA kernels (`packages/array/kernels.blood`, with zero-alloc streaming `f32 -> f64` panel packing for `f32`). `bml.array` also exposes `matmul_blas`, `matvec_blas`, `dot_blas`, and `pub layer SimdBlas: blas.Blas` so `needs { blas.Blas }` callers can run `SimdBlas`, `blas.Ref`, or external `blas.cblas.Live` without adding `-lopenblas` to BML.
 - File, stdin/stdout, and environment effects live only at the edges (`bml.examples`, `bml.conformance`, tests) with explicit capabilities.
 - `reference/` is a dev-only Python harness. It is never imported, linked, or invoked by Blood packages at runtime.

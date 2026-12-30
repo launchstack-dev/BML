@@ -1000,9 +1000,11 @@ def build() -> list[dict[str, Any]]:
 
 
 def main() -> int:
-    combined = gen_ml_wave2.build() + build()
+    import gen_p0_v2
+
+    combined = gen_ml_wave2.build() + build() + gen_p0_v2.ml_p0_fixtures()
     count = write_module_fixtures("ml", combined)
-    print(f"[ml] wrote {count} fixtures (9 wave-2 + {count - 9} wave-3, scikit-learn {VERSION})")
+    print(f"[ml] wrote {count} fixtures (9 wave-2 + {count - 13} wave-3 + 4 p0-v2, scikit-learn {VERSION})")
     return 0
 
 

@@ -46,7 +46,27 @@ def _load_external_versions() -> dict[str, str]:
 
 EXTERNAL_VERSIONS = _load_external_versions()
 
-SCHEMA = "bml.conformance.v1"
+SCHEMA_V1 = "bml.conformance.v1"
+SCHEMA_V2 = "bml.conformance.v2"
+SCHEMA = SCHEMA_V2
+SUPPORTED_SCHEMAS = {SCHEMA_V1, SCHEMA_V2}
+NONFINITE_TOKENS = {"NaN", "+Inf", "-Inf"}
+VALID_ERROR_CATEGORIES = {
+    "ShapeMismatch",
+    "DimensionMismatch",
+    "BroadcastMismatch",
+    "InvalidShape",
+    "InvalidConfig",
+    "IndexOutOfBounds",
+    "NonFinite",
+    "Singular",
+    "NoConvergence",
+    "InvalidLabels",
+    "UnsupportedMulticlass",
+    "EmptyInput",
+    "InvalidFormat",
+    "ChecksumMismatch",
+}
 VALID_COMPARATORS = {"exact", "close", "int_exact"}
 IN_DTYPES = {"f64", "f32", "i64"}
 OUT_DTYPES = {"f64", "f32", "i64", "bool", "str"}
@@ -178,6 +198,10 @@ ML_WAVE2_IDS = {
     "ml/adaboost_samme_stumps",
     "ml/huber_regressor_mad",
     "ml/spectral_clustering_two_clusters",
+    "ml/hist_gbdt_regressor_nan_routing",
+    "ml/hist_gbdt_classifier_binary_nan",
+    "ml/column_transformer_feature_pipeline",
+    "ml/error_single_class_classifier",
 }
 FRAME_IDS = {
     "frame/csv_infer",
@@ -341,6 +365,16 @@ NUMERIC_CORE_IDS = {
     "sci/ndimage_gaussian_uniform_2d",
     "sci/linprog_ub_eq_bounds",
     "sci/solve_ivp_bdf_stiff",
+    "array/gemm_transpose_blis_65x73",
+    "array/gemm_transpose_panel_97x259",
+    "array/ieee754_nonfinite_exact_values",
+    "array/error_matmul_shape_mismatch",
+    "linalg/qr_svd_tall_65x18",
+    "linalg/sqrtm_psd_rank_deficient_6x6",
+    "linalg/svd_tiny_spectrum_unclamped_20x8",
+    "linalg/error_singular_solve",
+    "sci/special_nonfinite_poles_and_limits",
+    "sci/error_normal_ppf_domain",
 }
 PIPELINE_OUTPUT_KEYS = {
     "pipeline/scaler_logistic": {
@@ -349,6 +383,9 @@ PIPELINE_OUTPUT_KEYS = {
     },
     "pipeline/scaler_ridge": {
         "scaler_mean", "scaler_scale", "coef", "intercept", "predict", "score",
+    },
+    "pipeline/scaler_transformer_only": {
+        "scaler_mean", "scaler_scale", "transform_train", "transform_eval",
     },
 }
 
@@ -387,6 +424,7 @@ def expected_ids() -> set[str]:
         "selection/train_test_split_shuffle_false_n10",
         "pipeline/scaler_logistic",
         "pipeline/scaler_ridge",
+        "pipeline/scaler_transformer_only",
     }
     return ids | NUMERIC_CORE_IDS | TORCH_IDS | FRAME_IDS | ML_WAVE2_IDS | STATSMODELS_IDS | VISION_IDS | AUDIO_IDS
 
@@ -409,7 +447,13 @@ def _json_finite(value: Any) -> bool:
     return True
 
 
-def validate_descriptor(desc: Any, where: str, allowed: set[str], errors: list[str]) -> None:
+def validate_descriptor(
+    desc: Any,
+    where: str,
+    allowed: set[str],
+    errors: list[str],
+    allow_nonfinite: bool = False,
+) -> None:
     if not isinstance(desc, dict):
         errors.append(f"{where}: expected array descriptor object, got {type(desc).__name__}")
         return
@@ -439,6 +483,8 @@ def validate_descriptor(desc: Any, where: str, allowed: set[str], errors: list[s
     for idx, value in judge._flatten(data):
         loc = f"{where}.data{list(idx)}"
         if dtype in ("f64", "f32"):
+            if allow_nonfinite and isinstance(value, str) and value in NONFINITE_TOKENS:
+                continue
             if not _is_number(value) or not math.isfinite(value):
                 errors.append(f"{loc}: expected finite {dtype} number, got {value!r}")
                 return
@@ -456,9 +502,14 @@ def validate_descriptor(desc: Any, where: str, allowed: set[str], errors: list[s
                 return
 
 
-def validate_input_value(value: Any, where: str, errors: list[str]) -> None:
+def validate_input_value(
+    value: Any,
+    where: str,
+    errors: list[str],
+    allow_nonfinite: bool = False,
+) -> None:
     if isinstance(value, dict):
-        validate_descriptor(value, where, IN_DTYPES, errors)
+        validate_descriptor(value, where, IN_DTYPES, errors, allow_nonfinite=allow_nonfinite)
         return
     if isinstance(value, bool) or isinstance(value, str):
         return
@@ -471,7 +522,13 @@ def validate_input_value(value: Any, where: str, errors: list[str]) -> None:
     errors.append(f"{where}: unsupported input value type {type(value).__name__}")
 
 
-def validate_fixture(fixture: Any, rel_path: str, versions: dict[str, Any], errors: list[str]) -> None:
+def validate_fixture(
+    fixture: Any,
+    rel_path: str,
+    versions: dict[str, Any],
+    errors: list[str],
+    check_installed: bool = True,
+) -> None:
     prefix = f"{rel_path}:"
     if not isinstance(fixture, dict):
         errors.append(f"{prefix} root is not an object")
@@ -483,8 +540,9 @@ def validate_fixture(fixture: Any, rel_path: str, versions: dict[str, Any], erro
     extra = set(fixture.keys()) - ALLOWED_KEYS
     if extra:
         errors.append(f"{prefix} unknown top-level keys {sorted(extra)}")
-    if fixture["schema"] != SCHEMA:
-        errors.append(f"{prefix} schema is {fixture['schema']!r}, expected {SCHEMA!r}")
+    if fixture["schema"] not in SUPPORTED_SCHEMAS:
+        errors.append(f"{prefix} schema is {fixture['schema']!r}, expected one of {sorted(SUPPORTED_SCHEMAS)}")
+    is_v2 = fixture["schema"] == SCHEMA_V2
     fid = fixture["id"]
     module = fixture["module"]
     if not isinstance(fid, str) or fid.count("/") != 1:
@@ -514,20 +572,21 @@ def validate_fixture(fixture: Any, rel_path: str, versions: dict[str, Any], erro
                 errors.append(f"{prefix} upstream package {pkg!r} not recorded in versions-stage1.json")
             elif ver != recorded:
                 errors.append(f"{prefix} upstream {pkg} version {ver!r} != recorded {recorded!r}")
-            try:
-                installed = importlib.metadata.version(pkg)
-            except importlib.metadata.PackageNotFoundError:
-                errors.append(f"{prefix} upstream package {pkg!r} is not installed in this venv")
-            else:
-                if ver != installed:
-                    errors.append(f"{prefix} upstream {pkg} version {ver!r} != installed {installed!r}")
+            if check_installed:
+                try:
+                    installed = importlib.metadata.version(pkg)
+                except importlib.metadata.PackageNotFoundError:
+                    errors.append(f"{prefix} upstream package {pkg!r} is not installed in this venv")
+                else:
+                    if ver != installed:
+                        errors.append(f"{prefix} upstream {pkg} version {ver!r} != installed {installed!r}")
 
     inputs = fixture["inputs"]
     if not isinstance(inputs, dict) or not inputs:
         errors.append(f"{prefix} inputs must be a non-empty object")
     else:
         for name, value in inputs.items():
-            validate_input_value(value, f"{prefix} inputs.{name}", errors)
+            validate_input_value(value, f"{prefix} inputs.{name}", errors, allow_nonfinite=is_v2)
 
     options = fixture["options"]
     if not isinstance(options, dict):
@@ -572,7 +631,7 @@ def validate_fixture(fixture: Any, rel_path: str, versions: dict[str, Any], erro
                 continue
             is_desc = isinstance(value, dict)
             if is_desc:
-                validate_descriptor(value, where, OUT_DTYPES, errors)
+                validate_descriptor(value, where, OUT_DTYPES, errors, allow_nonfinite=is_v2)
             if kind == "close":
                 if set(comp.keys()) != {"kind", "rtol", "atol"}:
                     errors.append(f"{where}: close comparator needs exactly kind, rtol, atol")
@@ -581,8 +640,13 @@ def validate_fixture(fixture: Any, rel_path: str, versions: dict[str, Any], erro
                 if is_desc:
                     if value.get("dtype") not in ("f64", "f32"):
                         errors.append(f"{where}: close comparator requires f64/f32 array, got {value.get('dtype')!r}")
-                elif not (isinstance(value, float) and math.isfinite(value)):
-                    errors.append(f"{where}: close comparator requires finite float scalar or f64/f32 descriptor, got {value!r}")
+                elif not (
+                    (isinstance(value, float) and math.isfinite(value))
+                    or (is_v2 and isinstance(value, str) and value in NONFINITE_TOKENS)
+                ):
+                    errors.append(
+                        f"{where}: close comparator requires finite float scalar (or v2 NaN/+Inf/-Inf token) or f64/f32 descriptor, got {value!r}"
+                    )
             elif kind == "exact":
                 if set(comp.keys()) != {"kind"}:
                     errors.append(f"{where}: exact comparator takes no tolerance keys")
@@ -601,14 +665,31 @@ def validate_fixture(fixture: Any, rel_path: str, versions: dict[str, Any], erro
                     errors.append(f"{where}: int_exact comparator requires int scalar or i64 descriptor")
         out_keys = set(outputs.keys())
         expected_keys = OUTPUT_KEYS.get(module)
-        if module == "array" and (fid.startswith("array/ndarray_") or fid.startswith("array/complex_ndarray_")):
+        if module == "array" and (
+            is_v2 or fid.startswith("array/ndarray_") or fid.startswith("array/complex_ndarray_")
+        ):
             expected_keys = None
         if module == "pipeline":
             expected_keys = PIPELINE_OUTPUT_KEYS.get(fid)
         if expected_keys is not None and out_keys != expected_keys:
             errors.append(f"{prefix} output keys {sorted(out_keys)} != expected {sorted(expected_keys)}")
-    elif isinstance(comparators, dict) and comparators:
-        errors.append(f"{prefix} error fixture should not declare output comparators")
+    else:
+        if isinstance(comparators, dict) and comparators:
+            errors.append(f"{prefix} error fixture should not declare output comparators")
+        if is_v2 and "error_category" not in expected:
+            errors.append(f"{prefix} v2 error fixture must declare expected.error_category")
+        err_cat = expected.get("error_category", expected.get("error"))
+        if isinstance(err_cat, str):
+            if err_cat not in VALID_ERROR_CATEGORIES:
+                errors.append(
+                    f"{prefix} expected error_category {err_cat!r} not in {sorted(VALID_ERROR_CATEGORIES)}"
+                )
+        elif isinstance(err_cat, list) and err_cat:
+            bad_cats = [c for c in err_cat if c not in VALID_ERROR_CATEGORIES]
+            if bad_cats:
+                errors.append(f"{prefix} invalid error_category items {bad_cats!r}")
+        else:
+            errors.append(f"{prefix} error fixture missing valid error_category/error")
 
     provenance = fixture["provenance"]
     if not isinstance(provenance, dict):
@@ -688,16 +769,16 @@ def synthetic_actual(fixtures: dict[str, dict[str, Any]]) -> dict[str, Any]:
     for fid, fixture in sorted(fixtures.items()):
         expected = fixture["expected"]
         if expected["status"] == "error":
-            err = expected["error"]
+            err = expected.get("error_category", expected.get("error"))
             if isinstance(err, list):
                 err = err[0]
             elif err == "*":
-                err = "SyntheticError"
-            cases.append({"id": fid, "status": "error", "error": err})
+                err = "InvalidConfig"
+            cases.append({"id": fid, "status": "error", "error_category": err, "error": err})
         else:
             outputs = {name: copy.deepcopy(_wrap_expected(val)) for name, val in expected["outputs"].items()}
             cases.append({"id": fid, "status": "ok", "outputs": outputs})
-    return {"schema": SCHEMA, "cases": cases}
+    return {"schema": SCHEMA_V2, "cases": cases}
 
 
 def _case_outputs(doc: dict[str, Any], fid: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -817,18 +898,45 @@ def judge_selftests(fixtures: dict[str, dict[str, Any]]) -> list[str]:
     check(s["unknown_actual_cases"] == ["synthetic/not_a_fixture"], "unknown actual case listed")
     check(any("extra actual outputs ignored" in w for w in next(r for r in res if r["id"] == fid_log)["warnings"]), "extra output warning")
 
-    # 10. error-status fixture handling via evaluate_case
-    err_fixture = {
-        "id": "synthetic/error_case",
+    # 10. error-status fixture handling via evaluate_case (both v1 error and v2 error_category)
+    err_fixture_v1 = {
+        "id": "synthetic/error_case_v1",
         "expected": {"status": "error", "error": "VariantName"},
         "comparators": {},
         "tolerance": {"rtol": 0.0, "atol": 0.0},
     }
-    check(judge.evaluate_case(err_fixture, {"id": "synthetic/error_case", "status": "error", "error": "VariantName"})["passed"], "error fixture: matching error passes")
-    check(not judge.evaluate_case(err_fixture, {"id": "synthetic/error_case", "status": "error", "error": "Other"})["passed"], "error fixture: wrong error fails")
-    check(not judge.evaluate_case(err_fixture, {"id": "synthetic/error_case", "status": "ok", "outputs": {}})["passed"], "error fixture: ok status fails")
+    check(judge.evaluate_case(err_fixture_v1, {"id": "synthetic/error_case_v1", "status": "error", "error": "VariantName"})["passed"], "error v1: matching error passes")
+    check(not judge.evaluate_case(err_fixture_v1, {"id": "synthetic/error_case_v1", "status": "error", "error": "Other"})["passed"], "error v1: wrong error fails")
 
-    # 11. exact comparator behavior via evaluate_case
+    err_fixture_v2 = {
+        "id": "synthetic/error_case_v2",
+        "expected": {"status": "error", "error_category": "Singular"},
+        "comparators": {},
+        "tolerance": {"rtol": 0.0, "atol": 0.0},
+    }
+    check(judge.evaluate_case(err_fixture_v2, {"id": "synthetic/error_case_v2", "status": "error", "error_category": "Singular"})["passed"], "error v2: matching error_category passes")
+    check(not judge.evaluate_case(err_fixture_v2, {"id": "synthetic/error_case_v2", "status": "error", "error_category": "ShapeMismatch"})["passed"], "error v2: wrong error_category fails")
+    check(not judge.evaluate_case(err_fixture_v2, {"id": "synthetic/error_case_v2", "status": "ok", "outputs": {}})["passed"], "error v2: ok status fails")
+
+    # 11. v2 NaN / +Inf / -Inf exact-position mask validation via evaluate_case
+    nf_fixture = {
+        "id": "synthetic/nonfinite_mask_case",
+        "expected": {
+            "status": "ok",
+            "outputs": {
+                "vec": {"dtype": "f64", "shape": [4], "data": ["NaN", "+Inf", "-Inf", 1.5]},
+            },
+        },
+        "comparators": {"vec": {"kind": "close", "rtol": 1e-12, "atol": 1e-12}},
+        "tolerance": {"rtol": 1e-12, "atol": 1e-12},
+    }
+    check(judge.evaluate_case(nf_fixture, {"id": "synthetic/nonfinite_mask_case", "status": "ok", "outputs": {"vec": ["NaN", "+Inf", "-Inf", 1.5]}})["passed"], "nonfinite: exact mask match passes")
+    check(not judge.evaluate_case(nf_fixture, {"id": "synthetic/nonfinite_mask_case", "status": "ok", "outputs": {"vec": [0.0, "+Inf", "-Inf", 1.5]}})["passed"], "nonfinite: NaN replaced by finite fails")
+    check(not judge.evaluate_case(nf_fixture, {"id": "synthetic/nonfinite_mask_case", "status": "ok", "outputs": {"vec": ["NaN", "-Inf", "-Inf", 1.5]}})["passed"], "nonfinite: +Inf vs -Inf sign flip fails")
+    check(not judge.evaluate_case(nf_fixture, {"id": "synthetic/nonfinite_mask_case", "status": "ok", "outputs": {"vec": ["+Inf", "+Inf", "-Inf", 1.5]}})["passed"], "nonfinite: NaN vs +Inf fails")
+    check(not judge.evaluate_case(nf_fixture, {"id": "synthetic/nonfinite_mask_case", "status": "ok", "outputs": {"vec": ["NaN", "+Inf", "-Inf", "NaN"]}})["passed"], "nonfinite: unexpected NaN at finite index fails")
+
+    # 12. exact comparator behavior via evaluate_case
     exact_fixture = {
         "id": "synthetic/exact_case",
         "expected": {"status": "ok", "outputs": {"flag": True, "name": "abc", "n": 3}},
@@ -895,14 +1003,45 @@ def judge_cli_selftest(fixtures_dir: Path, fixtures: dict[str, dict[str, Any]]) 
         if schema_run.returncode != 2:
             return False, f"bad-schema CLI exit {schema_run.returncode}, expected 2"
 
-    return True, "clean exit 0, tampered exit 1 (2 failures, 1 missing), bad schema exit 2"
+        # Mutant --plant-bug self-tests: every mutant kind must fail with exit code 1.
+        for plant_kind in judge.PLANT_BUG_KINDS:
+            plant_run = subprocess.run(
+                [
+                    sys.executable,
+                    str(judge_py),
+                    "--fixtures",
+                    str(fixtures_dir),
+                    "--actual",
+                    str(clean_path),
+                    "--plant-bug",
+                    plant_kind,
+                    "--quiet",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            if plant_run.returncode != 1:
+                return (
+                    False,
+                    f"--plant-bug {plant_kind} CLI exit {plant_run.returncode}, expected 1: {plant_run.stdout}\n{plant_run.stderr}",
+                )
+            if "FAIL " not in plant_run.stdout:
+                return False, f"--plant-bug {plant_kind} missing FAIL output: {plant_run.stdout!r}"
+
+    return True, f"clean exit 0, tampered exit 1, bad schema exit 2, {len(judge.PLANT_BUG_KINDS)} --plant-bug mutants caught (exit 1)"
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-def run_checks(fixtures_dir: Path, skip_judge_selftest: bool = False) -> int:
+def run_checks(
+    fixtures_dir: Path,
+    skip_judge_selftest: bool = False,
+    skip_venv_versions: bool = False,
+) -> int:
     errors: list[str] = []
     fixtures_dir = Path(fixtures_dir)
 
@@ -915,7 +1054,7 @@ def run_checks(fixtures_dir: Path, skip_judge_selftest: bool = False) -> int:
     for required in ("numpy", "scipy", "scikit-learn"):
         if required not in recorded_pkgs:
             errors.append(f"versions-stage1.json missing package {required!r}")
-        else:
+        elif not skip_venv_versions:
             try:
                 installed = importlib.metadata.version(required)
             except importlib.metadata.PackageNotFoundError:
@@ -926,6 +1065,8 @@ def run_checks(fixtures_dir: Path, skip_judge_selftest: bool = False) -> int:
                         f"installed {required}=={installed} != versions-stage1.json {recorded_pkgs[required]}"
                     )
     for pkg, ver in recorded_pkgs.items():
+        if skip_venv_versions:
+            break
         try:
             installed = importlib.metadata.version(pkg)
         except importlib.metadata.PackageNotFoundError:
@@ -945,7 +1086,7 @@ def run_checks(fixtures_dir: Path, skip_judge_selftest: bool = False) -> int:
         except (OSError, json.JSONDecodeError) as exc:
             errors.append(f"{rel}: cannot parse JSON: {exc}")
             continue
-        validate_fixture(fixture, rel, versions, errors)
+        validate_fixture(fixture, rel, versions, errors, check_installed=not skip_venv_versions)
         if isinstance(fixture, dict) and isinstance(fixture.get("id"), str):
             fid = fixture["id"]
             if fid in fixtures:
@@ -975,6 +1116,8 @@ def run_checks(fixtures_dir: Path, skip_judge_selftest: bool = False) -> int:
     print(f"[check] unique ids: {len(fixtures)}")
     print(f"[check] Stage 1 manifest: expected={len(expected)} missing={len(missing_ids)} extra={len(extra_ids)}")
     print(f"[check] recorded packages: " + ", ".join(f"{k}=={v}" for k, v in sorted(recorded_pkgs.items())))
+    if skip_venv_versions:
+        print("[check] installed venv version checks: skipped (--skip-venv-versions)")
 
     if errors:
         print(f"[check] validation errors: {len(errors)}")
@@ -1008,8 +1151,31 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate reference fixtures and self-test judge.py")
     parser.add_argument("--fixtures", type=Path, default=REFERENCE_DIR / "fixtures")
     parser.add_argument("--skip-judge-selftest", action="store_true")
+    parser.add_argument(
+        "--skip-venv-versions",
+        action="store_true",
+        help="skip comparing installed package versions against versions-stage1.json (CI without the oracle venv)",
+    )
+    parser.add_argument(
+        "--plant-bug",
+        choices=judge.PLANT_BUG_KINDS,
+        help="run a planted-bug mutant against synthetic actuals and exit non-zero (1) when caught",
+    )
     args = parser.parse_args(argv)
-    return run_checks(args.fixtures, skip_judge_selftest=args.skip_judge_selftest)
+    if args.plant_bug is not None:
+        fixtures = judge.load_fixtures(args.fixtures)
+        clean = synthetic_actual(fixtures)
+        with tempfile.TemporaryDirectory(prefix="bml-check-plant-bug-") as tmp:
+            clean_path = Path(tmp) / "synthetic_clean.json"
+            clean_path.write_text(json.dumps(clean), encoding="utf-8")
+            return judge.main(
+                ["--fixtures", str(args.fixtures), "--actual", str(clean_path), "--plant-bug", args.plant_bug, "--quiet"]
+            )
+    return run_checks(
+        args.fixtures,
+        skip_judge_selftest=args.skip_judge_selftest,
+        skip_venv_versions=args.skip_venv_versions,
+    )
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Regenerate every Stage 1 conformance fixture under reference/fixtures/."""
+"""Regenerate Stage 1 and Wave P0 conformance fixtures under reference/fixtures/."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ EXPECTED_PINS = {
     "scipy": "1.18.1",
     "scikit-learn": "1.10.0",
 }
-MODULES = ["array", "preprocessing", "linear", "logistic", "metrics", "selection", "pipeline", "linalg", "sci"]
+MODULES = ["array", "preprocessing", "linear", "logistic", "metrics", "selection", "pipeline", "linalg", "sci", "ml"]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -50,22 +50,39 @@ def main(argv: list[str] | None = None) -> int:
     import gen_linear
     import gen_logistic
     import gen_metrics
+    import gen_ml_wave2
+    import gen_ml_wave3
     import gen_numeric_core
+    import gen_p0_v2
     import gen_pipeline
     import gen_preprocessing
     import gen_sci_ext
     import gen_selection
 
     builders = {
-        "array": lambda: gen_array.build() + gen_numeric_core.array_fancy_fixtures() + gen_linalg_array_ext.array_ext_fixtures(),
+        "array": lambda: (
+            gen_array.build()
+            + gen_numeric_core.array_fancy_fixtures()
+            + gen_linalg_array_ext.array_ext_fixtures()
+            + gen_p0_v2.array_p0_fixtures()
+        ),
         "preprocessing": gen_preprocessing.build,
         "linear": gen_linear.build,
         "logistic": gen_logistic.build,
         "metrics": gen_metrics.build,
         "selection": gen_selection.build,
-        "pipeline": gen_pipeline.build,
-        "linalg": lambda: gen_numeric_core.linalg_fixtures() + gen_linalg_array_ext.linalg_ext_fixtures(),
-        "sci": lambda: gen_numeric_core.sci_fixtures() + gen_sci_ext.sci_ext_fixtures(),
+        "pipeline": lambda: gen_pipeline.build() + gen_p0_v2.pipeline_p0_fixtures(),
+        "linalg": lambda: (
+            gen_numeric_core.linalg_fixtures()
+            + gen_linalg_array_ext.linalg_ext_fixtures()
+            + gen_p0_v2.linalg_p0_fixtures()
+        ),
+        "sci": lambda: (
+            gen_numeric_core.sci_fixtures()
+            + gen_sci_ext.sci_ext_fixtures()
+            + gen_p0_v2.sci_p0_fixtures()
+        ),
+        "ml": lambda: gen_ml_wave2.build() + gen_ml_wave3.build() + gen_p0_v2.ml_p0_fixtures(),
     }
     if list(builders) != MODULES:
         raise SystemExit("module order mismatch")
@@ -73,8 +90,6 @@ def main(argv: list[str] | None = None) -> int:
     total = 0
     for module in MODULES:
         fixtures = builders[module]()
-        # Builders embed the default fixture path only in provenance; write to
-        # the requested directory so --fixtures-dir can be used for dry runs.
         count = write_module_fixtures(module, fixtures, fixtures_dir=args.fixtures_dir)
         total += count
         print(f"[{module}] {count} fixtures")

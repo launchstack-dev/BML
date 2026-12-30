@@ -1,0 +1,39 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "sci/error_normal_ppf_domain",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.special.ndtri"
+  },
+  "operation": "normal_ppf",
+  "inputs": {
+    "p": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        0.25,
+        1.25
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "error",
+    "error_category": "InvalidConfig"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p0_v2.py",
+    "recipe": "normal_ppf(1.25) outside [0, 1] fails with bml.core.Error.InvalidConfig.",
+    "notes": "bml.conformance.v2 error_category check for domain validation.",
+    "generated_on": "2026-12-30"
+  }
+}

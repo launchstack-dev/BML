@@ -24,7 +24,7 @@ blood --db /tmp/bml-dev-db test packages/examples
 | [datasets/wine.csv](../datasets/wine.csv) | 178 rows | `bml.torch`, `bml.ml`, `bml.frame` | `13 -> 16 -> 3` MLP with `DataLoader`, `cross_entropy_logits`, `Adam`: loss `1.1929 -> 0.000406`, test acc `100%`, `BMT2` reload bit-identical |
 | [datasets/air_passengers.csv](../datasets/air_passengers.csv) | 144 monthly rows | `bml.frame`, `bml.statsmodels` | `parse_iso_date_column` (`1949-1960`), 12-month `rolling_mean` (`476.17`), `ewm_mean` (`461.77`), multiplicative `seasonal_decompose`, `AutoReg` lag `12` (`fc6=583.57`), `adfuller` (`-1.5094`), `ljung_box` (`114.84`) |
 | [datasets/digits/](../datasets/digits/labels.csv) | 60 PGM 8x8 images | `bml.vision`, `bml.torch` | Pure-Blood `decode_pgm`, `resize_bilinear`, `SmallConvNet` loss `1.0743 -> 0.000401`, test acc `100%`, `BMV1` reload bit-identical |
-| [datasets/audio/](../datasets/audio/labels.csv) | 12 WAV PCM16 clips | `bml.audio`, `bml.sci`, `bml.torch` | Pure-Blood `decode_wav_pcm16`, `periodogram` peak `440.0 Hz`, `mfcc` + `AudioClassifier` loss `44.2723 -> 2.13e-5`, train acc `100%`, `BMA1` reload bit-identical |
+| [datasets/audio/](../datasets/audio/labels.csv) | 12 WAV PCM16 clips | `bml.audio`, `bml.sci`, `bml.torch` | Pure-Blood `decode_wav_pcm16`, `periodogram` peak `440.0 Hz`, `mfcc` + `bml.audio.Classifier` loss `44.2723 -> 2.13e-5`, train acc `100%`, `BMA1` reload bit-identical |
 
 ## API snippets
 
@@ -72,7 +72,7 @@ let mlp = bml.torch.Mlp.new(mut s, 13, 13, 16, 3)?
 let params = bml.torch.Mlp.parameters(mlp)
 let opt = bml.torch.Adam { lr: 0.05, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 1.0e-4 }
 let state = bml.torch.Adam.init(opt, s, params)
-let loader = bml.torch.DataLoader.new(x_train, y_one_hot, 32, true, 42, false)?
+let loader = bml.torch.DataLoader.new(x_train, y_one_hot, 32, .Shuffled(42), false)?
 for epoch in 0..25u64 {
     loader.reset_shuffled(42 + epoch)
     for b in 0..loader.num_batches() {
@@ -162,7 +162,7 @@ Dataset Air Passengers (parse_iso_date + rolling/EWM + decompose + AutoReg/ADF/L
   rows=144 span=1949-1960 roll12=476.1666666666667 ewm=461.7665886331188 ar_lag=12 fc6=583.5699248447551 adf=-1.509362584773135 lb=114.84076357840972
 Dataset Digits PGM (bml.vision SmallConvNet + BMV1)
   images=60 loss: 1.0742618481204225 -> 0.00040061399568771156 test_acc=1.0 bmv1_identical=true
-Dataset Audio WAV (periodogram + MFCC + AudioClassifier + BMA1)
+Dataset Audio WAV (periodogram + MFCC + bml.audio.Classifier + BMA1)
   clips=12 peak_hz=440.0 loss: 44.27225905926449 -> 2.125222679853304e-5 train_acc=1.0 bma1_identical=true
 Official .Blood core packages (blas + csv/arrow + gguf + image + flac)
   blas_sum=13.0 arrow=150x5 (7472B exact=true) gguf=v3 (1 tensor sum=6.0) png=181B (exact=true) jpg=672B lanczos=12x12 flac=860B/4044B (exact=true)

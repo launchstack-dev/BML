@@ -1,41 +1,51 @@
 #!/usr/bin/env python3
-"""Judge Blood Stage 1 conformance output against ``bml.conformance.v1`` fixtures.
+"""Judge Blood conformance output against ``bml.conformance.v1`` / ``bml.conformance.v2`` fixtures.
 
-Actual output file schema (written by the future Blood ``bml.conformance`` binary):
+Actual output file schema (written by the Blood ``bml.conformance`` binary):
 
     {
-      "schema": "bml.conformance.v1",
+      "schema": "bml.conformance.v2",
       "cases": [
         {"id": "array/add_f64_same", "status": "ok", "outputs": {"out": [[...]]}},
-        {"id": "some/case", "status": "error", "error": "VariantName"}
+        {"id": "array/ieee754_nonfinite_exact_values", "status": "ok",
+         "outputs": {"quot_f64": [["NaN", "+Inf", "-Inf", 4.0]]}},
+        {"id": "linalg/error_singular_solve", "status": "error",
+         "error_category": "Singular", "error": "Singular"}
       ]
     }
 
-Arrays in actual outputs are nested JSON lists (row-major, one list per
-dimension); scalars are JSON numbers / strings / booleans. For convenience an
-actual output may also be an explicit descriptor ``{"dtype", "shape", "data"}``;
-when present its dtype and shape are validated against the fixture metadata.
-
-Comparators:
-  exact      strict value equality for strings, booleans, ints (and exact floats)
-  close      numeric scalars/arrays: |actual - expected| <= atol + rtol * |expected|
-  int_exact  integer scalars/arrays (labels, shapes): exact integer equality
+``bml.conformance.v2`` is 100% backward-compatible with ``bml.conformance.v1``:
+  * Fixtures and actual documents may declare either ``bml.conformance.v1`` or ``bml.conformance.v2``.
+  * ``close`` comparators validate exact positions of ``"NaN"``, ``"+Inf"``, and ``"-Inf"``
+    (matching ``docs/parity/README.md``, including the sign of infinity and ignoring NaN payload
+    bits) while comparing finite positions with ``|actual - expected| <= atol + rtol * |expected|``.
+  * ``expected.status == "error"`` validates ``error_category`` (with backward-compatible fallback
+    to ``error`` for ``v1`` fixtures/actuals).
+  * ``--plant-bug <kind>`` mutates a copy of the loaded actual outputs in memory (e.g. ``numeric``,
+    ``nan-mask``, ``inf-sign``, ``error-category``, ``shape``, ``missing-case``) to falsify the
+    harness and prove that defects trigger a non-zero exit code.
 
 Exit codes: 0 all selected fixtures pass, 1 any failure/missing case,
-2 unreadable/malformed fixtures or actual file.
+2 unreadable/malformed fixtures or actual file, 3 planted bug escaped detection.
 """
 
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import math
 import sys
 from pathlib import Path
 from typing import Any, Iterator
 
-SCHEMA = "bml.conformance.v1"
-REPORT_SCHEMA = "bml.judge-report.v1"
+SCHEMA_V1 = "bml.conformance.v1"
+SCHEMA_V2 = "bml.conformance.v2"
+SCHEMA = SCHEMA_V2
+SUPPORTED_SCHEMAS = (SCHEMA_V1, SCHEMA_V2)
+REPORT_SCHEMA = "bml.judge-report.v2"
+NONFINITE_TOKENS = ("NaN", "+Inf", "-Inf")
+PLANT_BUG_KINDS = ("numeric", "nan-mask", "inf-sign", "error-category", "shape", "missing-case")
 COMPARATOR_KINDS = ("exact", "close", "int_exact")
 DEFAULT_FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
@@ -68,6 +78,19 @@ class ActualFormatError(Exception):
 # Loading
 # ---------------------------------------------------------------------------
 
+def _extract_expected_error_category(expected: dict[str, Any]) -> str | list[str] | None:
+    has_cat = "error_category" in expected
+    has_err = "error" in expected
+    if has_cat and has_err and expected["error_category"] != expected["error"]:
+        return None
+    cat = expected.get("error_category") if has_cat else expected.get("error")
+    if isinstance(cat, str) and cat:
+        return cat
+    if isinstance(cat, list) and cat and all(isinstance(x, str) and x for x in cat):
+        return cat
+    return None
+
+
 def load_fixtures(fixtures_dir: Path) -> dict[str, dict[str, Any]]:
     base = Path(fixtures_dir)
     if not base.is_dir():
@@ -83,8 +106,10 @@ def load_fixtures(fixtures_dir: Path) -> dict[str, dict[str, Any]]:
             raise FixtureError(f"cannot parse fixture {path}: {exc}") from exc
         if not isinstance(fixture, dict):
             raise FixtureError(f"fixture {path} is not a JSON object")
-        if fixture.get("schema") != SCHEMA:
-            raise FixtureError(f"fixture {path} has schema {fixture.get('schema')!r}, expected {SCHEMA!r}")
+        if fixture.get("schema") not in SUPPORTED_SCHEMAS:
+            raise FixtureError(
+                f"fixture {path} has schema {fixture.get('schema')!r}, expected one of {SUPPORTED_SCHEMAS!r}"
+            )
         fid = fixture.get("id")
         if not isinstance(fid, str) or not fid:
             raise FixtureError(f"fixture {path} has no string id")
@@ -93,6 +118,8 @@ def load_fixtures(fixtures_dir: Path) -> dict[str, dict[str, Any]]:
         expected = fixture.get("expected")
         if not isinstance(expected, dict) or expected.get("status") not in ("ok", "error"):
             raise FixtureError(f"fixture {path} has invalid expected block")
+        if expected.get("status") == "error" and _extract_expected_error_category(expected) is None:
+            raise FixtureError(f"fixture {path} has status 'error' without valid error_category/error")
         fixtures[fid] = fixture
     return dict(sorted(fixtures.items()))
 
@@ -105,8 +132,10 @@ def load_actual(actual_path: Path) -> dict[str, dict[str, Any]]:
         raise ActualFormatError(f"cannot parse actual output {path}: {exc}") from exc
     if not isinstance(doc, dict):
         raise ActualFormatError("actual output root must be a JSON object")
-    if doc.get("schema") != SCHEMA:
-        raise ActualFormatError(f"actual output schema is {doc.get('schema')!r}, expected {SCHEMA!r}")
+    if doc.get("schema") not in SUPPORTED_SCHEMAS:
+        raise ActualFormatError(
+            f"actual output schema is {doc.get('schema')!r}, expected one of {SUPPORTED_SCHEMAS!r}"
+        )
     cases = doc.get("cases")
     if not isinstance(cases, list):
         raise ActualFormatError("actual output 'cases' must be a list")
@@ -122,8 +151,13 @@ def load_actual(actual_path: Path) -> dict[str, dict[str, Any]]:
         status = case.get("status")
         if status not in ("ok", "error"):
             raise ActualFormatError(f"actual case {cid!r} has invalid status {status!r}")
-        if status == "error" and not isinstance(case.get("error"), str):
-            raise ActualFormatError(f"actual case {cid!r} has status 'error' without string 'error'")
+        if status == "error":
+            cat = case.get("error_category")
+            err = case.get("error")
+            if not (isinstance(cat, str) and cat) and not (isinstance(err, str) and err):
+                raise ActualFormatError(
+                    f"actual case {cid!r} has status 'error' without string 'error_category' or 'error'"
+                )
         by_id[cid] = case
     return by_id
 
@@ -138,6 +172,16 @@ def _is_number(value: Any) -> bool:
 
 def _is_finite_number(value: Any) -> bool:
     return _is_number(value) and math.isfinite(value)
+
+
+def _classify_nonfinite(value: Any) -> str | None:
+    if isinstance(value, str) and value in NONFINITE_TOKENS:
+        return value
+    if _is_number(value) and not math.isfinite(value):
+        if math.isnan(value):
+            return "NaN"
+        return "+Inf" if value > 0 else "-Inf"
+    return None
 
 
 def _is_int_strict(value: Any) -> bool:
@@ -254,7 +298,7 @@ def _validate_array_envelope(
             )
 
     if not isinstance(a_data, list):
-        messages.append(f"{label}: expected an array (JSON list or {dtype,shape,data} object), got {_preview(a_data)}")
+        messages.append(f"{label}: expected an array (JSON list or {{dtype,shape,data}} object), got {_preview(a_data)}")
         return a_data, messages, warnings
 
     try:
@@ -288,8 +332,20 @@ def _compare_close(
 
     def check_one(ev: Any, av: Any, index: tuple[int, ...] | None) -> tuple[bool, str | None]:
         loc = f" at index {list(index)}" if index else ""
+        ev_nf = _classify_nonfinite(ev)
+        av_nf = _classify_nonfinite(av)
+        if ev_nf is not None:
+            info["nonfinite_expected"] = info.get("nonfinite_expected", 0) + 1
+            if av_nf != ev_nf:
+                return (
+                    False,
+                    f"{label}{loc}: non-finite mask mismatch: expected {ev_nf!r}, got {_preview(av)}",
+                )
+            return True, None
         if not _is_finite_number(ev):
             return False, f"{label}: fixture expected value is not a finite number{loc}: {_preview(ev)}"
+        if av_nf is not None:
+            return False, f"{label}: actual value is non-finite{loc}: {av_nf!r} (expected {ev!r})"
         if not _is_number(av):
             return False, f"{label}: expected number{loc}, got {_preview(av)}"
         if not math.isfinite(av):
@@ -467,25 +523,36 @@ def evaluate_case(fixture: dict[str, Any], actual_case: dict[str, Any] | None) -
     warnings: list[str] = result["warnings"]
 
     if expected.get("status") == "error":
-        exp_err = expected.get("error")
-        if actual_status != "error":
-            messages.append(f"expected status 'error' ({exp_err!r}), got status {actual_status!r}")
+        exp_err = _extract_expected_error_category(expected)
+        if exp_err is None:
+            messages.append("fixture error: invalid expected error_category/error")
             return result
-        got_err = actual_case.get("error")
+        if actual_status != "error":
+            messages.append(f"expected status 'error' (error_category={exp_err!r}), got status {actual_status!r}")
+            return result
+        has_cat = "error_category" in actual_case and actual_case.get("error_category") is not None
+        has_err = "error" in actual_case and actual_case.get("error") is not None
+        if has_cat and has_err and actual_case["error_category"] != actual_case["error"]:
+            messages.append(
+                f"actual error_category {actual_case['error_category']!r} != error {actual_case['error']!r}"
+            )
+            return result
+        got_err = actual_case.get("error_category") if has_cat else actual_case.get("error")
         if exp_err == "*":
             if not isinstance(got_err, str) or not got_err:
-                messages.append(f"expected a non-empty error variant name, got {_preview(got_err)}")
+                messages.append(f"expected a non-empty error_category, got {_preview(got_err)}")
         elif isinstance(exp_err, list):
             if got_err not in exp_err:
-                messages.append(f"expected error in {exp_err!r}, got {got_err!r}")
+                messages.append(f"expected error_category in {exp_err!r}, got {got_err!r}")
         elif got_err != exp_err:
-            messages.append(f"expected error {exp_err!r}, got {got_err!r}")
+            messages.append(f"expected error_category {exp_err!r}, got {got_err!r}")
         result["passed"] = not messages
         return result
 
     # expected status == "ok"
     if actual_status == "error":
-        messages.append(f"actual returned error status: {actual_case.get('error')!r}")
+        got_err = actual_case.get("error_category", actual_case.get("error"))
+        messages.append(f"actual returned error status: {got_err!r}")
         return result
     if actual_status != "ok":
         messages.append(f"actual status is {actual_status!r}, expected 'ok'")
@@ -558,6 +625,155 @@ def evaluate(
 
 
 # ---------------------------------------------------------------------------
+# Mutant --plant-bug falsification helpers
+# ---------------------------------------------------------------------------
+
+def _set_nested_at(node: Any, index: tuple[int, ...], new_value: Any) -> Any:
+    if not index:
+        return new_value
+    cur = node
+    for i in index[:-1]:
+        cur = cur[i]
+    cur[index[-1]] = new_value
+    return node
+
+
+def plant_bug(
+    fixtures: dict[str, dict[str, Any]],
+    actual_by_id: dict[str, dict[str, Any]],
+    selected_ids: list[str],
+    kind: str,
+) -> tuple[dict[str, dict[str, Any]], str]:
+    """Return a mutated copy of ``actual_by_id`` with a deterministic planted bug."""
+    if kind not in PLANT_BUG_KINDS:
+        raise ValueError(f"unknown --plant-bug kind {kind!r}; expected one of {PLANT_BUG_KINDS}")
+    mutated = copy.deepcopy(actual_by_id)
+
+    if kind == "missing-case":
+        for fid in selected_ids:
+            if fid in mutated:
+                del mutated[fid]
+                return mutated, f"dropped case {fid!r} from actual outputs"
+        raise FixtureError("--plant-bug missing-case found no present selected case to drop")
+
+    if kind == "error-category":
+        for fid in selected_ids:
+            fx = fixtures[fid]
+            if fx["expected"].get("status") == "error" and fid in mutated:
+                case = mutated[fid]
+                cur = case.get("error_category", case.get("error", ""))
+                replacement = "ShapeMismatch" if cur != "ShapeMismatch" else "Singular"
+                case["status"] = "error"
+                case["error_category"] = replacement
+                case["error"] = replacement
+                return mutated, f"flipped {fid!r} error_category from {cur!r} to {replacement!r}"
+        # Fallback if selected slice has no error fixture: flip an ok case to error.
+        for fid in selected_ids:
+            if fid in mutated:
+                mutated[fid] = {"id": fid, "status": "error", "error_category": "Singular", "error": "Singular"}
+                return mutated, f"flipped ok case {fid!r} to status='error' (Singular)"
+        raise FixtureError("--plant-bug error-category found no target case")
+
+    if kind in ("nan-mask", "inf-sign"):
+        target_tokens = ("NaN",) if kind == "nan-mask" else ("+Inf", "-Inf")
+        for fid in selected_ids:
+            fx = fixtures[fid]
+            if fx["expected"].get("status") != "ok" or fid not in mutated:
+                continue
+            outputs = mutated[fid].get("outputs")
+            if not isinstance(outputs, dict):
+                continue
+            for out_name, exp_val in fx["expected"]["outputs"].items():
+                comp = (fx.get("comparators") or {}).get(out_name, {})
+                if comp.get("kind") != "close" or out_name not in outputs:
+                    continue
+                act_val = outputs[out_name]
+                act_data = act_val["data"] if _is_descriptor(act_val) else act_val
+                for idx, item in _flatten(act_data):
+                    nf = _classify_nonfinite(item)
+                    if nf in target_tokens:
+                        bad = 0.0 if kind == "nan-mask" else ("-Inf" if nf == "+Inf" else "+Inf")
+                        patched = _set_nested_at(act_data, idx, bad)
+                        if _is_descriptor(act_val):
+                            act_val["data"] = patched
+                        else:
+                            outputs[out_name] = patched
+                        return mutated, f"mutated {fid!r} output {out_name!r} at {list(idx)}: {nf!r} -> {bad!r}"
+        # Fallback when selected subset contains only finite outputs: inject NaN or -Inf into a finite slot.
+        injected = "NaN" if kind == "nan-mask" else "-Inf"
+        for fid in selected_ids:
+            fx = fixtures[fid]
+            if fx["expected"].get("status") != "ok" or fid not in mutated:
+                continue
+            outputs = mutated[fid].get("outputs")
+            if not isinstance(outputs, dict):
+                continue
+            for out_name in fx["expected"]["outputs"]:
+                comp = (fx.get("comparators") or {}).get(out_name, {})
+                if comp.get("kind") != "close" or out_name not in outputs:
+                    continue
+                act_val = outputs[out_name]
+                act_data = act_val["data"] if _is_descriptor(act_val) else act_val
+                for idx, item in _flatten(act_data):
+                    if _is_finite_number(item):
+                        patched = _set_nested_at(act_data, idx, injected)
+                        if _is_descriptor(act_val):
+                            act_val["data"] = patched
+                        else:
+                            outputs[out_name] = patched
+                        return mutated, f"injected {injected!r} into finite {fid!r} output {out_name!r} at {list(idx)}"
+        raise FixtureError(f"--plant-bug {kind} found no close float output to mutate")
+
+    if kind == "numeric":
+        for fid in selected_ids:
+            fx = fixtures[fid]
+            if fx["expected"].get("status") != "ok" or fid not in mutated:
+                continue
+            outputs = mutated[fid].get("outputs")
+            if not isinstance(outputs, dict):
+                continue
+            for out_name in fx["expected"]["outputs"]:
+                comp = (fx.get("comparators") or {}).get(out_name, {})
+                if comp.get("kind") != "close" or out_name not in outputs:
+                    continue
+                act_val = outputs[out_name]
+                act_data = act_val["data"] if _is_descriptor(act_val) else act_val
+                for idx, item in _flatten(act_data):
+                    if _is_finite_number(item):
+                        delta = max(1.0, abs(float(item)) * 0.5 + 1.0)
+                        bad = float(item) + delta
+                        patched = _set_nested_at(act_data, idx, bad)
+                        if _is_descriptor(act_val):
+                            act_val["data"] = patched
+                        else:
+                            outputs[out_name] = patched
+                        return mutated, f"perturbed {fid!r} output {out_name!r} at {list(idx)} by +{delta}"
+        raise FixtureError("--plant-bug numeric found no finite close output to perturb")
+
+    if kind == "shape":
+        for fid in selected_ids:
+            fx = fixtures[fid]
+            if fx["expected"].get("status") != "ok" or fid not in mutated:
+                continue
+            outputs = mutated[fid].get("outputs")
+            if not isinstance(outputs, dict):
+                continue
+            for out_name in fx["expected"]["outputs"]:
+                if out_name not in outputs:
+                    continue
+                act_val = outputs[out_name]
+                act_data = act_val["data"] if _is_descriptor(act_val) else act_val
+                if isinstance(act_data, list) and len(act_data) >= 1:
+                    act_data.append(copy.deepcopy(act_data[0]))
+                    if _is_descriptor(act_val) and isinstance(act_val.get("shape"), list) and act_val["shape"]:
+                        act_val["shape"][0] = int(act_val["shape"][0]) + 1
+                    return mutated, f"appended extra slice to {fid!r} output {out_name!r}"
+        raise FixtureError("--plant-bug shape found no array output to resize")
+
+    raise AssertionError(f"unhandled plant-bug kind {kind!r}")
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -596,7 +812,7 @@ def _select_ids(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Judge Blood bml.conformance.v1 actual output against reference fixtures.",
+        description="Judge Blood bml.conformance.v1/v2 actual output against reference fixtures.",
     )
     parser.add_argument("--fixtures", type=Path, default=DEFAULT_FIXTURES_DIR, help="fixtures directory")
     parser.add_argument("--actual", type=Path, help="actual output JSON file written by Blood")
@@ -605,6 +821,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--case",
         action="append",
         help="only judge this case id ('module/case' or 'case'); trailing '*' is a prefix match (repeatable)",
+    )
+    parser.add_argument(
+        "--plant-bug",
+        choices=PLANT_BUG_KINDS,
+        help="plant a deterministic mutant into the loaded actual outputs (must cause FAIL / exit 1)",
     )
     parser.add_argument("--quiet", action="store_true", help="print failures and summary only")
     parser.add_argument("--list", action="store_true", help="list selected fixture ids and exit")
@@ -637,6 +858,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"judge: actual output error: {exc}", file=sys.stderr)
         return 2
 
+    plant_detail: str | None = None
+    if args.plant_bug is not None:
+        try:
+            actual_by_id, plant_detail = plant_bug(fixtures, actual_by_id, selected_ids, args.plant_bug)
+        except FixtureError as exc:
+            print(f"judge: plant-bug error: {exc}", file=sys.stderr)
+            return 2
+        print(f"[plant-bug:{args.plant_bug}] {plant_detail}", file=sys.stderr)
+
     results, summary = evaluate(fixtures, actual_by_id, selected_ids)
 
     for res in results:
@@ -667,14 +897,20 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if args.json_report is not None:
-        report = {
+        report: dict[str, Any] = {
             "schema": REPORT_SCHEMA,
             "actual_file": str(args.actual),
             "summary": summary,
             "results": results,
         }
+        if args.plant_bug is not None:
+            report["planted_bug"] = {"kind": args.plant_bug, "detail": plant_detail}
         args.json_report.parent.mkdir(parents=True, exist_ok=True)
         args.json_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    if args.plant_bug is not None and summary["failed"] == 0:
+        print(f"judge: CRITICAL: planted bug ({args.plant_bug}) escaped detection!", file=sys.stderr)
+        return 3
 
     return 0 if summary["failed"] == 0 else 1
 

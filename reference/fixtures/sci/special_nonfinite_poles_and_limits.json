@@ -1,0 +1,105 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "sci/special_nonfinite_poles_and_limits",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.special.ndtri"
+  },
+  "operation": "special_nonfinite_poles",
+  "inputs": {
+    "p": {
+      "dtype": "f64",
+      "shape": [
+        5
+      ],
+      "data": [
+        0.0,
+        0.025,
+        0.5,
+        0.975,
+        1.0
+      ]
+    },
+    "x_gamma": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        "NaN",
+        -2.0,
+        -1.0,
+        0.0,
+        0.5,
+        1.0,
+        2.5,
+        5.0
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "ppf": {
+        "dtype": "f64",
+        "shape": [
+          5
+        ],
+        "data": [
+          "-Inf",
+          -1.9599639845400545,
+          0.0,
+          1.959963984540054,
+          "+Inf"
+        ]
+      },
+      "lgamma": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          "NaN",
+          "+Inf",
+          "+Inf",
+          "+Inf",
+          0.5723649429247,
+          0.0,
+          0.2846828704729192,
+          3.1780538303479458
+        ]
+      },
+      "empty_logsumexp": "-Inf"
+    }
+  },
+  "comparators": {
+    "ppf": {
+      "kind": "close",
+      "rtol": 1e-08,
+      "atol": 1e-09
+    },
+    "lgamma": {
+      "kind": "close",
+      "rtol": 1e-10,
+      "atol": 1e-12
+    },
+    "empty_logsumexp": {
+      "kind": "close",
+      "rtol": 0.0,
+      "atol": 0.0
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-08,
+    "atol": 1e-09
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p0_v2.py",
+    "recipe": "scipy.special.ndtri([0, 0.025, 0.5, 0.975, 1]) -> [-Inf, ..., +Inf], scipy.special.gammaln([NaN, -2, -1, 0, 0.5, 1, 2.5, 5]) -> [NaN, +Inf, +Inf, +Inf, ...], and logsumexp([]) -> -Inf.",
+    "notes": "Exact-position NaN/+Inf/-Inf mask parity on special-function poles and limits.",
+    "generated_on": "2026-12-30"
+  }
+}

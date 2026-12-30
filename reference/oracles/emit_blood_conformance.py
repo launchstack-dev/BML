@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -18,10 +19,20 @@ OUT = ROOT / "packages" / "conformance" / "generated_cases.blood"
 MODULES = ["array", "preprocessing", "linear", "logistic", "metrics", "selection", "pipeline", "linalg", "sci", "torch", "frame", "ml", "statsmodels", "vision", "audio"]
 
 
-def flit(x: float, dtype: str) -> str:
+def flit(x: Any, dtype: str) -> str:
+    if x == "NaN":
+        return "std.f32.NAN" if dtype == "f32" else "std.f64.NAN"
+    if x == "+Inf":
+        return "std.f32.INFINITY" if dtype == "f32" else "std.f64.INFINITY"
+    if x == "-Inf":
+        return "(-std.f32.INFINITY)" if dtype == "f32" else "(-std.f64.INFINITY)"
     text = repr(float(x))
-    if text in ("nan", "inf", "-inf"):
-        raise ValueError(f"non-finite fixture value {x}")
+    if text == "nan":
+        return "std.f32.NAN" if dtype == "f32" else "std.f64.NAN"
+    if text == "inf":
+        return "std.f32.INFINITY" if dtype == "f32" else "std.f64.INFINITY"
+    if text == "-inf":
+        return "(-std.f32.INFINITY)" if dtype == "f32" else "(-std.f64.INFINITY)"
     if "e" not in text and "E" not in text and "." not in text:
         text += ".0"
     return text + dtype
@@ -333,6 +344,59 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("sum_axis1_re", "sum_axis1_re", "jndarray"),
                 ("sum_axis1_im", "sum_axis1_im", "jndarray"),
             ]
+        elif op in ("gemm_transpose_blis_tile", "gemm_transpose_blis_panel"):
+            sr0 = int(opts["seam_r0"])
+            sc0 = int(opts["seam_c0"])
+            pt = int(opts["patch"])
+            atr0 = int(opts.get("at_r0", sc0))
+            atc0 = int(opts.get("at_c0", sr0))
+            lines.append(f"let (a64, b64) = build_blis_pair_f64({v['u_m']}, {v['u_k']}, {v['v_n']})?")
+            lines.append("let a32 = array_to_f32(a64)?")
+            lines.append("let b32 = array_to_f32(b64)?")
+            lines.append("let c64 = a64.matmul(b64)?")
+            lines.append("let c64_par = provide { std.tasks.Tasks.Deterministic } { a64.matmul_par(b64)? }")
+            lines.append("assert_arrays_bits_eq(c64, c64_par)?")
+            lines.append("let c32_raw = a32.matmul(b32)?")
+            lines.append("let c32 = array_to_f64(c32_raw)?")
+            lines.append("let at64 = a64.transpose()")
+            lines.append("let c64_row_sums = c64.sum_axis1()")
+            lines.append("let c64_col_sums = c64.sum_axis0()")
+            lines.append(f"let c64_seam = submatrix_f64(c64, {sr0}u64, {sc0}u64, {pt}u64, {pt}u64)?")
+            lines.append("let c32_row_sums = c32.sum_axis1()")
+            lines.append("let c32_col_sums = c32.sum_axis0()")
+            lines.append(f"let c32_seam = submatrix_f64(c32, {sr0}u64, {sc0}u64, {pt}u64, {pt}u64)?")
+            lines.append(f"let at64_seam = submatrix_f64(at64, {atr0}u64, {atc0}u64, {pt}u64, {pt}u64)?")
+            if op == "gemm_transpose_blis_tile":
+                outputs += [
+                    ("c64_row_sums", "c64_row_sums", "jvec_f64"),
+                    ("c64_col_sums", "c64_col_sums", "jvec_f64"),
+                    ("c64_seam_9x9", "c64_seam", "jarray"),
+                    ("c32_row_sums", "c32_row_sums", "jvec_f64"),
+                    ("c32_col_sums", "c32_col_sums", "jvec_f64"),
+                    ("c32_seam_9x9", "c32_seam", "jarray"),
+                    ("at64_seam_9x9", "at64_seam", "jarray"),
+                ]
+            else:
+                lines.append("let c64_frobenius = bml.linalg.frobenius_norm(c64)?")
+                outputs += [
+                    ("c64_row_sums", "c64_row_sums", "jvec_f64"),
+                    ("c64_col_sums", "c64_col_sums", "jvec_f64"),
+                    ("c64_seam_12x12", "c64_seam", "jarray"),
+                    ("c64_frobenius", "c64_frobenius", "jf64"),
+                    ("c32_row_sums", "c32_row_sums", "jvec_f64"),
+                    ("c32_col_sums", "c32_col_sums", "jvec_f64"),
+                    ("c32_seam_12x12", "c32_seam", "jarray"),
+                    ("at64_seam_12x12", "at64_seam", "jarray"),
+                ]
+        elif op == "ieee754_nonfinite_exact":
+            lines.append(f"let quot_f64 = {v['num']}.div({v['den']})?")
+            lines.append(f"let exp_f64 = {v['exp_in64']}.exp()")
+            lines.append(f"let exp_f32 = {v['exp_in32']}.exp()")
+            outputs += [
+                ("quot_f64", "quot_f64", "jarray"),
+                ("exp_f64", "exp_f64", "jarray"),
+                ("exp_f32", "exp_f32", "jarray"),
+            ]
         else:
             a = v["a"]
             if op in ("add", "sub", "mul", "div"):
@@ -380,7 +444,7 @@ def emit_case(fx: dict[str, Any]) -> str:
         lines.append(f"let model = bml.ml.StandardScaler {{ with_mean: {wm}, with_std: {ws} }}")
         lines.append(f"let fitted = model.fit({x})?")
         lines.append(f"let transformed = fitted.transform({x})?")
-        lines.append("let inv = fitted.inverse_transform(transformed.clone())?")
+        lines.append("let inv = fitted.inverse_transform(transformed)?")
         lines.append("let mean = fitted.mean()")
         lines.append("let scale = fitted.scale()")
         lines.append(f"let col_mean = {x}.mean_axis0()?")
@@ -411,11 +475,11 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append(f"let model = bml.ml.Ridge {{ alpha: {alpha}, fit_intercept: {fi} }}")
         else:
             raise ValueError(f"unsupported linear operation {op}")
-        lines.append(f"let fitted = model.fit({x}.clone(), {y}.clone())?")
+        lines.append(f"let fitted = model.fit({x}, {y})?")
         lines.append("let coef = fitted.coefficients()")
         lines.append("let intercept = fitted.intercept()")
-        lines.append(f"let predict = fitted.predict({x}.clone())?")
-        lines.append(f"let score = fitted.score({x}.clone(), {y}.clone())?")
+        lines.append(f"let predict = fitted.predict({x})?")
+        lines.append(f"let score = fitted.score({x}, {y})?")
         outputs += [
             ("coef", "coef", "jvec_f64"),
             ("intercept", "intercept", "jf64"),
@@ -431,14 +495,14 @@ def emit_case(fx: dict[str, Any]) -> str:
         lines.append(
             f"let model = bml.ml.LogisticRegression {{ C: {c}, fit_intercept: {fi}, max_iter: {max_iter}u64, tol: {tol} }}"
         )
-        lines.append(f"let fitted = model.fit({x}.clone(), {y}.clone())?")
+        lines.append(f"let fitted = model.fit({x}, {y})?")
         lines.append("let classes = fitted.classes()")
         lines.append("let coef = fitted.coefficients()")
         lines.append("let intercept = fitted.intercept()")
-        lines.append(f"let decision = fitted.decision_function({x}.clone())?")
-        lines.append(f"let proba = fitted.predict_proba({x}.clone())?")
-        lines.append(f"let predict = fitted.predict({x}.clone())?")
-        lines.append(f"let score = fitted.score({x}.clone(), {y}.clone())?")
+        lines.append(f"let decision = fitted.decision_function({x})?")
+        lines.append(f"let proba = fitted.predict_proba({x})?")
+        lines.append(f"let predict = fitted.predict({x})?")
+        lines.append(f"let score = fitted.score({x}, {y})?")
         outputs += [
             ("classes", "classes", "jvec_i64"),
             ("coef", "coef", "jrow_matrix_f64"),
@@ -451,13 +515,13 @@ def emit_case(fx: dict[str, Any]) -> str:
     elif module == "metrics":
         yt, yp = v["y_true"], v["y_pred"]
         fn = {"accuracy_score": "accuracy_score", "mean_squared_error": "mean_squared_error", "r2_score": "r2_score"}[op]
-        lines.append(f"let score = bml.ml.{fn}({yt}.clone(), {yp}.clone())?")
+        lines.append(f"let score = bml.ml.{fn}({yt}, {yp})?")
         outputs.append(("score", "score", "jf64"))
     elif module == "selection":
         x, y = v["X"], v["y"]
         ts = flit(float(opts.get("test_size", 0.25)), "f64")
         sh = "true" if opts.get("shuffle", False) else "false"
-        lines.append(f"let split = bml.ml.train_test_split({x}.clone(), {y}.clone(), {ts}, {sh}, 0u64)?")
+        lines.append(f"let split = bml.ml.train_test_split({x}, {y}, {ts}, {sh}, 0u64)?")
         outputs += [
             ("X_train", "split.x_train", "jarray"),
             ("X_test", "split.x_test", "jarray"),
@@ -465,73 +529,93 @@ def emit_case(fx: dict[str, Any]) -> str:
             ("y_test", "split.y_test", "jvec_i64"),
         ]
     elif module == "pipeline":
-        xt, yt, xe, ye = v["X_train"], v["y_train"], v["X_eval"], v["y_eval"]
-        lines.append("let stages: Vec<bml.ml.Stage> = []")
-        lines.append("stages.push(bml.ml.Stage.Scaler(bml.ml.StandardScaler {}))")
-        if op == "pipeline_scaler_logistic":
-            c = flit(float(opts["model"]["C"]), "f64")
-            tol = flit(float(opts["model"].get("tol", 1e-10)), "f64")
-            mi = int(opts["model"].get("max_iter", 1000))
-            lines.append(
-                f"stages.push(bml.ml.Stage.Logistic(bml.ml.LogisticRegression {{ C: {c}, fit_intercept: true, max_iter: {mi}u64, tol: {tol} }}))"
-            )
+        if op == "pipeline_scaler_transformer_only":
+            xt, xe = v["X_train"], v["X_eval"]
+            lines.append("let stages: Vec<bml.ml.Stage> = [bml.ml.Stage.Scaler(bml.ml.StandardScaler {})]")
             lines.append("let pipe = bml.ml.Pipeline.new(stages)")
-            lines.append(f"let fp_before = pipe.fit({xt}.clone(), {yt}.clone())?")
-            lines.append("let before_pred = fp_before.predict(" + xe + ".clone())?")
+            lines.append(f"let fp_before = pipe.fit_unsupervised({xt})?")
+            lines.append(f"let before_eval = fp_before.transform({xe})?")
             lines.append("let bytes = fp_before.to_bytes()")
             lines.append("let fp = bml.ml.FittedPipeline.from_bytes(bytes)?")
-            lines.append(f"let predict = fp.predict({xe}.clone())?")
-            lines.append("let identical = predict.len() == before_pred.len()")
-            lines.append("for i in 0..predict.len() {")
-            lines.append("    if std.f64.to_bits(predict.get(i)?) != std.f64.to_bits(before_pred.get(i)?) { identical = false }")
-            lines.append("}")
-            lines.append("if !identical { fail bml.core.Error.InvalidConfig { code: 900 } }")
+            lines.append(f"let transform_train = fp.transform({xt})?")
+            lines.append(f"let transform_eval = fp.transform({xe})?")
+            lines.append("assert_arrays_bits_eq(before_eval, transform_eval)?")
             lines.append("let scaler_mean = fp.scaler_mean()?")
             lines.append("let scaler_scale = fp.scaler_scale()?")
-            lines.append("let coef = fp.coefficients()?")
-            lines.append("let intercept = fp.intercept()?")
-            lines.append(f"let decision = fp.decision_function({xe}.clone())?")
-            lines.append(f"let proba = fp.predict_proba({xe}.clone())?")
-            lines.append(f"let score = fp.score({xe}.clone(), {ye}.clone())?")
             outputs += [
                 ("scaler_mean", "scaler_mean", "jvec_f64"),
                 ("scaler_scale", "scaler_scale", "jvec_f64"),
-                ("coef", "coef", "jrow_matrix_f64"),
-                ("intercept", "intercept", "jsingleton_f64"),
-                ("decision_function", "decision", "jvec_f64"),
-                ("predict_proba", "proba", "jarray"),
-                ("predict", "predict", "jvec_i64"),
-                ("score", "score", "jf64"),
-            ]
-        elif op == "pipeline_scaler_ridge":
-            alpha = flit(float(opts["model"]["alpha"]), "f64")
-            lines.append(f"stages.push(bml.ml.Stage.Ridge(bml.ml.Ridge {{ alpha: {alpha}, fit_intercept: true }}))")
-            lines.append("let pipe = bml.ml.Pipeline.new(stages)")
-            lines.append(f"let fp_before = pipe.fit({xt}.clone(), {yt}.clone())?")
-            lines.append("let before_pred = fp_before.predict(" + xe + ".clone())?")
-            lines.append("let bytes = fp_before.to_bytes()")
-            lines.append("let fp = bml.ml.FittedPipeline.from_bytes(bytes)?")
-            lines.append(f"let predict = fp.predict({xe}.clone())?")
-            lines.append("let identical = predict.len() == before_pred.len()")
-            lines.append("for i in 0..predict.len() {")
-            lines.append("    if std.f64.to_bits(predict.get(i)?) != std.f64.to_bits(before_pred.get(i)?) { identical = false }")
-            lines.append("}")
-            lines.append("if !identical { fail bml.core.Error.InvalidConfig { code: 900 } }")
-            lines.append("let scaler_mean = fp.scaler_mean()?")
-            lines.append("let scaler_scale = fp.scaler_scale()?")
-            lines.append("let coef = fp.coefficients()?")
-            lines.append("let intercept = fp.intercept()?")
-            lines.append(f"let score = fp.score({xe}.clone(), {ye}.clone())?")
-            outputs += [
-                ("scaler_mean", "scaler_mean", "jvec_f64"),
-                ("scaler_scale", "scaler_scale", "jvec_f64"),
-                ("coef", "coef", "jvec_f64"),
-                ("intercept", "intercept", "jf64"),
-                ("predict", "predict", "jvec_f64"),
-                ("score", "score", "jf64"),
+                ("transform_train", "transform_train", "jarray"),
+                ("transform_eval", "transform_eval", "jarray"),
             ]
         else:
-            raise ValueError(f"unsupported pipeline operation {op}")
+            xt, yt, xe, ye = v["X_train"], v["y_train"], v["X_eval"], v["y_eval"]
+            lines.append("let stages: Vec<bml.ml.Stage> = []")
+            lines.append("stages.push(bml.ml.Stage.Scaler(bml.ml.StandardScaler {}))")
+            if op == "pipeline_scaler_logistic":
+                c = flit(float(opts["model"]["C"]), "f64")
+                tol = flit(float(opts["model"].get("tol", 1e-10)), "f64")
+                mi = int(opts["model"].get("max_iter", 1000))
+                lines.append(
+                    f"stages.push(bml.ml.Stage.Logistic(bml.ml.LogisticRegression {{ C: {c}, fit_intercept: true, max_iter: {mi}u64, tol: {tol} }}))"
+                )
+                lines.append("let pipe = bml.ml.Pipeline.new(stages)")
+                lines.append(f"let fp_before = pipe.fit({xt}, {yt})?")
+                lines.append("let before_pred = fp_before.predict(" + xe + ")?")
+                lines.append("let bytes = fp_before.to_bytes()")
+                lines.append("let fp = bml.ml.FittedPipeline.from_bytes(bytes)?")
+                lines.append(f"let predict = fp.predict({xe})?")
+                lines.append("let identical = predict.len() == before_pred.len()")
+                lines.append("for i in 0..predict.len() {")
+                lines.append("    if std.f64.to_bits(predict.get(i)?) != std.f64.to_bits(before_pred.get(i)?) { identical = false }")
+                lines.append("}")
+                lines.append("if !identical { fail bml.core.Error.InvalidConfig { code: 900 } }")
+                lines.append("let scaler_mean = fp.scaler_mean()?")
+                lines.append("let scaler_scale = fp.scaler_scale()?")
+                lines.append("let coef = fp.coefficients()?")
+                lines.append("let intercept = fp.intercept()?")
+                lines.append(f"let decision = fp.decision_function({xe})?")
+                lines.append(f"let proba = fp.predict_proba({xe})?")
+                lines.append(f"let score = fp.score({xe}, {ye})?")
+                outputs += [
+                    ("scaler_mean", "scaler_mean", "jvec_f64"),
+                    ("scaler_scale", "scaler_scale", "jvec_f64"),
+                    ("coef", "coef", "jrow_matrix_f64"),
+                    ("intercept", "intercept", "jsingleton_f64"),
+                    ("decision_function", "decision", "jvec_f64"),
+                    ("predict_proba", "proba", "jarray"),
+                    ("predict", "predict", "jvec_i64"),
+                    ("score", "score", "jf64"),
+                ]
+            elif op == "pipeline_scaler_ridge":
+                alpha = flit(float(opts["model"]["alpha"]), "f64")
+                lines.append(f"stages.push(bml.ml.Stage.Ridge(bml.ml.Ridge {{ alpha: {alpha}, fit_intercept: true }}))")
+                lines.append("let pipe = bml.ml.Pipeline.new(stages)")
+                lines.append(f"let fp_before = pipe.fit({xt}, {yt})?")
+                lines.append("let before_pred = fp_before.predict(" + xe + ")?")
+                lines.append("let bytes = fp_before.to_bytes()")
+                lines.append("let fp = bml.ml.FittedPipeline.from_bytes(bytes)?")
+                lines.append(f"let predict = fp.predict({xe})?")
+                lines.append("let identical = predict.len() == before_pred.len()")
+                lines.append("for i in 0..predict.len() {")
+                lines.append("    if std.f64.to_bits(predict.get(i)?) != std.f64.to_bits(before_pred.get(i)?) { identical = false }")
+                lines.append("}")
+                lines.append("if !identical { fail bml.core.Error.InvalidConfig { code: 900 } }")
+                lines.append("let scaler_mean = fp.scaler_mean()?")
+                lines.append("let scaler_scale = fp.scaler_scale()?")
+                lines.append("let coef = fp.coefficients()?")
+                lines.append("let intercept = fp.intercept()?")
+                lines.append(f"let score = fp.score({xe}, {ye})?")
+                outputs += [
+                    ("scaler_mean", "scaler_mean", "jvec_f64"),
+                    ("scaler_scale", "scaler_scale", "jvec_f64"),
+                    ("coef", "coef", "jvec_f64"),
+                    ("intercept", "intercept", "jf64"),
+                    ("predict", "predict", "jvec_f64"),
+                    ("score", "score", "jf64"),
+                ]
+            else:
+                raise ValueError(f"unsupported pipeline operation {op}")
     elif module == "linalg":
         a = v.get("a", v.get("X"))
         if op == "solve":
@@ -658,6 +742,54 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("x_tall", "x_tall", "jarray"),
                 ("x_wide", "x_wide", "jarray"),
             ]
+        elif op == "qr_svd_tall_panel":
+            sr0 = int(opts["seam_r0"])
+            nn = int(opts["n"])
+            lines.append(f"let a_tall = build_tall_qr_matrix({v['u_m']}, {v['v_n']})?")
+            lines.append("let qr_res = bml.linalg.qr(a_tall)?")
+            lines.append("let (q_canon, r_canon) = canonicalize_qr_pos_diag(qr_res.q, qr_res.r)?")
+            lines.append(f"let q_seam_12x18 = submatrix_f64(q_canon, {sr0}u64, 0u64, 12u64, {nn}u64)?")
+            lines.append("let svd_res = bml.linalg.svd(a_tall)?")
+            lines.append(f"let ls_res = bml.linalg.lstsq(a_tall, {v['rhs']})?")
+            outputs += [
+                ("r_canon", "r_canon", "jarray"),
+                ("q_seam_12x18", "q_seam_12x18", "jarray"),
+                ("svd_s", "svd_res.s", "jvec_f64"),
+                ("lstsq_sol", "ls_res.solution", "jvec_f64"),
+                ("rank", "ls_res.rank", "ju64"),
+            ]
+        elif op == "sqrtm_psd_rank_deficient":
+            lines.append(f"let sqrtm_psd = bml.linalg.sqrtm({v['a_psd']})?")
+            lines.append(f"let sqrtm_zero = bml.linalg.sqrtm({v['a_zero']})?")
+            lines.append(f"let sqrtm_nonsym_r3 = bml.linalg.sqrtm({v['a_nonsym_r3']})?")
+            lines.append(f"let sr2 = bml.linalg.sqrtm({v['a_nonsym_r2']})?")
+            lines.append("let sqrtm_nonsym_r2_sq = sr2.matmul(sr2)?")
+            outputs += [
+                ("sqrtm_psd", "sqrtm_psd", "jarray"),
+                ("sqrtm_zero", "sqrtm_zero", "jarray"),
+                ("sqrtm_nonsym_r3", "sqrtm_nonsym_r3", "jarray"),
+                ("sqrtm_nonsym_r2_sq", "sqrtm_nonsym_r2_sq", "jarray"),
+            ]
+        elif op == "svd_tiny_spectrum":
+            t_mid = flit(float(opts["tol_mid"]), "f64")
+            t_tiny = flit(float(opts["tol_tiny"]), "f64")
+            lines.append(f"let fact = bml.linalg.svd({a})?")
+            lines.append(f"let fact_sub = bml.linalg.svd({v['a_sub']})?")
+            lines.append("let s = fact.s")
+            lines.append("let s_sub = fact_sub.s")
+            lines.append("let log10_vals: Vec<f64> = []")
+            lines.append("let ln10 = 10.0f64.ln()")
+            lines.append("for i in 0..s.len() { log10_vals.push((s.get(i)?).ln() / ln10) }")
+            lines.append("let log10_s = bml.array.Vector.from_f64(log10_vals)")
+            lines.append(f"let rank_mid = bml.linalg.matrix_rank({a}, {t_mid})?")
+            lines.append(f"let rank_tiny = bml.linalg.matrix_rank({a}, {t_tiny})?")
+            outputs += [
+                ("s", "s", "jvec_f64"),
+                ("s_sub", "s_sub", "jvec_f64"),
+                ("log10_s", "log10_s", "jvec_f64"),
+                ("rank_mid", "rank_mid", "ju64"),
+                ("rank_tiny", "rank_tiny", "ju64"),
+            ]
         else:
             raise ValueError(f"unsupported linalg operation {op}")
     elif module == "sci":
@@ -688,6 +820,19 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op == "log_softmax":
             lines.append(f"let out = bml.sci.log_softmax({v['v']})?")
             outputs.append(("out", "out", "jvec_f64"))
+        elif op == "special_nonfinite_poles":
+            lines.append("let ppf_vals: Vec<f64> = []")
+            lines.append(f"for i in 0..{v['p']}.len() {{ ppf_vals.push(bml.sci.normal_ppf({v['p']}.get(i)?)?) }}")
+            lines.append("let ppf = bml.array.Vector.from_f64(ppf_vals)")
+            lines.append("let lg_vals: Vec<f64> = []")
+            lines.append(f"for i in 0..{v['x_gamma']}.len() {{ lg_vals.push(bml.sci.lgamma({v['x_gamma']}.get(i)?)) }}")
+            lines.append("let lgamma = bml.array.Vector.from_f64(lg_vals)")
+            lines.append("let empty_logsumexp = bml.sci.logsumexp(bml.array.Vector.from_f64([]))")
+            outputs += [
+                ("ppf", "ppf", "jvec_f64"),
+                ("lgamma", "lgamma", "jvec_f64"),
+                ("empty_logsumexp", "empty_logsumexp", "jf64"),
+            ]
         elif op == "quantile":
             qs = opts.get("q", [])
             qlit = ", ".join(flit(float(q), "f64") for q in qs)
@@ -753,7 +898,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let ct = ca.transpose()?")
             lines.append("let transpose_nnz = ct.nnz()")
             lines.append("let transpose_dense = ct.to_dense()?")
-            lines.append("let csum = ca.add(cb.clone())?")
+            lines.append("let csum = ca.add(cb)?")
             lines.append("let sum_nnz = csum.nnz()")
             lines.append("let sum_dense = csum.to_dense()?")
             lines.append("let cdiff = ca.sub(cb)?")
@@ -781,10 +926,10 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op == "fft_real":
             n_sig = len(inputs["v"]["data"])
             n_rfft = n_sig // 2 + 1
-            lines.append(f"let bins = bml.sci.fft({v['v']}.clone())?")
+            lines.append(f"let bins = bml.sci.fft({v['v']})?")
             lines.append("let re_vals: Vec<f64> = []")
             lines.append("let im_vals: Vec<f64> = []")
-            lines.append("for z in bins.clone() { re_vals.push(z.re); im_vals.push(z.im) }")
+            lines.append("for z in bins { re_vals.push(z.re); im_vals.push(z.im) }")
             lines.append("let rre_vals: Vec<f64> = []")
             lines.append("let rim_vals: Vec<f64> = []")
             lines.append(f"for k in 0..{n_rfft}u64 {{ rre_vals.push(bins[k].re); rim_vals.push(bins[k].im) }}")
@@ -792,7 +937,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let fft_im = bml.array.Vector.from_f64(im_vals)")
             lines.append("let rfft_re = bml.array.Vector.from_f64(rre_vals)")
             lines.append("let rfft_im = bml.array.Vector.from_f64(rim_vals)")
-            lines.append(f"let magnitudes = bml.sci.fft_magnitudes({v['v']}.clone())?")
+            lines.append(f"let magnitudes = bml.sci.fft_magnitudes({v['v']})?")
             lines.append("let ifft_roundtrip = bml.sci.ifft_real(bins)?")
             outputs += [
                 ("fft_re", "fft_re", "jvec_f64"),
@@ -805,7 +950,7 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op == "fft_complex":
             lines.append("let cz: Vec<bml.sci.Complex> = []")
             lines.append(f"for i in 0..{v['re']}.len() {{ cz.push(bml.sci.Complex.new({v['re']}.get(i)?, {v['im']}.get(i)?)) }}")
-            lines.append("let fwd = bml.sci.fft_complex(cz.clone())?")
+            lines.append("let fwd = bml.sci.fft_complex(cz)?")
             lines.append("let inv = bml.sci.ifft_complex(cz)?")
             lines.append("let fre: Vec<f64> = []")
             lines.append("let fim: Vec<f64> = []")
@@ -827,7 +972,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append(f"let out = bml.sci.convolve({v['a']}, {v['b']})?")
             outputs.append(("out", "out", "jvec_f64"))
         elif op == "integrate_trapezoid":
-            lines.append(f"let integral = bml.sci.integrate_trapezoid({v['x']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let integral = bml.sci.integrate_trapezoid({v['x']}, {v['y']})?")
             lines.append(f"let cumulative = bml.sci.cumulative_trapezoid({v['x']}, {v['y']})?")
             outputs += [("integral", "integral", "jf64"), ("cumulative", "cumulative", "jvec_f64")]
         elif op == "integrate_simpson":
@@ -1009,7 +1154,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             ]
         elif op == "spatial_distances":
             lines.append(f"let pe = bml.sci.pdist({v['xa']}, .Euclidean)?")
-            lines.append("let sqe = bml.sci.squareform(pe.clone())?")
+            lines.append("let sqe = bml.sci.squareform(pe)?")
             lines.append(f"let psq = bml.sci.pdist({v['xa']}, .SqEuclidean)?")
             lines.append(f"let pman = bml.sci.pdist({v['xa']}, .Manhattan)?")
             lines.append(f"let pcos = bml.sci.pdist({v['xa']}, .Cosine)?")
@@ -1335,28 +1480,28 @@ def emit_case(fx: dict[str, Any]) -> str:
     elif module == "torch":
         lines.append("let s = bml.torch.Session.new()")
         if op in ("add", "sub", "mul", "matmul"):
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
-            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['b']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
+            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['b']})?")
             lines.append(f"let out_id = bml.torch.{op}(mut s, a_id, b_id)?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op in ("relu", "sigmoid", "tanh", "softmax_rows"):
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
             lines.append(f"let out_id = bml.torch.{op}(mut s, a_id)?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op in ("mse", "bce_with_logits"):
             k1, k2 = ("pred", "target") if op == "mse" else ("logits", "target")
-            lines.append(f"let p_id = bml.torch.Session.leaf(mut s, {v[k1]}.clone())?")
-            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v[k2]}.clone())?")
+            lines.append(f"let p_id = bml.torch.Session.leaf(mut s, {v[k1]})?")
+            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v[k2]})?")
             lines.append(f"let loss_id = bml.torch.{op}(mut s, p_id, t_id)?")
             lines.append("let lv = bml.torch.Session.tensor(s, loss_id)?")
             lines.append("let loss = lv.get(0u64, 0u64)?")
             outputs.append(("loss", "loss", "jf64"))
         elif op == "backward_chain":
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
-            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['b']}.clone())?")
-            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v['target']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
+            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['b']})?")
+            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v['target']})?")
             lines.append("let mul_id = bml.torch.mul(mut s, a_id, b_id)?")
             lines.append("let z_id = bml.torch.add(mut s, mul_id, a_id)?")
             lines.append("let loss_id = bml.torch.mse(mut s, z_id, t_id)?")
@@ -1367,10 +1512,10 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let grad_b = bml.torch.Session.grad(s, b_id)?")
             outputs += [("loss", "loss", "jf64"), ("grad_a", "grad_a", "jarray"), ("grad_b", "grad_b", "jarray")]
         elif op == "backward_matmul_relu":
-            lines.append(f"let A_id = bml.torch.Session.leaf(mut s, {v['A']}.clone())?")
-            lines.append(f"let W_id = bml.torch.Session.leaf(mut s, {v['W']}.clone())?")
-            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['bias']}.clone())?")
-            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v['target']}.clone())?")
+            lines.append(f"let A_id = bml.torch.Session.leaf(mut s, {v['A']})?")
+            lines.append(f"let W_id = bml.torch.Session.leaf(mut s, {v['W']})?")
+            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['bias']})?")
+            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v['target']})?")
             lines.append("let prod_id = bml.torch.matmul(mut s, A_id, W_id)?")
             lines.append("let shift_id = bml.torch.add(mut s, prod_id, b_id)?")
             lines.append("let out_id = bml.torch.relu(mut s, shift_id)?")
@@ -1383,8 +1528,8 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let grad_bias = bml.torch.Session.grad(s, b_id)?")
             outputs += [("loss", "loss", "jf64"), ("grad_A", "grad_A", "jarray"), ("grad_W", "grad_W", "jarray"), ("grad_bias", "grad_bias", "jarray")]
         elif op == "backward_softmax_mse":
-            lines.append(f"let logits_id = bml.torch.Session.leaf(mut s, {v['logits']}.clone())?")
-            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v['target']}.clone())?")
+            lines.append(f"let logits_id = bml.torch.Session.leaf(mut s, {v['logits']})?")
+            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v['target']})?")
             lines.append("let sm_id = bml.torch.softmax_rows(mut s, logits_id)?")
             lines.append("let loss_id = bml.torch.mse(mut s, sm_id, t_id)?")
             lines.append("bml.torch.Session.backward(mut s, loss_id)?")
@@ -1393,12 +1538,12 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let grad_logits = bml.torch.Session.grad(s, logits_id)?")
             outputs += [("loss", "loss", "jf64"), ("grad_logits", "grad_logits", "jarray")]
         elif op == "mlp_forward_backward":
-            lines.append(f"let x_id = bml.torch.Session.leaf(mut s, {v['X']}.clone())?")
-            lines.append(f"let w1_id = bml.torch.Session.param(mut s, {v['W1']}.clone())?")
-            lines.append(f"let b1_id = bml.torch.Session.param(mut s, {v['B1']}.clone())?")
-            lines.append(f"let w2_id = bml.torch.Session.param(mut s, {v['W2']}.clone())?")
-            lines.append(f"let b2_id = bml.torch.Session.param(mut s, {v['B2']}.clone())?")
-            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v['target']}.clone())?")
+            lines.append(f"let x_id = bml.torch.Session.leaf(mut s, {v['X']})?")
+            lines.append(f"let w1_id = bml.torch.Session.param(mut s, {v['W1']})?")
+            lines.append(f"let b1_id = bml.torch.Session.param(mut s, {v['B1']})?")
+            lines.append(f"let w2_id = bml.torch.Session.param(mut s, {v['W2']})?")
+            lines.append(f"let b2_id = bml.torch.Session.param(mut s, {v['B2']})?")
+            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v['target']})?")
             lines.append("let layers: Vec<bml.torch.Linear> = []")
             lines.append("layers.push(bml.torch.Linear { weight: w1_id, bias: b1_id, in_features: 2u64, out_features: 3u64 })")
             lines.append("layers.push(bml.torch.Linear { weight: w2_id, bias: b2_id, in_features: 3u64, out_features: 2u64 })")
@@ -1422,16 +1567,16 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("grad_B2", "grad_B2", "jarray"),
             ]
         elif op == "linear_forward":
-            lines.append(f"let x_id = bml.torch.Session.leaf(mut s, {v['X']}.clone())?")
-            lines.append(f"let w_id = bml.torch.Session.param(mut s, {v['W']}.clone())?")
-            lines.append(f"let b_id = bml.torch.Session.param(mut s, {v['bias']}.clone())?")
+            lines.append(f"let x_id = bml.torch.Session.leaf(mut s, {v['X']})?")
+            lines.append(f"let w_id = bml.torch.Session.param(mut s, {v['W']})?")
+            lines.append(f"let b_id = bml.torch.Session.param(mut s, {v['bias']})?")
             lines.append("let layer = bml.torch.Linear { weight: w_id, bias: b_id, in_features: 3u64, out_features: 2u64 }")
             lines.append("let out_id = bml.torch.Linear.forward(layer, mut s, x_id)?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op in ("sgd_two_steps", "adam_two_steps", "rmsprop_two_steps", "adagrad_two_steps", "adamw_two_steps"):
-            lines.append(f"let w_id = bml.torch.Session.param(mut s, {v['W0']}.clone())?")
-            lines.append(f"let b_id = bml.torch.Session.param(mut s, {v['b0']}.clone())?")
+            lines.append(f"let w_id = bml.torch.Session.param(mut s, {v['W0']})?")
+            lines.append(f"let b_id = bml.torch.Session.param(mut s, {v['b0']})?")
             lines.append("let params: Vec<u64> = []")
             lines.append("params.push(w_id)")
             lines.append("params.push(b_id)")
@@ -1440,7 +1585,7 @@ def emit_case(fx: dict[str, Any]) -> str:
                 mom = flit(float(opts["momentum"]), "f64")
                 wd = flit(float(opts["weight_decay"]), "f64")
                 lines.append(f"let opt = bml.torch.Sgd {{ lr: {lr}, momentum: {mom}, weight_decay: {wd} }}")
-                lines.append("let state = bml.torch.Sgd.init(opt, s, params.clone())")
+                lines.append("let state = bml.torch.Sgd.init(opt, s, params)")
             elif op == "adam_two_steps":
                 lr = flit(float(opts["lr"]), "f64")
                 b1 = flit(float(opts["beta1"]), "f64")
@@ -1448,7 +1593,7 @@ def emit_case(fx: dict[str, Any]) -> str:
                 eps = flit(float(opts["eps"]), "f64")
                 wd = flit(float(opts["weight_decay"]), "f64")
                 lines.append(f"let opt = bml.torch.Adam {{ lr: {lr}, beta1: {b1}, beta2: {b2}, eps: {eps}, weight_decay: {wd} }}")
-                lines.append("let state = bml.torch.Adam.init(opt, s, params.clone())")
+                lines.append("let state = bml.torch.Adam.init(opt, s, params)")
             elif op == "adamw_two_steps":
                 lr = flit(float(opts["lr"]), "f64")
                 b1 = flit(float(opts["beta1"]), "f64")
@@ -1456,41 +1601,41 @@ def emit_case(fx: dict[str, Any]) -> str:
                 eps = flit(float(opts["eps"]), "f64")
                 wd = flit(float(opts["weight_decay"]), "f64")
                 lines.append(f"let opt = bml.torch.AdamW {{ lr: {lr}, beta1: {b1}, beta2: {b2}, eps: {eps}, weight_decay: {wd} }}")
-                lines.append("let state = bml.torch.AdamW.init(opt, s, params.clone())")
+                lines.append("let state = bml.torch.AdamW.init(opt, s, params)")
             elif op == "rmsprop_two_steps":
                 lr = flit(float(opts["lr"]), "f64")
                 alpha = flit(float(opts["alpha"]), "f64")
                 eps = flit(float(opts["eps"]), "f64")
                 lines.append(f"let opt = bml.torch.Rmsprop {{ lr: {lr}, alpha: {alpha}, eps: {eps}, weight_decay: 0.0f64 }}")
-                lines.append("let state = bml.torch.Rmsprop.init(opt, s, params.clone())")
+                lines.append("let state = bml.torch.Rmsprop.init(opt, s, params)")
             else:
                 lr = flit(float(opts["lr"]), "f64")
                 eps = flit(float(opts["eps"]), "f64")
                 lines.append(f"let opt = bml.torch.Adagrad {{ lr: {lr}, eps: {eps}, weight_decay: 0.0f64 }}")
-                lines.append("let state = bml.torch.Adagrad.init(opt, s, params.clone())")
+                lines.append("let state = bml.torch.Adagrad.init(opt, s, params)")
             lines.append("for _ in 0..2u64 {")
-            lines.append(f"    let x_id = bml.torch.Session.leaf(mut s, {v['X']}.clone())?")
-            lines.append(f"    let y_id = bml.torch.Session.leaf(mut s, {v['y']}.clone())?")
+            lines.append(f"    let x_id = bml.torch.Session.leaf(mut s, {v['X']})?")
+            lines.append(f"    let y_id = bml.torch.Session.leaf(mut s, {v['y']})?")
             lines.append("    let prod_id = bml.torch.matmul(mut s, x_id, w_id)?")
             lines.append("    let pred_id = bml.torch.add(mut s, prod_id, b_id)?")
             lines.append("    let loss_id = bml.torch.mse(mut s, pred_id, y_id)?")
             lines.append("    bml.torch.Session.backward(mut s, loss_id)?")
             if op == "sgd_two_steps":
-                lines.append("    bml.torch.Sgd.step(opt, mut s, params.clone(), mut state)?")
+                lines.append("    bml.torch.Sgd.step(opt, mut s, params, mut state)?")
             elif op == "adam_two_steps":
-                lines.append("    bml.torch.Adam.step(opt, mut s, params.clone(), mut state)?")
+                lines.append("    bml.torch.Adam.step(opt, mut s, params, mut state)?")
             elif op == "adamw_two_steps":
-                lines.append("    bml.torch.AdamW.step(opt, mut s, params.clone(), mut state)?")
+                lines.append("    bml.torch.AdamW.step(opt, mut s, params, mut state)?")
             elif op == "rmsprop_two_steps":
-                lines.append("    bml.torch.Rmsprop.step(opt, mut s, params.clone(), mut state)?")
+                lines.append("    bml.torch.Rmsprop.step(opt, mut s, params, mut state)?")
             else:
-                lines.append("    bml.torch.Adagrad.step(opt, mut s, params.clone(), mut state)?")
+                lines.append("    bml.torch.Adagrad.step(opt, mut s, params, mut state)?")
             lines.append("    bml.torch.Session.zero_grad(mut s)")
             lines.append("}")
             lines.append("let W_final = bml.torch.Session.tensor(s, w_id)?")
             lines.append("let b_final = bml.torch.Session.tensor(s, b_id)?")
-            lines.append("let x_final = bml.torch.Session.leaf(mut s, " + v["X"] + ".clone())?")
-            lines.append("let y_final = bml.torch.Session.leaf(mut s, " + v["y"] + ".clone())?")
+            lines.append("let x_final = bml.torch.Session.leaf(mut s, " + v["X"] + ")?")
+            lines.append("let y_final = bml.torch.Session.leaf(mut s, " + v["y"] + ")?")
             lines.append("let prod_final = bml.torch.matmul(mut s, x_final, w_id)?")
             lines.append("let pred_final = bml.torch.add(mut s, prod_final, b_id)?")
             lines.append("let loss_final_id = bml.torch.mse(mut s, pred_final, y_final)?")
@@ -1498,62 +1643,62 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let loss = lv.get(0u64, 0u64)?")
             outputs += [("W", "W_final", "jarray"), ("b", "b_final", "jarray"), ("loss", "loss", "jf64")]
         elif op in ("exp", "log", "sqrt", "neg", "abs"):
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
             lines.append(f"let out_id = bml.torch.{op}(mut s, a_id)?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op == "power":
             exponent = flit(float(opts["exponent"]), "f64")
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
             lines.append(f"let out_id = bml.torch.power(mut s, a_id, {exponent})?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op == "clamp":
             lo = flit(float(opts["lo"]), "f64")
             hi = flit(float(opts["hi"]), "f64")
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
             lines.append(f"let out_id = bml.torch.clamp(mut s, a_id, {lo}, {hi})?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op == "div":
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
-            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['b']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
+            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['b']})?")
             lines.append("let out_id = bml.torch.div(mut s, a_id, b_id)?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op in ("sum_all", "mean_all", "sum_axis0", "mean_axis0", "sum_axis1", "mean_axis1", "transpose"):
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
             lines.append(f"let out_id = bml.torch.{op}(mut s, a_id)?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op == "reshape":
             r = int(opts["rows"]); c = int(opts["cols"])
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
             lines.append(f"let out_id = bml.torch.reshape(mut s, a_id, {r}u64, {c}u64)?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op in ("slice_rows", "slice_cols"):
             st = int(opts["start"]); en = int(opts["end"])
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
             lines.append(f"let out_id = bml.torch.{op}(mut s, a_id, {st}u64, {en}u64)?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op == "get_elem":
             r = int(opts["row"]); c = int(opts["col"])
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
             lines.append(f"let out_id = bml.torch.get_elem(mut s, a_id, {r}u64, {c}u64)?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op == "set_elem":
             r = int(opts["row"]); c = int(opts["col"]); val = flit(float(opts["value"]), "f64")
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
             lines.append(f"let v_id = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(1u64, 1u64, [{val}])?)?")
             lines.append(f"let out_id = bml.torch.set_elem(mut s, a_id, {r}u64, {c}u64, v_id)?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op == "cross_entropy_logits":
-            lines.append(f"let z_id = bml.torch.Session.param(mut s, {v['logits']}.clone())?")
-            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v['targets']}.clone())?")
+            lines.append(f"let z_id = bml.torch.Session.param(mut s, {v['logits']})?")
+            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v['targets']})?")
             lines.append("let loss_id = bml.torch.cross_entropy_logits(mut s, z_id, t_id)?")
             lines.append("bml.torch.Session.backward(mut s, loss_id)?")
             lines.append("let lv = bml.torch.Session.tensor(s, loss_id)?")
@@ -1562,39 +1707,39 @@ def emit_case(fx: dict[str, Any]) -> str:
             outputs += [("loss", "loss", "jf64"), ("grad_logits", "grad_logits", "jarray")]
         elif op == "layer_norm":
             eps = flit(float(opts.get("eps", 1e-5)), "f64")
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
             lines.append(f"let out_id = bml.torch.layer_norm(mut s, a_id, {eps})?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op == "layer_norm_affine":
             eps = flit(float(opts.get("eps", 1e-5)), "f64")
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
-            lines.append(f"let g_id = bml.torch.Session.leaf(mut s, {v['gamma']}.clone())?")
-            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['beta']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
+            lines.append(f"let g_id = bml.torch.Session.leaf(mut s, {v['gamma']})?")
+            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['beta']})?")
             lines.append(f"let out_id = bml.torch.layer_norm_affine(mut s, a_id, g_id, b_id, {eps})?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op == "batch_norm_train":
             eps = flit(float(opts.get("eps", 1e-5)), "f64")
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
-            lines.append(f"let g_id = bml.torch.Session.leaf(mut s, {v['gamma']}.clone())?")
-            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['beta']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
+            lines.append(f"let g_id = bml.torch.Session.leaf(mut s, {v['gamma']})?")
+            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['beta']})?")
             lines.append(f"let out_id = bml.torch.batch_norm_train(mut s, a_id, g_id, b_id, {eps})?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op == "batch_norm_infer":
             eps = flit(float(opts.get("eps", 1e-5)), "f64")
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
-            lines.append(f"let g_id = bml.torch.Session.leaf(mut s, {v['gamma']}.clone())?")
-            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['beta']}.clone())?")
-            lines.append(f"let m_id = bml.torch.Session.leaf(mut s, {v['mean']}.clone())?")
-            lines.append(f"let v_id2 = bml.torch.Session.leaf(mut s, {v['var']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
+            lines.append(f"let g_id = bml.torch.Session.leaf(mut s, {v['gamma']})?")
+            lines.append(f"let b_id = bml.torch.Session.leaf(mut s, {v['beta']})?")
+            lines.append(f"let m_id = bml.torch.Session.leaf(mut s, {v['mean']})?")
+            lines.append(f"let v_id2 = bml.torch.Session.leaf(mut s, {v['var']})?")
             lines.append(f"let out_id = bml.torch.batch_norm_infer(mut s, a_id, g_id, b_id, m_id, v_id2, {eps})?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
         elif op == "dropout_with_mask":
-            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']}.clone())?")
-            lines.append(f"let m_id = bml.torch.Session.leaf(mut s, {v['mask']}.clone())?")
+            lines.append(f"let a_id = bml.torch.Session.leaf(mut s, {v['a']})?")
+            lines.append(f"let m_id = bml.torch.Session.leaf(mut s, {v['mask']})?")
             lines.append("let out_id = bml.torch.dropout_with_mask(mut s, a_id, m_id)?")
             lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
             outputs.append(("out", "out", "jarray"))
@@ -1967,7 +2112,7 @@ def emit_case(fx: dict[str, Any]) -> str:
     elif module == "statsmodels":
         ai = "true" if opts.get("add_intercept", True) else "false"
         if op == "diagnostics_influence":
-            lines.append(f"let ols = bml.statsmodels.Ols.fit(bml.statsmodels.Ols {{ add_intercept: {ai} }}, {v['X']}.clone(), {v['y']})?")
+            lines.append(f"let ols = bml.statsmodels.Ols.fit(bml.statsmodels.Ols {{ add_intercept: {ai} }}, {v['X']}, {v['y']})?")
             lines.append(f"let diag = ols.diagnostics({v['X']})?")
             lines.append("let leverage = diag.leverage()")
             lines.append("let standardized_residuals = diag.standardized_residuals()")
@@ -1980,11 +2125,11 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("cooks_distance", "cooks_distance", "jvec_f64"),
             ]
         elif op == "diagnostics_dw_jb_bp_vif":
-            lines.append(f"let ols = bml.statsmodels.Ols.fit(bml.statsmodels.Ols {{ add_intercept: {ai} }}, {v['X']}.clone(), {v['y']})?")
+            lines.append(f"let ols = bml.statsmodels.Ols.fit(bml.statsmodels.Ols {{ add_intercept: {ai} }}, {v['X']}, {v['y']})?")
             lines.append("let resid = ols.residuals()")
-            lines.append("let dw = bml.statsmodels.durbin_watson(resid.clone())?")
-            lines.append("let jb = bml.statsmodels.jarque_bera(resid.clone())?")
-            lines.append(f"let bp = bml.statsmodels.breusch_pagan(resid, {v['X']}.clone(), {ai})?")
+            lines.append("let dw = bml.statsmodels.durbin_watson(resid)?")
+            lines.append("let jb = bml.statsmodels.jarque_bera(resid)?")
+            lines.append(f"let bp = bml.statsmodels.breusch_pagan(resid, {v['X']}, {ai})?")
             lines.append(f"let vif = bml.statsmodels.variance_inflation_factors({v['X']})?")
             outputs += [
                 ("durbin_watson", "dw", "jf64"),
@@ -1999,7 +2144,7 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("vif", "vif", "jvec_f64"),
             ]
         elif op == "diagnostics_hc":
-            lines.append(f"let ols = bml.statsmodels.Ols.fit(bml.statsmodels.Ols {{ add_intercept: {ai} }}, {v['X']}.clone(), {v['y']})?")
+            lines.append(f"let ols = bml.statsmodels.Ols.fit(bml.statsmodels.Ols {{ add_intercept: {ai} }}, {v['X']}, {v['y']})?")
             lines.append("let resid = ols.residuals()")
             lines.append(f"let n_r = {v['X']}.rows()")
             lines.append(f"let p_c = {v['X']}.cols()")
@@ -2009,11 +2154,11 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append(f"    for j in 0..p_c {{ d_vals.push({v['X']}.get(i, j)?) }}")
             lines.append("}")
             lines.append("let design = bml.array.Array.from_f64(n_r, p_c + 1u64, d_vals)?")
-            lines.append("let hc0_cov = bml.statsmodels.hc_covariance(resid.clone(), design.clone(), bml.statsmodels.HcKind.Hc0)?")
-            lines.append("let hc3_cov = bml.statsmodels.hc_covariance(resid.clone(), design.clone(), bml.statsmodels.HcKind.Hc3)?")
-            lines.append("let hc0_bse = bml.statsmodels.hc_bse(resid.clone(), design.clone(), bml.statsmodels.HcKind.Hc0)?")
-            lines.append("let hc1_bse = bml.statsmodels.hc_bse(resid.clone(), design.clone(), bml.statsmodels.HcKind.Hc1)?")
-            lines.append("let hc2_bse = bml.statsmodels.hc_bse(resid.clone(), design.clone(), bml.statsmodels.HcKind.Hc2)?")
+            lines.append("let hc0_cov = bml.statsmodels.hc_covariance(resid, design, bml.statsmodels.HcKind.Hc0)?")
+            lines.append("let hc3_cov = bml.statsmodels.hc_covariance(resid, design, bml.statsmodels.HcKind.Hc3)?")
+            lines.append("let hc0_bse = bml.statsmodels.hc_bse(resid, design, bml.statsmodels.HcKind.Hc0)?")
+            lines.append("let hc1_bse = bml.statsmodels.hc_bse(resid, design, bml.statsmodels.HcKind.Hc1)?")
+            lines.append("let hc2_bse = bml.statsmodels.hc_bse(resid, design, bml.statsmodels.HcKind.Hc2)?")
             lines.append("let hc3_bse = bml.statsmodels.hc_bse(resid, design, bml.statsmodels.HcKind.Hc3)?")
             outputs += [
                 ("hc0_cov", "hc0_cov", "jarray"),
@@ -2066,7 +2211,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             ha = flit(float(opts["holt_alpha"]), "f64")
             hb = flit(float(opts["holt_beta"]), "f64")
             st = int(opts["steps"])
-            lines.append(f"let ses = bml.statsmodels.SimpleExpSmoothing.fit_fixed(bml.statsmodels.SimpleExpSmoothing {{}}, {v['y']}.clone(), {sa})?")
+            lines.append(f"let ses = bml.statsmodels.SimpleExpSmoothing.fit_fixed(bml.statsmodels.SimpleExpSmoothing {{}}, {v['y']}, {sa})?")
             lines.append(f"let ses_fc = ses.forecast({st}u64)?")
             lines.append(f"let holt = bml.statsmodels.Holt.fit_fixed(bml.statsmodels.Holt {{}}, {v['y']}, {ha}, {hb})?")
             lines.append(f"let holt_fc = holt.forecast({st}u64)?")
@@ -2115,8 +2260,8 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op == "acf_pacf_ljung_box":
             nl = int(opts["nlags"])
             lbl = int(opts["lb_lags"])
-            lines.append(f"let acf_v = bml.statsmodels.acf({v['y']}.clone(), {nl}u64)?")
-            lines.append(f"let pacf_v = bml.statsmodels.pacf({v['y']}.clone(), {nl}u64)?")
+            lines.append(f"let acf_v = bml.statsmodels.acf({v['y']}, {nl}u64)?")
+            lines.append(f"let pacf_v = bml.statsmodels.pacf({v['y']}, {nl}u64)?")
             lines.append(f"let lb = bml.statsmodels.ljung_box({v['y']}, {lbl}u64)?")
             outputs += [
                 ("acf", "acf_v", "jvec_f64"),
@@ -2126,7 +2271,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             ]
         elif op == "adfuller":
             lg = int(opts["lags"])
-            lines.append(f"let adf_c = bml.statsmodels.adfuller({v['y']}.clone(), {lg}u64, bml.statsmodels.ArTrend.Constant)?")
+            lines.append(f"let adf_c = bml.statsmodels.adfuller({v['y']}, {lg}u64, bml.statsmodels.ArTrend.Constant)?")
             lines.append(f"let adf_ct = bml.statsmodels.adfuller({v['y']}, {lg}u64, bml.statsmodels.ArTrend.ConstantTrend)?")
             outputs += [
                 ("c_stat", "adf_c.statistic()", "jf64"),
@@ -2224,9 +2369,9 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op == "var_fit_two_lags_forecast":
             lags = int(opts["lags"]); steps = int(opts["steps"])
             alpha_v = flit(float(opts["alpha"]), "f64")
-            lines.append(f"let res = bml.statsmodels.Var {{ lags: {lags}u64, trend: bml.statsmodels.VarTrend.Constant }}.fit({v['Y']}.clone())?")
-            lines.append(f"let fc = res.forecast({v['y_init']}.clone(), {steps}u64)?")
-            lines.append(f"let fi = res.forecast_interval({v['y_init']}.clone(), {steps}u64, {alpha_v})?")
+            lines.append(f"let res = bml.statsmodels.Var {{ lags: {lags}u64, trend: bml.statsmodels.VarTrend.Constant }}.fit({v['Y']})?")
+            lines.append(f"let fc = res.forecast({v['y_init']}, {steps}u64)?")
+            lines.append(f"let fi = res.forecast_interval({v['y_init']}, {steps}u64, {alpha_v})?")
             lines.append("let comp = res.companion_matrix()?")
             lines.append("let mods = res.root_moduli()?")
             lines.append("let stab = if res.is_stable()? { 1u64 } else { 0u64 }")
@@ -2250,7 +2395,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             ]
         elif op == "var_irf_fevd":
             lags = int(opts["lags"]); ip = int(opts["irf_periods"]); fp = int(opts["fevd_periods"])
-            lines.append(f"let res = bml.statsmodels.Var {{ lags: {lags}u64, trend: bml.statsmodels.VarTrend.Constant }}.fit({v['Y']}.clone())?")
+            lines.append(f"let res = bml.statsmodels.Var {{ lags: {lags}u64, trend: bml.statsmodels.VarTrend.Constant }}.fit({v['Y']})?")
             lines.append(f"let ir = res.irf({ip}u64)?")
             lines.append(f"let fd = res.fevd({fp}u64)?")
             outputs += [
@@ -2263,7 +2408,7 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op in ("var_select_order_trend_c", "var_select_order_trend_n"):
             ml = int(opts["maxlags"])
             tr = "Constant" if op.endswith("_c") else "None"
-            lines.append(f"let sel = bml.statsmodels.Var.select_order({v['Y']}.clone(), {ml}u64, bml.statsmodels.VarTrend.{tr})?")
+            lines.append(f"let sel = bml.statsmodels.Var.select_order({v['Y']}, {ml}u64, bml.statsmodels.VarTrend.{tr})?")
             outputs += [
                 ("aic_scores", "sel.aic_scores()", "jvec_f64"),
                 ("bic_scores", "sel.bic_scores()", "jvec_f64"),
@@ -2277,10 +2422,10 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op == "var_trend_ct_and_ctt":
             lags = int(opts["lags"]); steps = int(opts["steps"])
             alpha_v = flit(float(opts["alpha"]), "f64")
-            lines.append(f"let rct = bml.statsmodels.Var {{ lags: {lags}u64, trend: bml.statsmodels.VarTrend.ConstantTrend }}.fit({v['Y']}.clone())?")
-            lines.append(f"let rctt = bml.statsmodels.Var {{ lags: {lags}u64, trend: bml.statsmodels.VarTrend.ConstantTrendQuad }}.fit({v['Y']}.clone())?")
-            lines.append(f"let fict = rct.forecast_interval({v['y_init']}.clone(), {steps}u64, {alpha_v})?")
-            lines.append(f"let fictt = rctt.forecast_interval({v['y_init']}.clone(), {steps}u64, {alpha_v})?")
+            lines.append(f"let rct = bml.statsmodels.Var {{ lags: {lags}u64, trend: bml.statsmodels.VarTrend.ConstantTrend }}.fit({v['Y']})?")
+            lines.append(f"let rctt = bml.statsmodels.Var {{ lags: {lags}u64, trend: bml.statsmodels.VarTrend.ConstantTrendQuad }}.fit({v['Y']})?")
+            lines.append(f"let fict = rct.forecast_interval({v['y_init']}, {steps}u64, {alpha_v})?")
+            lines.append(f"let fictt = rctt.forecast_interval({v['y_init']}, {steps}u64, {alpha_v})?")
             outputs += [
                 ("ct_params", "rct.params()", "jarray"),
                 ("ct_forecast", "fict.mean()", "jarray"),
@@ -2297,10 +2442,10 @@ def emit_case(fx: dict[str, Any]) -> str:
             lnk = str(opts["link"])
             cs = str(opts["cov_struct"])
             lines.append(
-                f"let res = bml.statsmodels.Gee {{ family: bml.statsmodels.GlmFamily.{fam}, link: bml.statsmodels.GlmLink.{lnk}, cov_struct: bml.statsmodels.GeeCovStruct.{cs}, add_intercept: {ai}, max_iter: 200u64, tol: 1.0e-12f64 }}.fit({v['X']}.clone(), {v['y']}.clone(), {v['groups']}.clone())?"
+                f"let res = bml.statsmodels.Gee {{ family: bml.statsmodels.GlmFamily.{fam}, link: bml.statsmodels.GlmLink.{lnk}, cov_struct: bml.statsmodels.GeeCovStruct.{cs}, add_intercept: {ai}, max_iter: 200u64, tol: 1.0e-12f64 }}.fit({v['X']}, {v['y']}, {v['groups']})?"
             )
             lines.append(f"let ci = res.conf_int({alpha_v})?")
-            lines.append(f"let pred = res.predict({v['X_new']}.clone())?")
+            lines.append(f"let pred = res.predict({v['X_new']})?")
             outputs += [
                 ("params", "res.params()", "jvec_f64"),
                 ("bse", "res.bse()", "jvec_f64"),
@@ -2318,10 +2463,10 @@ def emit_case(fx: dict[str, Any]) -> str:
             alpha_v = flit(float(opts["alpha"]), "f64")
             reml_flag = "true" if opts.get("reml", True) else "false"
             lines.append(
-                f"let res = bml.statsmodels.MixedLm {{ add_intercept: {ai}, reml: {reml_flag}, max_iter: 200u64, tol: 1.0e-10f64 }}.fit({v['X']}.clone(), {v['y']}.clone(), {v['groups']}.clone())?"
+                f"let res = bml.statsmodels.MixedLm {{ add_intercept: {ai}, reml: {reml_flag}, max_iter: 200u64, tol: 1.0e-10f64 }}.fit({v['X']}, {v['y']}, {v['groups']})?"
             )
             lines.append(f"let ci = res.conf_int({alpha_v})?")
-            lines.append(f"let pred = res.predict({v['X_new']}.clone())?")
+            lines.append(f"let pred = res.predict({v['X_new']})?")
             outputs += [
                 ("fe_params", "res.fe_params()", "jvec_f64"),
                 ("bse_fe", "res.bse_fe()", "jvec_f64"),
@@ -2337,29 +2482,29 @@ def emit_case(fx: dict[str, Any]) -> str:
             ]
         else:
             if op == "ols":
-                lines.append(f"let fitted = bml.statsmodels.Ols.fit(bml.statsmodels.Ols {{ add_intercept: {ai} }}, {v['X']}.clone(), {v['y']}.clone())?")
+                lines.append(f"let fitted = bml.statsmodels.Ols.fit(bml.statsmodels.Ols {{ add_intercept: {ai} }}, {v['X']}, {v['y']})?")
             elif op == "wls":
-                lines.append(f"let fitted = bml.statsmodels.Wls.fit(bml.statsmodels.Wls {{ add_intercept: {ai} }}, {v['X']}.clone(), {v['y']}.clone(), {v['weights']}.clone())?")
+                lines.append(f"let fitted = bml.statsmodels.Wls.fit(bml.statsmodels.Wls {{ add_intercept: {ai} }}, {v['X']}, {v['y']}, {v['weights']})?")
             elif op == "gls":
-                lines.append(f"let fitted = bml.statsmodels.Gls.fit(bml.statsmodels.Gls {{ add_intercept: {ai} }}, {v['X']}.clone(), {v['y']}.clone(), {v['sigma']}.clone())?")
+                lines.append(f"let fitted = bml.statsmodels.Gls.fit(bml.statsmodels.Gls {{ add_intercept: {ai} }}, {v['X']}, {v['y']}, {v['sigma']})?")
             elif op == "logit":
                 tol = flit(float(opts.get("tol", 1e-9)), "f64")
                 mi = int(opts.get("max_iter", 100))
-                lines.append(f"let fitted = bml.statsmodels.Logit.fit(bml.statsmodels.Logit {{ add_intercept: {ai}, max_iter: {mi}u64, tol: {tol} }}, {v['X']}.clone(), {v['y']}.clone())?")
+                lines.append(f"let fitted = bml.statsmodels.Logit.fit(bml.statsmodels.Logit {{ add_intercept: {ai}, max_iter: {mi}u64, tol: {tol} }}, {v['X']}, {v['y']})?")
             elif op == "poisson":
                 tol = flit(float(opts.get("tol", 1e-9)), "f64")
                 mi = int(opts.get("max_iter", 100))
-                lines.append(f"let fitted = bml.statsmodels.Poisson.fit(bml.statsmodels.Poisson {{ add_intercept: {ai}, max_iter: {mi}u64, tol: {tol} }}, {v['X']}.clone(), {v['y']}.clone())?")
+                lines.append(f"let fitted = bml.statsmodels.Poisson.fit(bml.statsmodels.Poisson {{ add_intercept: {ai}, max_iter: {mi}u64, tol: {tol} }}, {v['X']}, {v['y']})?")
             elif op == "probit":
                 tol = flit(float(opts.get("tol", 1e-9)), "f64")
                 mi = int(opts.get("max_iter", 100))
-                lines.append(f"let fitted = bml.statsmodels.Probit.fit(bml.statsmodels.Probit {{ add_intercept: {ai}, max_iter: {mi}u64, tol: {tol} }}, {v['X']}.clone(), {v['y']}.clone())?")
+                lines.append(f"let fitted = bml.statsmodels.Probit.fit(bml.statsmodels.Probit {{ add_intercept: {ai}, max_iter: {mi}u64, tol: {tol} }}, {v['X']}, {v['y']})?")
             elif op == "negative_binomial":
                 tol = flit(float(opts.get("tol", 1e-9)), "f64")
                 mi = int(opts.get("max_iter", 200))
                 alpha_nb = flit(float(opts.get("alpha", 1.0)), "f64")
                 lines.append(
-                    f"let fitted = bml.statsmodels.NegativeBinomial.fit(bml.statsmodels.NegativeBinomial {{ add_intercept: {ai}, max_iter: {mi}u64, tol: {tol}, alpha: {alpha_nb} }}, {v['X']}.clone(), {v['y']}.clone())?"
+                    f"let fitted = bml.statsmodels.NegativeBinomial.fit(bml.statsmodels.NegativeBinomial {{ add_intercept: {ai}, max_iter: {mi}u64, tol: {tol}, alpha: {alpha_nb} }}, {v['X']}, {v['y']})?"
                 )
             elif op in ("glm", "glm_offset"):
                 fam = str(opts["family"])
@@ -2371,11 +2516,11 @@ def emit_case(fx: dict[str, Any]) -> str:
                     f"let model = bml.statsmodels.Glm {{ family: bml.statsmodels.GlmFamily.{fam}, link: bml.statsmodels.GlmLink.{lnk}, add_intercept: {ai}, max_iter: {mi}u64, tol: {tol}, alpha_nb: {alpha_nb} }}"
                 )
                 if op == "glm":
-                    lines.append(f"let fitted = bml.statsmodels.Glm.fit(model, {v['X']}.clone(), {v['y']}.clone())?")
+                    lines.append(f"let fitted = bml.statsmodels.Glm.fit(model, {v['X']}, {v['y']})?")
                 else:
-                    off_expr = f"{v['offset']}.clone()" if "offset" in v else "bml.array.Vector.from_f64([])"
-                    exp_expr = f"{v['exposure']}.clone()" if "exposure" in v else "bml.array.Vector.from_f64([])"
-                    lines.append(f"let fitted = bml.statsmodels.Glm.fit_offset(model, {v['X']}.clone(), {v['y']}.clone(), {off_expr}, {exp_expr})?")
+                    off_expr = f"{v['offset']}" if "offset" in v else "bml.array.Vector.from_f64([])"
+                    exp_expr = f"{v['exposure']}" if "exposure" in v else "bml.array.Vector.from_f64([])"
+                    lines.append(f"let fitted = bml.statsmodels.Glm.fit_offset(model, {v['X']}, {v['y']}, {off_expr}, {exp_expr})?")
             else:
                 raise ValueError(f"unsupported statsmodels operation {op}")
             method_map = {
@@ -2417,30 +2562,30 @@ def emit_case(fx: dict[str, Any]) -> str:
         if op == "knn_classifier":
             k = int(opts["k"])
             lines.append(f"let model = bml.ml.KNeighborsClassifier {{ k: {k}u64 }}")
-            lines.append(f"let fitted = model.fit({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
             lines.append("let classes = fitted.classes()")
-            lines.append(f"let proba = fitted.predict_proba({v['X_eval']}.clone())?")
-            lines.append(f"let predict = fitted.predict({v['X_eval']}.clone())?")
-            lines.append(f"let score = fitted.score({v['X_eval']}.clone(), {v['y_eval']}.clone())?")
+            lines.append(f"let proba = fitted.predict_proba({v['X_eval']})?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
+            lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
             outputs += [("classes", "classes", "jvec_i64"), ("predict_proba", "proba", "jarray"), ("predict", "predict", "jvec_i64"), ("score", "score", "jf64")]
         elif op == "knn_regressor":
             k = int(opts["k"])
             lines.append(f"let model = bml.ml.KNeighborsRegressor {{ k: {k}u64 }}")
-            lines.append(f"let fitted = model.fit({v['X']}.clone(), {v['y']}.clone())?")
-            lines.append(f"let predict = fitted.predict({v['X_eval']}.clone())?")
-            lines.append(f"let score = fitted.score({v['X_eval']}.clone(), {v['y_eval']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
+            lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
             outputs += [("predict", "predict", "jvec_f64"), ("score", "score", "jf64")]
         elif op == "gaussian_nb":
             vs = flit(float(opts.get("var_smoothing", 1e-9)), "f64")
             lines.append(f"let model = bml.ml.GaussianNB {{ var_smoothing: {vs} }}")
-            lines.append(f"let fitted = model.fit({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
             lines.append("let classes = fitted.classes()")
             lines.append("let theta = fitted.theta()?")
             lines.append("let var = fitted.var()?")
             lines.append("let class_prior = fitted.class_prior()")
-            lines.append(f"let proba = fitted.predict_proba({v['X_eval']}.clone())?")
-            lines.append(f"let predict = fitted.predict({v['X_eval']}.clone())?")
-            lines.append(f"let score = fitted.score({v['X_eval']}.clone(), {v['y_eval']}.clone())?")
+            lines.append(f"let proba = fitted.predict_proba({v['X_eval']})?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
+            lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
             outputs += [
                 ("classes", "classes", "jvec_i64"),
                 ("theta", "theta", "jarray"),
@@ -2454,13 +2599,13 @@ def emit_case(fx: dict[str, Any]) -> str:
             alpha = flit(float(opts.get("alpha", 1.0)), "f64")
             cls = "MultinomialNB" if op == "multinomial_nb" else "BernoulliNB"
             lines.append(f"let model = bml.ml.{cls} {{ alpha: {alpha} }}")
-            lines.append(f"let fitted = model.fit({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
             lines.append("let classes = fitted.classes()")
             lines.append("let feature_log_prob = fitted.feature_log_prob()?")
             lines.append("let class_log_prior = fitted.class_log_prior()")
-            lines.append(f"let proba = fitted.predict_proba({v['X_eval']}.clone())?")
-            lines.append(f"let predict = fitted.predict({v['X_eval']}.clone())?")
-            lines.append(f"let score = fitted.score({v['X_eval']}.clone(), {v['y_eval']}.clone())?")
+            lines.append(f"let proba = fitted.predict_proba({v['X_eval']})?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
+            lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
             outputs += [
                 ("classes", "classes", "jvec_i64"),
                 ("feature_log_prob", "feature_log_prob", "jarray"),
@@ -2472,13 +2617,13 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op == "pca":
             k = int(opts.get("n_components", 0))
             lines.append(f"let model = bml.ml.PCA {{ n_components: {k}u64 }}")
-            lines.append(f"let fitted = model.fit({v['X']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']})?")
             lines.append("let mean = fitted.mean()")
             lines.append("let components = fitted.components()?")
             lines.append("let explained_variance = fitted.explained_variance()")
             lines.append("let explained_variance_ratio = fitted.explained_variance_ratio()")
-            lines.append(f"let z = fitted.transform({v['X']}.clone())?")
-            lines.append("let inv = fitted.inverse_transform(z.clone())?")
+            lines.append(f"let z = fitted.transform({v['X']})?")
+            lines.append("let inv = fitted.inverse_transform(z)?")
             outputs += [
                 ("mean", "mean", "jvec_f64"),
                 ("components", "components", "jarray"),
@@ -2489,18 +2634,18 @@ def emit_case(fx: dict[str, Any]) -> str:
             ]
         elif op == "decision_tree_classifier":
             lines.append("let model = bml.ml.DecisionTreeClassifier { criterion: 0u64, max_depth: 2u64, min_samples_split: 2u64, min_samples_leaf: 1u64 }")
-            lines.append(f"let fitted = model.fit({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
             lines.append("let classes = fitted.classes()")
-            lines.append(f"let predict = fitted.predict({v['X_eval']}.clone())?")
-            lines.append(f"let score = fitted.score({v['X_eval']}.clone(), {v['y_eval']}.clone())?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
+            lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
             lines.append("let depth = fitted.depth().to_i64()")
             lines.append("let n_leaves = fitted.n_leaves().to_i64()")
             outputs += [("classes", "classes", "jvec_i64"), ("predict", "predict", "jvec_i64"), ("score", "score", "jf64"), ("depth", "depth", "ji64"), ("n_leaves", "n_leaves", "ji64")]
         elif op == "decision_tree_regressor":
             lines.append("let model = bml.ml.DecisionTreeRegressor { max_depth: 2u64, min_samples_split: 2u64, min_samples_leaf: 1u64 }")
-            lines.append(f"let fitted = model.fit({v['X']}.clone(), {v['y']}.clone())?")
-            lines.append(f"let predict = fitted.predict({v['X_eval']}.clone())?")
-            lines.append(f"let score = fitted.score({v['X_eval']}.clone(), {v['y_eval']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
+            lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
             lines.append("let depth = fitted.depth().to_i64()")
             lines.append("let n_leaves = fitted.n_leaves().to_i64()")
             outputs += [("predict", "predict", "jvec_f64"), ("score", "score", "jf64"), ("depth", "depth", "ji64"), ("n_leaves", "n_leaves", "ji64")]
@@ -2510,15 +2655,15 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append(f"let model = bml.ml.KFold {{ n_splits: {ns}u64, shuffle: {sh}, seed: 0u64 }}")
             lines.append("let folds = bml.ml.KFold.split(model, 10u64)?")
             for i in range(ns):
-                lines.append(f"let fold{i}_train = folds[{i}u64].train_indices.clone()")
-                lines.append(f"let fold{i}_test = folds[{i}u64].test_indices.clone()")
+                lines.append(f"let fold{i}_train = folds[{i}u64].train_indices")
+                lines.append(f"let fold{i}_test = folds[{i}u64].test_indices")
                 outputs.append((f"fold{i}_train", f"fold{i}_train", "jvec_u64"))
                 outputs.append((f"fold{i}_test", f"fold{i}_test", "jvec_u64"))
         elif op == "dbscan":
             eps = flit(float(opts["eps"]), "f64")
             ms = int(opts["min_samples"])
             lines.append(f"let model = bml.ml.DBSCAN {{ eps: {eps}, min_samples: {ms}u64 }}")
-            lines.append(f"let fitted = model.fit({v['X']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']})?")
             lines.append("let labels = fitted.labels()")
             lines.append("let core_sample_indices = fitted.core_sample_indices()")
             lines.append("let n_clusters = fitted.n_clusters()")
@@ -2534,12 +2679,12 @@ def emit_case(fx: dict[str, Any]) -> str:
             tol_v = flit(float(opts.get("tol", 1e-9)), "f64")
             mi = int(opts.get("max_iter", 100))
             lines.append(f"let model = bml.ml.OneVsRestLogistic {{ C: {cval}, fit_intercept: true, max_iter: {mi}u64, tol: {tol_v} }}")
-            lines.append(f"let fitted = model.fit({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
             lines.append("let classes = fitted.classes()")
-            lines.append(f"let dec = fitted.decision_function({v['X']}.clone())?")
-            lines.append(f"let proba = fitted.predict_proba({v['X']}.clone())?")
-            lines.append(f"let predict = fitted.predict({v['X']}.clone())?")
-            lines.append(f"let score = fitted.score({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let dec = fitted.decision_function({v['X']})?")
+            lines.append(f"let proba = fitted.predict_proba({v['X']})?")
+            lines.append(f"let predict = fitted.predict({v['X']})?")
+            lines.append(f"let score = fitted.score({v['X']}, {v['y']})?")
             outputs += [
                 ("classes", "classes", "jvec_i64"),
                 ("decision_function", "dec", "jarray"),
@@ -2551,11 +2696,11 @@ def emit_case(fx: dict[str, Any]) -> str:
             cval = flit(float(opts.get("C", 1.0)), "f64")
             gamma = flit(float(opts.get("gamma", 0.5)), "f64")
             lines.append(f"let model = bml.ml.OneVsRestSvm {{ C: {cval}, kernel: bml.ml.Kernel.Rbf {{ gamma: {gamma} }}, max_iter: 1000u64, tol: 0.001f64 }}")
-            lines.append(f"let fitted = model.fit({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
             lines.append("let classes = fitted.classes()")
-            lines.append(f"let dec = fitted.decision_function({v['X']}.clone())?")
-            lines.append(f"let predict = fitted.predict({v['X']}.clone())?")
-            lines.append(f"let score = fitted.score({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let dec = fitted.decision_function({v['X']})?")
+            lines.append(f"let predict = fitted.predict({v['X']})?")
+            lines.append(f"let score = fitted.score({v['X']}, {v['y']})?")
             outputs += [
                 ("classes", "classes", "jvec_i64"),
                 ("decision_function", "dec", "jarray"),
@@ -2571,14 +2716,14 @@ def emit_case(fx: dict[str, Any]) -> str:
                 nmin = int(opts.get("ngram_min", 1)); nmax = int(opts.get("ngram_max", 1))
                 mindf = flit(float(opts.get("min_df", 1.0)), "f64")
                 lines.append(f"let model = bml.ml.CountVectorizer {{ lowercase: true, ngram_min: {nmin}u64, ngram_max: {nmax}u64, min_df: {mindf}, max_df: 1.0f64, max_features: 0u64, binary: false, vocabulary: .None }}")
-                lines.append("let fitted = model.fit(docs.clone())?")
-                lines.append(f"let counts = fitted.transform(docs.clone())?")
+                lines.append("let fitted = model.fit(docs)?")
+                lines.append(f"let counts = fitted.transform(docs)?")
                 lines.append("let features = std.text.join(fitted.get_feature_names(), \"|\")")
                 outputs += [("features", "features", "jstr"), ("counts", "counts", "jarray")]
             else:
                 lines.append("let model = bml.ml.TfidfVectorizer {}")
-                lines.append("let fitted = model.fit(docs.clone())?")
-                lines.append("let tfidf = fitted.transform(docs.clone())?")
+                lines.append("let fitted = model.fit(docs)?")
+                lines.append("let tfidf = fitted.transform(docs)?")
                 lines.append("let features = std.text.join(fitted.get_feature_names(), \"|\")")
                 lines.append("let idf = fitted.idf()")
                 outputs += [
@@ -2588,14 +2733,14 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ]
         elif op == "tfidf_transformer":
             lines.append("let model = bml.ml.TfidfTransformer {}")
-            lines.append(f"let fitted = model.fit({v['counts']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['counts']})?")
             lines.append("let idf = fitted.idf()")
-            lines.append(f"let transformed = fitted.transform({v['counts']}.clone())?")
+            lines.append(f"let transformed = fitted.transform({v['counts']})?")
             outputs += [("idf", "idf", "jvec_f64"), ("transformed", "transformed", "jarray")]
         elif op == "prf_scores":
-            lines.append(f"let b_prf = bml.ml.precision_recall_f1_score({v['yb_true']}.clone(), {v['yb_pred']}.clone(), bml.ml.Average.Binary)?")
-            lines.append(f"let ma_prf = bml.ml.precision_recall_f1_score({v['ym_true']}.clone(), {v['ym_pred']}.clone(), bml.ml.Average.Macro)?")
-            lines.append(f"let mi_prf = bml.ml.precision_recall_f1_score({v['ym_true']}.clone(), {v['ym_pred']}.clone(), bml.ml.Average.Micro)?")
+            lines.append(f"let b_prf = bml.ml.precision_recall_f1_score({v['yb_true']}, {v['yb_pred']}, bml.ml.Average.Binary)?")
+            lines.append(f"let ma_prf = bml.ml.precision_recall_f1_score({v['ym_true']}, {v['ym_pred']}, bml.ml.Average.Macro)?")
+            lines.append(f"let mi_prf = bml.ml.precision_recall_f1_score({v['ym_true']}, {v['ym_pred']}, bml.ml.Average.Micro)?")
             lines.append(f"let w_prf = bml.ml.precision_recall_f1_score({v['ym_true']}, {v['ym_pred']}, bml.ml.Average.Weighted)?")
             outputs += [
                 ("bin_precision", "b_prf.0", "jf64"),
@@ -2612,7 +2757,7 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("weighted_f1", "w_prf.2", "jf64"),
             ]
         elif op == "confusion_matrix":
-            lines.append(f"let labels = bml.ml.confusion_matrix_labels({v['y_true']}.clone(), {v['y_pred']}.clone())?")
+            lines.append(f"let labels = bml.ml.confusion_matrix_labels({v['y_true']}, {v['y_pred']})?")
             lines.append(f"let matrix = bml.ml.confusion_matrix({v['y_true']}, {v['y_pred']})?")
             outputs += [("labels", "labels", "jvec_i64"), ("matrix", "matrix", "jarray")]
         elif op == "roc_auc_score":
@@ -2631,7 +2776,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
             lines.append("let coef = fitted.coefficients()")
             lines.append("let intercept = fitted.intercept()")
-            lines.append(f"let predict = fitted.predict({v['X_eval']}.clone())?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
             lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
             outputs += [("coef", "coef", "jvec_f64"), ("intercept", "intercept", "jf64"), ("predict", "predict", "jvec_f64"), ("score", "score", "jf64")]
         elif op == "elastic_net":
@@ -2644,7 +2789,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
             lines.append("let coef = fitted.coefficients()")
             lines.append("let intercept = fitted.intercept()")
-            lines.append(f"let predict = fitted.predict({v['X_eval']}.clone())?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
             lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
             outputs += [("coef", "coef", "jvec_f64"), ("intercept", "intercept", "jf64"), ("predict", "predict", "jvec_f64"), ("score", "score", "jf64")]
         elif op == "svm_classifier":
@@ -2663,8 +2808,8 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
             lines.append("let classes = fitted.classes()")
             lines.append("let intercept = fitted.intercept()")
-            lines.append(f"let decision_function = fitted.decision_function({v['X_eval']}.clone())?")
-            lines.append(f"let predict = fitted.predict({v['X_eval']}.clone())?")
+            lines.append(f"let decision_function = fitted.decision_function({v['X_eval']})?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
             lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
             outputs += [
                 ("classes", "classes", "jvec_i64"),
@@ -2675,7 +2820,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             ]
         elif op == "variance_threshold":
             thr = flit(float(opts["threshold"]), "f64")
-            lines.append(f"let fitted = bml.ml.VarianceThreshold.fit(bml.ml.VarianceThreshold {{ threshold: {thr} }}, {v['X']}.clone())?")
+            lines.append(f"let fitted = bml.ml.VarianceThreshold.fit(bml.ml.VarianceThreshold {{ threshold: {thr} }}, {v['X']})?")
             lines.append("let variances = fitted.variances()")
             lines.append("let support_indices = fitted.support_indices()")
             lines.append(f"let transform = fitted.transform({v['X']})?")
@@ -2683,7 +2828,7 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op == "select_k_best":
             k = int(opts["k"])
             sf = "bml.ml.ScoreFunc.Chi2" if opts["score_func"] == "chi2" else "bml.ml.ScoreFunc.FClassif"
-            lines.append(f"let fitted = bml.ml.SelectKBest.fit(bml.ml.SelectKBest {{ score_func: {sf}, k: {k}u64 }}, {v['X']}.clone(), {v['y']})?")
+            lines.append(f"let fitted = bml.ml.SelectKBest.fit(bml.ml.SelectKBest {{ score_func: {sf}, k: {k}u64 }}, {v['X']}, {v['y']})?")
             lines.append("let scores = fitted.scores()")
             lines.append("let pvalues = fitted.pvalues()")
             lines.append("let support_indices = fitted.support_indices()")
@@ -2698,12 +2843,12 @@ def emit_case(fx: dict[str, Any]) -> str:
             nfs = int(opts["n_features_to_select"])
             st = int(opts["step"])
             lines.append(
-                f"let fitted = bml.ml.RFE.fit(bml.ml.RFE {{ estimator: bml.ml.RfeEstimator.Linear(bml.ml.LinearRegression {{}}), n_features_to_select: {nfs}u64, step: {st}u64 }}, {v['X']}.clone(), {v['y']}.clone())?"
+                f"let fitted = bml.ml.RFE.fit(bml.ml.RFE {{ estimator: bml.ml.RfeEstimator.Linear(bml.ml.LinearRegression {{}}), n_features_to_select: {nfs}u64, step: {st}u64 }}, {v['X']}, {v['y']})?"
             )
             lines.append("let support_indices = fitted.support_indices()")
             lines.append("let ranking = fitted.ranking()")
-            lines.append(f"let transform = fitted.transform({v['X']}.clone())?")
-            lines.append(f"let predict = fitted.predict({v['X']}.clone())?")
+            lines.append(f"let transform = fitted.transform({v['X']})?")
+            lines.append(f"let predict = fitted.predict({v['X']})?")
             lines.append(f"let score = fitted.score({v['X']}, {v['y']})?")
             outputs += [
                 ("support_indices", "support_indices", "jvec_i64"),
@@ -2713,12 +2858,12 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("score", "score", "jf64"),
             ]
         elif op == "polynomial_features":
-            lines.append(f"let deg2_full = bml.ml.PolynomialFeatures.fit_transform(bml.ml.PolynomialFeatures {{ degree: 2u64, interaction_only: false, include_bias: true }}, {v['X']}.clone())?")
+            lines.append(f"let deg2_full = bml.ml.PolynomialFeatures.fit_transform(bml.ml.PolynomialFeatures {{ degree: 2u64, interaction_only: false, include_bias: true }}, {v['X']})?")
             lines.append(f"let deg3_inter_nobias = bml.ml.PolynomialFeatures.fit_transform(bml.ml.PolynomialFeatures {{ degree: 3u64, interaction_only: true, include_bias: false }}, {v['X']})?")
             outputs += [("deg2_full", "deg2_full", "jarray"), ("deg3_inter_nobias", "deg3_inter_nobias", "jarray")]
         elif op == "one_hot_encoder":
-            lines.append(f"let f_ign = bml.ml.OneHotEncoder.fit(bml.ml.OneHotEncoder {{ handle_unknown_ignore: true, drop_first: false }}, {v['X']}.clone())?")
-            lines.append(f"let full_train = f_ign.transform({v['X']}.clone())?")
+            lines.append(f"let f_ign = bml.ml.OneHotEncoder.fit(bml.ml.OneHotEncoder {{ handle_unknown_ignore: true, drop_first: false }}, {v['X']})?")
+            lines.append(f"let full_train = f_ign.transform({v['X']})?")
             lines.append(f"let eval_unknown_ignored = f_ign.transform({v['X_eval_unknown']})?")
             lines.append(f"let drop_first_train = bml.ml.OneHotEncoder.fit_transform(bml.ml.OneHotEncoder {{ handle_unknown_ignore: false, drop_first: true }}, {v['X']})?")
             outputs += [
@@ -2729,12 +2874,12 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op == "min_max_scaler":
             fmin = flit(float(opts["feature_min"]), "f64")
             fmax = flit(float(opts["feature_max"]), "f64")
-            lines.append(f"let fitted = bml.ml.MinMaxScaler.fit(bml.ml.MinMaxScaler {{ feature_min: {fmin}, feature_max: {fmax} }}, {v['X']}.clone())?")
+            lines.append(f"let fitted = bml.ml.MinMaxScaler.fit(bml.ml.MinMaxScaler {{ feature_min: {fmin}, feature_max: {fmax} }}, {v['X']})?")
             lines.append("let data_min = fitted.data_min()")
             lines.append("let data_max = fitted.data_max()")
             lines.append("let scale = fitted.scale()")
             lines.append(f"let transform = fitted.transform({v['X']})?")
-            lines.append("let inverse_transform = fitted.inverse_transform(transform.clone())?")
+            lines.append("let inverse_transform = fitted.inverse_transform(transform)?")
             outputs += [
                 ("data_min", "data_min", "jvec_f64"),
                 ("data_max", "data_max", "jvec_f64"),
@@ -2743,11 +2888,11 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("inverse_transform", "inverse_transform", "jarray"),
             ]
         elif op == "robust_scaler":
-            lines.append(f"let fitted = bml.ml.RobustScaler.fit(bml.ml.RobustScaler {{}}, {v['X']}.clone())?")
+            lines.append(f"let fitted = bml.ml.RobustScaler.fit(bml.ml.RobustScaler {{}}, {v['X']})?")
             lines.append("let center = fitted.center()")
             lines.append("let scale = fitted.scale()")
             lines.append(f"let transform = fitted.transform({v['X']})?")
-            lines.append("let inverse_transform = fitted.inverse_transform(transform.clone())?")
+            lines.append("let inverse_transform = fitted.inverse_transform(transform)?")
             outputs += [
                 ("center", "center", "jvec_f64"),
                 ("scale", "scale", "jvec_f64"),
@@ -2765,15 +2910,15 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("    }")
             lines.append("}")
             lines.append("let x_nan = bml.array.Array.from_f64(r_n, c_n, nan_flat)?")
-            lines.append("let f_mean = bml.ml.SimpleImputer.fit(bml.ml.SimpleImputer { strategy: bml.ml.ImputeStrategy.Mean }, x_nan.clone())?")
+            lines.append("let f_mean = bml.ml.SimpleImputer.fit(bml.ml.SimpleImputer { strategy: bml.ml.ImputeStrategy.Mean }, x_nan)?")
             lines.append("let mean_stats = f_mean.statistics()")
-            lines.append("let mean_transform = f_mean.transform(x_nan.clone())?")
-            lines.append("let f_med = bml.ml.SimpleImputer.fit(bml.ml.SimpleImputer { strategy: bml.ml.ImputeStrategy.Median }, x_nan.clone())?")
+            lines.append("let mean_transform = f_mean.transform(x_nan)?")
+            lines.append("let f_med = bml.ml.SimpleImputer.fit(bml.ml.SimpleImputer { strategy: bml.ml.ImputeStrategy.Median }, x_nan)?")
             lines.append("let median_stats = f_med.statistics()")
-            lines.append("let median_transform = f_med.transform(x_nan.clone())?")
-            lines.append("let f_freq = bml.ml.SimpleImputer.fit(bml.ml.SimpleImputer { strategy: bml.ml.ImputeStrategy.MostFrequent }, x_nan.clone())?")
+            lines.append("let median_transform = f_med.transform(x_nan)?")
+            lines.append("let f_freq = bml.ml.SimpleImputer.fit(bml.ml.SimpleImputer { strategy: bml.ml.ImputeStrategy.MostFrequent }, x_nan)?")
             lines.append("let freq_stats = f_freq.statistics()")
-            lines.append("let freq_transform = f_freq.transform(x_nan.clone())?")
+            lines.append("let freq_transform = f_freq.transform(x_nan)?")
             lines.append(f"let const_transform = bml.ml.SimpleImputer.fit_transform(bml.ml.SimpleImputer {{ strategy: bml.ml.ImputeStrategy.Constant {{ value: {fv} }} }}, x_nan)?")
             outputs += [
                 ("mean_stats", "mean_stats", "jvec_f64"),
@@ -2788,7 +2933,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             ls = flit(float(opts["length_scale"]), "f64")
             alpha = flit(float(opts["alpha"]), "f64")
             lines.append(f"let fitted = bml.ml.GaussianProcessRegressor.fit(bml.ml.GaussianProcessRegressor {{ length_scale: {ls}, alpha: {alpha}, normalize_y: false }}, {v['X']}, {v['y']})?")
-            lines.append(f"let pred_pair = fitted.predict({v['X_eval']}.clone())?")
+            lines.append(f"let pred_pair = fitted.predict({v['X_eval']})?")
             lines.append("let mean = pred_pair.0")
             lines.append("let std = pred_pair.1")
             lines.append("let log_marginal_likelihood = fitted.log_marginal_likelihood()")
@@ -2805,11 +2950,11 @@ def emit_case(fx: dict[str, Any]) -> str:
             ymin = flit(float(opts.get("y_min", 0.0)), "f64")
             ymax = flit(float(opts.get("y_max", 1.0)), "f64")
             lines.append(
-                f"let fitted = bml.ml.IsotonicRegression.fit(bml.ml.IsotonicRegression {{ increasing: {inc}, has_bounds: {hb}, y_min: {ymin}, y_max: {ymax}, out_of_bounds: bml.ml.OutOfBounds.Clip }}, {v['x']}.clone(), {v['y']}.clone())?"
+                f"let fitted = bml.ml.IsotonicRegression.fit(bml.ml.IsotonicRegression {{ increasing: {inc}, has_bounds: {hb}, y_min: {ymin}, y_max: {ymax}, out_of_bounds: bml.ml.OutOfBounds.Clip }}, {v['x']}, {v['y']})?"
             )
             lines.append("let x_thresholds = fitted.x_thresholds()")
             lines.append("let y_thresholds = fitted.y_thresholds()")
-            lines.append(f"let train_pred = fitted.predict({v['x']}.clone())?")
+            lines.append(f"let train_pred = fitted.predict({v['x']})?")
             lines.append(f"let eval_pred = fitted.predict({v['x_eval']})?")
             lines.append(f"let score = fitted.score({v['x']}, {v['y']})?")
             outputs += [
@@ -2828,16 +2973,16 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("stages.push(bml.ml.Stage.Scaler(bml.ml.StandardScaler {}))")
             lines.append(f"stages.push(bml.ml.Stage.Ridge(bml.ml.Ridge {{ alpha: {pa}, fit_intercept: true }}))")
             lines.append("let pipe = bml.ml.Pipeline.new(stages)")
-            lines.append(f"let pipe_cv_scores = bml.ml.cross_val_score(pipe, {v['X']}.clone(), {v['y']}.clone(), cv)?")
+            lines.append(f"let pipe_cv_scores = bml.ml.cross_val_score(pipe, {v['X']}, {v['y']}, cv)?")
             lines.append(
                 f"let gs = bml.ml.GridSearchCV {{ space: bml.ml.SearchSpace.RidgeAlpha {{ alphas: [{a_lit}], fit_intercept: true }}, cv, standardize: true }}"
             )
-            lines.append(f"let fitted_gs = gs.fit({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let fitted_gs = gs.fit({v['X']}, {v['y']})?")
             lines.append("let grid_cv_scores = fitted_gs.cv_scores()")
             lines.append("let best_index = fitted_gs.best_index()")
             lines.append("let best_alpha = fitted_gs.best_param_value()")
             lines.append("let best_score = fitted_gs.best_score()")
-            lines.append(f"let predict = fitted_gs.predict({v['X']}.clone())?")
+            lines.append(f"let predict = fitted_gs.predict({v['X']})?")
             lines.append(f"let score = fitted_gs.score({v['X']}, {v['y']})?")
             outputs += [
                 ("pipe_cv_scores", "pipe_cv_scores", "jvec_f64"),
@@ -2854,11 +2999,11 @@ def emit_case(fx: dict[str, Any]) -> str:
             mss = int(opts["min_samples_split"])
             msl = int(opts["min_samples_leaf"])
             lines.append(f"let model = bml.ml.DecisionTreeClassifier {{ criterion: {crit}u64, max_depth: {md}u64, min_samples_split: {mss}u64, min_samples_leaf: {msl}u64 }}")
-            lines.append(f"let fitted = model.fit({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
             lines.append("let classes = fitted.classes()")
-            lines.append(f"let proba = fitted.predict_proba({v['X_eval']}.clone())?")
-            lines.append(f"let predict = fitted.predict({v['X_eval']}.clone())?")
-            lines.append(f"let score = fitted.score({v['X_eval']}.clone(), {v['y_eval']}.clone())?")
+            lines.append(f"let proba = fitted.predict_proba({v['X_eval']})?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
+            lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
             lines.append("let depth = fitted.depth().to_i64()")
             lines.append("let n_leaves = fitted.n_leaves().to_i64()")
             outputs += [
@@ -2873,12 +3018,12 @@ def emit_case(fx: dict[str, Any]) -> str:
             ne = int(opts["n_estimators"])
             lr = flit(float(opts["learning_rate"]), "f64")
             lines.append(f"let model = bml.ml.AdaBoostClassifier {{ n_estimators: {ne}u64, learning_rate: {lr} }}")
-            lines.append(f"let fitted = model.fit({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']}, {v['y']})?")
             lines.append("let classes = fitted.classes()")
             lines.append("let est_w = fitted.estimator_weights()")
-            lines.append(f"let proba = fitted.predict_proba({v['X_eval']}.clone())?")
-            lines.append(f"let predict = fitted.predict({v['X_eval']}.clone())?")
-            lines.append(f"let score = fitted.score({v['X_eval']}.clone(), {v['y_eval']}.clone())?")
+            lines.append(f"let proba = fitted.predict_proba({v['X_eval']})?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
+            lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
             lines.append("let fi = fitted.feature_importances()")
             outputs += [
                 ("classes", "classes", "jvec_i64"),
@@ -2895,12 +3040,12 @@ def emit_case(fx: dict[str, Any]) -> str:
             mi = int(opts["max_iter"])
             tol_v = flit(float(opts["tol"]), "f64")
             lines.append(f"let model = bml.ml.HuberRegressor {{ alpha: {alpha_v}, delta: {eps_v}, fit_intercept: {fi}, max_iter: {mi}u64, tol: {tol_v}, fit_scale: true }}")
-            lines.append(f"let fitted = model.fit_mad({v['X']}.clone(), {v['y']}.clone())?")
+            lines.append(f"let fitted = model.fit_mad({v['X']}, {v['y']})?")
             lines.append("let coef = fitted.coefficients()")
             lines.append("let intercept = fitted.intercept()")
             lines.append("let scale = fitted.scale()")
-            lines.append(f"let predict = fitted.predict({v['X_eval']}.clone())?")
-            lines.append(f"let score = fitted.score({v['X_eval']}.clone(), {v['y_eval']}.clone())?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
+            lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
             outputs += [
                 ("coef", "coef", "jvec_f64"),
                 ("intercept", "intercept", "jf64"),
@@ -2916,7 +3061,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             tol_v = flit(float(opts["tol"]), "f64")
             sd = int(opts["seed"])
             lines.append(f"let model = bml.ml.SpectralClustering {{ n_clusters: {nc}u64, gamma: {gm}, n_init: {ni}u64, max_iter: {mi}u64, tol: {tol_v}, seed: {sd}u64 }}")
-            lines.append(f"let fitted = model.fit({v['X']}.clone())?")
+            lines.append(f"let fitted = model.fit({v['X']})?")
             lines.append("let labels = fitted.labels()")
             lines.append("let n_clusters = fitted.n_clusters()")
             lines.append("let affinity_matrix = fitted.affinity_matrix()")
@@ -2924,6 +3069,95 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("labels", "labels", "jvec_i64"),
                 ("n_clusters", "n_clusters", "ju64"),
                 ("affinity_matrix", "affinity_matrix", "jarray"),
+            ]
+        elif op == "hist_gbdt_regressor":
+            ne = int(opts["n_estimators"])
+            lr = flit(float(opts["learning_rate"]), "f64")
+            mlv = int(opts["max_leaves"])
+            md = int(opts["max_depth"])
+            msl = int(opts["min_samples_leaf"])
+            l2 = flit(float(opts["l2_regularization"]), "f64")
+            mb = int(opts["max_bins"])
+            lines.append(
+                f"let model = bml.ml.HistGradientBoostingRegressor {{ n_estimators: {ne}u64, learning_rate: {lr}, max_leaves: {mlv}u64, max_depth: {md}u64, max_bins: {mb}u64, l2_regularization: {l2}, min_samples_leaf: {msl}u64, seed: 0u64 }}"
+            )
+            lines.append(f"let fitted0 = model.fit({v['X_train']}, {v['y_train']})?")
+            lines.append(
+                f"let fitted_par = provide {{ std.tasks.Tasks.Deterministic }} {{ model.fit_par({v['X_train']}, {v['y_train']})? }}"
+            )
+            lines.append(f"let pred0 = fitted0.predict({v['X_eval']})?")
+            lines.append(f"let pred_par = fitted_par.predict({v['X_eval']})?")
+            lines.append("assert_vectors_bits_eq(pred0, pred_par)?")
+            lines.append("let fitted = bml.ml.FittedHistGradientBoostingRegressor.from_bytes(fitted0.to_bytes())?")
+            lines.append(f"let train_predict = fitted.predict({v['X_train']})?")
+            lines.append(f"let predict = fitted.predict({v['X_eval']})?")
+            lines.append("assert_vectors_bits_eq(pred0, predict)?")
+            lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
+            lines.append("let n_iter = fitted.n_iter()")
+            outputs += [
+                ("train_predict", "train_predict", "jvec_f64"),
+                ("predict", "predict", "jvec_f64"),
+                ("score", "score", "jf64"),
+                ("n_iter", "n_iter", "ju64"),
+            ]
+        elif op == "hist_gbdt_classifier":
+            ne = int(opts["n_estimators"])
+            lr = flit(float(opts["learning_rate"]), "f64")
+            mlv = int(opts["max_leaves"])
+            md = int(opts["max_depth"])
+            msl = int(opts["min_samples_leaf"])
+            l2 = flit(float(opts["l2_regularization"]), "f64")
+            mb = int(opts["max_bins"])
+            lines.append(
+                f"let model = bml.ml.HistGradientBoostingClassifier {{ n_estimators: {ne}u64, learning_rate: {lr}, max_leaves: {mlv}u64, max_depth: {md}u64, max_bins: {mb}u64, l2_regularization: {l2}, min_samples_leaf: {msl}u64, seed: 0u64 }}"
+            )
+            if fx["expected"]["status"] == "error":
+                lines.append(f"let _ = model.fit({v['X_train']}, {v['y_train']})?")
+            else:
+                lines.append(f"let fitted0 = model.fit({v['X_train']}, {v['y_train']})?")
+                lines.append(
+                    f"let fitted_par = provide {{ std.tasks.Tasks.Deterministic }} {{ model.fit_par({v['X_train']}, {v['y_train']})? }}"
+                )
+                lines.append(f"let proba0 = fitted0.predict_proba({v['X_eval']})?")
+                lines.append(f"let proba_par = fitted_par.predict_proba({v['X_eval']})?")
+                lines.append("assert_arrays_bits_eq(proba0, proba_par)?")
+                lines.append("let fitted = bml.ml.FittedHistGradientBoostingClassifier.from_bytes(fitted0.to_bytes())?")
+                lines.append("let classes = fitted.classes()")
+                lines.append(f"let decision_function = fitted.decision_function({v['X_eval']})?")
+                lines.append(f"let predict_proba = fitted.predict_proba({v['X_eval']})?")
+                lines.append("assert_arrays_bits_eq(proba0, predict_proba)?")
+                lines.append(f"let predict = fitted.predict({v['X_eval']})?")
+                lines.append(f"let score = fitted.score({v['X_eval']}, {v['y_eval']})?")
+                outputs += [
+                    ("classes", "classes", "jvec_i64"),
+                    ("decision_function", "decision_function", "jarray"),
+                    ("predict_proba", "predict_proba", "jarray"),
+                    ("predict", "predict", "jvec_i64"),
+                    ("score", "score", "jf64"),
+                ]
+        elif op == "column_transformer_feature_pipeline":
+            alpha_v = flit(float(opts["ridge_alpha"]), "f64")
+            lines.append(
+                "let ct = bml.ml.ColumnTransformer { specs: [bml.ml.ColumnSpec.chain([0u64, 1u64], [bml.ml.FeatureStep.SimpleImputer(bml.ml.SimpleImputer { strategy: bml.ml.ImputeStrategy.Median }), bml.ml.FeatureStep.StandardScaler(bml.ml.StandardScaler {})]), bml.ml.ColumnSpec.single([2u64], bml.ml.FeatureStep.OneHotEncoder(bml.ml.OneHotEncoder { handle_unknown_ignore: true, drop_first: false })), bml.ml.ColumnSpec.single([3u64], bml.ml.FeatureStep.MinMaxScaler(bml.ml.MinMaxScaler { feature_min: 0.0f64, feature_max: 1.0f64 }))], remainder: bml.ml.ColumnRemainder.Drop }"
+            )
+            lines.append("let stages: Vec<bml.ml.PipelineStage> = [bml.ml.PipelineStage.ColumnTransformer(ct)]")
+            lines.append(f"let fp_trans = bml.ml.FeaturePipeline.transformer(stages).fit_unsupervised({v['X_train']})?")
+            lines.append(
+                f"let fp_sup = bml.ml.FeaturePipeline.with_estimator(stages, bml.ml.PipelineEstimator.Ridge(bml.ml.Ridge {{ alpha: {alpha_v}, fit_intercept: true }})).fit({v['X_train']}, {v['y_train']})?"
+            )
+            lines.append(f"let transformed_train = fp_trans.transform({v['X_train']})?")
+            lines.append(f"let transformed_eval = fp_trans.transform({v['X_eval']})?")
+            lines.append(f"let sup_eval = fp_sup.transform_features({v['X_eval']})?")
+            lines.append("assert_arrays_bits_eq(transformed_eval, sup_eval)?")
+            lines.append(f"let predict = fp_sup.predict({v['X_eval']})?")
+            lines.append(f"let score = fp_sup.score({v['X_eval']}, {v['y_eval']})?")
+            lines.append("let n_features_out = transformed_eval.cols()")
+            outputs += [
+                ("transformed_train", "transformed_train", "jarray"),
+                ("transformed_eval", "transformed_eval", "jarray"),
+                ("predict", "predict", "jvec_f64"),
+                ("score", "score", "jf64"),
+                ("n_features_out", "n_features_out", "ju64"),
             ]
         else:
             raise ValueError(f"unsupported ml operation {op}")
@@ -3045,9 +3279,9 @@ def emit_case(fx: dict[str, Any]) -> str:
             add_s = flit(float(opts["add_scalar"]), "f64")
             mul_s = flit(float(opts["mul_scalar"]), "f64")
             lines.append(f"let ca = {v['frame']}.column(\"a\")?")
-            lines.append(f"let sa_col = bml.frame.col_add_scalar(ca.clone(), {add_s})?")
+            lines.append(f"let sa_col = bml.frame.col_add_scalar(ca, {add_s})?")
             lines.append(f"let sm_col = bml.frame.col_mul_scalar(ca, {mul_s})?")
-            lines.append("let add_scalar = col_f64_vec(sa_col.clone())?")
+            lines.append("let add_scalar = col_f64_vec(sa_col)?")
             lines.append("let mul_scalar = col_f64_vec(sm_col)?")
             lines.append("let scalar_valid = col_mask(sa_col)?")
             lines.append(f"let df1 = bml.frame.df_add_cols({v['frame']}, \"a\", \"b\")?")
@@ -3062,7 +3296,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let col_add = col_f64_vec(c_add)?")
             lines.append("let col_sub = col_f64_vec(c_sub)?")
             lines.append("let col_mul = col_f64_vec(c_mul)?")
-            lines.append("let col_div = col_f64_vec(c_div.clone())?")
+            lines.append("let col_div = col_f64_vec(c_div)?")
             lines.append("let pair_valid = col_mask(c_div)?")
             outputs += [
                 ("columns", "columns", "jstr"),
@@ -3079,14 +3313,14 @@ def emit_case(fx: dict[str, Any]) -> str:
             w = int(opts["window"])
             mp = int(opts["min_periods"])
             lines.append(f"let cv = {v['frame']}.column(\"v\")?")
-            lines.append(f"let rs = bml.frame.rolling_sum(cv.clone(), {w}u64, {mp}u64)?")
-            lines.append(f"let rm = bml.frame.rolling_mean(cv.clone(), {w}u64, {mp}u64)?")
-            lines.append(f"let rsd = bml.frame.rolling_std(cv.clone(), {w}u64, {mp}u64)?")
-            lines.append(f"let rmin = bml.frame.rolling_min(cv.clone(), {w}u64, {mp}u64)?")
+            lines.append(f"let rs = bml.frame.rolling_sum(cv, {w}u64, {mp}u64)?")
+            lines.append(f"let rm = bml.frame.rolling_mean(cv, {w}u64, {mp}u64)?")
+            lines.append(f"let rsd = bml.frame.rolling_std(cv, {w}u64, {mp}u64)?")
+            lines.append(f"let rmin = bml.frame.rolling_min(cv, {w}u64, {mp}u64)?")
             lines.append(f"let rmax = bml.frame.rolling_max(cv, {w}u64, {mp}u64)?")
-            lines.append("let rolling_sum = col_f64_vec(rs.clone())?")
+            lines.append("let rolling_sum = col_f64_vec(rs)?")
             lines.append("let rolling_mean = col_f64_vec(rm)?")
-            lines.append("let rolling_std = col_f64_vec(rsd.clone())?")
+            lines.append("let rolling_std = col_f64_vec(rsd)?")
             lines.append("let rolling_min = col_f64_vec(rmin)?")
             lines.append("let rolling_max = col_f64_vec(rmax)?")
             lines.append("let sum_valid = col_mask(rs)?")
@@ -3105,19 +3339,19 @@ def emit_case(fx: dict[str, Any]) -> str:
             alpha = flit(float(opts["alpha"]), "f64")
             hl = flit(float(opts["halflife"]), "f64")
             lines.append(f"let cv = {v['frame']}.column(\"v\")?")
-            lines.append(f"let es = bml.frame.expanding_sum(cv.clone(), {mp}u64)?")
-            lines.append(f"let em = bml.frame.expanding_mean(cv.clone(), {mp}u64)?")
-            lines.append(f"let esd = bml.frame.expanding_std(cv.clone(), {mp}u64)?")
-            lines.append(f"let ew1 = bml.frame.ewm_mean(cv.clone(), {alpha}, true, false, 1u64)?")
-            lines.append(f"let ew2 = bml.frame.ewm_mean(cv.clone(), {alpha}, false, true, {mp}u64)?")
-            lines.append(f"let ewh = bml.frame.ewm_mean_halflife(cv, {hl}, true, false, 1u64)?")
-            lines.append("let expanding_sum = col_f64_vec(es.clone())?")
+            lines.append(f"let es = bml.frame.expanding_sum(cv, {mp}u64)?")
+            lines.append(f"let em = bml.frame.expanding_mean(cv, {mp}u64)?")
+            lines.append(f"let esd = bml.frame.expanding_std(cv, {mp}u64)?")
+            lines.append(f"let ew1 = bml.frame.ewm_mean(cv, {alpha}, .Adjusted, .Decay, 1u64)?")
+            lines.append(f"let ew2 = bml.frame.ewm_mean(cv, {alpha}, .Recursive, .Skip, {mp}u64)?")
+            lines.append(f"let ewh = bml.frame.ewm_mean_halflife(cv, {hl}, .Adjusted, .Decay, 1u64)?")
+            lines.append("let expanding_sum = col_f64_vec(es)?")
             lines.append("let expanding_mean = col_f64_vec(em)?")
             lines.append("let expanding_std = col_f64_vec(esd)?")
             lines.append("let expanding_valid = col_mask(es)?")
-            lines.append("let ewm_adj = col_f64_vec(ew1.clone())?")
+            lines.append("let ewm_adj = col_f64_vec(ew1)?")
             lines.append("let ewm_adj_valid = col_mask(ew1)?")
-            lines.append("let ewm_unadj_ign = col_f64_vec(ew2.clone())?")
+            lines.append("let ewm_unadj_ign = col_f64_vec(ew2)?")
             lines.append("let ewm_unadj_ign_valid = col_mask(ew2)?")
             lines.append("let ewm_halflife = col_f64_vec(ewh)?")
             outputs += [
@@ -3135,7 +3369,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             idx_nm = json.dumps(str(opts["index"]))
             col_nm = json.dumps(str(opts["columns"]))
             val_nm = json.dumps(str(opts["values"]))
-            lines.append(f"let ps = bml.frame.pivot_table({v['frame']}.clone(), {idx_nm}, {col_nm}, {val_nm}, bml.frame.Agg.Sum)?")
+            lines.append(f"let ps = bml.frame.pivot_table({v['frame']}, {idx_nm}, {col_nm}, {val_nm}, bml.frame.Agg.Sum)?")
             lines.append(f"let pm = bml.frame.pivot_table({v['frame']}, {idx_nm}, {col_nm}, {val_nm}, bml.frame.Agg.Mean)?")
             lines.append("let columns = std.text.join(ps.columns(), \"|\")")
             lines.append(f"let reg_col = ps.column({idx_nm})?")
@@ -3145,10 +3379,10 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let mq1_col = pm.column(\"Q1\")?")
             lines.append("let mq2_col = pm.column(\"Q2\")?")
             lines.append("let sum_q1 = col_f64_vec(sq1_col)?")
-            lines.append("let sum_q2 = col_f64_vec(sq2_col.clone())?")
+            lines.append("let sum_q2 = col_f64_vec(sq2_col)?")
             lines.append("let sum_q2_valid = col_mask(sq2_col)?")
             lines.append("let mean_q1 = col_f64_vec(mq1_col)?")
-            lines.append("let mean_q2 = col_f64_vec(mq2_col.clone())?")
+            lines.append("let mean_q2 = col_f64_vec(mq2_col)?")
             lines.append("let mean_q2_valid = col_mask(mq2_col)?")
             outputs += [
                 ("columns", "columns", "jstr"),
@@ -3171,7 +3405,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let tags = col_str_join(m.column(\"tag\")?, \"|\")?")
             lines.append(f"let quarters = col_str_join(m.column({vnm})?, \"|\")?")
             lines.append(f"let amt_col = m.column({valnm})?")
-            lines.append("let amounts = col_f64_vec(amt_col.clone())?")
+            lines.append("let amounts = col_f64_vec(amt_col)?")
             lines.append("let amounts_valid = col_mask(amt_col)?")
             outputs += [
                 ("columns", "columns", "jstr"),
@@ -3182,7 +3416,7 @@ def emit_case(fx: dict[str, Any]) -> str:
                 ("amounts_valid", "amounts_valid", "jstr"),
             ]
         elif op == "get_dummies":
-            lines.append(f"let df_full = bml.frame.get_dummies({v['frame']}.clone(), [\"color\", \"tier\"], \"_\", false)?")
+            lines.append(f"let df_full = bml.frame.get_dummies({v['frame']}, [\"color\", \"tier\"], \"_\", false)?")
             lines.append(f"let df_drop = bml.frame.get_dummies({v['frame']}, [\"color\"], \"_\", true)?")
             lines.append("let full_columns = std.text.join(df_full.columns(), \"|\")")
             lines.append("let full_csv = bml.frame.to_csv(df_full)")
@@ -3197,10 +3431,10 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op == "strings_categorical_dates":
             pat = json.dumps(str(opts["pattern"]))
             lines.append(f"let ct = {v['frame']}.column(\"text\")?")
-            lines.append("let cl = bml.frame.str_lower(ct.clone())?")
-            lines.append("let cu = bml.frame.str_upper(ct.clone())?")
-            lines.append(f"let cc = bml.frame.str_contains(ct.clone(), {pat})?")
-            lines.append("let clen = bml.frame.str_len(ct.clone())?")
+            lines.append("let cl = bml.frame.str_lower(ct)?")
+            lines.append("let cu = bml.frame.str_upper(ct)?")
+            lines.append(f"let cc = bml.frame.str_contains(ct, {pat})?")
+            lines.append("let clen = bml.frame.str_len(ct)?")
             lines.append("let lower = col_str_join(cl, \"|\")?")
             lines.append("let upper = col_str_join(cu, \"|\")?")
             lines.append("let contains = col_bool_join(cc, \"|\")?")
@@ -3212,7 +3446,7 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let yc = df_dt.column(\"dt_year\")?")
             lines.append("let mc = df_dt.column(\"dt_month\")?")
             lines.append("let dc = df_dt.column(\"dt_day\")?")
-            lines.append("let dt_year = col_i64_vec(yc.clone())?")
+            lines.append("let dt_year = col_i64_vec(yc)?")
             lines.append("let dt_month = col_i64_vec(mc)?")
             lines.append("let dt_day = col_i64_vec(dc)?")
             lines.append("let dt_valid = col_mask(yc)?")
@@ -3233,9 +3467,9 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append("let sealed = df0.to_bytes()")
             lines.append("let df = bml.frame.DataFrame.from_bytes(sealed)?")
             lines.append("let schema = df.schema_string()")
-            lines.append("let tsv = bml.frame.to_tsv(df.clone())")
+            lines.append("let tsv = bml.frame.to_tsv(df)")
             lines.append("let vc = df.column(\"val\")?")
-            lines.append("let val_valid = col_mask(vc.clone())?")
+            lines.append("let val_valid = col_mask(vc)?")
             lines.append("let val_filled = col_f64_vec(vc)?")
             outputs += [
                 ("schema", "schema", "jstr"),
@@ -3440,22 +3674,64 @@ def emit_case(fx: dict[str, Any]) -> str:
         else:
             raise ValueError(f"unsupported module {module}")
 
-    expected_keys = list(fx["expected"]["outputs"].keys())
-    produced_keys = [k for k, _, _ in outputs]
-    if expected_keys != produced_keys:
-        raise ValueError(f"{fid}: output keys mismatch {expected_keys} vs {produced_keys}")
+    if fx["expected"]["status"] == "error":
+        for _, expr, _ in outputs:
+            lines.append(f"let _ = {expr}")
+        lines.append(f'case_ok("{fid}", "{{}}")')
+    else:
+        expected_keys = list(fx["expected"]["outputs"].keys())
+        produced_keys = [k for k, _, _ in outputs]
+        if expected_keys != produced_keys:
+            raise ValueError(f"{fid}: output keys mismatch {expected_keys} vs {produced_keys}")
 
-    lines.append("let out_json = \"{\"")
-    for idx, (key, expr, helper) in enumerate(outputs):
-        if idx > 0:
-            lines.append("out_json.push(\",\")")
-        lines.append(f"out_json.push(\"\\\"{key}\\\":\")")
-        lines.append(f"out_json.push({helper}({expr}))")
-    lines.append("out_json.push(\"}\")")
-    lines.append(f"case_ok(\"{fid}\", out_json)")
+        lines.append('let out_json = "{"')
+        for idx, (key, expr, helper) in enumerate(outputs):
+            if idx > 0:
+                lines.append('out_json.push(",")')
+            lines.append(f'out_json.push("\\"{key}\\":")')
+            lines.append(f"out_json.push({helper}({expr}))")
+        lines.append('out_json.push("}")')
+        lines.append(f'case_ok("{fid}", out_json)')
+    lines = drop_unused_bindings(lines)
     body = "\n".join("    " + line for line in lines)
     digest = hashlib.sha1(fid.encode("utf-8")).hexdigest()[:8]
-    return f"priv fn case_{digest}_{escape_id(fid)}() -> str fails {{ bml.core.Error }} {{\n{body}\n}}"
+    fails = " fails { bml.core.Error }" if body_can_fail(lines) else ""
+    return f"priv fn case_{digest}_{escape_id(fid)}() -> str{fails} {{\n{body}\n}}"
+
+
+_LET_RE = re.compile(r"^let ([A-Za-z_][A-Za-z0-9_]*)(?:\s*:[^=]+)? = ")
+_FAIL_RE = re.compile(r"(?<!\?)\?(?!\?)|\bfail\b")
+
+
+def drop_unused_bindings(lines: list[str]) -> list[str]:
+    """Remove generated `let` bindings that no later line reads (repeat to a fixpoint).
+
+    Fixture inputs are bound eagerly by `bind_inputs`, but several cases build the
+    values they need inline instead; emitting those bindings would leave unread
+    locals (`unused_local`) in the generated Blood source. A binding is kept when
+    its name appears as a whole word on any other line of the case body.
+    """
+    while True:
+        drop: set[int] = set()
+        for idx, line in enumerate(lines):
+            m = _LET_RE.match(line)
+            if not m or ";" in line or m.group(1).startswith("_") or not _balanced(line):
+                continue
+            word = re.compile(rf"\b{re.escape(m.group(1))}\b")
+            if not any(word.search(other) for j, other in enumerate(lines) if j != idx):
+                drop.add(idx)
+        if not drop:
+            return lines
+        lines = [line for idx, line in enumerate(lines) if idx not in drop]
+
+
+def _balanced(line: str) -> bool:
+    return sum(line.count(c) for c in "([{") == sum(line.count(c) for c in ")]}") and "\n" not in line
+
+
+def body_can_fail(lines: list[str]) -> bool:
+    """True when a case body propagates (`?`) or raises (`fail`) a `bml.core.Error`."""
+    return any(_FAIL_RE.search(re.sub(r'"(?:[^"\\]|\\.)*"', '""', line)) for line in lines)
 
 
 def escape_id(fid: str) -> str:
@@ -3464,12 +3740,135 @@ def escape_id(fid: str) -> str:
 
 HEADER = r'''namespace bml.conformance
 
-/// Emit a JSON number; non-finite values become null so the judge rejects them cleanly.
+/// Emit a JSON float scalar or bml.conformance.v2 non-finite token ("NaN", "+Inf", "-Inf").
 pub fn jf64(x: f64) -> str {
-    if !std.f64.is_finite(x) { return "null" }
+    if std.f64.is_nan(x) { return "\"NaN\"" }
+    if !std.f64.is_finite(x) {
+        return if x > 0.0 { "\"+Inf\"" } else { "\"-Inf\"" }
+    }
     let out = ""
     std.text.push_f64_shortest(mut out, x)
     out
+}
+
+pub fn build_blis_pair_f64(
+    u_m: bml.array.Vector,
+    u_k: bml.array.Vector,
+    v_n: bml.array.Vector,
+) -> (bml.array.Array, bml.array.Array) fails { bml.core.Error } {
+    let m = u_m.len()
+    let k = u_k.len()
+    let n = v_n.len()
+    let a_vals = std.Vec.with_capacity<f64>(m * k)
+    for i in 0..m {
+        let ui = u_m.get(i)?
+        for p in 0..k {
+            let base = (((i * 17 + p * 31 + 7) % 64).to_f64() - 32.0) / 16.0
+            a_vals.push(base + ui * u_k.get(p)?)
+        }
+    }
+    let b_vals = std.Vec.with_capacity<f64>(k * n)
+    for p in 0..k {
+        let up = u_k.get(p)?
+        for j in 0..n {
+            let base = (((p * 23 + j * 19 + 11) % 64).to_f64() - 32.0) / 16.0
+            b_vals.push(base - 0.5 * up * v_n.get(j)?)
+        }
+    }
+    let a = bml.array.Array.from_vec_f64(m, k, move a_vals)?
+    let b = bml.array.Array.from_vec_f64(k, n, move b_vals)?
+    (a, b)
+}
+
+pub fn build_tall_qr_matrix(
+    u_m: bml.array.Vector,
+    v_n: bml.array.Vector,
+) -> bml.array.Array fails { bml.core.Error } {
+    let m = u_m.len()
+    let n = v_n.len()
+    let vals = std.Vec.with_capacity<f64>(m * n)
+    for i in 0..m {
+        let ui = u_m.get(i)?
+        for j in 0..n {
+            let base = (((i * 13 + j * 29 + 3) % 32).to_f64() - 16.0) / 32.0
+            let diag = if i == j { 3.0 } else { 0.0 }
+            vals.push(base + 0.25 * ui * v_n.get(j)? + diag)
+        }
+    }
+    bml.array.Array.from_vec_f64(m, n, move vals)?
+}
+
+pub fn canonicalize_qr_pos_diag(
+    q: bml.array.Array,
+    r: bml.array.Array,
+) -> (bml.array.Array, bml.array.Array) fails { bml.core.Error } {
+    let m = q.rows()
+    let n = q.cols()
+    let signs = std.Vec.with_capacity<f64>(n)
+    for j in 0..n {
+        signs.push(if r.get(j, j)? >= 0.0 { 1.0 } else { -1.0 })
+    }
+    let qv = std.Vec.with_capacity<f64>(m * n)
+    for i in 0..m {
+        for j in 0..n {
+            qv.push(q.get(i, j)? * signs[j])
+        }
+    }
+    let rv = std.Vec.with_capacity<f64>(n * n)
+    for i in 0..n {
+        for j in 0..n {
+            rv.push(signs[i] * r.get(i, j)?)
+        }
+    }
+    (bml.array.Array.from_vec_f64(m, n, move qv)?, bml.array.Array.from_vec_f64(n, n, move rv)?)
+}
+
+pub fn array_to_f32(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_vec_f32(a.rows(), a.cols(), a.to_f32_vec())?
+}
+
+pub fn array_to_f64(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_vec_f64(a.rows(), a.cols(), a.to_f64_vec())?
+}
+
+pub fn submatrix_f64(
+    a: bml.array.Array,
+    r0: u64,
+    c0: u64,
+    nr: u64,
+    nc: u64,
+) -> bml.array.Array fails { bml.core.Error } {
+    let vals = std.Vec.with_capacity<f64>(nr * nc)
+    for r in 0..nr {
+        for c in 0..nc {
+            vals.push(a.get(r0 + r, c0 + c)?)
+        }
+    }
+    bml.array.Array.from_vec_f64(nr, nc, move vals)?
+}
+
+pub fn assert_arrays_bits_eq(a: bml.array.Array, b: bml.array.Array) -> () fails { bml.core.Error } {
+    if a.rows() != b.rows() || a.cols() != b.cols() {
+        fail bml.core.Error.InvalidConfig { code: 901 }
+    }
+    for i in 0..a.rows() {
+        for j in 0..a.cols() {
+            if std.f64.to_bits(a.get(i, j)?) != std.f64.to_bits(b.get(i, j)?) {
+                fail bml.core.Error.InvalidConfig { code: 901 }
+            }
+        }
+    }
+}
+
+pub fn assert_vectors_bits_eq(a: bml.array.Vector, b: bml.array.Vector) -> () fails { bml.core.Error } {
+    if a.len() != b.len() {
+        fail bml.core.Error.InvalidConfig { code: 902 }
+    }
+    for i in 0..a.len() {
+        if std.f64.to_bits(a.get(i)?) != std.f64.to_bits(b.get(i)?) {
+            fail bml.core.Error.InvalidConfig { code: 902 }
+        }
+    }
 }
 
 pub fn jstr(s: str) -> str {
@@ -3682,10 +4081,32 @@ pub fn case_ok(id: str, outputs_json: str) -> str {
 pub fn case_error(id: str, variant: str) -> str {
     let out = "{\"id\":\""
     out.push(id)
-    out.push("\",\"status\":\"error\",\"error\":\"")
+    out.push("\",\"status\":\"error\",\"error_category\":\"")
+    out.push(variant)
+    out.push("\",\"error\":\"")
     out.push(variant)
     out.push("\"}")
     out
+}
+
+/// Variant name of a `bml.core.Error`, reported in the cassette `error` field.
+pub fn error_variant(e: bml.core.Error) -> str {
+    match e {
+        .ShapeMismatch { .. } => "ShapeMismatch"
+        .DimensionMismatch { .. } => "DimensionMismatch"
+        .BroadcastMismatch { .. } => "BroadcastMismatch"
+        .InvalidShape { .. } => "InvalidShape"
+        .InvalidConfig { .. } => "InvalidConfig"
+        .IndexOutOfBounds { .. } => "IndexOutOfBounds"
+        .NonFinite { .. } => "NonFinite"
+        .Singular { .. } => "Singular"
+        .NoConvergence { .. } => "NoConvergence"
+        .InvalidLabels => "InvalidLabels"
+        .UnsupportedMulticlass => "UnsupportedMulticlass"
+        .EmptyInput => "EmptyInput"
+        .InvalidFormat => "InvalidFormat"
+        .ChecksumMismatch => "ChecksumMismatch"
+    }
 }
 
 /// All cassette IDs emitted by this build, in fixture order.
@@ -3735,21 +4156,25 @@ def main() -> int:
         fid = fx["id"]
         code = emit_case(fx)
         fn_name = code.split("(", 1)[0].split()[-1]
-        safe_name = "safe_" + fn_name
         parts.append(code)
         parts.append("\n")
-        parts.append(
-            f'priv fn {safe_name}() -> str {{\n'
-            f'    try {{ {fn_name}()? }} catch {{ _ => case_error("{fid}", "Error") }}\n'
-            f"}}\n\n"
-        )
-        cases.append((fid, safe_name))
+        if " fails { bml.core.Error } {" in code.split("\n", 1)[0]:
+            safe_name = "safe_" + fn_name
+            parts.append(
+                f'priv fn {safe_name}() -> str {{\n'
+                f'    try {{ {fn_name}()? }} catch {{ e => case_error("{fid}", error_variant(e)) }}\n'
+                f"}}\n\n"
+            )
+            cases.append((fid, safe_name))
+        else:
+            parts.append("\n")
+            cases.append((fid, fn_name))
 
     all_lines = ["pub fn all_cases_json() -> str {", "    let cases: Vec<str> = []"]
     for _, safe in cases:
         all_lines.append(f"    cases.push({safe}())")
     all_lines += [
-        "    let out = \"{\\\"schema\\\":\\\"bml.conformance.v1\\\",\\\"cases\\\":[\"",
+        "    let out = \"{\\\"schema\\\":\\\"bml.conformance.v2\\\",\\\"cases\\\":[\"",
         "    out.push(std.text.join(cases, \",\"))",
         "    out.push(\"]}\")",
         "    out",

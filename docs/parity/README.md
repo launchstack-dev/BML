@@ -34,28 +34,28 @@ Status is a coverage classification, not evidence. Scorecards also record implem
 | Package | Upstream | Unit tests | Cassettes | Current coverage summary |
 | --- | --- | --- | --- | --- |
 | [`bml.core`](core.md) | Project-defined; CPython 3.12.3 spot checks | 4 | indirect | Typed `Error`, SplitMix64 RNG, CRC-32, little-endian helpers, `BML1` sealed envelope |
-| [`bml.array`](array.md) | NumPy 2.5.5 | 27 | 61 | Owned 1D `Vector`, 2D `Array`, strided `NdArray` views/slice/permute/transpose, `ComplexNdArray` broadcasting/views/matmul/reductions, `BoolNdArray`/`I64NdArray` fancy indexing & `argsort_f64`, N-D broadcasting and axis reductions, non-finite masks, BLIS `6x8` SIMD GEMM, zero-alloc general `SimdBlas` / `blas.Blas` service bridge |
-| [`bml.linalg`](linalg.md) | NumPy 2.5.5, SciPy 1.18.1 | 46 | 17 | Dense f64 row-equilibrated `solve`, `solve_matrix`, `inv`, `slogdet`, `det`, `lu`, `cholesky`, `qr`, `eigh`, `eigh_generalized`, `eig`, `schur`, `svd`, `lstsq`, `pinv`, `matrix_rank`, `expm`, `sqrtm`, `logm`, `solve_sylvester`, norms |
-| [`bml.sci`](sci.md) | SciPy 1.18.1, NumPy 2.5.5 | 55 | 51 | Special functions, 8 probability distributions, hypothesis tests, quadrature/RK4 & stiff implicit `solve_ivp_bdf` ODE, root finding/optimization/`linprog`/`linprog_mip`, 1D/cubic spline interpolation, radix-2 + Bluestein `O(n log n)` FFT, signal, 2D `ndimage` filters, spatial, CSR sparse + zero-alloc CG |
+| [`bml.array`](array.md) | NumPy 2.5.5 | 34 | 65 | Owned 1D `Vector`, 2D `Array`, zero-copy strided `NdArray`/`F32NdArray`/`ComplexNdArray`/`BoolNdArray`/`I64NdArray`/`U8NdArray`, N-D broadcasting and axis reductions, non-finite masks, BLIS `6x8` `f64` & `6x16` `f32x8` FMA GEMM, SIMD Cody-Waite `exp`, deterministic `std.tasks` `matmul_par`, zero-alloc `SimdBlas` / `blas.Blas` service bridge |
+| [`bml.linalg`](linalg.md) | NumPy 2.5.5, SciPy 1.18.1 | 50 | 21 | Dense f64 row-equilibrated `solve`, `solve_matrix`, `inv`, `slogdet`, `det`, `lu`, `cholesky`, `qr`, `eigh`, `eigh_generalized`, `eig`, `schur`, QR-preconditioned unclamped `svd`, `lstsq`, `pinv`, `matrix_rank`, `expm`, PSD/semi-simple `sqrtm`, `logm`, `solve_sylvester`, norms |
+| [`bml.sci`](sci.md) | SciPy 1.18.1, NumPy 2.5.5 | 55 | 53 | Special functions, 8 probability distributions, hypothesis tests, quadrature/RK4 & stiff implicit `solve_ivp_bdf` ODE, root finding/optimization/`linprog`/`linprog_mip`, 1D/cubic spline interpolation, radix-2 + Bluestein `O(n log n)` FFT, signal, 2D `ndimage` filters, spatial, CSR sparse + zero-alloc CG |
 | [`bml.frame`](frame.md) | pandas 3.1.2 | 31 | 18 | Typed masked `Column`/`DataFrame`, arithmetic, selection/filter/sort, joins, groupby, `pivot_table`/`melt`/`get_dummies`, rolling/expanding/EWM windows, string/categorical/ISO-date ops, CSV/TSV + official `csv`/`arrow` IPC/`parquet` metadata, `BMDF` sealed codec |
 | [`bml.statsmodels`](statsmodels.md) | statsmodels 0.15.0, SciPy 1.18.1 | 62 | 34 | OLS/WLS/GLS (whitened TSS/`R^2`/`F`), general `Glm` (6 families, links, offset/exposure), `Gee` (Independence/Exchangeable/AR(1), Liang-Zeger sandwich), `MixedLm` (profiled REML/MLE, random intercept/slopes, BLUP), `Logit`/`Probit`/`Poisson`/`NegativeBinomial`, `Rlm` Huber/`RidgeOls`, whitened diagnostics + HC0..HC3, `AutoReg`/`Var`(p)/SES/`Holt`/seasonal decompose/ACF/PACF/Ljung-Box/ADF, `KalmanFilter`/`Sarimax`, `KaplanMeier`/`CoxPH`, `BMSM` codec |
-| [`bml.ml`](ml.md) | scikit-learn 1.10.0, SciPy 1.18.1 | 141 | 64 | QR/SVD Linear, Ridge/Lasso/ElasticNet/SGD/MAD Huber, Logistic, Scalers/Imputer/OneHot/Polynomial, SelectKBest/RFE/VarianceThreshold, KNN, NB, calibrated CART/RF/Bagging/SAMME AdaBoost/GBR, WSS3 SMO SVM/SVR, RBF GP, KMeans, DBSCAN, SpectralClustering, TSNE, UMAP, PCA, Isotonic, GMM, OneVsRest{Logistic,Svm}, CountVectorizer/TfidfTransformer/TfidfVectorizer, KFold/GridSearchCV, `BMML`/`BMS4`/`BMW3` codecs |
-| [`bml.torch`](torch.md) | PyTorch 2.16.0+cpu | 56 | 64 | Explicit `Session`/`Tape` N-D (`1D`..`5D`) autograd, Kaiming/Glorot init, elementwise/reduction/shape ops, `Linear`/`Mlp`/`Sequential`, `Conv1d`/`Conv2d`/`Conv3d`/`ConvTranspose1d`/`ConvTranspose2d`/pooling, `LayerNorm`/`BatchNorm`, `Dropout`, `Embedding`, `Rnn`/`Gru`/`Lstm`, SDPA/`MultiHeadAttention`/`TransformerEncoderLayer`, SGD/Adam/AdamW/RMSprop/Adagrad, LR schedulers, `DataLoader`, grad clip, official `gguf` loader, `BMTP`/`BMT2` codecs |
-| [`bml.vision`](vision.md) | torchvision 0.29.2+cpu | 17 | 8 | `ImageTensor` (`CHW` f64 + PPM/PGM + official `image` PNG/JPEG/WebP/BMP/QOI/GIF/Lanczos codecs), deterministic/seeded image transforms, `Box`/`box_iou`/`nms`, `ImageDataset`, `SmallConvNet` (`BMV1`), `BatchNorm2d`, `ResidualBasicBlock`, `ResNet` (`resnet18`/`resnet34`), `VisionTransformer` (`vit_b_16`) (`BMT2`) |
-| [`bml.audio`](audio.md) | torchaudio 2.11.1+cpu | 15 | 7 | `Waveform` + WAV PCM16 + official RFC 9639 `flac` codecs, `hann_window`, `stft`/`istft`, `spectrogram`, HTK/Slaney `mel_filterbank`, `mel_spectrogram`, `amplitude_to_db`, ortho DCT-II `mfcc`, linear/sinc `resample`, SpecAugment masking, `AudioDataset`, `AudioClassifier` (`BMA1`), `ConformerEncoder`, `ctc_loss`/`ctc_greedy_decode`, `RnntModel` (`BMT2`) |
+| [`bml.ml`](ml.md) | scikit-learn 1.10.0, SciPy 1.18.1 | 166 | 69 | `HistGradientBoosting{Regressor,Classifier}` (256-bin `NaN` routing, `fit_par`), open `FeaturePipeline`/`ColumnTransformer`, OOF `TargetEncoder`/`GroupImputer`/`OrdinalEncoder`/`FrequencyEncoder`/`CyclicalTransformer`/`SplineTransformer`, `CalibratedClassifierCV`, `SimplexBlender`/OOF `Stacking`, QR/SVD Linear, Ridge/Lasso/ElasticNet/SGD/MAD Huber, Logistic, KNN, NB, calibrated CART/RF (`fit_par`)/Bagging/SAMME AdaBoost/GBR, WSS3 SMO SVM/SVR, RBF GP, KMeans, DBSCAN, SpectralClustering, TSNE, UMAP, PCA, Isotonic, GMM, OneVsRest{Logistic,Svm}, CountVectorizer/Tfidf*, `NaN`-tolerant CV/`GroupKFold`/`TimeSeriesSplit`/GridSearchCV, `BMML`/`BMS4`/`BMW3` codecs |
+| [`bml.torch`](torch.md) | PyTorch 2.16.0+cpu | 63 | 64 | Explicit `Session`/`Tape` N-D (`1D`..`5D`) autograd, unified `Trainer` (`TrainMode`, `ParamGroup`, `WarmupCosineLr`, `OneCycleLr`, `EarlyStopping`, `EmaWeights`, `BatchAugment`), `gelu`/`silu`, grouped/dilated `Conv1d`/`Conv2d`, `Conv3d`/`ConvTranspose1d`/`ConvTranspose2d`/pooling, `LayerNorm`/`BatchNorm`, `Dropout`, zero-clone `Embedding`, `Rnn`/`Gru`/`Lstm`, SDPA/`MultiHeadAttention`/`TransformerEncoderLayer`, SGD/Adam/AdamW/RMSprop/Adagrad, `DataLoader`, grad clip, official `gguf` loader, `BMTP`/`BMT2` codecs |
+| [`bml.vision`](vision.md) | torchvision 0.29.2+cpu | 18 | 8 | `ImageTensor` (`CHW` f64 + PPM/PGM + official `image` PNG/JPEG/WebP/BMP/QOI/GIF/TGA/TIFF/Lanczos codecs), deterministic/seeded image transforms, `Box`/`box_iou`/`nms`, `ImageDataset`, `SmallConvNet` (`BMV1`), `BatchNorm2d`, `ResidualBasicBlock`, `ResNet` (`resnet18`/`resnet34`), `bml.vision.Transformer` (`vit_b_16`) (`BMT2`) |
+| [`bml.audio`](audio.md) | torchaudio 2.11.1+cpu | 16 | 7 | `Waveform` + WAV PCM16 + official RFC 9639 `flac` codecs, `hann_window`, `stft`/`istft`, `spectrogram`, HTK/Slaney `mel_filterbank`, `mel_spectrogram`, `amplitude_to_db`, ortho DCT-II `mfcc`, linear/sinc `resample`, SpecAugment masking, `bml.audio.Dataset`, `bml.audio.Classifier` (`BMA1`), depthwise `ConformerEncoder`, `ctc_loss`/`ctc_greedy_decode`, 4D-broadcast `RnntModel` (`BMT2`) |
 | `bml.examples` | Pure-Blood synthetic + 6 real-dataset + official `.Blood` pkg demos (`datasets/`) | 19 | - | End-to-end sealed reload workflows across every core package |
-| [`bml.ptx`](../../packages/ptx) | Standalone pure-Blood PTX compiler (`caps: []`, `deps: []`, zero FFI) | 4 | pure-Blood | Typed PTX IR, verifier, emitter, `f16`/`bf16`/`fp8` codecs, `sm_70`/`sm_89` Tensor Core generators, warp-cooperative NVPTX64 kernels |
-| [`bml.gpu`](../../packages/gpu) | Opt-in CUDA PTX | 19 | CPU/CUDA parity | Runtime `dlopen("libcuda.so.1")` PTX ISA 7.0 & 8.7 (`sm_89` Tensor Cores `f16`/`bf16`/`fp8`), warp-cooperative Blood->NVPTX64 kernels, linear `GpuSession`, `GpuAutograd` reverse-mode tape (`BMT2`), CPU fallback (verified on RTX 4070 Ti SUPER `sm_89` and Colab Tesla T4 `sm_75`) |
+| [`bml.ptx`](../../packages/ptx) | Standalone pure-Blood PTX compiler (`caps: []`, `deps: []`, zero FFI) | 4 | pure-Blood | Typed PTX IR, verifier, emitter, `f16`/`bf16`/`fp8` codecs, `sm_70` training/GEMM & `sm_89` Tensor Core generators, warp-cooperative NVPTX64 kernels |
+| [`bml.gpu`](../../packages/gpu) | Opt-in CUDA PTX | 24 | CPU/CUDA parity | Runtime `dlopen("libcuda.so.1")` PTX ISA 7.0 & 8.7 (`sm_89` Tensor Cores `f16`/`bf16`/`fp8`), warp-cooperative Blood->NVPTX64 kernels, `pub linear struct` `bml.gpu.Session` & `bml.gpu.Autograd` (`close(move ...)`), VRAM-resident zero-PCIe `AdamW`/`SGD`/`clip_grad_norm` (`BMT2`), `pkg/verify` lifecycle proofs, CPU fallback (verified on RTX 4070 Ti SUPER `sm_89` and Colab Tesla T4 `sm_75`) |
 
-## Verified 324-cassette breakdown across 15 modules
+## Verified 339-cassette breakdown across 15 modules (`bml.conformance.v1` / `v2`)
 
-`tools/stage1-e2e.sh` (and remote Colab GPU verification via `tools/bml_colab.ipynb`) regenerates all fixtures, emits `packages/conformance/generated_cases.blood`, runs `artifacts/bml-conformance`, and verifies `reference/judge.py` with **324 passed, 0 failed, 0 missing** (see also [upstream-anomaly-watch.md](../upstream-anomaly-watch.md) for the upstream compiler & `pkg/*` audit):
+`tools/stage1-e2e.sh` (and remote Colab GPU verification via `tools/bml_colab.ipynb`) regenerates all fixtures, emits `packages/conformance/generated_cases.blood` (`ok: 0 lint findings`), runs `artifacts/bml-conformance`, and verifies `reference/judge.py` (including 6 `--plant-bug` mutant self-tests) with **339 passed, 0 failed, 0 missing** (see also [upstream-anomaly-watch.md](../upstream-anomaly-watch.md) for the upstream compiler & `pkg/*` audit):
 
 | Fixture module (`reference/fixtures/<module>/`) | Target package | Oracle | Cassettes |
 | --- | --- | --- | --- |
-| `array` | `bml.array` | NumPy 2.5.5 | 61 |
-| `linalg` | `bml.linalg` | NumPy 2.5.5, SciPy 1.18.1 | 17 |
-| `sci` | `bml.sci` | SciPy 1.18.1, NumPy 2.5.5 | 51 |
+| `array` | `bml.array` | NumPy 2.5.5 | 65 |
+| `linalg` | `bml.linalg` | NumPy 2.5.5, SciPy 1.18.1 | 21 |
+| `sci` | `bml.sci` | SciPy 1.18.1, NumPy 2.5.5 | 53 |
 | `frame` | `bml.frame` | pandas 3.1.2 | 18 |
 | `statsmodels` | `bml.statsmodels` | statsmodels 0.15.0 | 34 |
 | `preprocessing` | `bml.ml` (Stage 1) | scikit-learn 1.10.0 | 6 |
@@ -63,12 +63,12 @@ Status is a coverage classification, not evidence. Scorecards also record implem
 | `logistic` | `bml.ml` (Stage 1) | scikit-learn 1.10.0, SciPy 1.18.1 | 2 |
 | `metrics` | `bml.ml` (Stage 1) | scikit-learn 1.10.0 | 5 |
 | `selection` | `bml.ml` (Stage 1) | scikit-learn 1.10.0 | 2 |
-| `pipeline` | `bml.ml` (Stage 1) | scikit-learn 1.10.0 | 2 |
-| `ml` | `bml.ml` (Stage 4 waves 2-3) | scikit-learn 1.10.0 | 41 |
+| `pipeline` | `bml.ml` (Stage 1 + Wave P0) | scikit-learn 1.10.0 | 3 |
+| `ml` | `bml.ml` (Stage 4 + Wave P0) | scikit-learn 1.10.0 | 45 |
 | `torch` | `bml.torch` | PyTorch 2.16.0+cpu | 64 |
 | `vision` | `bml.vision` | torchvision 0.29.2+cpu | 8 |
 | `audio` | `bml.audio` | torchaudio 2.11.1+cpu | 7 |
-| **Total (15 modules)** | **All pure-Blood packages** | **Pinned dev-only venvs** | **324** |
+| **Total (15 modules)** | **All pure-Blood packages** | **Pinned dev-only venvs** | **339** |
 
 ## Comparator policy
 

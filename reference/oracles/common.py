@@ -1,8 +1,9 @@
-"""Shared helpers for the Blood Stage 1 reference oracle generators.
+"""Shared helpers for the Blood conformance reference oracle generators.
 
 The generators are dev-only. They call pinned NumPy / SciPy / scikit-learn
-inside ``reference/.venv`` and write deterministic ``bml.conformance.v1``
-fixtures under ``reference/fixtures/<module>/<case>.json``.
+inside ``reference/.venv`` (or ``/content/oracle-venv``) and write deterministic
+``bml.conformance.v1`` and ``bml.conformance.v2`` fixtures under
+``reference/fixtures/<module>/<case>.json``.
 
 Blood runtime never calls Python and never reads these fixtures at runtime.
 """
@@ -16,8 +17,12 @@ from typing import Any, Iterable
 
 import numpy as np
 
-SCHEMA = "bml.conformance.v1"
+SCHEMA_V1 = "bml.conformance.v1"
+SCHEMA_V2 = "bml.conformance.v2"
+SCHEMA = SCHEMA_V1
+NONFINITE_TOKENS = ("NaN", "+Inf", "-Inf")
 GENERATED_ON = "2026-12-23"
+GENERATED_ON_V2 = "2026-12-30"
 
 REFERENCE_DIR = Path(__file__).resolve().parent.parent
 FIXTURES_DIR = REFERENCE_DIR / "fixtures"
@@ -28,8 +33,8 @@ NP_DTYPES = {
     "i64": np.int64,
 }
 
-# Tolerances used by the Stage 1 generators. Every fixture embeds its own
-# concrete rtol/atol; these constants only keep the generators consistent.
+# Tolerances used by the Stage 1 / Wave P0 generators. Every fixture embeds its
+# own concrete rtol/atol; these constants only keep the generators consistent.
 TOL_F64 = {"rtol": 1e-12, "atol": 1e-12}
 TOL_F32 = {"rtol": 1e-5, "atol": 1e-6}
 TOL_F32_MATMUL = {"rtol": 2e-5, "atol": 1e-5}
@@ -45,11 +50,17 @@ def package_version(distribution: str) -> str:
     return importlib.metadata.version(distribution)
 
 
-def _scalar(value: Any, dtype: str) -> Any:
+def _scalar(value: Any, dtype: str, *, allow_nonfinite: bool = False) -> Any:
     if dtype in ("f64", "f32"):
+        if allow_nonfinite and isinstance(value, str) and value in NONFINITE_TOKENS:
+            return value
         out = float(value) + 0.0  # normalise -0.0 to 0.0
         if not np.isfinite(out):
-            raise ValueError(f"non-finite value in fixture data: {out!r}")
+            if not allow_nonfinite:
+                raise ValueError(f"non-finite value in fixture data: {out!r}")
+            if np.isnan(out):
+                return "NaN"
+            return "+Inf" if out > 0.0 else "-Inf"
         return out
     if dtype == "i64":
         return int(value)
@@ -60,39 +71,51 @@ def _scalar(value: Any, dtype: str) -> Any:
     raise ValueError(f"unknown dtype: {dtype!r}")
 
 
-def _to_nested(a: np.ndarray, dtype: str) -> Any:
+def _to_nested(a: np.ndarray, dtype: str, *, allow_nonfinite: bool = False) -> Any:
     """Convert an ndarray (ndim >= 1) to nested Python lists of JSON scalars."""
     if a.ndim == 1:
-        return [_scalar(v, dtype) for v in a]
-    return [_to_nested(sub, dtype) for sub in a]
+        return [_scalar(v, dtype, allow_nonfinite=allow_nonfinite) for v in a]
+    return [_to_nested(sub, dtype, allow_nonfinite=allow_nonfinite) for sub in a]
 
 
-def arr(value: Any, dtype: str) -> dict[str, Any]:
+def arr(value: Any, dtype: str, *, allow_nonfinite: bool = False) -> dict[str, Any]:
     """Build an array descriptor ``{dtype, shape, data}`` with nested-list data.
 
     For ``f32`` inputs/outputs the JSON numbers are the exact float64 widening
     of the float32 value (e.g. float(np.float32(0.3)) = 0.30000001192092896).
     Parsing such a number back to float32 reproduces the same 32 bits.
+    When ``allow_nonfinite=True`` (``bml.conformance.v2``), IEEE-754 non-finite
+    entries are encoded as strict JSON string tokens ``"NaN"``, ``"+Inf"``, ``"-Inf"``.
     """
     if dtype not in NP_DTYPES:
         raise ValueError(f"arr() supports {sorted(NP_DTYPES)}, got {dtype!r}")
     a = np.asarray(value, dtype=NP_DTYPES[dtype])
     if a.ndim < 1:
         raise ValueError("arr() expects an array with ndim >= 1; use scalar() for scalars")
-    if dtype in ("f64", "f32") and not np.all(np.isfinite(a)):
-        raise ValueError("arr() refuses non-finite float data")
+    if dtype in ("f64", "f32") and not allow_nonfinite and not np.all(np.isfinite(a)):
+        raise ValueError("arr() refuses non-finite float data unless allow_nonfinite=True")
     return {
         "dtype": dtype,
         "shape": [int(n) for n in a.shape],
-        "data": _to_nested(a, dtype),
+        "data": _to_nested(a, dtype, allow_nonfinite=allow_nonfinite),
     }
 
 
-def scalar(value: Any, dtype: str = "f64") -> Any:
-    """Build a JSON scalar, rejecting non-finite floats."""
+def arr_v2(value: Any, dtype: str) -> dict[str, Any]:
+    """Build a ``bml.conformance.v2`` array descriptor permitting ``NaN``/``+-Inf`` tokens."""
+    return arr(value, dtype, allow_nonfinite=True)
+
+
+def scalar(value: Any, dtype: str = "f64", *, allow_nonfinite: bool = False) -> Any:
+    """Build a JSON scalar, encoding non-finite floats only when ``allow_nonfinite=True``."""
     if isinstance(value, np.generic):
         value = value.item()
-    return _scalar(value, dtype)
+    return _scalar(value, dtype, allow_nonfinite=allow_nonfinite)
+
+
+def scalar_v2(value: Any, dtype: str = "f64") -> Any:
+    """Build a ``bml.conformance.v2`` scalar permitting ``NaN``/``+-Inf`` tokens."""
+    return scalar(value, dtype, allow_nonfinite=True)
 
 
 def make_fixture(
@@ -113,8 +136,13 @@ def make_fixture(
     metadata: dict[str, Any] | None = None,
     expected_status: str = "ok",
     expected_error: str | None = None,
+    error_category: str | list[str] | None = None,
+    schema: str = SCHEMA_V1,
+    generated_on: str | None = None,
 ) -> dict[str, Any]:
-    """Assemble a complete ``bml.conformance.v1`` fixture dictionary."""
+    """Assemble a complete ``bml.conformance.v1`` or ``bml.conformance.v2`` fixture dictionary."""
+    if schema not in (SCHEMA_V1, SCHEMA_V2):
+        raise ValueError(f"unsupported fixture schema: {schema!r}")
     module, sep, case = id.partition("/")
     if not sep or not module or not case or "/" in case:
         raise ValueError(f"fixture id must look like '<module>/<case>': {id!r}")
@@ -123,14 +151,19 @@ def make_fixture(
             raise ValueError("ok fixtures require outputs")
         expected: dict[str, Any] = {"status": "ok", "outputs": outputs}
     elif expected_status == "error":
-        if not expected_error:
-            raise ValueError("error fixtures require expected_error")
-        expected = {"status": "error", "error": expected_error}
+        cat = error_category if error_category is not None else expected_error
+        if not cat:
+            raise ValueError("error fixtures require error_category or expected_error")
+        if schema == SCHEMA_V2:
+            expected = {"status": "error", "error_category": cat}
+        else:
+            expected = {"status": "error", "error": cat}
     else:
         raise ValueError(f"bad expected_status {expected_status!r}")
 
+    stamp = generated_on if generated_on is not None else (GENERATED_ON_V2 if schema == SCHEMA_V2 else GENERATED_ON)
     fixture: dict[str, Any] = {
-        "schema": SCHEMA,
+        "schema": schema,
         "id": id,
         "module": module,
         "upstream": {
@@ -148,7 +181,7 @@ def make_fixture(
             "generator": generator,
             "recipe": recipe,
             "notes": notes,
-            "generated_on": GENERATED_ON,
+            "generated_on": stamp,
         },
     }
     if metadata:
