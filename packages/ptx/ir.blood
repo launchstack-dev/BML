@@ -10,14 +10,14 @@ pub struct VReg {
 @derive(Eq, Show)
 pub struct ParamDecl {
     pub name: str
-    pub ty: PtxType
+    pub ty: Type
 }
 
 @derive(Eq, Show)
 pub struct SharedDecl {
     pub name: str
     pub align: u32
-    pub elem_ty: PtxType
+    pub elem_ty: Type
     pub count: u64
 }
 
@@ -28,42 +28,47 @@ pub enum Inst {
     Ret
     BarSync { id: u32 }
 
-    LdParam { dst: VReg, ty: PtxType, param: str }
+    LdParam { dst: VReg, ty: Type, param: str }
     CvtaToGlobal { dst: VReg, src: VReg }
     MovSpecial { dst: VReg, sr: SpecialReg }
     MovSharedAddr { dst: VReg, sym: str }
-    MovReg { dst: VReg, ty: PtxType, src: VReg }
-    MovImmU32 { dst: VReg, ty: PtxType, val: u32 }
-    MovImmU64 { dst: VReg, ty: PtxType, val: u64 }
+    MovReg { dst: VReg, ty: Type, src: VReg }
+    MovImmU32 { dst: VReg, ty: Type, val: u32 }
+    MovImmU64 { dst: VReg, ty: Type, val: u64 }
     MovImmF32 { dst: VReg, val: f32 }
     MovImmF64 { dst: VReg, val: f64 }
     PackB16ToB32 { dst: VReg, lo: VReg, hi: VReg }
     UnpackB32ToB16 { lo: VReg, hi: VReg, src: VReg }
 
-    BinOp { kind: BinKind, rm: RoundMode, ty: PtxType, dst: VReg, a: VReg, b: VReg }
-    BinOpImmU64 { kind: BinKind, ty: PtxType, dst: VReg, a: VReg, imm: u64 }
-    MadLo { ty: PtxType, dst: VReg, a: VReg, b: VReg, c: VReg }
-    Fma { ty: PtxType, dst: VReg, a: VReg, b: VReg, c: VReg }
-    Setp { cmp: CmpOp, ty: PtxType, dst: VReg, a: VReg, b: VReg }
-    SetpImmU64 { cmp: CmpOp, ty: PtxType, dst: VReg, a: VReg, imm: u64 }
-    Selp { ty: PtxType, dst: VReg, a: VReg, b: VReg, pred: VReg }
+    BinOp { kind: BinKind, rm: RoundMode, ty: Type, dst: VReg, a: VReg, b: VReg }
+    BinOpImmU64 { kind: BinKind, ty: Type, dst: VReg, a: VReg, imm: u64 }
+    UnaryOp { kind: UnaryKind, ty: Type, dst: VReg, src: VReg }
+    MadLo { ty: Type, dst: VReg, a: VReg, b: VReg, c: VReg }
+    Fma { ty: Type, dst: VReg, a: VReg, b: VReg, c: VReg }
+    Setp { cmp: CmpOp, ty: Type, dst: VReg, a: VReg, b: VReg }
+    SetpImmU64 { cmp: CmpOp, ty: Type, dst: VReg, a: VReg, imm: u64 }
+    Selp { ty: Type, dst: VReg, a: VReg, b: VReg, pred: VReg }
     AndPred { dst: VReg, a: VReg, b: VReg }
     OrPred { dst: VReg, a: VReg, b: VReg }
     NotPred { dst: VReg, src: VReg }
+    /// `shfl.sync.{down,idx}.b32 dst, src, lane_or_delta, clamp, mask;` (`sm_70+`)
+    ShflSync { mode: ShflMode, dst: VReg, src: VReg, lane_or_delta: u32, clamp: u32, mask: u32 }
+    /// `atom.global.add.f32 dst, [addr], val;` (`sm_70+`)
+    AtomGlobalAdd { pred: Option<VReg>, ty: Type, dst: VReg, addr: VReg, val: VReg }
 
-    Cvt { rm: RoundMode, satfinite: bool, dst_ty: PtxType, src_ty: PtxType, dst: VReg, src: VReg }
+    Cvt { rm: RoundMode, satfinite: bool, dst_ty: Type, src_ty: Type, dst: VReg, src: VReg }
     /// `cvt.rn[.satfinite].{f16x2,bf16x2,e4m3x2,e5m2x2}.f32 dst, hi_src, lo_src;`
     /// NVIDIA PTX places `hi_src` in the upper lane and `lo_src` in the lower lane.
-    CvtPack2 { satfinite: bool, dst_ty: PtxType, dst: VReg, hi_src: VReg, lo_src: VReg }
+    CvtPack2 { satfinite: bool, dst_ty: Type, dst: VReg, hi_src: VReg, lo_src: VReg }
     /// `cvt.rn.f16x2.{e4m3x2,e5m2x2} dst_b32, src_b16;`
     CvtUnpackF16x2 { src_ty: MmaDType, dst: VReg, src: VReg }
 
-    Ld { pred: Option<VReg>, space: StateSpace, ty: PtxType, dst: VReg, addr: VReg, offset: i32 }
-    LdV2 { pred: Option<VReg>, space: StateSpace, ty: PtxType, d0: VReg, d1: VReg, addr: VReg, offset: i32 }
-    LdV4 { pred: Option<VReg>, space: StateSpace, ty: PtxType, d0: VReg, d1: VReg, d2: VReg, d3: VReg, addr: VReg, offset: i32 }
-    St { pred: Option<VReg>, space: StateSpace, ty: PtxType, addr: VReg, offset: i32, src: VReg }
-    StV2 { pred: Option<VReg>, space: StateSpace, ty: PtxType, addr: VReg, offset: i32, s0: VReg, s1: VReg }
-    StV4 { pred: Option<VReg>, space: StateSpace, ty: PtxType, addr: VReg, offset: i32, s0: VReg, s1: VReg, s2: VReg, s3: VReg }
+    Ld { pred: Option<VReg>, space: StateSpace, ty: Type, dst: VReg, addr: VReg, offset: i32 }
+    LdV2 { pred: Option<VReg>, space: StateSpace, ty: Type, d0: VReg, d1: VReg, addr: VReg, offset: i32 }
+    LdV4 { pred: Option<VReg>, space: StateSpace, ty: Type, d0: VReg, d1: VReg, d2: VReg, d3: VReg, addr: VReg, offset: i32 }
+    St { pred: Option<VReg>, space: StateSpace, ty: Type, addr: VReg, offset: i32, src: VReg }
+    StV2 { pred: Option<VReg>, space: StateSpace, ty: Type, addr: VReg, offset: i32, s0: VReg, s1: VReg }
+    StV4 { pred: Option<VReg>, space: StateSpace, ty: Type, addr: VReg, offset: i32, s0: VReg, s1: VReg, s2: VReg, s3: VReg }
 
     LdMatrix { trans: bool, dst: Vec<VReg>, shared_addr: VReg }
     MmaSync {
@@ -93,20 +98,20 @@ pub struct KernelIr {
     pub insts: Vec<Inst>
 }
 
-pub struct PtxModule {
-    pub version: PtxVersion
-    pub arch: PtxArch
+pub struct Module {
+    pub version: Version
+    pub arch: Arch
     pub address_size: u32
     pub kernels: Vec<KernelIr>
 }
 
 pub struct ModuleBuilder {
-    priv version: PtxVersion
-    priv arch: PtxArch
+    priv version: Version
+    priv arch: Arch
     priv kernels: Vec<KernelIr>
 }
 
-pub fn ModuleBuilder.new(version: PtxVersion, arch: PtxArch) -> ModuleBuilder {
+pub fn ModuleBuilder.new(version: Version, arch: Arch) -> ModuleBuilder {
     ModuleBuilder {
         version,
         arch,
@@ -118,8 +123,8 @@ pub fn ModuleBuilder.add_kernel(mut mb: ModuleBuilder, move k: KernelIr) {
     mb.kernels.push(move k)
 }
 
-pub fn ModuleBuilder.finish(move mb: ModuleBuilder) -> PtxModule {
-    PtxModule {
+pub fn ModuleBuilder.finish(move mb: ModuleBuilder) -> Module {
+    Module {
         version: mb.version,
         arch: mb.arch,
         address_size: 64u32,
@@ -173,11 +178,11 @@ pub fn KernelBuilder.set_reqntid_3d(mut kb: KernelBuilder, x: u32, y: u32, z: u3
     kb.reqntid = .Some((x, y, z))
 }
 
-pub fn KernelBuilder.add_param(mut kb: KernelBuilder, name: str, ty: PtxType) {
+pub fn KernelBuilder.add_param(mut kb: KernelBuilder, name: str, ty: Type) {
     kb.params.push(ParamDecl { name: name.clone(), ty })
 }
 
-pub fn KernelBuilder.add_shared(mut kb: KernelBuilder, name: str, align: u32, elem_ty: PtxType, count: u64) {
+pub fn KernelBuilder.add_shared(mut kb: KernelBuilder, name: str, align: u32, elem_ty: Type, count: u64) {
     kb.shared.push(SharedDecl { name: name.clone(), align, elem_ty, count })
 }
 
@@ -227,7 +232,7 @@ pub fn KernelBuilder.bar_sync(mut kb: KernelBuilder, id: u32) {
     kb.insts.push(Inst.BarSync { id })
 }
 
-pub fn KernelBuilder.ld_param(mut kb: KernelBuilder, ty: PtxType, param: str) -> VReg {
+pub fn KernelBuilder.ld_param(mut kb: KernelBuilder, ty: Type, param: str) -> VReg {
     let cls = match ty {
         .F32 => RegClass.F32,
         .F64 => RegClass.F64,
@@ -276,31 +281,58 @@ pub fn KernelBuilder.mov_f32(mut kb: KernelBuilder, val: f32) -> VReg {
     dst
 }
 
-pub fn KernelBuilder.bin(mut kb: KernelBuilder, kind: BinKind, rm: RoundMode, ty: PtxType, dst: VReg, a: VReg, b: VReg) {
+pub fn KernelBuilder.bin(mut kb: KernelBuilder, kind: BinKind, rm: RoundMode, ty: Type, dst: VReg, a: VReg, b: VReg) {
     kb.insts.push(Inst.BinOp { kind, rm, ty, dst, a, b })
 }
 
-pub fn KernelBuilder.bin_imm_u64(mut kb: KernelBuilder, kind: BinKind, ty: PtxType, dst: VReg, a: VReg, imm: u64) {
+pub fn KernelBuilder.bin_imm_u64(mut kb: KernelBuilder, kind: BinKind, ty: Type, dst: VReg, a: VReg, imm: u64) {
     kb.insts.push(Inst.BinOpImmU64 { kind, ty, dst, a, imm })
 }
 
-pub fn KernelBuilder.mad_lo(mut kb: KernelBuilder, ty: PtxType, dst: VReg, a: VReg, b: VReg, c: VReg) {
+pub fn KernelBuilder.unary(mut kb: KernelBuilder, kind: UnaryKind, ty: Type, dst: VReg, src: VReg) {
+    kb.insts.push(Inst.UnaryOp { kind, ty, dst, src })
+}
+
+pub fn KernelBuilder.shfl_sync(
+    mut kb: KernelBuilder,
+    mode: ShflMode,
+    dst: VReg,
+    src: VReg,
+    lane_or_delta: u32,
+    clamp: u32,
+    mask: u32,
+) {
+    kb.insts.push(Inst.ShflSync { mode, dst, src, lane_or_delta, clamp, mask })
+}
+
+pub fn KernelBuilder.atom_global_add(
+    mut kb: KernelBuilder,
+    pred: Option<VReg>,
+    ty: Type,
+    dst: VReg,
+    addr: VReg,
+    val: VReg,
+) {
+    kb.insts.push(Inst.AtomGlobalAdd { pred, ty, dst, addr, val })
+}
+
+pub fn KernelBuilder.mad_lo(mut kb: KernelBuilder, ty: Type, dst: VReg, a: VReg, b: VReg, c: VReg) {
     kb.insts.push(Inst.MadLo { ty, dst, a, b, c })
 }
 
-pub fn KernelBuilder.fma(mut kb: KernelBuilder, ty: PtxType, dst: VReg, a: VReg, b: VReg, c: VReg) {
+pub fn KernelBuilder.fma(mut kb: KernelBuilder, ty: Type, dst: VReg, a: VReg, b: VReg, c: VReg) {
     kb.insts.push(Inst.Fma { ty, dst, a, b, c })
 }
 
-pub fn KernelBuilder.setp(mut kb: KernelBuilder, cmp: CmpOp, ty: PtxType, dst: VReg, a: VReg, b: VReg) {
+pub fn KernelBuilder.setp(mut kb: KernelBuilder, cmp: CmpOp, ty: Type, dst: VReg, a: VReg, b: VReg) {
     kb.insts.push(Inst.Setp { cmp, ty, dst, a, b })
 }
 
-pub fn KernelBuilder.setp_imm_u64(mut kb: KernelBuilder, cmp: CmpOp, ty: PtxType, dst: VReg, a: VReg, imm: u64) {
+pub fn KernelBuilder.setp_imm_u64(mut kb: KernelBuilder, cmp: CmpOp, ty: Type, dst: VReg, a: VReg, imm: u64) {
     kb.insts.push(Inst.SetpImmU64 { cmp, ty, dst, a, imm })
 }
 
-pub fn KernelBuilder.selp(mut kb: KernelBuilder, ty: PtxType, dst: VReg, a: VReg, b: VReg, pred: VReg) {
+pub fn KernelBuilder.selp(mut kb: KernelBuilder, ty: Type, dst: VReg, a: VReg, b: VReg, pred: VReg) {
     kb.insts.push(Inst.Selp { ty, dst, a, b, pred })
 }
 

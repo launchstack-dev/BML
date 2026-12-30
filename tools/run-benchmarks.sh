@@ -29,7 +29,6 @@ EOF
 
 cp "$root/package.lock" "$ws/package.lock"
 cp -r "$root/packages/core" "$root/packages/array" "$root/packages/linalg" "$root/packages/sci" "$root/packages/ml" "$root/packages/torch" "$root/packages/audio" "$root/packages/ptx" "$root/packages/gpu" "$ws/packages/"
-cp "$root/packages/gpu/cuda_shim.c" "$ws/packages/bench/cuda_shim.c"
 
 cat > "$ws/packages/bench/package.blood" <<'EOF'
 Package {
@@ -45,16 +44,8 @@ Package {
         Dep { name: "bml.ml", source: .Path { path: "../ml" } }
         Dep { name: "bml.torch", source: .Path { path: "../torch" } }
         Dep { name: "bml.audio", source: .Path { path: "../audio" } }
-        Dep { name: "bml.gpu", source: .Path { path: "../gpu" } }
+        Dep { name: "bml.gpu", source: .Path { path: "../gpu" }, allow_ffi: true }
     ]
-    ffi: Ffi {
-        symbols: ["bml_cuda_*"]
-        linux: Link {
-            c_sources: ["cuda_shim.c"]
-            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
-            libs: ["dl"]
-        }
-    }
 }
 EOF
 

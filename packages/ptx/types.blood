@@ -3,18 +3,18 @@
 namespace bml.ptx
 
 @derive(Copy, Eq, Show)
-pub struct PtxVersion {
+pub struct Version {
     pub major: u32
     pub minor: u32
 }
 
-pub const PTX_V7_0: PtxVersion = PtxVersion { major: 7u32, minor: 0u32 }
-pub const PTX_V7_1: PtxVersion = PtxVersion { major: 7u32, minor: 1u32 }
-pub const PTX_V8_0: PtxVersion = PtxVersion { major: 8u32, minor: 0u32 }
-pub const PTX_V8_4: PtxVersion = PtxVersion { major: 8u32, minor: 4u32 }
-pub const PTX_V8_7: PtxVersion = PtxVersion { major: 8u32, minor: 7u32 }
+pub const PTX_V7_0: Version = Version { major: 7u32, minor: 0u32 }
+pub const PTX_V7_1: Version = Version { major: 7u32, minor: 1u32 }
+pub const PTX_V8_0: Version = Version { major: 8u32, minor: 0u32 }
+pub const PTX_V8_4: Version = Version { major: 8u32, minor: 4u32 }
+pub const PTX_V8_7: Version = Version { major: 8u32, minor: 7u32 }
 
-pub fn PtxVersion.at_least(v: PtxVersion, req: PtxVersion) -> bool {
+pub fn Version.at_least(v: Version, req: Version) -> bool {
     if v.major > req.major {
         true
     } else if v.major == req.major {
@@ -24,12 +24,12 @@ pub fn PtxVersion.at_least(v: PtxVersion, req: PtxVersion) -> bool {
     }
 }
 
-pub fn PtxVersion.ptx_text(v: PtxVersion) -> str {
+pub fn Version.ptx_text(v: Version) -> str {
     "${v.major}.${v.minor}"
 }
 
 @derive(Copy, Eq, Show)
-pub enum PtxArch {
+pub enum Arch {
     Sm70
     Sm75
     Sm80
@@ -38,7 +38,7 @@ pub enum PtxArch {
     Sm90
 }
 
-pub fn PtxArch.sm_number(a: PtxArch) -> u32 {
+pub fn Arch.sm_number(a: Arch) -> u32 {
     match a {
         .Sm70 => 70u32,
         .Sm75 => 75u32,
@@ -49,7 +49,7 @@ pub fn PtxArch.sm_number(a: PtxArch) -> u32 {
     }
 }
 
-pub fn PtxArch.ptx_name(a: PtxArch) -> str {
+pub fn Arch.ptx_name(a: Arch) -> str {
     match a {
         .Sm70 => "sm_70",
         .Sm75 => "sm_75",
@@ -60,7 +60,7 @@ pub fn PtxArch.ptx_name(a: PtxArch) -> str {
     }
 }
 
-pub fn PtxArch.min_version(a: PtxArch) -> PtxVersion {
+pub fn Arch.min_version(a: Arch) -> Version {
     match a {
         .Sm70 => PTX_V7_0,
         .Sm75 => PTX_V7_0,
@@ -72,7 +72,7 @@ pub fn PtxArch.min_version(a: PtxArch) -> PtxVersion {
 }
 
 @derive(Copy, Eq, Show)
-pub enum PtxType {
+pub enum Type {
     Pred
     B8
     B16
@@ -94,7 +94,7 @@ pub enum PtxType {
     F64
 }
 
-pub fn PtxType.ptx_name(t: PtxType) -> str {
+pub fn Type.ptx_name(t: Type) -> str {
     match t {
         .Pred => ".pred",
         .B8 => ".b8",
@@ -118,7 +118,7 @@ pub fn PtxType.ptx_name(t: PtxType) -> str {
     }
 }
 
-pub fn PtxType.byte_size(t: PtxType) -> u64 {
+pub fn Type.byte_size(t: Type) -> u64 {
     match t {
         .Pred | .B8 | .U8 | .E4m3 | .E5m2 => 1u64,
         .B16 | .U16 | .F16 | .Bf16 => 2u64,
@@ -217,6 +217,7 @@ pub enum BinKind {
     MulLo
     MulWide
     Mul
+    Div
     And
     Or
     Xor
@@ -233,6 +234,7 @@ pub fn BinKind.ptx_name(k: BinKind) -> str {
         .MulLo => "mul.lo",
         .MulWide => "mul.wide",
         .Mul => "mul",
+        .Div => "div",
         .And => "and",
         .Or => "or",
         .Xor => "xor",
@@ -240,6 +242,40 @@ pub fn BinKind.ptx_name(k: BinKind) -> str {
         .Shr => "shr",
         .Min => "min",
         .Max => "max",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnaryKind {
+    Neg
+    Abs
+    Sqrt
+    Rcp
+    Ex2Approx
+    Lg2Approx
+}
+
+pub fn UnaryKind.ptx_name(k: UnaryKind) -> str {
+    match k {
+        .Neg => "neg",
+        .Abs => "abs",
+        .Sqrt => "sqrt.rn",
+        .Rcp => "rcp.rn",
+        .Ex2Approx => "ex2.approx",
+        .Lg2Approx => "lg2.approx",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ShflMode {
+    Down
+    Idx
+}
+
+pub fn ShflMode.ptx_name(m: ShflMode) -> str {
+    match m {
+        .Down => "down",
+        .Idx => "idx",
     }
 }
 
@@ -329,7 +365,7 @@ pub fn MmaAccType.ptx_name(a: MmaAccType) -> str {
 }
 
 @derive(Eq, Show)
-pub enum PtxError {
+pub enum Error {
     VersionTooLow { have_major: u32, have_minor: u32, need_major: u32, need_minor: u32 }
     ArchTooLow { have_sm: u32, need_sm: u32 }
     TypeMismatch { detail: str }

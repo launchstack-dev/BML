@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Reproducible GPU scaling & Tensor Core benchmark harness for Blood AI (BML).
 # Compares Pure-Blood CPU (BLOOD_THREADS=1) vs per-call bml.gpu CUDA PTX
-# vs resident linear GpuSession (fused kernels + stream sync) across:
+# vs resident linear bml.gpu.Session (fused kernels + stream sync) across:
 #   - 256..2048 GEMM (f32, f32_exact f64-accum, f64)
 #   - 512..4096 Tensor Core GEMM (f32_simt 4096 baseline + sm_89 f16/bf16/fp8 NN & NT)
 #   - 3-layer MLP inference chain 256x512->512->256->10 (f64, f32, f16, bf16, fp8)
@@ -39,7 +39,6 @@ EOF
 
 cp "$root/package.lock" "$ws/package.lock"
 cp -r "$root/packages/core" "$root/packages/array" "$root/packages/linalg" "$root/packages/sci" "$root/packages/torch" "$root/packages/ptx" "$root/packages/gpu" "$ws/packages/"
-cp "$root/packages/gpu/cuda_shim.c" "$ws/packages/gpubench/cuda_shim.c"
 
 cat > "$ws/packages/gpubench/package.blood" <<'EOF'
 Package {
@@ -51,16 +50,8 @@ Package {
         Dep { name: "bml.core", source: .Path { path: "../core" } }
         Dep { name: "bml.array", source: .Path { path: "../array" } }
         Dep { name: "bml.ptx", source: .Path { path: "../ptx" } }
-        Dep { name: "bml.gpu", source: .Path { path: "../gpu" } }
+        Dep { name: "bml.gpu", source: .Path { path: "../gpu" }, allow_ffi: true }
     ]
-    ffi: Ffi {
-        symbols: ["bml_cuda_*"]
-        linux: Link {
-            c_sources: ["cuda_shim.c"]
-            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
-            libs: ["dl"]
-        }
-    }
 }
 EOF
 
@@ -217,7 +208,7 @@ priv fn push_row(mut out: str, first: bool, workload: str, mode: str, shape: str
 }
 
 priv fn bench_gemm_size(
-    mut s: bml.gpu.GpuSession,
+    mut s: bml.gpu.Session,
     mut json: str,
     first_ref: bool,
     n: u64,
@@ -237,14 +228,14 @@ priv fn bench_gemm_size(
     let b = if is_f32 { gen_f32_mat(3000 + n, n, n, 1.0)? } else { gen_f64_mat(4000 + n, n, n, 1.0)? }
 
     // 1. Pure-Blood CPU (single thread)
-    let cpu_ref = a.matmul(b)?
+    let cpu_ref = if is_f32 && exact_f32 { bml.gpu.cpu_matmul_f32_exact(a, b)? } else { a.matmul(b)? }
     for _ in 0..cpu_warmup {
-        cpu_ref = a.matmul(b)?
+        cpu_ref = if is_f32 && exact_f32 { bml.gpu.cpu_matmul_f32_exact(a, b)? } else { a.matmul(b)? }
     }
     let cpu_times: Vec<u64> = []
     for _ in 0..cpu_reps {
         let t0 = std.perf.now_ns()
-        let c = a.matmul(b)?
+        let c = if is_f32 && exact_f32 { bml.gpu.cpu_matmul_f32_exact(a, b)? } else { a.matmul(b)? }
         let t1 = std.perf.now_ns()
         cpu_ref = c
         cpu_times.push(t1 - t0)
@@ -281,7 +272,7 @@ priv fn bench_gemm_size(
     let st_pc = compute_stats(pc_warmup, mut pc_times, flops, pc_mae, pc_rel)
     push_row(mut json, false, "gemm", "gpu_per_call", shape, dtype_tag, st_pc)
 
-    // 3. Resident GpuSession (matmul_into / matmul_f32_exact_into, zero H2D/D2H in loop)
+    // 3. Resident bml.gpu.Session (matmul_into / matmul_f32_exact_into, zero H2D/D2H in loop)
     let da = s.upload(a)?
     defer s.destroy(move da)
     let db = s.upload(b)?
@@ -317,7 +308,7 @@ priv fn bench_gemm_size(
 }
 
 priv fn bench_gemm_tc_size(
-    mut s: bml.gpu.GpuSession,
+    mut s: bml.gpu.Session,
     mut json: str,
     n: u64,
     has_sm89: bool,
@@ -477,7 +468,7 @@ priv fn bench_gemm_tc_size(
 }
 
 priv fn bench_mlp_suite(
-    mut s: bml.gpu.GpuSession,
+    mut s: bml.gpu.Session,
     mut json: str,
     workload: str,
     batch: u64,
@@ -589,7 +580,7 @@ priv fn bench_mlp_suite(
         push_row(mut json, false, workload, "gpu_per_call", shape, "f64", compute_stats(2, mut pc64_ts, flops, pm64, pr64))
     }
 
-    // 3. Resident GpuSession: f32 SIMT
+    // 3. Resident bml.gpu.Session: f32 SIMT
     {
         let dw1 = s.upload(w1_32)?; defer s.destroy(move dw1)
         let db1 = s.upload(b1_32)?; defer s.destroy(move db1)
@@ -648,7 +639,7 @@ priv fn bench_mlp_suite(
         push_row(mut json, false, workload, "gpu_resident_compute", shape, "f32", compute_stats(5, mut cmp_ts, flops, cm, cr))
     }
 
-    // 4. Resident GpuSession: f64 SIMT
+    // 4. Resident bml.gpu.Session: f64 SIMT
     {
         let dw1 = s.upload(w1_64)?; defer s.destroy(move dw1)
         let db1 = s.upload(b1_64)?; defer s.destroy(move db1)
@@ -711,7 +702,7 @@ priv fn bench_mlp_suite(
         return
     }
 
-    // 5. Resident GpuSession: f16 Tensor Core (f32acc and f16acc)
+    // 5. Resident bml.gpu.Session: f16 Tensor Core (f32acc and f16acc)
     {
         let dw1 = s.upload_f16(w1_32)?; defer s.destroy(move dw1)
         let db1 = s.upload_f16(b1_32)?; defer s.destroy(move db1)
@@ -776,7 +767,7 @@ priv fn bench_mlp_suite(
         }
     }
 
-    // 6. Resident GpuSession: bf16 Tensor Core (f32acc)
+    // 6. Resident bml.gpu.Session: bf16 Tensor Core (f32acc)
     {
         let dw1 = s.upload_bf16(w1_32)?; defer s.destroy(move dw1)
         let db1 = s.upload_bf16(b1_32)?; defer s.destroy(move db1)
@@ -838,7 +829,7 @@ priv fn bench_mlp_suite(
         push_row(mut json, false, workload, "gpu_resident_compute", shape, "bf16_f32acc", compute_stats(5, mut cmp_ts, flops, cm, cr))
     }
 
-    // 7. Resident GpuSession: FP8 E4M3 fused NT Tensor Core (f32acc uses +/-448, f16acc uses +/-8)
+    // 7. Resident bml.gpu.Session: FP8 E4M3 fused NT Tensor Core (f32acc uses +/-448, f16acc uses +/-8)
     {
         let db1 = s.upload(b1_32)?; defer s.destroy(move db1)
         let db2 = s.upload(b2_32)?; defer s.destroy(move db2)
@@ -970,7 +961,7 @@ priv fn diff_vec_f32(actual: Vec<f32>, ref_v: Vec<f32>) -> (f64, f64) fails { bm
 }
 
 priv fn bench_blood_nvptx_suite(
-    mut s: bml.gpu.GpuSession,
+    mut s: bml.gpu.Session,
     mut json: str,
     has_sm89: bool,
 ) -> () needs { bml.gpu.CudaDriver } fails { bml.core.Error } {
@@ -1266,8 +1257,8 @@ pub fn main() -> u8 {
                 return 0u8
             }
             let has_sm89 = info.compute_major * 10i32 + info.compute_minor >= 89i32
-            let s = bml.gpu.GpuSession.new()?
-            defer s.close()
+            let s = bml.gpu.Session.new()?
+            defer bml.gpu.Session.close(move s)
 
             let json = "{\n"
             json.push("  \"schema\": \"bml.gpu_benchmarks.v2\",\n")

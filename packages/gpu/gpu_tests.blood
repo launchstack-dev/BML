@@ -249,7 +249,7 @@ test "Backend.Cpu matches bml.array bit-for-bit without any GPU libraries" {
         assert_arrays_bit_identical(add(a32, b32, Backend.Cpu)?, a32.add(b32)?)
         assert_arrays_bit_identical(mul(a32, b32, Backend.Cpu)?, a32.mul(b32)?)
         assert_arrays_bit_identical(matmul(a32, m32, Backend.Cpu)?, a32.matmul(m32)?)
-        assert_arrays_bit_identical(matmul_f32_exact(a32, m32, Backend.Cpu)?, a32.matmul(m32)?)
+        assert_arrays_bit_identical(matmul_f32_exact(a32, m32, Backend.Cpu)?, cpu_matmul_f32_exact(a32, m32)?)
 
         let mixed = add(a32, random_f64_array(11, 13, mut rng)?, Backend.Cpu)?
         assert mixed.dtype() == .F64
@@ -348,11 +348,12 @@ test "Backend.Cuda 128x128x8 and 32x32x16 tiled PTX GEMM matches CPU across edge
             let a32 = random_f32_array(m, k, mut rng)?
             let b32 = random_f32_array(k, n, mut rng)?
             let cpu32 = a32.matmul(b32)?
+            let cpu32_exact = cpu_matmul_f32_exact(a32, b32)?
             let gpu32 = matmul(a32, b32, Backend.Cuda)?
             let gpu32_exact = matmul_f32_exact(a32, b32, Backend.Cuda)?
             assert gpu32.dtype() == .F32 && gpu32_exact.dtype() == .F32
             assert_close_f32(gpu32, cpu32)
-            assert_close_f32_exact(gpu32_exact, cpu32)
+            assert_close_f32_exact(gpu32_exact, cpu32_exact)
         }
 
         let mix_a = random_f32_array(18, 21, mut rng)?
@@ -372,11 +373,11 @@ test "Backend.Cuda 128x128x8 and 32x32x16 tiled PTX GEMM matches CPU across edge
     }
 }
 
-test "resident GpuSession executes fused MLP, 128x128 edge NT/TN GEMM, and deferred LeaseTracker reclaim" {
+test "resident Session executes fused MLP, 128x128 edge NT/TN GEMM, and deferred LeaseTracker reclaim" {
     provide { LiveCuda } {
         if !probe_cuda().available { return }
-        let s = GpuSession.new()?
-        defer s.close()
+        let s = Session.new()?
+        defer Session.close(move s)
         let rng = bml.core.SplitMix64.new(89)
 
         // NT & TN & fused bias_relu & bias_add checks in f64 (including aligned & odd column counts)
@@ -546,7 +547,7 @@ test "resident GpuSession executes fused MLP, 128x128 edge NT/TN GEMM, and defer
         assert_close_f32(s.download(d_nt32)?, a32_edge.matmul(b32_nt.transpose())?)
         assert_close_f32(s.download(d_tn32)?, a32_tn.transpose().matmul(b32_edge)?)
         assert_close_f32(s.download(d_mbr32)?, cpu_relu(a32_edge.matmul(b32_edge)?.add(bias32_edge)?)?)
-        assert_close_f32_exact(s.download(d_ex32)?, a32_edge.matmul(b32_edge)?)
+        assert_close_f32_exact(s.download(d_ex32)?, cpu_matmul_f32_exact(a32_edge, b32_edge)?)
 
         // Exercise >16 MiB (STAGING_MAX_BYTES) upload fallback safely without pageable async DMA
         let large_host = bml.array.Array.from_vec_f64(2048, 1025, std.Vec.filled<f64>(2048 * 1025, -1.75))?
@@ -564,10 +565,8 @@ test "two concurrent GpuSessions isolate physical kernel slots and module refcou
     provide { LiveCuda } {
         if !probe_cuda().available { return }
         let rng = bml.core.SplitMix64.new(2048)
-        let s1 = GpuSession.new()?
-        defer s1.close()
-        let s2 = GpuSession.new()?
-        defer s2.close()
+        let s1 = Session.new()?
+        defer Session.close(move s1)
 
         let a1 = random_f32_array(129, 65, mut rng)?
         let b1 = random_f32_array(65, 130, mut rng)?
@@ -584,7 +583,10 @@ test "two concurrent GpuSessions isolate physical kernel slots and module refcou
         defer s1.destroy(move dc1)
 
         // s2 LRU slot 0 -> vec_relu_f32 (3-arg unary), slot 1 -> matmul_f64 (6-arg f64 GEMM)
+        // Closing s2 at block exit evicts s2's physical slots without unloading s1's module or slots
         {
+            let s2 = Session.new()?
+            defer Session.close(move s2)
             let dx2 = s2.upload(x2)?
             defer s2.destroy(move dx2)
             let dr2 = s2.relu(dx2)?
@@ -602,9 +604,6 @@ test "two concurrent GpuSessions isolate physical kernel slots and module refcou
             assert_close_f32_exact(s2.download(dr2)?, cpu_relu(x2)?)
             assert_close_f64(s2.download(dc2)?, a2_64.matmul(b2_64)?)
         }
-
-        // Closing s2 evicts s2's physical slots without unloading s1's module or slots
-        s2.close()
 
         s1.matmul_into(da1, db1, mut dc1)?
         assert_close_f32(s1.download(dc1)?, a1.matmul(b1)?)
@@ -672,8 +671,8 @@ test "missing libcuda.so.1 fails explicitly without fallback and falls back clea
         assert mm_failed
 
         let sess_failed = try {
-            let s = GpuSession.new()?
-            s.close()
+            let s = Session.new()?
+            Session.close(move s)
             false
         } catch {
             bml.core.Error.InvalidConfig { code } => code == ERR_CUDA_UNAVAILABLE,
@@ -783,8 +782,8 @@ test "bml.ptx sm_70 small-grid f32 and sm_89 cast/quantize match software codecs
     provide { LiveCuda } {
         let info = probe_cuda()
         if !info.available { return }
-        let s = GpuSession.new()?
-        defer s.close()
+        let s = Session.new()?
+        defer Session.close(move s)
         let rng = bml.core.SplitMix64.new(1337)
 
         // Small-grid f32 (dispatches 64x64x16 kernel from bml.ptx) on odd and aligned shapes
@@ -887,8 +886,8 @@ test "bml.ptx sm_89 Tensor Core GEMMs (f16, bf16, fp8 NN/NT) match f64 CPU acros
     provide { LiveCuda } {
         let info = probe_cuda()
         if !info.available || info.compute_major * 10i32 + info.compute_minor < 89i32 { return }
-        let s = GpuSession.new()?
-        defer s.close()
+        let s = Session.new()?
+        defer Session.close(move s)
         let rng = bml.core.SplitMix64.new(8940)
 
         let dims: [(u64, u64, u64); 5] = [
@@ -963,8 +962,8 @@ test "3-layer MLP matches exact f64 CPU across f64, f32, f16, bf16, and fp8 e4m3
     provide { LiveCuda } {
         let info = probe_cuda()
         if !info.available || info.compute_major * 10i32 + info.compute_minor < 89i32 { return }
-        let s = GpuSession.new()?
-        defer s.close()
+        let s = Session.new()?
+        defer Session.close(move s)
         let rng = bml.core.SplitMix64.new(5120)
         let batch: u64 = 256
         let d0: u64 = 512
@@ -1093,8 +1092,8 @@ test "zero-fork Blood-source NVPTX64 kernels match pure-Blood CPU across odd sha
     provide { LiveCuda } {
         let info = probe_cuda()
         if !info.available || info.compute_major * 10i32 + info.compute_minor < 89i32 { return }
-        let s = GpuSession.new()?
-        defer s.close()
+        let s = Session.new()?
+        defer Session.close(move s)
         let rng = bml.core.SplitMix64.new(1800)
 
         // 1D odd shape: 1025 elements
@@ -1234,5 +1233,73 @@ test "zero-fork Blood-source NVPTX64 kernels match pure-Blood CPU across odd sha
                 assert (gln[idx].to_f64() - cln[idx].to_f64()).abs() < 1.0e-4
             }
         }
+    }
+}
+
+test "Session clone_device (cuMemcpyDtoD), PCIe counters, and sm_70 training kernels run with zero PCIe" {
+    provide { LiveCuda } {
+        if !probe_cuda().available { return }
+        let s = Session.new()?
+        defer Session.close(move s)
+        let rng = bml.core.SplitMix64.new(7075)
+
+        let rows: u64 = 19
+        let cols: u64 = 37
+        let x = random_f32_array(rows, cols, mut rng)?
+        let gamma = random_f32_array(1u64, cols, mut rng)?
+        let beta = random_f32_array(1u64, cols, mut rng)?
+
+        assert s.h2d_count() == 0u64 && s.d2h_count() == 0u64 && s.pci_transfer_count() == 0u64
+        let dx = s.upload(x)?
+        defer s.destroy(move dx)
+        let dgam = s.upload(gamma)?
+        defer s.destroy(move dgam)
+        let dbeta = s.upload(beta)?
+        defer s.destroy(move dbeta)
+        assert s.h2d_count() == 3u64 && s.d2h_count() == 0u64 && s.pci_transfer_count() == 3u64
+
+        s.reset_pci_counters()
+        assert s.h2d_count() == 0u64 && s.d2h_count() == 0u64
+
+        // Device-to-device clone, fill, activations, affine LayerNorm, and sum_rows: ZERO PCIe!
+        let dclone = s.clone_device(dx)?
+        defer s.destroy(move dclone)
+        let dfilled = s.alloc_zeros(.F32, 1u64, cols)?
+        defer s.destroy(move dfilled)
+        s.fill_f32_into(mut dfilled, 2.5f32)?
+        let dgelu = s.alloc_zeros(.F32, rows, cols)?
+        defer s.destroy(move dgelu)
+        s.gelu_f32_into(dx, mut dgelu)?
+        let dsilu = s.alloc_zeros(.F32, rows, cols)?
+        defer s.destroy(move dsilu)
+        s.silu_f32_into(dx, mut dsilu)?
+        let dsm = s.alloc_zeros(.F32, rows, cols)?
+        defer s.destroy(move dsm)
+        s.row_softmax_f32_into(dx, mut dsm)?
+        let dlna = s.alloc_zeros(.F32, rows, cols)?
+        defer s.destroy(move dlna)
+        s.row_layernorm_affine_f32_into(dx, dgam, dbeta, 1.0e-5f32, mut dlna)?
+        let dsum = s.alloc_zeros(.F32, 1u64, cols)?
+        defer s.destroy(move dsum)
+        s.sum_rows_f32_into(dx, mut dsum)?
+
+        assert s.h2d_count() == 0u64 && s.d2h_count() == 0u64 && s.pci_transfer_count() == 0u64
+
+        // Verify downloaded results match CPU bit-for-bit / f32 tolerance
+        let h_clone = s.download(dclone)?
+        assert_arrays_bit_identical(h_clone, x)
+        let h_filled = s.download(dfilled)?.to_f32_vec()
+        for c in 0..cols { assert h_filled[c] == 2.5f32 }
+        let h_sum = s.download(dsum)?
+        assert_close_f32(h_sum, cpu_sum_rows_f32(x)?)
+        let h_lna = s.download(dlna)?
+        assert_close_f32(h_lna, cpu_layernorm_affine_f32(x, gamma, beta, 1.0e-5f32)?)
+        let h_silu = s.download(dsilu)?
+        assert_close_f32(h_silu, cpu_silu_f32(x)?)
+        let h_gelu = s.download(dgelu)?
+        assert_close_f32(h_gelu, cpu_gelu_f32(x)?)
+        let h_sm = s.download(dsm)?
+        assert_close_f32(h_sm, cpu_softmax_rows_f32(x)?)
+        assert s.h2d_count() == 0u64 && s.d2h_count() == 7u64 && s.pci_transfer_count() == 7u64
     }
 }

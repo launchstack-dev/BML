@@ -86,6 +86,8 @@ typedef CUresult (*fn_cuMemcpyHtoD_t)(CUdeviceptr, const void *, size_t);
 typedef CUresult (*fn_cuMemcpyDtoH_t)(void *, CUdeviceptr, size_t);
 typedef CUresult (*fn_cuMemcpyHtoDAsync_t)(CUdeviceptr, const void *, size_t, CUstream);
 typedef CUresult (*fn_cuMemcpyDtoHAsync_t)(void *, CUdeviceptr, size_t, CUstream);
+typedef CUresult (*fn_cuMemcpyDtoD_t)(CUdeviceptr, CUdeviceptr, size_t);
+typedef CUresult (*fn_cuMemcpyDtoDAsync_t)(CUdeviceptr, CUdeviceptr, size_t, CUstream);
 typedef CUresult (*fn_cuStreamCreate_t)(CUstream *, unsigned int);
 typedef CUresult (*fn_cuStreamDestroy_t)(CUstream);
 typedef CUresult (*fn_cuStreamSynchronize_t)(CUstream);
@@ -150,6 +152,8 @@ typedef struct {
     fn_cuMemcpyDtoH_t cuMemcpyDtoH;
     fn_cuMemcpyHtoDAsync_t cuMemcpyHtoDAsync;
     fn_cuMemcpyDtoHAsync_t cuMemcpyDtoHAsync;
+    fn_cuMemcpyDtoD_t cuMemcpyDtoD;
+    fn_cuMemcpyDtoDAsync_t cuMemcpyDtoDAsync;
     fn_cuStreamCreate_t cuStreamCreate;
     fn_cuStreamDestroy_t cuStreamDestroy;
     fn_cuStreamSynchronize_t cuStreamSynchronize;
@@ -241,6 +245,8 @@ static int resolve_all_symbols(BmlCudaDriver *drv) {
     if (!BML_RESOLVE(drv, cuMemcpyDtoH, "cuMemcpyDtoH_v2")) return 0;
     (void)BML_RESOLVE(drv, cuMemcpyHtoDAsync, "cuMemcpyHtoDAsync_v2");
     (void)BML_RESOLVE(drv, cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2");
+    (void)BML_RESOLVE(drv, cuMemcpyDtoD, "cuMemcpyDtoD_v2");
+    (void)BML_RESOLVE(drv, cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2");
     (void)BML_RESOLVE(drv, cuStreamCreate, "cuStreamCreate");
     (void)BML_RESOLVE(drv, cuStreamDestroy, "cuStreamDestroy_v2");
     (void)BML_RESOLVE(drv, cuStreamSynchronize, "cuStreamSynchronize");
@@ -2335,6 +2341,506 @@ int32_t bml_cuda_launch_row_f32_param(
     return driver_err_code(rc);
 #else
     (void)slot; (void)stream; (void)d_x; (void)d_out; (void)rows; (void)cols; (void)param_f32;
+    return BML_CUDA_ERR_UNAVAILABLE;
+#endif
+}
+
+int32_t bml_cuda_copy_dtod_async(
+    uint64_t dst_ptr,
+    uint64_t src_ptr,
+    uint64_t nbytes64,
+    uint64_t stream
+) {
+#if BML_CUDA_POSIX
+    if (nbytes64 == 0ULL) return BML_CUDA_OK;
+    if (dst_ptr == 0ULL || src_ptr == 0ULL) return BML_CUDA_ERR_INVALID_ARGS;
+    size_t nbytes = 0u;
+    if (!u64_to_size_checked(nbytes64, &nbytes)) return BML_CUDA_ERR_INVALID_ARGS;
+    pthread_mutex_lock(&g_cuda_mutex);
+    int32_t crc = bind_existing_ctx_locked();
+    fn_cuMemcpyDtoDAsync_t fn_d2d_async = g_default_driver.cuMemcpyDtoDAsync;
+    fn_cuMemcpyDtoD_t fn_d2d = g_default_driver.cuMemcpyDtoD;
+    fn_cuStreamSynchronize_t fn_st_sync = g_default_driver.cuStreamSynchronize;
+    fn_cuCtxSynchronize_t fn_ctx_sync = g_default_driver.cuCtxSynchronize;
+    pthread_mutex_unlock(&g_cuda_mutex);
+    if (crc != BML_CUDA_OK) return crc;
+    CUstream st = (CUstream)(uintptr_t)stream;
+    if (fn_d2d_async && st) {
+        CUresult rc = fn_d2d_async((CUdeviceptr)dst_ptr, (CUdeviceptr)src_ptr, nbytes, st);
+        return driver_err_code(rc);
+    }
+    if (fn_d2d) {
+        CUresult s_rc = sync_stream_fast_fns(fn_st_sync, fn_ctx_sync, st);
+        if (s_rc != 0) return driver_err_code(s_rc);
+        CUresult rc = fn_d2d((CUdeviceptr)dst_ptr, (CUdeviceptr)src_ptr, nbytes);
+        return driver_err_code(rc);
+    }
+    return BML_CUDA_ERR_UNAVAILABLE;
+#else
+    (void)dst_ptr; (void)src_ptr; (void)nbytes64; (void)stream;
+    return BML_CUDA_ERR_UNAVAILABLE;
+#endif
+}
+
+int32_t bml_cuda_launch_fill_f32(
+    uint32_t slot,
+    uint64_t stream,
+    uint64_t d_out,
+    uint64_t count,
+    float val_f32
+) {
+#if BML_CUDA_POSIX
+    if (count == 0ULL) return BML_CUDA_OK;
+    if (d_out == 0ULL) return BML_CUDA_ERR_INVALID_ARGS;
+    CUfunction func = NULL;
+    fn_cuLaunchKernel_t fn_launch = NULL;
+    int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
+    if (frc != BML_CUDA_OK) return frc;
+    CUdeviceptr po = (CUdeviceptr)d_out;
+    void *params[3] = { &po, &count, &val_f32 };
+    uint64_t blocks = 1ULL + (count - 1ULL) / 256ULL;
+    if (blocks > 65535ULL) blocks = 65535ULL;
+    CUresult rc = fn_launch(
+        func,
+        (unsigned int)blocks, 1u, 1u,
+        256u, 1u, 1u,
+        0u,
+        (CUstream)(uintptr_t)stream,
+        params,
+        NULL
+    );
+    return driver_err_code(rc);
+#else
+    (void)slot; (void)stream; (void)d_out; (void)count; (void)val_f32;
+    return BML_CUDA_ERR_UNAVAILABLE;
+#endif
+}
+
+int32_t bml_cuda_launch_row_binary(
+    uint32_t slot,
+    uint64_t stream,
+    uint64_t d_a,
+    uint64_t d_b,
+    uint64_t d_out,
+    uint64_t rows,
+    uint64_t cols
+) {
+#if BML_CUDA_POSIX
+    if (rows == 0ULL || cols == 0ULL) return BML_CUDA_OK;
+    if (d_a == 0ULL || d_b == 0ULL || d_out == 0ULL) return BML_CUDA_ERR_INVALID_ARGS;
+    uint64_t blocks = 1ULL + (rows - 1ULL) / 8ULL;
+    if (blocks > 65535ULL) blocks = 65535ULL;
+    CUfunction func = NULL;
+    fn_cuLaunchKernel_t fn_launch = NULL;
+    int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
+    if (frc != BML_CUDA_OK) return frc;
+    CUdeviceptr pa = (CUdeviceptr)d_a;
+    CUdeviceptr pb = (CUdeviceptr)d_b;
+    CUdeviceptr po = (CUdeviceptr)d_out;
+    void *params[5] = { &pa, &pb, &po, &rows, &cols };
+    CUresult rc = fn_launch(
+        func,
+        (unsigned int)blocks, 1u, 1u,
+        256u, 1u, 1u,
+        0u,
+        (CUstream)(uintptr_t)stream,
+        params,
+        NULL
+    );
+    return driver_err_code(rc);
+#else
+    (void)slot; (void)stream; (void)d_a; (void)d_b; (void)d_out; (void)rows; (void)cols;
+    return BML_CUDA_ERR_UNAVAILABLE;
+#endif
+}
+
+int32_t bml_cuda_launch_row_binary_f32_param(
+    uint32_t slot,
+    uint64_t stream,
+    uint64_t d_a,
+    uint64_t d_b,
+    uint64_t d_out,
+    uint64_t rows,
+    uint64_t cols,
+    float param_f32
+) {
+#if BML_CUDA_POSIX
+    if (rows == 0ULL || cols == 0ULL) return BML_CUDA_OK;
+    if (d_a == 0ULL || d_b == 0ULL || d_out == 0ULL) return BML_CUDA_ERR_INVALID_ARGS;
+    uint64_t blocks = 1ULL + (rows - 1ULL) / 8ULL;
+    if (blocks > 65535ULL) blocks = 65535ULL;
+    CUfunction func = NULL;
+    fn_cuLaunchKernel_t fn_launch = NULL;
+    int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
+    if (frc != BML_CUDA_OK) return frc;
+    CUdeviceptr pa = (CUdeviceptr)d_a;
+    CUdeviceptr pb = (CUdeviceptr)d_b;
+    CUdeviceptr po = (CUdeviceptr)d_out;
+    void *params[6] = { &pa, &pb, &po, &rows, &cols, &param_f32 };
+    CUresult rc = fn_launch(
+        func,
+        (unsigned int)blocks, 1u, 1u,
+        256u, 1u, 1u,
+        0u,
+        (CUstream)(uintptr_t)stream,
+        params,
+        NULL
+    );
+    return driver_err_code(rc);
+#else
+    (void)slot; (void)stream; (void)d_a; (void)d_b; (void)d_out; (void)rows; (void)cols; (void)param_f32;
+    return BML_CUDA_ERR_UNAVAILABLE;
+#endif
+}
+
+int32_t bml_cuda_launch_layernorm_affine_fwd(
+    uint32_t slot,
+    uint64_t stream,
+    uint64_t d_x,
+    uint64_t d_gamma,
+    uint64_t d_beta,
+    uint64_t d_out,
+    uint64_t rows,
+    uint64_t cols,
+    float eps_f32
+) {
+#if BML_CUDA_POSIX
+    if (rows == 0ULL || cols == 0ULL) return BML_CUDA_OK;
+    if (d_x == 0ULL || d_gamma == 0ULL || d_beta == 0ULL || d_out == 0ULL) return BML_CUDA_ERR_INVALID_ARGS;
+    uint64_t blocks = 1ULL + (rows - 1ULL) / 8ULL;
+    if (blocks > 65535ULL) blocks = 65535ULL;
+    CUfunction func = NULL;
+    fn_cuLaunchKernel_t fn_launch = NULL;
+    int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
+    if (frc != BML_CUDA_OK) return frc;
+    CUdeviceptr px = (CUdeviceptr)d_x;
+    CUdeviceptr pg = (CUdeviceptr)d_gamma;
+    CUdeviceptr pb = (CUdeviceptr)d_beta;
+    CUdeviceptr po = (CUdeviceptr)d_out;
+    void *params[7] = { &px, &pg, &pb, &po, &rows, &cols, &eps_f32 };
+    CUresult rc = fn_launch(
+        func,
+        (unsigned int)blocks, 1u, 1u,
+        256u, 1u, 1u,
+        0u,
+        (CUstream)(uintptr_t)stream,
+        params,
+        NULL
+    );
+    return driver_err_code(rc);
+#else
+    (void)slot; (void)stream; (void)d_x; (void)d_gamma; (void)d_beta; (void)d_out;
+    (void)rows; (void)cols; (void)eps_f32;
+    return BML_CUDA_ERR_UNAVAILABLE;
+#endif
+}
+
+int32_t bml_cuda_launch_layernorm_affine_bwd(
+    uint32_t slot,
+    uint64_t stream,
+    uint64_t d_x,
+    uint64_t d_gamma,
+    uint64_t d_dy,
+    uint64_t d_dx,
+    uint64_t d_dgamma,
+    uint64_t d_dbeta,
+    uint64_t rows,
+    uint64_t cols,
+    float eps_f32
+) {
+#if BML_CUDA_POSIX
+    if (rows == 0ULL || cols == 0ULL) return BML_CUDA_OK;
+    if (d_x == 0ULL || d_gamma == 0ULL || d_dy == 0ULL || d_dx == 0ULL || d_dgamma == 0ULL || d_dbeta == 0ULL) {
+        return BML_CUDA_ERR_INVALID_ARGS;
+    }
+    uint64_t blocks = 1ULL + (rows - 1ULL) / 8ULL;
+    if (blocks > 65535ULL) blocks = 65535ULL;
+    CUfunction func = NULL;
+    fn_cuLaunchKernel_t fn_launch = NULL;
+    int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
+    if (frc != BML_CUDA_OK) return frc;
+    CUdeviceptr px = (CUdeviceptr)d_x;
+    CUdeviceptr pg = (CUdeviceptr)d_gamma;
+    CUdeviceptr pdy = (CUdeviceptr)d_dy;
+    CUdeviceptr pdx = (CUdeviceptr)d_dx;
+    CUdeviceptr pdg = (CUdeviceptr)d_dgamma;
+    CUdeviceptr pdb = (CUdeviceptr)d_dbeta;
+    void *params[9] = { &px, &pg, &pdy, &pdx, &pdg, &pdb, &rows, &cols, &eps_f32 };
+    CUresult rc = fn_launch(
+        func,
+        (unsigned int)blocks, 1u, 1u,
+        256u, 1u, 1u,
+        0u,
+        (CUstream)(uintptr_t)stream,
+        params,
+        NULL
+    );
+    return driver_err_code(rc);
+#else
+    (void)slot; (void)stream; (void)d_x; (void)d_gamma; (void)d_dy;
+    (void)d_dx; (void)d_dgamma; (void)d_dbeta; (void)rows; (void)cols; (void)eps_f32;
+    return BML_CUDA_ERR_UNAVAILABLE;
+#endif
+}
+
+int32_t bml_cuda_launch_mse_bwd(
+    uint32_t slot,
+    uint64_t stream,
+    uint64_t d_pred,
+    uint64_t d_target,
+    uint64_t d_grad_out,
+    uint64_t d_dpred,
+    uint64_t d_dtarget,
+    uint64_t count
+) {
+#if BML_CUDA_POSIX
+    if (count == 0ULL) return BML_CUDA_OK;
+    if (d_pred == 0ULL || d_target == 0ULL || d_grad_out == 0ULL || d_dpred == 0ULL || d_dtarget == 0ULL) {
+        return BML_CUDA_ERR_INVALID_ARGS;
+    }
+    uint64_t blocks = 1ULL + (count - 1ULL) / 256ULL;
+    if (blocks > 65535ULL) blocks = 65535ULL;
+    CUfunction func = NULL;
+    fn_cuLaunchKernel_t fn_launch = NULL;
+    int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
+    if (frc != BML_CUDA_OK) return frc;
+    CUdeviceptr pp = (CUdeviceptr)d_pred;
+    CUdeviceptr pt = (CUdeviceptr)d_target;
+    CUdeviceptr pgo = (CUdeviceptr)d_grad_out;
+    CUdeviceptr pdp = (CUdeviceptr)d_dpred;
+    CUdeviceptr pdt = (CUdeviceptr)d_dtarget;
+    void *params[6] = { &pp, &pt, &pgo, &pdp, &pdt, &count };
+    CUresult rc = fn_launch(
+        func,
+        (unsigned int)blocks, 1u, 1u,
+        256u, 1u, 1u,
+        0u,
+        (CUstream)(uintptr_t)stream,
+        params,
+        NULL
+    );
+    return driver_err_code(rc);
+#else
+    (void)slot; (void)stream; (void)d_pred; (void)d_target;
+    (void)d_grad_out; (void)d_dpred; (void)d_dtarget; (void)count;
+    return BML_CUDA_ERR_UNAVAILABLE;
+#endif
+}
+
+int32_t bml_cuda_launch_ce_bwd(
+    uint32_t slot,
+    uint64_t stream,
+    uint64_t d_logits,
+    uint64_t d_targets,
+    uint64_t d_grad_out,
+    uint64_t d_dlogits,
+    uint64_t d_dtargets,
+    uint64_t rows,
+    uint64_t cols,
+    float ls_f32
+) {
+#if BML_CUDA_POSIX
+    if (rows == 0ULL || cols == 0ULL) return BML_CUDA_OK;
+    if (d_logits == 0ULL || d_targets == 0ULL || d_grad_out == 0ULL || d_dlogits == 0ULL || d_dtargets == 0ULL) {
+        return BML_CUDA_ERR_INVALID_ARGS;
+    }
+    uint64_t blocks = 1ULL + (rows - 1ULL) / 8ULL;
+    if (blocks > 65535ULL) blocks = 65535ULL;
+    CUfunction func = NULL;
+    fn_cuLaunchKernel_t fn_launch = NULL;
+    int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
+    if (frc != BML_CUDA_OK) return frc;
+    CUdeviceptr pz = (CUdeviceptr)d_logits;
+    CUdeviceptr pt = (CUdeviceptr)d_targets;
+    CUdeviceptr pgo = (CUdeviceptr)d_grad_out;
+    CUdeviceptr pdz = (CUdeviceptr)d_dlogits;
+    CUdeviceptr pdt = (CUdeviceptr)d_dtargets;
+    void *params[8] = { &pz, &pt, &pgo, &pdz, &pdt, &rows, &cols, &ls_f32 };
+    CUresult rc = fn_launch(
+        func,
+        (unsigned int)blocks, 1u, 1u,
+        256u, 1u, 1u,
+        0u,
+        (CUstream)(uintptr_t)stream,
+        params,
+        NULL
+    );
+    return driver_err_code(rc);
+#else
+    (void)slot; (void)stream; (void)d_logits; (void)d_targets;
+    (void)d_grad_out; (void)d_dlogits; (void)d_dtargets; (void)rows; (void)cols; (void)ls_f32;
+    return BML_CUDA_ERR_UNAVAILABLE;
+#endif
+}
+
+int32_t bml_cuda_launch_bcast_binary(
+    uint32_t slot,
+    uint64_t stream,
+    uint64_t d_a,
+    uint64_t d_b,
+    uint64_t d_out,
+    uint64_t rows,
+    uint64_t cols,
+    uint64_t a_rs,
+    uint64_t a_cs,
+    uint64_t b_rs,
+    uint64_t b_cs
+) {
+#if BML_CUDA_POSIX
+    if (rows == 0ULL || cols == 0ULL) return BML_CUDA_OK;
+    if (d_a == 0ULL || d_b == 0ULL || d_out == 0ULL) return BML_CUDA_ERR_INVALID_ARGS;
+    uint64_t gx = 1ULL + (cols - 1ULL) / 256ULL;
+    if (gx > 65535ULL) gx = 65535ULL;
+    uint64_t gy = rows <= 65535ULL ? rows : 65535ULL;
+    CUfunction func = NULL;
+    fn_cuLaunchKernel_t fn_launch = NULL;
+    int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
+    if (frc != BML_CUDA_OK) return frc;
+    CUdeviceptr pa = (CUdeviceptr)d_a;
+    CUdeviceptr pb = (CUdeviceptr)d_b;
+    CUdeviceptr po = (CUdeviceptr)d_out;
+    void *params[9] = { &pa, &pb, &po, &rows, &cols, &a_rs, &a_cs, &b_rs, &b_cs };
+    CUresult rc = fn_launch(
+        func,
+        (unsigned int)gx, (unsigned int)gy, 1u,
+        256u, 1u, 1u,
+        0u,
+        (CUstream)(uintptr_t)stream,
+        params,
+        NULL
+    );
+    return driver_err_code(rc);
+#else
+    (void)slot; (void)stream; (void)d_a; (void)d_b; (void)d_out;
+    (void)rows; (void)cols; (void)a_rs; (void)a_cs; (void)b_rs; (void)b_cs;
+    return BML_CUDA_ERR_UNAVAILABLE;
+#endif
+}
+
+int32_t bml_cuda_launch_sum_rows(
+    uint32_t slot,
+    uint64_t stream,
+    uint64_t d_x,
+    uint64_t d_out,
+    uint64_t rows,
+    uint64_t cols
+) {
+#if BML_CUDA_POSIX
+    if (rows == 0ULL || cols == 0ULL) return BML_CUDA_OK;
+    if (d_x == 0ULL || d_out == 0ULL) return BML_CUDA_ERR_INVALID_ARGS;
+    uint64_t gx = 1ULL + (cols - 1ULL) / 32ULL;
+    if (gx > 65535ULL) gx = 65535ULL;
+    CUfunction func = NULL;
+    fn_cuLaunchKernel_t fn_launch = NULL;
+    int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
+    if (frc != BML_CUDA_OK) return frc;
+    CUdeviceptr px = (CUdeviceptr)d_x;
+    CUdeviceptr po = (CUdeviceptr)d_out;
+    void *params[4] = { &px, &po, &rows, &cols };
+    CUresult rc = fn_launch(
+        func,
+        (unsigned int)gx, 1u, 1u,
+        32u, 8u, 1u,
+        0u,
+        (CUstream)(uintptr_t)stream,
+        params,
+        NULL
+    );
+    return driver_err_code(rc);
+#else
+    (void)slot; (void)stream; (void)d_x; (void)d_out; (void)rows; (void)cols;
+    return BML_CUDA_ERR_UNAVAILABLE;
+#endif
+}
+
+int32_t bml_cuda_launch_sgd_step(
+    uint32_t slot,
+    uint64_t stream,
+    uint64_t d_p,
+    uint64_t d_g,
+    uint64_t d_v,
+    uint64_t count,
+    float lr_f32,
+    float momentum_f32,
+    float wd_f32
+) {
+#if BML_CUDA_POSIX
+    if (count == 0ULL) return BML_CUDA_OK;
+    if (d_p == 0ULL) return BML_CUDA_ERR_INVALID_ARGS;
+    uint64_t blocks = 1ULL + (count - 1ULL) / 256ULL;
+    if (blocks > 65535ULL) blocks = 65535ULL;
+    CUfunction func = NULL;
+    fn_cuLaunchKernel_t fn_launch = NULL;
+    int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
+    if (frc != BML_CUDA_OK) return frc;
+    CUdeviceptr pp = (CUdeviceptr)d_p;
+    CUdeviceptr pg = (CUdeviceptr)d_g;
+    CUdeviceptr pv = (CUdeviceptr)d_v;
+    void *params[7] = { &pp, &pg, &pv, &count, &lr_f32, &momentum_f32, &wd_f32 };
+    CUresult rc = fn_launch(
+        func,
+        (unsigned int)blocks, 1u, 1u,
+        256u, 1u, 1u,
+        0u,
+        (CUstream)(uintptr_t)stream,
+        params,
+        NULL
+    );
+    return driver_err_code(rc);
+#else
+    (void)slot; (void)stream; (void)d_p; (void)d_g; (void)d_v;
+    (void)count; (void)lr_f32; (void)momentum_f32; (void)wd_f32;
+    return BML_CUDA_ERR_UNAVAILABLE;
+#endif
+}
+
+int32_t bml_cuda_launch_adamw_step(
+    uint32_t slot,
+    uint64_t stream,
+    uint64_t d_p,
+    uint64_t d_g,
+    uint64_t d_m,
+    uint64_t d_v,
+    uint64_t count,
+    float lr_f32,
+    float beta1_f32,
+    float beta2_f32,
+    float eps_f32,
+    float wd_f32,
+    float inv_bc1_f32,
+    float inv_bc2_f32
+) {
+#if BML_CUDA_POSIX
+    if (count == 0ULL) return BML_CUDA_OK;
+    if (d_p == 0ULL || d_m == 0ULL || d_v == 0ULL) return BML_CUDA_ERR_INVALID_ARGS;
+    uint64_t blocks = 1ULL + (count - 1ULL) / 256ULL;
+    if (blocks > 65535ULL) blocks = 65535ULL;
+    CUfunction func = NULL;
+    fn_cuLaunchKernel_t fn_launch = NULL;
+    int32_t frc = get_slot_func_and_launch_fn(slot, &func, &fn_launch);
+    if (frc != BML_CUDA_OK) return frc;
+    CUdeviceptr pp = (CUdeviceptr)d_p;
+    CUdeviceptr pg = (CUdeviceptr)d_g;
+    CUdeviceptr pm = (CUdeviceptr)d_m;
+    CUdeviceptr pv = (CUdeviceptr)d_v;
+    void *params[12] = {
+        &pp, &pg, &pm, &pv, &count,
+        &lr_f32, &beta1_f32, &beta2_f32, &eps_f32, &wd_f32, &inv_bc1_f32, &inv_bc2_f32
+    };
+    CUresult rc = fn_launch(
+        func,
+        (unsigned int)blocks, 1u, 1u,
+        256u, 1u, 1u,
+        0u,
+        (CUstream)(uintptr_t)stream,
+        params,
+        NULL
+    );
+    return driver_err_code(rc);
+#else
+    (void)slot; (void)stream; (void)d_p; (void)d_g; (void)d_m; (void)d_v;
+    (void)count; (void)lr_f32; (void)beta1_f32; (void)beta2_f32;
+    (void)eps_f32; (void)wd_f32; (void)inv_bc1_f32; (void)inv_bc2_f32;
     return BML_CUDA_ERR_UNAVAILABLE;
 #endif
 }

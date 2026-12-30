@@ -24,4 +24,5 @@ Package {
             c_sources: ["cuda_shim.c"]
         }
     }
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

@@ -333,7 +333,7 @@ priv fn emit_sm70_f32_64x64(mut mb: ModuleBuilder, name: str, has_bias_relu: boo
 // 2. sm_89 cast, quantize, dequantize, and row-bias kernels
 // ---------------------------------------------------------------------------
 
-priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: PtxType) {
+priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
     let kb = KernelBuilder.new(name)
     kb.add_param("param_x", .U64)
     kb.add_param("param_out", .U64)
@@ -345,7 +345,7 @@ priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: PtxType) {
     let g_out = kb.cvta_global(po)
     let (gid, stride) = emit_grid_1d_setup(mut kb)
 
-    let pack_ty = if dst_ty == .Bf16 { PtxType.Bf16x2 } else { PtxType.F16x2 }
+    let pack_ty = if dst_ty == .Bf16 { Type.Bf16x2 } else { Type.F16x2 }
     let p0 = kb.reg(.Pred)
     let align_x = kb.reg(.B64)
     let align_o = kb.reg(.B64)
@@ -422,7 +422,7 @@ priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: PtxType) {
     mb.add_kernel(move kb.finish())
 }
 
-priv fn emit_cast_16_to_f32(mut mb: ModuleBuilder, name: str, src_ty: PtxType) {
+priv fn emit_cast_16_to_f32(mut mb: ModuleBuilder, name: str, src_ty: Type) {
     let kb = KernelBuilder.new(name)
     kb.add_param("param_x", .U64)
     kb.add_param("param_out", .U64)
@@ -512,7 +512,7 @@ priv fn emit_cast_16_to_f32(mut mb: ModuleBuilder, name: str, src_ty: PtxType) {
     mb.add_kernel(move kb.finish())
 }
 
-priv fn emit_quant_f32_to_fp8(mut mb: ModuleBuilder, name: str, dst_ty: PtxType) {
+priv fn emit_quant_f32_to_fp8(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
     let kb = KernelBuilder.new(name)
     kb.add_param("param_x", .U64)
     kb.add_param("param_out", .U64)
@@ -703,7 +703,7 @@ priv fn emit_dequant_fp8_to_f32(mut mb: ModuleBuilder, name: str, src_ty: MmaDTy
     mb.add_kernel(move kb.finish())
 }
 
-priv fn emit_row_bias_16(mut mb: ModuleBuilder, name: str, elem_ty: PtxType) {
+priv fn emit_row_bias_16(mut mb: ModuleBuilder, name: str, elem_ty: Type) {
     let kb = KernelBuilder.new(name)
     kb.add_param("param_x", .U64)
     kb.add_param("param_bias", .U64)
@@ -809,7 +809,7 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
     let stage_b_bytes: u32 = if is_fp8 { cfg.tile_n * sb_stride_bytes } else { cfg.tile_k * sb_stride_bytes }
     let total_sa_elems: u64 = (2u32 * stage_a_bytes).to_u64() / elem_bytes
     let total_sb_elems: u64 = (2u32 * stage_b_bytes).to_u64() / elem_bytes
-    let shared_elem_ty = if is_fp8 { PtxType.B8 } else { PtxType.B16 }
+    let shared_elem_ty = if is_fp8 { Type.B8 } else { Type.B16 }
 
     let kb = KernelBuilder.new(cfg.name)
     kb.set_reqntid(n_threads)
@@ -1089,7 +1089,7 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
             }
             kb.bin(.Add, .None, .U64, t64_2, g_a, t64_1)
             kb.bin(.Add, .None, .U32, s_addr, a_smem_off[ci], load_sa_off)
-            let ld_ty = if is_fp8 { PtxType.U8 } else { PtxType.U16 }
+            let ld_ty = if is_fp8 { Type.U8 } else { Type.U16 }
             for e in 0..n_elems_chunk {
                 emit_add_u64_imm(mut kb, t64_0, t64_3, e)
                 kb.setp(.Lt, .U64, p2, t64_0, k_dim)
@@ -1305,7 +1305,7 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
         .F16 | .Bf16 => 1u64,
         .QuantE4m3 => 0u64,
     }
-    let bias_src_ty: PtxType = if cfg.bias_f32 {
+    let bias_src_ty: Type = if cfg.bias_f32 {
         .F32
     } else if cfg.a_ty == .Bf16 {
         .Bf16
@@ -1410,8 +1410,8 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
                         kb.push(Inst.St { pred: .Some(pc1), space: .Global, ty: .F32, addr: t64_2, offset: 4i32, src: val_r })
                     }
                     .F16 | .Bf16 => {
-                        let out_ptx = if cfg.out_ty == .Bf16 { PtxType.Bf16 } else { PtxType.F16 }
-                        let pack_ptx = if cfg.out_ty == .Bf16 { PtxType.Bf16x2 } else { PtxType.F16x2 }
+                        let out_ptx = if cfg.out_ty == .Bf16 { Type.Bf16 } else { Type.F16 }
+                        let pack_ptx = if cfg.out_ty == .Bf16 { Type.Bf16x2 } else { Type.F16x2 }
                         let lbl_pair = kb.fresh_label("L_tc_p16")
                         let lbl_end = kb.fresh_label("L_tc_e16")
                         emit_and_u64_imm(mut kb, t64_0, t64_2, 3u64)
@@ -1474,7 +1474,7 @@ pub const KERNEL_ADD_ROW_BIAS_F16: str = "add_row_bias_f16"
 pub const KERNEL_ADD_ROW_BIAS_BF16: str = "add_row_bias_bf16"
 
 /// Compile the portable `sm_70` PTX 7.0 small-grid `f32` SIMT module (`64x64x16`).
-pub fn build_sm70_small_f32_module() -> str fails { PtxError } {
+pub fn build_sm70_small_f32_module() -> str fails { Error } {
     let mb = ModuleBuilder.new(PTX_V7_0, .Sm70)
     emit_sm70_f32_64x64(mut mb, KERNEL_MATMUL_F32_64X64, false)
     emit_sm70_f32_64x64(mut mb, KERNEL_MATMUL_BIAS_RELU_F32_64X64, true)
@@ -1482,7 +1482,7 @@ pub fn build_sm70_small_f32_module() -> str fails { PtxError } {
 }
 
 /// Compile the Ada Lovelace `sm_89` PTX 8.7 Tensor Core + precision conversion module.
-pub fn build_sm89_tensor_module() -> str fails { PtxError } {
+pub fn build_sm89_tensor_module() -> str fails { Error } {
     let mb = ModuleBuilder.new(PTX_V8_7, .Sm89)
 
     emit_cast_f32_to_16(mut mb, KERNEL_CAST_F32_TO_F16, .F16)

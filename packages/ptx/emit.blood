@@ -199,6 +199,40 @@ priv fn emit_inst(mut out: str, inst: Inst) {
             push_reg(mut out, a)
             out.push(", ${imm};\n")
         }
+        .UnaryOp { kind, ty, dst, src } => {
+            out.push("    ")
+            out.push(kind.ptx_name())
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, src)
+            out.push(";\n")
+        }
+        .ShflSync { mode, dst, src, lane_or_delta, clamp, mask } => {
+            out.push("    shfl.sync.")
+            out.push(mode.ptx_name())
+            out.push(".b32 ")
+            push_reg(mut out, dst)
+            out.push(", ")
+            push_reg(mut out, src)
+            out.push(", ${lane_or_delta}, ${clamp}, 0x")
+            push_hex_u32(mut out, mask)
+            out.push(";\n")
+        }
+        .AtomGlobalAdd { pred, ty, dst, addr, val } => {
+            out.push("    ")
+            push_guard(mut out, pred)
+            out.push("atom.global.add")
+            out.push(ty.ptx_name())
+            out.push(" ")
+            push_reg(mut out, dst)
+            out.push(", [")
+            push_reg(mut out, addr)
+            out.push("], ")
+            push_reg(mut out, val)
+            out.push(";\n")
+        }
         .MadLo { ty, dst, a, b, c } => {
             out.push("    mad.lo")
             out.push(ty.ptx_name())
@@ -491,7 +525,7 @@ priv fn emit_kernel(mut out: str, k: KernelIr) {
 }
 
 /// Verify `m` against all structural and ISA capability invariants, then emit PTX text.
-pub fn compile_module(m: PtxModule) -> str fails { PtxError } {
+pub fn compile_module(m: Module) -> str fails { Error } {
     verify_module(m)?
     let out = ".version ${m.version.ptx_text()}\n.target ${m.arch.ptx_name()}\n.address_size ${m.address_size}\n\n"
     for k in m.kernels {

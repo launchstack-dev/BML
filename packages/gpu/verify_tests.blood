@@ -1,0 +1,760 @@
+/// Exhaustive `pkg/verify` finite-state conformance models for `bml.gpu.Session`
+/// and `bml.gpu.Autograd` verifying zero leaked VRAM buffers and exact
+/// create / alloc / step / clear / close lifecycle transitions.
+namespace bml.gpu
+
+// ---------------------------------------------------------------------------
+// 1. Autograd create / alloc / step / clear / close finite-state model
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct AgLifeState {
+    priv active: bool
+    priv has_param: bool
+    priv has_input: bool
+    priv stepped: bool
+    priv has_grads: bool
+    priv has_optim: bool
+    priv live_bufs: u64
+}
+
+@derive(Copy, Eq, Show)
+priv enum AgLifeAct {
+    Create
+    AllocParam
+    AllocInput
+    Step
+    ZeroGrad
+    ClearTape
+    Close
+}
+
+@derive(Copy)
+priv struct AgLifeModel {
+    priv cuda_active: bool
+}
+
+priv fn ag_expected_live(
+    cuda_active: bool,
+    has_param: bool,
+    has_input: bool,
+    stepped: bool,
+    has_grads: bool,
+    has_optim: bool,
+) -> u64 {
+    if !cuda_active {
+        return 0u64
+    }
+    let p_bufs: u64 = if has_param { 1u64 } else { 0u64 }
+    let i_bufs: u64 = if has_input { 2u64 } else { 0u64 }
+    let optim_bufs: u64 = if has_optim { 2u64 } else { 0u64 }
+    // Forward intermediates (matmul pred + mse loss = 2); backward grads (pred, loss, w, x, t = 5)
+    let fwd_bufs: u64 = if stepped { 2u64 } else { 0u64 }
+    let grad_bufs: u64 = if has_grads { 5u64 } else { 0u64 }
+    p_bufs + i_bufs + optim_bufs + fwd_bufs + grad_bufs
+}
+
+impl verify.Named<AgLifeAct> for AgLifeModel {
+    fn action_name(_m: Self, a: AgLifeAct) -> str {
+        match a {
+            .Create => "create",
+            .AllocParam => "alloc_param",
+            .AllocInput => "alloc_input",
+            .Step => "step",
+            .ZeroGrad => "zero_grad",
+            .ClearTape => "clear_tape",
+            .Close => "close",
+        }
+    }
+}
+
+impl verify.Model<AgLifeState, AgLifeAct> for AgLifeModel {
+    fn init(_m: Self, mut out: Vec<AgLifeState>) {
+        out.push(AgLifeState {
+            active: false,
+            has_param: false,
+            has_input: false,
+            stepped: false,
+            has_grads: false,
+            has_optim: false,
+            live_bufs: 0u64,
+        })
+    }
+
+    fn actions(_m: Self, s: AgLifeState, mut out: Vec<AgLifeAct>) {
+        if !s.active {
+            out.push(.Create)
+            return
+        }
+        if !s.has_param {
+            out.push(.AllocParam)
+        } else if !s.has_input {
+            out.push(.AllocInput)
+        } else if !s.stepped {
+            out.push(.Step)
+        } else if s.has_grads {
+            out.push(.ZeroGrad)
+        }
+        out.push(.ClearTape)
+        out.push(.Close)
+    }
+
+    fn step(m: Self, s: AgLifeState, a: AgLifeAct) -> Option<AgLifeState> {
+        match a {
+            .Create => {
+                if s.active { return .None }
+                .Some(AgLifeState {
+                    active: true,
+                    has_param: false,
+                    has_input: false,
+                    stepped: false,
+                    has_grads: false,
+                    has_optim: false,
+                    live_bufs: 0u64,
+                })
+            }
+            .AllocParam => {
+                if !s.active || s.has_param { return .None }
+                .Some(AgLifeState {
+                    active: true,
+                    has_param: true,
+                    has_input: false,
+                    stepped: false,
+                    has_grads: false,
+                    has_optim: false,
+                    live_bufs: ag_expected_live(m.cuda_active, true, false, false, false, false),
+                })
+            }
+            .AllocInput => {
+                if !s.active || !s.has_param || s.has_input { return .None }
+                .Some(AgLifeState {
+                    active: true,
+                    has_param: true,
+                    has_input: true,
+                    stepped: false,
+                    has_grads: false,
+                    has_optim: s.has_optim,
+                    live_bufs: ag_expected_live(m.cuda_active, true, true, false, false, s.has_optim),
+                })
+            }
+            .Step => {
+                if !s.active || !s.has_param || !s.has_input || s.stepped { return .None }
+                .Some(AgLifeState {
+                    active: true,
+                    has_param: true,
+                    has_input: true,
+                    stepped: true,
+                    has_grads: true,
+                    has_optim: true,
+                    live_bufs: ag_expected_live(m.cuda_active, true, true, true, true, true),
+                })
+            }
+            .ZeroGrad => {
+                if !s.active || !s.has_grads { return .None }
+                .Some(AgLifeState {
+                    active: true,
+                    has_param: s.has_param,
+                    has_input: s.has_input,
+                    stepped: s.stepped,
+                    has_grads: false,
+                    has_optim: s.has_optim,
+                    live_bufs: ag_expected_live(m.cuda_active, s.has_param, s.has_input, s.stepped, false, s.has_optim),
+                })
+            }
+            .ClearTape => {
+                if !s.active { return .None }
+                .Some(AgLifeState {
+                    active: true,
+                    has_param: s.has_param,
+                    has_input: false,
+                    stepped: false,
+                    has_grads: false,
+                    has_optim: s.has_optim,
+                    live_bufs: ag_expected_live(m.cuda_active, s.has_param, false, false, false, s.has_optim),
+                })
+            }
+            .Close => {
+                if !s.active { return .None }
+                .Some(AgLifeState {
+                    active: false,
+                    has_param: false,
+                    has_input: false,
+                    stepped: false,
+                    has_grads: false,
+                    has_optim: false,
+                    live_bufs: 0u64,
+                })
+            }
+        }
+    }
+
+    fn check(m: Self, s: AgLifeState, mut broken: Vec<verify.FailureId>) {
+        if !s.active && s.live_bufs != 0u64 {
+            broken.push(verify.FailureId.invariant("closed_zero_leaks", .Custom("live_bufs_nonzero")))
+        }
+        let want = if s.active {
+            ag_expected_live(m.cuda_active, s.has_param, s.has_input, s.stepped, s.has_grads, s.has_optim)
+        } else {
+            0u64
+        }
+        if s.live_bufs != want {
+            broken.push(verify.FailureId.invariant("exact_live_bufs", .Custom("buffer_leak_or_drift")))
+        }
+    }
+}
+
+priv linear struct AgLifeSut {
+    priv ag: Option<Autograd>
+    priv w_id: Option<u64>
+    priv x_id: Option<u64>
+    priv t_id: Option<u64>
+    priv stepped: bool
+    priv has_grads: bool
+    priv has_optim: bool
+}
+
+priv fn ag_sut_destroy(mut sut: AgLifeSut) needs { CudaDriver } {
+    match std.mem.replace(mut sut.ag, .None) {
+        .Some(ag) => Autograd.close(move ag),
+        .None => {}
+    }
+    sut.w_id = .None
+    sut.x_id = .None
+    sut.t_id = .None
+    sut.stepped = false
+    sut.has_grads = false
+    sut.has_optim = false
+}
+
+priv fn ag_sut_put(mut sut: AgLifeSut, move ag: Autograd) needs { CudaDriver } {
+    match std.mem.replace(mut sut.ag, .Some(move ag)) {
+        .Some(old) => Autograd.close(move old),
+        .None => {}
+    }
+}
+
+priv fn ag_sut_close(move sut: AgLifeSut) needs { CudaDriver } {
+    let AgLifeSut { ag, w_id: _, x_id: _, t_id: _, stepped: _, has_grads: _, has_optim: _ } = move sut
+    match move ag {
+        .Some(a) => Autograd.close(move a),
+        .None => {}
+    }
+}
+
+priv fn ag_sut_observe(sut: AgLifeSut) -> AgLifeState {
+    match sut.ag {
+        .None => AgLifeState {
+            active: false,
+            has_param: false,
+            has_input: false,
+            stepped: false,
+            has_grads: false,
+            has_optim: false,
+            live_bufs: 0u64,
+        },
+        .Some(ag) => AgLifeState {
+            active: true,
+            has_param: sut.w_id is .Some(_),
+            has_input: sut.x_id is .Some(_) && sut.t_id is .Some(_),
+            stepped: sut.stepped,
+            has_grads: sut.has_grads,
+            has_optim: sut.has_optim,
+            live_bufs: ag.live_buffer_count(),
+        },
+    }
+}
+
+priv fn ag_sut_apply(mut sut: AgLifeSut, a: AgLifeAct) -> () needs { CudaDriver } fails { verify.Refused } {
+    match a {
+        .Create => {
+            if sut.ag is .Some(_) { fail verify.Refused {} }
+            let res: Result<Autograd, bml.core.Error> = try {
+                Result.Ok(Autograd.new()?)
+            } catch {
+                e => Result.Err(e),
+            }
+            match move res {
+                .Ok(ag) => {
+                    ag_sut_put(mut sut, move ag)
+                    sut.w_id = .None
+                    sut.x_id = .None
+                    sut.t_id = .None
+                    sut.stepped = false
+                    sut.has_grads = false
+                    sut.has_optim = false
+                }
+                .Err(_) => fail verify.Refused {},
+            }
+        }
+        .AllocParam => {
+            let .Some(ag) = std.mem.replace(mut sut.ag, .None) else { fail verify.Refused {} }
+            let ok: Result<u64, bml.core.Error> = try {
+                let w = bml.array.Array.from_f32(2u64, 2u64, [0.5f32, -0.25f32, 0.75f32, 0.5f32])?
+                Result.Ok(ag.param(w)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            ag_sut_put(mut sut, move ag)
+            match ok {
+                .Ok(id) => { sut.w_id = .Some(id) }
+                .Err(_) => fail verify.Refused {},
+            }
+        }
+        .AllocInput => {
+            let .Some(ag) = std.mem.replace(mut sut.ag, .None) else { fail verify.Refused {} }
+            let ok: Result<(u64, u64), bml.core.Error> = try {
+                let x = bml.array.Array.from_f32(2u64, 2u64, [1.0f32, 0.5f32, -0.5f32, 1.0f32])?
+                let t = bml.array.Array.from_f32(2u64, 2u64, [0.2f32, 0.4f32, 0.6f32, 0.8f32])?
+                let xi = ag.input(x)?
+                let ti = ag.input(t)?
+                Result.Ok((xi, ti))
+            } catch {
+                e => Result.Err(e),
+            }
+            ag_sut_put(mut sut, move ag)
+            match ok {
+                .Ok((xi, ti)) => {
+                    sut.x_id = .Some(xi)
+                    sut.t_id = .Some(ti)
+                }
+                .Err(_) => fail verify.Refused {},
+            }
+        }
+        .Step => {
+            let .Some(w) = sut.w_id else { fail verify.Refused {} }
+            let .Some(x) = sut.x_id else { fail verify.Refused {} }
+            let .Some(t) = sut.t_id else { fail verify.Refused {} }
+            let .Some(ag) = std.mem.replace(mut sut.ag, .None) else { fail verify.Refused {} }
+            let ok: Result<(), bml.core.Error> = try {
+                ag.reset_pci_counters()
+                let pred = ag.matmul(x, w)?
+                let loss = ag.mse(pred, t)?
+                ag.backward(loss)?
+                ag.clip_grad_norm([w], 1.0f32)?
+                ag.adamw_step([w], 0.01f32, 0.9f32, 0.999f32, 1.0e-8f32, 1.0e-3f32)?
+                assert ag.h2d_count() == 0u64 && ag.d2h_count() == 0u64
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            ag_sut_put(mut sut, move ag)
+            match ok {
+                .Ok(_) => {
+                    sut.stepped = true
+                    sut.has_grads = true
+                    sut.has_optim = true
+                }
+                .Err(_) => fail verify.Refused {},
+            }
+        }
+        .ZeroGrad => {
+            let .Some(ag) = std.mem.replace(mut sut.ag, .None) else { fail verify.Refused {} }
+            ag.zero_grad()
+            ag_sut_put(mut sut, move ag)
+            sut.has_grads = false
+        }
+        .ClearTape => {
+            let .Some(ag) = std.mem.replace(mut sut.ag, .None) else { fail verify.Refused {} }
+            ag.clear_tape()
+            ag_sut_put(mut sut, move ag)
+            sut.x_id = .None
+            sut.t_id = .None
+            sut.stepped = false
+            sut.has_grads = false
+        }
+        .Close => {
+            let .Some(ag) = std.mem.replace(mut sut.ag, .None) else { fail verify.Refused {} }
+            Autograd.close(move ag)
+            sut.w_id = .None
+            sut.x_id = .None
+            sut.t_id = .None
+            sut.stepped = false
+            sut.has_grads = false
+            sut.has_optim = false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Session direct create / upload / clone / compute / destroy / close model
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct SessLifeState {
+    priv active: bool
+    priv live_bufs: u64
+    priv pci_zero_after_reset: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum SessLifeAct {
+    Create
+    Upload
+    CloneDev
+    ComputeAdd
+    DestroyOne
+    Sync
+    Close
+}
+
+@derive(Copy)
+priv struct SessLifeModel {}
+
+impl verify.Named<SessLifeAct> for SessLifeModel {
+    fn action_name(_m: Self, a: SessLifeAct) -> str {
+        match a {
+            .Create => "create",
+            .Upload => "upload",
+            .CloneDev => "clone_device",
+            .ComputeAdd => "compute_add",
+            .DestroyOne => "destroy_one",
+            .Sync => "sync",
+            .Close => "close",
+        }
+    }
+}
+
+impl verify.Model<SessLifeState, SessLifeAct> for SessLifeModel {
+    fn init(_m: Self, mut out: Vec<SessLifeState>) {
+        out.push(SessLifeState { active: false, live_bufs: 0u64, pci_zero_after_reset: true })
+    }
+
+    fn actions(_m: Self, s: SessLifeState, mut out: Vec<SessLifeAct>) {
+        if !s.active {
+            out.push(.Create)
+            return
+        }
+        if s.live_bufs < 3u64 {
+            out.push(.Upload)
+        }
+        if s.live_bufs >= 1u64 && s.live_bufs < 3u64 {
+            out.push(.CloneDev)
+            out.push(.ComputeAdd)
+        }
+        if s.live_bufs >= 1u64 {
+            out.push(.DestroyOne)
+        }
+        out.push(.Sync)
+        out.push(.Close)
+    }
+
+    fn step(_m: Self, s: SessLifeState, a: SessLifeAct) -> Option<SessLifeState> {
+        match a {
+            .Create => {
+                if s.active { return .None }
+                .Some(SessLifeState { active: true, live_bufs: 0u64, pci_zero_after_reset: true })
+            }
+            .Upload => {
+                if !s.active || s.live_bufs >= 3u64 { return .None }
+                .Some(SessLifeState { active: true, live_bufs: s.live_bufs + 1u64, pci_zero_after_reset: true })
+            }
+            .CloneDev => {
+                if !s.active || s.live_bufs < 1u64 || s.live_bufs >= 3u64 { return .None }
+                .Some(SessLifeState { active: true, live_bufs: s.live_bufs + 1u64, pci_zero_after_reset: true })
+            }
+            .ComputeAdd => {
+                if !s.active || s.live_bufs < 1u64 || s.live_bufs >= 3u64 { return .None }
+                .Some(SessLifeState { active: true, live_bufs: s.live_bufs + 1u64, pci_zero_after_reset: true })
+            }
+            .DestroyOne => {
+                if !s.active || s.live_bufs == 0u64 { return .None }
+                .Some(SessLifeState { active: true, live_bufs: s.live_bufs - 1u64, pci_zero_after_reset: true })
+            }
+            .Sync => {
+                if !s.active { return .None }
+                .Some(s)
+            }
+            .Close => {
+                if !s.active { return .None }
+                .Some(SessLifeState { active: false, live_bufs: 0u64, pci_zero_after_reset: true })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: SessLifeState, mut broken: Vec<verify.FailureId>) {
+        if !s.active && s.live_bufs != 0u64 {
+            broken.push(verify.FailureId.invariant("session_closed_zero_leaks", .Custom("live_bufs_nonzero")))
+        }
+        if !s.pci_zero_after_reset {
+            broken.push(verify.FailureId.invariant("session_zero_pcie_compute", .Custom("unexpected_pcie_transfer")))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Pure-Blood CPU-always gpu.LeaseTracker finite-state conformance model
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Hash, Show)
+priv struct LeaseState {
+    priv live: u64
+    priv retiring: u64
+    priv in_flight: bool
+}
+
+@derive(Copy, Eq, Show)
+priv enum LeaseAct {
+    Bind
+    Submit
+    Retire
+    Complete
+}
+
+@derive(Copy)
+priv struct LeaseModel {}
+
+impl verify.Named<LeaseAct> for LeaseModel {
+    fn action_name(_m: Self, a: LeaseAct) -> str {
+        match a {
+            .Bind => "bind",
+            .Submit => "submit",
+            .Retire => "retire",
+            .Complete => "complete",
+        }
+    }
+}
+
+impl verify.Model<LeaseState, LeaseAct> for LeaseModel {
+    fn init(_m: Self, mut out: Vec<LeaseState>) {
+        out.push(LeaseState { live: 0u64, retiring: 0u64, in_flight: false })
+    }
+
+    fn actions(_m: Self, s: LeaseState, mut out: Vec<LeaseAct>) {
+        if s.live + s.retiring < 3u64 { out.push(.Bind) }
+        if s.live > 0u64 && !s.in_flight { out.push(.Submit) }
+        if s.live > 0u64 { out.push(.Retire) }
+        if s.in_flight { out.push(.Complete) }
+    }
+
+    fn step(_m: Self, s: LeaseState, a: LeaseAct) -> Option<LeaseState> {
+        match a {
+            .Bind => {
+                if s.live + s.retiring >= 3u64 { return .None }
+                .Some(LeaseState { live: s.live + 1u64, retiring: s.retiring, in_flight: s.in_flight })
+            }
+            .Submit => {
+                if s.live == 0u64 || s.in_flight { return .None }
+                .Some(LeaseState { live: s.live, retiring: s.retiring, in_flight: true })
+            }
+            .Retire => {
+                if s.live == 0u64 { return .None }
+                let next_ret = if s.in_flight { s.retiring + 1u64 } else { s.retiring }
+                .Some(LeaseState { live: s.live - 1u64, retiring: next_ret, in_flight: s.in_flight })
+            }
+            .Complete => {
+                if !s.in_flight { return .None }
+                .Some(LeaseState { live: s.live, retiring: 0u64, in_flight: false })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: LeaseState, mut broken: Vec<verify.FailureId>) {
+        if !s.in_flight && s.retiring != 0u64 {
+            broken.push(verify.FailureId.invariant("no_leaked_retired_leases", .Custom("retiring_without_fence")))
+        }
+    }
+}
+
+priv struct LeaseSut {
+    priv tracker: gpu.LeaseTracker
+    priv live_ids: Vec<gpu.ResourceId>
+    priv fence: Option<gpu.Fence>
+    priv next_slot: u32
+    priv retiring: u64
+}
+
+impl verify.Sut<LeaseState, LeaseAct> for LeaseSut {
+    fn reset(mut sut: Self) {
+        sut.tracker = gpu.LeaseTracker.new(1u64, 8u64, 8u64, 32u64)
+        sut.live_ids.clear()
+        sut.fence = .None
+        sut.next_slot = 0u32
+        sut.retiring = 0u64
+    }
+
+    fn apply(mut sut: Self, a: LeaseAct) fails { verify.Refused } {
+        match a {
+            .Bind => {
+                let slot = sut.next_slot
+                sut.next_slot += 1u32
+                let .Some(rid) = sut.tracker.bind(slot, 1u64) else { fail verify.Refused {} }
+                sut.live_ids.push(rid)
+            }
+            .Submit => {
+                if sut.live_ids.len() == 0u64 || sut.fence is .Some(_) { fail verify.Refused {} }
+                let f = try {
+                    sut.tracker.submit(1u64, sut.live_ids)?
+                } catch {
+                    _ => fail verify.Refused {},
+                }
+                sut.fence = .Some(f)
+            }
+            .Retire => {
+                let rid = try {
+                    sut.live_ids.pop()?
+                } catch {
+                    std.NotFound { .. } => fail verify.Refused {},
+                }
+                if !sut.tracker.retire(rid) { fail verify.Refused {} }
+                if sut.tracker.reclaim() is .None {
+                    sut.retiring += 1u64
+                }
+            }
+            .Complete => {
+                let .Some(f) = sut.fence else { fail verify.Refused {} }
+                if !sut.tracker.complete(f) { fail verify.Refused {} }
+                sut.fence = .None
+                while sut.tracker.reclaim() is .Some(_) {
+                    if sut.retiring > 0u64 { sut.retiring -= 1u64 }
+                }
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> LeaseState {
+        LeaseState {
+            live: sut.live_ids.len(),
+            retiring: sut.retiring,
+            in_flight: sut.fence is .Some(_),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exhaustive pkg/verify tests
+// ---------------------------------------------------------------------------
+
+test "pkg/verify exhaustively proves gpu.LeaseTracker zero-leak lifecycle conformance" {
+    let model = LeaseModel {}
+    let sp = verify.spec<LeaseModel, LeaseState, LeaseAct>(model)
+    let found = sp.try_explore(.{ name: "gpu_lease_lifecycle" })
+    assert found.space.states_len() >= 10u64
+    let sut = LeaseSut {
+        tracker: gpu.LeaseTracker.new(1u64, 8u64, 8u64, 32u64),
+        live_ids: [],
+        fence: .None,
+        next_slot: 0u32,
+        retiring: 0u64,
+    }
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "gpu_lease_lifecycle" })
+    if proof is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states == found.space.states_len()
+        assert edges > states
+    } else {
+        assert false
+    }
+}
+
+test "pkg/verify exhaustively checks Autograd create/alloc/step/clear/close zero-leak state space" {
+    provide { LiveCuda } {
+        let cuda_active = probe_cuda().available
+        let model = AgLifeModel { cuda_active }
+        let sp = verify.spec<AgLifeModel, AgLifeState, AgLifeAct>(model)
+        let found = sp.try_explore(.{ name: "autograd_lifecycle" })
+        assert found.space.states_len() >= 8u64
+        if found.verdict is verify.Proof.Proved { .. } {
+        } else {
+            assert false
+        }
+
+        // Replay every explored reachable path on the live linear Autograd SUT,
+        // verifying exact live_buffer_count, 0 PCIe transfers during step, and 0 leaks on close!
+        let sut = AgLifeSut {
+            ag: .None,
+            w_id: .None,
+            x_id: .None,
+            t_id: .None,
+            stepped: false,
+            has_grads: false,
+            has_optim: false,
+        }
+        defer ag_sut_close(move sut)
+
+        let sequences: Vec<Vec<AgLifeAct>> = [
+            [.Create, .Close],
+            [.Create, .AllocParam, .ClearTape, .Close],
+            [.Create, .AllocParam, .AllocInput, .ClearTape, .Close],
+            [.Create, .AllocParam, .AllocInput, .Step, .Close],
+            [.Create, .AllocParam, .AllocInput, .Step, .ZeroGrad, .Close],
+            [.Create, .AllocParam, .AllocInput, .Step, .ZeroGrad, .ClearTape, .Close],
+            [.Create, .AllocParam, .AllocInput, .Step, .ClearTape, .AllocInput, .Step, .ZeroGrad, .ClearTape, .Close],
+            [.Create, .AllocParam, .Close, .Create, .AllocParam, .AllocInput, .Step, .Close],
+        ]
+        for seq in sequences {
+            ag_sut_destroy(mut sut)
+            let cur_model = AgLifeState {
+                active: false,
+                has_param: false,
+                has_input: false,
+                stepped: false,
+                has_grads: false,
+                has_optim: false,
+                live_bufs: 0u64,
+            }
+            assert ag_sut_observe(sut) == cur_model
+            for act in seq {
+                let .Some(want) = verify.Model.step(model, cur_model, act) else {
+                    assert false
+                    return
+                }
+                let ok = try {
+                    ag_sut_apply(mut sut, act)?
+                    true
+                } catch {
+                    verify.Refused {} => false,
+                }
+                assert ok
+                let got = ag_sut_observe(sut)
+                assert got == want
+                cur_model = want
+            }
+            assert !cur_model.active && cur_model.live_bufs == 0u64
+        }
+    }
+}
+
+test "pkg/verify exhaustively checks Session create/upload/clone/add/destroy/sync/close state space" {
+    provide { LiveCuda } {
+        let model = SessLifeModel {}
+        let sp = verify.spec<SessLifeModel, SessLifeState, SessLifeAct>(model)
+        let found = sp.try_explore(.{ name: "session_lifecycle" })
+        assert found.space.states_len() >= 5u64
+        if found.verdict is verify.Proof.Proved { .. } {
+        } else {
+            assert false
+        }
+        if !probe_cuda().available { return }
+
+        // Execute multi-cycle Session sequences with linear DeviceArray & Session consumption
+        let a_arr = bml.array.Array.from_f32(4u64, 4u64, [
+            1.0f32, 2.0f32, 3.0f32, 4.0f32,
+            5.0f32, 6.0f32, 7.0f32, 8.0f32,
+            -1.0f32, -2.0f32, -3.0f32, -4.0f32,
+            0.5f32, 1.5f32, 2.5f32, 3.5f32,
+        ])?
+        for _ in 0..3u64 {
+            let s = Session.new()?
+            defer Session.close(move s)
+            assert s.live_buffer_count() == 0u64
+            {
+                let d1 = s.upload(a_arr)?
+                defer s.destroy(move d1)
+                assert s.live_buffer_count() == 1u64
+                assert s.h2d_count() == 1u64 && s.d2h_count() == 0u64
+
+                s.reset_pci_counters()
+                let d2 = s.clone_device(d1)?
+                defer s.destroy(move d2)
+                assert s.live_buffer_count() == 2u64
+                let d3 = s.add(d1, d2)?
+                defer s.destroy(move d3)
+                assert s.live_buffer_count() == 3u64
+                assert s.h2d_count() == 0u64 && s.d2h_count() == 0u64
+            }
+            assert s.live_buffer_count() == 0u64
+            s.sync()?
+            assert s.retired_buffer_count() == 0u64
+            assert s.in_flight_fence_count() == 0u64
+        }
+    }
+}

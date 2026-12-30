@@ -71,7 +71,7 @@ test "software f16, bf16, e4m3, and e5m2 codecs match IEEE and OCP bit patterns"
 test "verifier rejects invalid versions, arch gates, labels, params, shared mem, and mma shapes" {
     // 1. Version too low for sm_89
     let mb1 = ModuleBuilder.new(PTX_V7_0, .Sm89)
-    let r1 = try { let _ = compile_module(mb1.finish())?; false } catch { PtxError.VersionTooLow { .. } => true, _ => ? }
+    let r1 = try { let _ = compile_module(mb1.finish())?; false } catch { Error.VersionTooLow { .. } => true, _ => ? }
     assert r1
 
     // 2. FP8 mma rejected on sm_80
@@ -83,7 +83,7 @@ test "verifier rejects invalid versions, arch gates, labels, params, shared mem,
     let c2 = make_vec_regs(mut k2, .F32, 4u64)
     k2.push(Inst.MmaSync { shape: .M16n8k32, acc_ty: .F32, a_ty: .E4m3, b_ty: .E4m3, d: d2, a: a2, b: b2, c: c2 })
     mb2.add_kernel(move k2.finish())
-    let r2 = try { let _ = compile_module(mb2.finish())?; false } catch { PtxError.ArchTooLow { .. } => true, _ => ? }
+    let r2 = try { let _ = compile_module(mb2.finish())?; false } catch { Error.ArchTooLow { .. } => true, _ => ? }
     assert r2
 
     // 3. Undefined branch label
@@ -91,7 +91,7 @@ test "verifier rejects invalid versions, arch gates, labels, params, shared mem,
     let k3 = KernelBuilder.new("bad_lbl")
     k3.bra("missing_label")
     mb3.add_kernel(move k3.finish())
-    let r3 = try { let _ = compile_module(mb3.finish())?; false } catch { PtxError.UndefinedLabel { .. } => true, _ => ? }
+    let r3 = try { let _ = compile_module(mb3.finish())?; false } catch { Error.UndefinedLabel { .. } => true, _ => ? }
     assert r3
 
     // 4. Duplicate label
@@ -100,7 +100,7 @@ test "verifier rejects invalid versions, arch gates, labels, params, shared mem,
     k4.label("L0")
     k4.label("L0")
     mb4.add_kernel(move k4.finish())
-    let r4 = try { let _ = compile_module(mb4.finish())?; false } catch { PtxError.DuplicateLabel { .. } => true, _ => ? }
+    let r4 = try { let _ = compile_module(mb4.finish())?; false } catch { Error.DuplicateLabel { .. } => true, _ => ? }
     assert r4
 
     // 5. Undefined param
@@ -108,7 +108,7 @@ test "verifier rejects invalid versions, arch gates, labels, params, shared mem,
     let k5 = KernelBuilder.new("bad_param")
     let _ = k5.ld_param(.U64, "nope")
     mb5.add_kernel(move k5.finish())
-    let r5 = try { let _ = compile_module(mb5.finish())?; false } catch { PtxError.UndefinedParam { .. } => true, _ => ? }
+    let r5 = try { let _ = compile_module(mb5.finish())?; false } catch { Error.UndefinedParam { .. } => true, _ => ? }
     assert r5
 
     // 6. Undefined shared symbol
@@ -116,7 +116,7 @@ test "verifier rejects invalid versions, arch gates, labels, params, shared mem,
     let k6 = KernelBuilder.new("bad_smem")
     let _ = k6.mov_shared("no_such_buf")
     mb6.add_kernel(move k6.finish())
-    let r6 = try { let _ = compile_module(mb6.finish())?; false } catch { PtxError.UndefinedShared { .. } => true, _ => ? }
+    let r6 = try { let _ = compile_module(mb6.finish())?; false } catch { Error.UndefinedShared { .. } => true, _ => ? }
     assert r6
 
     // 7. Static shared memory exceeding 48 KiB
@@ -124,14 +124,14 @@ test "verifier rejects invalid versions, arch gates, labels, params, shared mem,
     let k7 = KernelBuilder.new("big_smem")
     k7.add_shared("huge", 16u32, .F32, 16384u64)
     mb7.add_kernel(move k7.finish())
-    let r7 = try { let _ = compile_module(mb7.finish())?; false } catch { PtxError.SharedMemExceeded { .. } => true, _ => ? }
+    let r7 = try { let _ = compile_module(mb7.finish())?; false } catch { Error.SharedMemExceeded { .. } => true, _ => ? }
     assert r7
 
     // 8. Duplicate kernel
     let mb8 = ModuleBuilder.new(PTX_V7_0, .Sm70)
     mb8.add_kernel(move KernelBuilder.new("same").finish())
     mb8.add_kernel(move KernelBuilder.new("same").finish())
-    let r8 = try { let _ = compile_module(mb8.finish())?; false } catch { PtxError.DuplicateKernel { .. } => true, _ => ? }
+    let r8 = try { let _ = compile_module(mb8.finish())?; false } catch { Error.DuplicateKernel { .. } => true, _ => ? }
     assert r8
 
     // 9. Bad MMA register class
@@ -143,7 +143,7 @@ test "verifier rejects invalid versions, arch gates, labels, params, shared mem,
     let c9 = make_vec_regs(mut k9, .F32, 2u64)
     k9.push(Inst.MmaSync { shape: .M16n8k16, acc_ty: .F16, a_ty: .F16, b_ty: .F16, d: d9, a: a9, b: b9, c: c9 })
     mb9.add_kernel(move k9.finish())
-    let r9 = try { let _ = compile_module(mb9.finish())?; false } catch { PtxError.TypeMismatch { .. } => true, _ => ? }
+    let r9 = try { let _ = compile_module(mb9.finish())?; false } catch { Error.TypeMismatch { .. } => true, _ => ? }
     assert r9
 
     // 10. FP8 MMA with FP16 accumulator requires PTX ISA 8.7
@@ -155,7 +155,7 @@ test "verifier rejects invalid versions, arch gates, labels, params, shared mem,
     let c10 = make_vec_regs(mut k10, .B32, 2u64)
     k10.push(Inst.MmaSync { shape: .M16n8k32, acc_ty: .F16, a_ty: .E4m3, b_ty: .E4m3, d: d10, a: a10, b: b10, c: c10 })
     mb10.add_kernel(move k10.finish())
-    let r10 = try { let _ = compile_module(mb10.finish())?; false } catch { PtxError.VersionTooLow { .. } => true, _ => ? }
+    let r10 = try { let _ = compile_module(mb10.finish())?; false } catch { Error.VersionTooLow { .. } => true, _ => ? }
     assert r10
 }
 
@@ -190,6 +190,39 @@ test "build_sm70_small_f32_module and build_sm89_tensor_module compile cleanly" 
     assert contains_sub(sm89, "cvt.rn.f16x2.e4m3x2")
     assert contains_sub(sm89, "matmul_nt_bias_relu_fp8_e4m3_f16acc_128")
     assert contains_sub(sm89, "matmul_nt_bias_fp8_e4m3_f32acc_64")
+
+    let sm70_train = build_sm70_training_module()?
+    assert contains_sub(sm70_train, ".version 7.0")
+    assert contains_sub(sm70_train, ".target sm_70")
+    assert contains_sub(sm70_train, KERNEL_FILL_F32)
+    assert contains_sub(sm70_train, KERNEL_SAXPY_F32_SM70)
+    assert contains_sub(sm70_train, KERNEL_GELU_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_GELU_BWD_F32)
+    assert contains_sub(sm70_train, KERNEL_SILU_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_SILU_BWD_F32)
+    assert contains_sub(sm70_train, KERNEL_ROW_SOFTMAX_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_ROW_SOFTMAX_BWD_F32)
+    assert contains_sub(sm70_train, KERNEL_ROW_LAYERNORM_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_ROW_LAYERNORM_BWD_F32)
+    assert contains_sub(sm70_train, KERNEL_ROW_LAYERNORM_AFFINE_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_ROW_LAYERNORM_AFFINE_BWD_F32)
+    assert contains_sub(sm70_train, KERNEL_MSE_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_MSE_BWD_F32)
+    assert contains_sub(sm70_train, KERNEL_CROSS_ENTROPY_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_CROSS_ENTROPY_BWD_F32)
+    assert contains_sub(sm70_train, KERNEL_BCAST_ADD_F32)
+    assert contains_sub(sm70_train, KERNEL_BCAST_MUL_F32)
+    assert contains_sub(sm70_train, KERNEL_SUM_ROWS_F32)
+    assert contains_sub(sm70_train, KERNEL_SUM_COLS_F32)
+    assert contains_sub(sm70_train, KERNEL_SUM_ALL_F32)
+    assert contains_sub(sm70_train, KERNEL_SUM_SQ_ACCUM_F32)
+    assert contains_sub(sm70_train, KERNEL_CLIP_SCALE_F32)
+    assert contains_sub(sm70_train, KERNEL_SGD_STEP_F32)
+    assert contains_sub(sm70_train, KERNEL_ADAMW_STEP_F32)
+    assert contains_sub(sm70_train, "shfl.sync.down.b32")
+    assert contains_sub(sm70_train, "atom.global.add.f32")
+    assert contains_sub(sm70_train, "ex2.approx.f32")
+    assert contains_sub(sm70_train, "lg2.approx.f32")
 }
 
 test "freestanding pure-Blood GPU kernels execute correctly on CPU" {
