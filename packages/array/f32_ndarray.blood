@@ -1,0 +1,576 @@
+namespace bml.array
+
+/// General N-dimensional f32 array with explicit shape, strides, storage offset,
+/// and zero-copy shared immutable strided views (`transpose`, `permute`, `slice`, `slice_axis`),
+/// copy-on-write mutation (`set`), NumPy-style N-D broadcasting, and axis reductions.
+pub struct F32NdArray {
+    priv owned: Vec<f32>
+    priv shared: Option<[f32]>
+    priv shape: Vec<u64>
+    priv strides: Vec<u64>
+    priv offset: u64
+}
+
+@inline(always)
+priv fn f32_nd_data_slice(a: F32NdArray) -> [f32] from { a } {
+    match a.shared {
+        .Some(xs) => xs,
+        .None => a.owned.view_of(),
+    }
+}
+
+priv fn f32_nd_from_owned_parts(move data: Vec<f32>, move shape: Vec<u64>, move strides: Vec<u64>) -> F32NdArray {
+    F32NdArray { owned: move data, shared: .None, shape: move shape, strides: move strides, offset: 0 }
+}
+
+priv fn f32_nd_flat_index(a: F32NdArray, indices: [u64]) -> u64 fails { bml.core.Error } {
+    let ndim = a.shape.len()
+    if indices.len() != ndim {
+        fail bml.core.Error.DimensionMismatch { lhs: ndim, rhs: indices.len() }
+    }
+    let pos = a.offset
+    for ax in 0..ndim {
+        let idx = indices[ax]
+        let dim = a.shape[ax]
+        if idx >= dim {
+            fail bml.core.Error.IndexOutOfBounds { index: idx, len: dim }
+        }
+        pos += idx * a.strides[ax]
+    }
+    pos
+}
+
+priv fn f32_nd_collect_contiguous(a: F32NdArray) -> Vec<f32> {
+    let total = a.len()
+    if total == 0 {
+        return []
+    }
+    let src = f32_nd_data_slice(a)
+    if nd_strides_are_c_order(a.shape, a.strides) {
+        return src[a.offset..(a.offset + total)].to_vec()
+    }
+    let out = std.Vec.with_capacity<f32>(total)
+    let ndim = a.shape.len()
+    if ndim == 0 {
+        out.push(src[a.offset])
+        return out
+    }
+    let coords = std.Vec.filled<u64>(ndim, 0)
+    for step in 0..total {
+        let pos = a.offset
+        for ax in 0..ndim {
+            pos += coords[ax] * a.strides[ax]
+        }
+        out.push(src[pos])
+        if step + 1 < total {
+            nd_advance_coords(mut coords, a.shape)
+        }
+    }
+    out
+}
+
+/// Construct a C-contiguous row-major `F32NdArray` from `shape` and flat `values`.
+pub fn F32NdArray.from_f32(shape: [u64], values: [f32]) -> F32NdArray fails { bml.core.Error } {
+    let expected = nd_checked_size(shape)?
+    if expected != values.len() {
+        fail bml.core.Error.ShapeMismatch { rows: expected, cols: shape.len(), len: values.len() }
+    }
+    let sh = nd_copy_u64(shape)
+    let st = nd_contiguous_strides(shape)
+    f32_nd_from_owned_parts(values.to_vec(), move sh, move st)
+}
+
+/// Zero-copy constructor taking ownership of a `Vec<f32>`.
+pub fn F32NdArray.from_vec_f32(shape: [u64], move values: Vec<f32>) -> F32NdArray fails { bml.core.Error } {
+    let expected = nd_checked_size(shape)?
+    if expected != values.len() {
+        fail bml.core.Error.ShapeMismatch { rows: expected, cols: shape.len(), len: values.len() }
+    }
+    let sh = nd_copy_u64(shape)
+    let st = nd_contiguous_strides(shape)
+    f32_nd_from_owned_parts(move values, move sh, move st)
+}
+
+/// Construct a C-contiguous `F32NdArray` filled with `value`.
+pub fn F32NdArray.full(shape: [u64], value: f32) -> F32NdArray fails { bml.core.Error } {
+    let total = nd_checked_size(shape)?
+    let data = std.Vec.filled<f32>(total, value)
+    let sh = nd_copy_u64(shape)
+    let st = nd_contiguous_strides(shape)
+    f32_nd_from_owned_parts(move data, move sh, move st)
+}
+
+/// Construct a C-contiguous `F32NdArray` filled with `0.0f32`.
+pub fn F32NdArray.zeros(shape: [u64]) -> F32NdArray fails { bml.core.Error } {
+    F32NdArray.full(shape, 0.0f32)?
+}
+
+/// Construct a C-contiguous `F32NdArray` filled with `1.0f32`.
+pub fn F32NdArray.ones(shape: [u64]) -> F32NdArray fails { bml.core.Error } {
+    F32NdArray.full(shape, 1.0f32)?
+}
+
+pub fn F32NdArray.dtype(a: F32NdArray) -> NdDType {
+    let _ = a.offset
+    .F32
+}
+
+pub fn F32NdArray.ndim(a: F32NdArray) -> u64 { a.shape.len() }
+
+pub fn F32NdArray.shape(a: F32NdArray) -> Vec<u64> { nd_copy_u64(a.shape) }
+
+pub fn F32NdArray.strides(a: F32NdArray) -> Vec<u64> { nd_copy_u64(a.strides) }
+
+pub fn F32NdArray.offset(a: F32NdArray) -> u64 { a.offset }
+
+pub fn F32NdArray.is_shared_view(a: F32NdArray) -> bool { a.shared.is_some() }
+
+/// Borrow the contiguous logical `f32` elements without copying when strides are C-ordered.
+pub fn F32NdArray.as_f32_slice(a: F32NdArray) -> Option<[f32]> from { a } {
+    if !nd_strides_are_c_order(a.shape, a.strides) {
+        return .None
+    }
+    let total = a.len()
+    let src = f32_nd_data_slice(a)
+    .Some(src[a.offset..(a.offset + total)])
+}
+
+pub fn F32NdArray.len(a: F32NdArray) -> u64 {
+    if a.shape.len() == 0 {
+        return 1
+    }
+    let acc: u64 = 1
+    for d in a.shape {
+        if d == 0 {
+            return 0
+        }
+        acc *= d
+    }
+    acc
+}
+
+pub fn F32NdArray.is_empty(a: F32NdArray) -> bool { a.len() == 0 }
+
+pub fn F32NdArray.is_contiguous(a: F32NdArray) -> bool {
+    let total = a.len()
+    if total == 0 {
+        return a.offset == 0
+    }
+    let backing_len = f32_nd_data_slice(a).len()
+    if a.offset != 0 || backing_len != total {
+        return false
+    }
+    nd_strides_are_c_order(a.shape, a.strides)
+}
+
+pub fn F32NdArray.get(a: F32NdArray, indices: [u64]) -> f32 fails { bml.core.Error } {
+    let pos = f32_nd_flat_index(a, indices)?
+    f32_nd_data_slice(a)[pos]
+}
+
+/// Set element at `indices` to `value` (in-place when owned, copy-on-write when shared view).
+pub fn F32NdArray.set(mut a: F32NdArray, indices: [u64], value: f32) fails { bml.core.Error } {
+    let pos = f32_nd_flat_index(a, indices)?
+    if a.shared is .Some(xs) {
+        a.owned = xs.to_vec()
+        a.shared = .None
+    }
+    a.owned[pos] = value
+}
+
+pub fn F32NdArray.to_f32_vec(a: F32NdArray) -> Vec<f32> {
+    f32_nd_collect_contiguous(a)
+}
+
+pub fn F32NdArray.to_contiguous(a: F32NdArray) -> F32NdArray {
+    let vals = f32_nd_collect_contiguous(a)
+    let sh = nd_copy_u64(a.shape)
+    let st = nd_contiguous_strides(sh)
+    f32_nd_from_owned_parts(move vals, move sh, move st)
+}
+
+/// Promote an `F32NdArray` (contiguous or strided view) to an owned f64 `NdArray`.
+pub fn F32NdArray.to_ndarray(a: F32NdArray) -> NdArray {
+    let vals = f32_nd_collect_contiguous(a)
+    let out = std.Vec.with_capacity<f64>(vals.len())
+    for x in vals {
+        out.push(x.to_f64())
+    }
+    let sh = nd_copy_u64(a.shape)
+    let st = nd_contiguous_strides(sh)
+    nd_from_owned_parts(move out, move sh, move st)
+}
+
+/// Construct an `F32NdArray` from an `f64` `NdArray` by narrowing elements to `f32`.
+pub fn F32NdArray.from_ndarray(a: NdArray) -> F32NdArray {
+    a.to_f32_ndarray()
+}
+
+/// Convert a 2-D `Array` to a 2-D `F32NdArray` (f64 inputs are narrowed to f32).
+pub fn F32NdArray.from_array_2d(a: Array) -> F32NdArray fails { bml.core.Error } {
+    F32NdArray.from_vec_f32([a.rows(), a.cols()], a.to_f32_vec())?
+}
+
+/// Convert a 2-D `F32NdArray` (contiguous or strided view) to a dense f32 `Array`.
+pub fn F32NdArray.to_array_2d(a: F32NdArray) -> Array fails { bml.core.Error } {
+    if a.shape.len() != 2 {
+        fail bml.core.Error.InvalidShape { rows: a.shape.len(), cols: 2 }
+    }
+    Array.from_vec_f32(a.shape[0], a.shape[1], f32_nd_collect_contiguous(a))?
+}
+
+/// Convert a 1-D `Vector` to a 1-D `F32NdArray` (f64 inputs are narrowed to f32).
+pub fn F32NdArray.from_vector(v: Vector) -> F32NdArray fails { bml.core.Error } {
+    F32NdArray.from_vec_f32([v.len()], v.to_f32_vec())?
+}
+
+/// Convert a 1-D `F32NdArray` (contiguous or strided view) to a dense f32 `Vector`.
+pub fn F32NdArray.to_vector(a: F32NdArray) -> Vector fails { bml.core.Error } {
+    if a.shape.len() != 1 {
+        fail bml.core.Error.InvalidShape { rows: a.shape.len(), cols: 1 }
+    }
+    Vector.from_vec_f32(f32_nd_collect_contiguous(a))
+}
+
+pub fn F32NdArray.reshape(a: F32NdArray, new_shape: [u64]) -> F32NdArray fails { bml.core.Error } {
+    let new_len = nd_checked_size(new_shape)?
+    let cur_len = a.len()
+    if new_len != cur_len {
+        fail bml.core.Error.ShapeMismatch { rows: cur_len, cols: new_shape.len(), len: new_len }
+    }
+    let vals = f32_nd_collect_contiguous(a)
+    let sh = nd_copy_u64(new_shape)
+    let st = nd_contiguous_strides(new_shape)
+    f32_nd_from_owned_parts(move vals, move sh, move st)
+}
+
+/// Permute axes according to `axes` (must be a permutation of `0..ndim`), returning a zero-copy strided view.
+pub fn F32NdArray.permute(a: F32NdArray, axes: [u64]) -> F32NdArray from { a } fails { bml.core.Error } {
+    let (new_shape, new_strides) = nd_validate_perm(a.shape, a.strides, axes)?
+    F32NdArray {
+        owned: [],
+        shared: .Some(f32_nd_data_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: a.offset,
+    }
+}
+
+/// Reverse all axes (`[ndim-1, ..., 0]`), returning a zero-copy strided view.
+pub fn F32NdArray.transpose(a: F32NdArray) -> F32NdArray from { a } {
+    let ndim = a.shape.len()
+    let new_shape = std.Vec.with_capacity<u64>(ndim)
+    let new_strides = std.Vec.with_capacity<u64>(ndim)
+    for step in 0..ndim {
+        let ax = ndim - 1 - step
+        new_shape.push(a.shape[ax])
+        new_strides.push(a.strides[ax])
+    }
+    F32NdArray {
+        owned: [],
+        shared: .Some(f32_nd_data_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: a.offset,
+    }
+}
+
+/// Slice `[starts[ax] .. ends[ax])` along every axis, returning a zero-copy offset/strided view.
+pub fn F32NdArray.slice(a: F32NdArray, starts: [u64], ends: [u64]) -> F32NdArray from { a } fails { bml.core.Error } {
+    let (new_shape, new_strides, final_offset) = nd_validate_slice(a.shape, a.strides, a.offset, starts, ends)?
+    F32NdArray {
+        owned: [],
+        shared: .Some(f32_nd_data_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: final_offset,
+    }
+}
+
+/// Slice `[start .. end)` along a single `axis` (zero-copy view).
+pub fn F32NdArray.slice_axis(a: F32NdArray, axis: u64, start: u64, end: u64) -> F32NdArray from { a } fails { bml.core.Error } {
+    let ndim = a.shape.len()
+    if axis >= ndim {
+        fail bml.core.Error.IndexOutOfBounds { index: axis, len: ndim }
+    }
+    let starts = std.Vec.with_capacity<u64>(ndim)
+    let ends = std.Vec.with_capacity<u64>(ndim)
+    for ax in 0..ndim {
+        if ax == axis {
+            starts.push(start)
+            ends.push(end)
+        } else {
+            starts.push(0)
+            ends.push(a.shape[ax])
+        }
+    }
+    a.slice(starts, ends)?
+}
+
+priv fn f32_nd_binary_broadcast(a: F32NdArray, b: F32NdArray, op: u64) -> F32NdArray fails { bml.core.Error } {
+    let na = a.shape.len()
+    let nb = b.shape.len()
+    let out_ndim = if na > nb { na } else { nb }
+    let pad_a = out_ndim - na
+    let pad_b = out_ndim - nb
+    let out_shape = std.Vec.with_capacity<u64>(out_ndim)
+    let b_stra = std.Vec.with_capacity<u64>(out_ndim)
+    let b_strb = std.Vec.with_capacity<u64>(out_ndim)
+    for k in 0..out_ndim {
+        let da = if k < pad_a { 1 } else { a.shape[k - pad_a] }
+        let sa = if k < pad_a || da == 1 { 0 } else { a.strides[k - pad_a] }
+        let db = if k < pad_b { 1 } else { b.shape[k - pad_b] }
+        let sb = if k < pad_b || db == 1 { 0 } else { b.strides[k - pad_b] }
+        let out_d = if da == db {
+            da
+        } else if da == 1 {
+            db
+        } else if db == 1 {
+            da
+        } else {
+            fail bml.core.Error.BroadcastMismatch { lhs_rows: da, lhs_cols: k, rhs_rows: db, rhs_cols: out_ndim }
+        }
+        out_shape.push(out_d)
+        b_stra.push(sa)
+        b_strb.push(sb)
+    }
+    let total = nd_checked_size(out_shape)?
+    if total == 0 {
+        return F32NdArray.zeros(out_shape)?
+    }
+    let asrc = f32_nd_data_slice(a)
+    let bsrc = f32_nd_data_slice(b)
+    if out_ndim == 0 {
+        let x = asrc[a.offset]
+        let y = bsrc[b.offset]
+        let r = match op { 0 => x + y, 1 => x - y, 2 => x * y, _ => x / y }
+        return F32NdArray.from_vec_f32([], [r])?
+    }
+    if na == nb && a.shape == b.shape {
+        if a.as_f32_slice() is .Some(sa) && b.as_f32_slice() is .Some(sb) {
+            let fast = vec_binary_f32_same(sa, sb, op)
+            let st = nd_contiguous_strides(out_shape)
+            return f32_nd_from_owned_parts(move fast, move out_shape, move st)
+        }
+    }
+    let out_vals = std.Vec.with_capacity<f32>(total)
+    let coords = std.Vec.filled<u64>(out_ndim, 0)
+    for step in 0..total {
+        let pa = a.offset
+        let pb = b.offset
+        for k in 0..out_ndim {
+            pa += coords[k] * b_stra[k]
+            pb += coords[k] * b_strb[k]
+        }
+        let x = asrc[pa]
+        let y = bsrc[pb]
+        let r = match op { 0 => x + y, 1 => x - y, 2 => x * y, _ => x / y }
+        out_vals.push(r)
+        if step + 1 < total {
+            nd_advance_coords(mut coords, out_shape)
+        }
+    }
+    let st = nd_contiguous_strides(out_shape)
+    f32_nd_from_owned_parts(move out_vals, move out_shape, move st)
+}
+
+pub fn F32NdArray.add(a: F32NdArray, b: F32NdArray) -> F32NdArray fails { bml.core.Error } { f32_nd_binary_broadcast(a, b, 0)? }
+pub fn F32NdArray.sub(a: F32NdArray, b: F32NdArray) -> F32NdArray fails { bml.core.Error } { f32_nd_binary_broadcast(a, b, 1)? }
+pub fn F32NdArray.mul(a: F32NdArray, b: F32NdArray) -> F32NdArray fails { bml.core.Error } { f32_nd_binary_broadcast(a, b, 2)? }
+pub fn F32NdArray.div(a: F32NdArray, b: F32NdArray) -> F32NdArray fails { bml.core.Error } { f32_nd_binary_broadcast(a, b, 3)? }
+
+@overflow(wrap)
+priv fn f32_nd_scalar_op(a: F32NdArray, s: f32, op: u64) -> F32NdArray {
+    let vals = f32_nd_collect_contiguous(a)
+    let src = vals.view_of()
+    let n = src.len()
+    let out = std.Vec.filled<f32>(n, 0.0f32)
+    let dst = out.view_of_mut()
+    let sv = std.simd.f32x8.splat(s)
+    let i: u64 = 0
+    if op == 0 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.add(std.simd.f32x8.load_slice(src, i), sv), mut dst, i); i += 8 }
+        while i < n { dst[i] = src[i] + s; i += 1 }
+    } else if op == 1 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.sub(std.simd.f32x8.load_slice(src, i), sv), mut dst, i); i += 8 }
+        while i < n { dst[i] = src[i] - s; i += 1 }
+    } else if op == 2 {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.load_slice(src, i), sv), mut dst, i); i += 8 }
+        while i < n { dst[i] = src[i] * s; i += 1 }
+    } else {
+        while i + 8 <= n { std.simd.f32x8.store_slice(std.simd.f32x8.div(std.simd.f32x8.load_slice(src, i), sv), mut dst, i); i += 8 }
+        while i < n { dst[i] = src[i] / s; i += 1 }
+    }
+    let sh = nd_copy_u64(a.shape)
+    let st = nd_contiguous_strides(sh)
+    f32_nd_from_owned_parts(move out, move sh, move st)
+}
+
+pub fn F32NdArray.add_scalar(a: F32NdArray, s: f32) -> F32NdArray { f32_nd_scalar_op(a, s, 0) }
+pub fn F32NdArray.sub_scalar(a: F32NdArray, s: f32) -> F32NdArray { f32_nd_scalar_op(a, s, 1) }
+pub fn F32NdArray.mul_scalar(a: F32NdArray, s: f32) -> F32NdArray { f32_nd_scalar_op(a, s, 2) }
+pub fn F32NdArray.div_scalar(a: F32NdArray, s: f32) -> F32NdArray { f32_nd_scalar_op(a, s, 3) }
+
+/// Sum over all elements (accumulated in f64 and narrowed to f32; returns `0.0f32` when empty).
+pub fn F32NdArray.sum_all(a: F32NdArray) -> f32 {
+    let vals = f32_nd_collect_contiguous(a)
+    let acc: f64 = 0.0
+    for x in vals {
+        acc += x.to_f64()
+    }
+    acc.to_f32()
+}
+
+/// Arithmetic mean over all elements; fails EmptyInput when empty.
+pub fn F32NdArray.mean_all(a: F32NdArray) -> f32 fails { bml.core.Error } {
+    let total = a.len()
+    if total == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let vals = f32_nd_collect_contiguous(a)
+    let acc: f64 = 0.0
+    for x in vals {
+        acc += x.to_f64()
+    }
+    (acc / total.to_f64()).to_f32()
+}
+
+priv fn f32_nd_reduce_axis(a: F32NdArray, axis: u64, keepdims: bool, mode: u64) -> F32NdArray fails { bml.core.Error } {
+    let ndim = a.shape.len()
+    if axis >= ndim {
+        fail bml.core.Error.IndexOutOfBounds { index: axis, len: ndim }
+    }
+    let axis_len = a.shape[axis]
+    if mode != 0 && axis_len == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let kept_shape = std.Vec.with_capacity<u64>(ndim)
+    let out_shape = std.Vec.with_capacity<u64>(ndim)
+    for ax in 0..ndim {
+        if ax == axis {
+            kept_shape.push(1)
+            if keepdims {
+                out_shape.push(1)
+            }
+        } else {
+            kept_shape.push(a.shape[ax])
+            out_shape.push(a.shape[ax])
+        }
+    }
+    let out_total = nd_checked_size(kept_shape)?
+    if out_total == 0 || axis_len == 0 {
+        return F32NdArray.zeros(out_shape)?
+    }
+    let src = f32_nd_data_slice(a)
+    let coords = std.Vec.filled<u64>(ndim, 0)
+    let axis_stride = a.strides[axis]
+    let out_vals = std.Vec.with_capacity<f32>(out_total)
+    for step in 0..out_total {
+        let base_pos = a.offset
+        for ax in 0..ndim {
+            if ax != axis {
+                base_pos += coords[ax] * a.strides[ax]
+            }
+        }
+        let val: f32 = if mode == 0 || mode == 1 {
+            let acc: f64 = 0.0
+            for t in 0..axis_len {
+                acc += src[base_pos + t * axis_stride].to_f64()
+            }
+            if mode == 1 { (acc / axis_len.to_f64()).to_f32() } else { acc.to_f32() }
+        } else if mode == 2 {
+            let best = src[base_pos]
+            for t in 1..axis_len {
+                let x = src[base_pos + t * axis_stride]
+                if std.f32.is_nan(x) {
+                    best = x
+                } else if !std.f32.is_nan(best) && x < best {
+                    best = x
+                }
+            }
+            best
+        } else {
+            let best = src[base_pos]
+            for t in 1..axis_len {
+                let x = src[base_pos + t * axis_stride]
+                if std.f32.is_nan(x) {
+                    best = x
+                } else if !std.f32.is_nan(best) && x > best {
+                    best = x
+                }
+            }
+            best
+        }
+        out_vals.push(val)
+        if step + 1 < out_total {
+            nd_advance_coords(mut coords, kept_shape)
+        }
+    }
+    let st = nd_contiguous_strides(out_shape)
+    f32_nd_from_owned_parts(move out_vals, move out_shape, move st)
+}
+
+pub fn F32NdArray.sum_axis(a: F32NdArray, axis: u64, keepdims: bool) -> F32NdArray fails { bml.core.Error } {
+    f32_nd_reduce_axis(a, axis, keepdims, 0)?
+}
+
+pub fn F32NdArray.mean_axis(a: F32NdArray, axis: u64, keepdims: bool) -> F32NdArray fails { bml.core.Error } {
+    f32_nd_reduce_axis(a, axis, keepdims, 1)?
+}
+
+pub fn F32NdArray.min_axis(a: F32NdArray, axis: u64, keepdims: bool) -> F32NdArray fails { bml.core.Error } {
+    f32_nd_reduce_axis(a, axis, keepdims, 2)?
+}
+
+pub fn F32NdArray.max_axis(a: F32NdArray, axis: u64, keepdims: bool) -> F32NdArray fails { bml.core.Error } {
+    f32_nd_reduce_axis(a, axis, keepdims, 3)?
+}
+
+pub fn F32NdArray.first_non_finite(a: F32NdArray) -> Option<u64> {
+    let vals = f32_nd_collect_contiguous(a)
+    for i in 0..vals.len() {
+        if !std.f32.is_finite(vals[i]) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn F32NdArray.is_nan_mask(a: F32NdArray) -> BoolNdArray {
+    let vals = f32_nd_collect_contiguous(a)
+    let out = std.Vec.with_capacity<bool>(vals.len())
+    for x in vals {
+        out.push(std.f32.is_nan(x))
+    }
+    let sh = nd_copy_u64(a.shape)
+    let st = nd_contiguous_strides(sh)
+    bool_nd_from_owned(move out, move sh, move st)
+}
+
+pub fn F32NdArray.is_pos_inf_mask(a: F32NdArray) -> BoolNdArray {
+    let vals = f32_nd_collect_contiguous(a)
+    let out = std.Vec.with_capacity<bool>(vals.len())
+    for x in vals {
+        out.push(x == std.f32.INFINITY)
+    }
+    let sh = nd_copy_u64(a.shape)
+    let st = nd_contiguous_strides(sh)
+    bool_nd_from_owned(move out, move sh, move st)
+}
+
+pub fn F32NdArray.is_neg_inf_mask(a: F32NdArray) -> BoolNdArray {
+    let vals = f32_nd_collect_contiguous(a)
+    let out = std.Vec.with_capacity<bool>(vals.len())
+    for x in vals {
+        out.push(x == -std.f32.INFINITY)
+    }
+    let sh = nd_copy_u64(a.shape)
+    let st = nd_contiguous_strides(sh)
+    bool_nd_from_owned(move out, move sh, move st)
+}
+
+pub fn F32NdArray.require_finite(a: F32NdArray) -> () fails { bml.core.Error } {
+    if a.first_non_finite() is .Some(i) {
+        fail bml.core.Error.NonFinite { index: i }
+    }
+}

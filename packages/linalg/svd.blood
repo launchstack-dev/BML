@@ -91,74 +91,96 @@ priv fn complete_basis_column(mut u: Vec<f64>, m: u64, n: u64, j: u64) fails { b
     }
 }
 
-/// One-sided Jacobi SVD for a tall matrix with m >= n >= 1 (row-major values
-/// `av`, finite, max abs > 0). Returns u m x n, s length n descending, vt n x n.
-/// Columns of the working matrix are orthogonalized by Jacobi rotations; a
-/// column correlation is ignored once it is <= 1e-14 relative. Singular values
-/// at or below 1e-12 * s_max are reported as 0.0 and their U columns are
-/// completed to an orthonormal basis.
-priv fn svd_tall(av: [f64], m: u64, n: u64) -> Svd fails { bml.core.Error } {
-    let amax = max_abs(av)
-    let inv_scale = 1.0 / amax
-    let b: Vec<f64> = []
-    for i in 0..(m * n) {
-        b.push(av[i] * inv_scale)
-    }
-    let v: Vec<f64> = []
-    for i in 0..n {
-        for j in 0..n {
-            if i == j {
-                v.push(1.0)
-            } else {
-                v.push(0.0)
+/// One-sided Jacobi SVD core on a pre-normalized `m x n` (`m >= n >= 1`) row-major
+/// buffer `av_unit` (`max_abs(av_unit) <= 1.0`) with positive singular-value restore
+/// multiplier `scale`. Preserves all true non-zero singular values without zero-clamping;
+/// rank/tolerance cutoffs belong exclusively to `matrix_rank`, `pinv`, and `lstsq_rcond`.
+priv fn svd_jacobi_core(av_unit: [f64], m: u64, n: u64, scale: f64) -> Svd fails { bml.core.Error } {
+    let b = av_unit.to_vec()
+    let orig_col_max = std.Vec.filled<f64>(n, 0.0)
+    for j in 0..n {
+        let cm: f64 = 0.0
+        for i in 0..m {
+            let ax = b[i * n + j].abs()
+            if ax > cm {
+                cm = ax
             }
         }
+        orig_col_max[j] = cm
     }
+    let v = std.Vec.filled<f64>(n * n, 0.0)
+    for i in 0..n {
+        v[i * n + i] = 1.0
+    }
+    let noise_eps: f64 = 5.551115123125783e-17
     let max_sweeps: u64 = 60
     let converged = false
-    let sweeps = 0
+    let sweeps: u64 = 0
     while sweeps < max_sweeps && !converged {
         let rotated = false
-        for p in 0..(n - 1) {
-            for q in p + 1..n {
-                let alpha: f64 = 0.0
-                let beta: f64 = 0.0
-                let gamma: f64 = 0.0
-                for i in 0..m {
-                    let bp = b[i * n + p]
-                    let bq = b[i * n + q]
-                    alpha += bp * bp
-                    beta += bq * bq
-                    gamma += bp * bq
-                }
-                let denom = (alpha * beta).sqrt()
-                if gamma == 0.0 || denom == 0.0 || gamma.abs() <= 1e-14 * denom {
-                    // Columns are already orthogonal enough.
-                } else {
-                    rotated = true
-                    let zeta = (beta - alpha) / (2.0 * gamma)
-                    let t: f64 = if zeta == 0.0 {
-                        1.0
-                    } else if zeta.abs() > 1e150 {
-                        0.5 / zeta
-                    } else if zeta > 0.0 {
-                        1.0 / (zeta + (1.0 + zeta * zeta).sqrt())
-                    } else {
-                        -1.0 / (-zeta + (1.0 + zeta * zeta).sqrt())
-                    }
-                    let c = 1.0 / (1.0 + t * t).sqrt()
-                    let sn = t * c
+        if n >= 2 {
+            for p in 0..(n - 1) {
+                for q in (p + 1)..n {
+                    // Max-abs scale columns p and q so tiny singular values (< 1e-160) never underflow in dot products,
+                    // while skipping columns that have already cancelled below 0.25 ULP of their constituent input columns.
+                    let max_p: f64 = 0.0
+                    let max_q: f64 = 0.0
                     for i in 0..m {
-                        let bp = b[i * n + p]
-                        let bq = b[i * n + q]
-                        b[i * n + p] = c * bp - sn * bq
-                        b[i * n + q] = sn * bp + c * bq
+                        let ap = b[i * n + p].abs()
+                        let aq = b[i * n + q].abs()
+                        if ap > max_p { max_p = ap }
+                        if aq > max_q { max_q = aq }
                     }
-                    for i in 0..n {
-                        let vp = v[i * n + p]
-                        let vq = v[i * n + q]
-                        v[i * n + p] = c * vp - sn * vq
-                        v[i * n + q] = sn * vp + c * vq
+                    let noise_p: f64 = 0.0
+                    let noise_q: f64 = 0.0
+                    for k in 0..n {
+                        let ocm = orig_col_max[k]
+                        noise_p += v[k * n + p].abs() * ocm
+                        noise_q += v[k * n + q].abs() * ocm
+                    }
+                    if max_p > noise_eps * noise_p && max_q > noise_eps * noise_q {
+                        let inv_p = 1.0 / max_p
+                        let inv_q = 1.0 / max_q
+                        let alpha_u: f64 = 0.0
+                        let beta_u: f64 = 0.0
+                        let gamma_u: f64 = 0.0
+                        for i in 0..m {
+                            let bp = b[i * n + p] * inv_p
+                            let bq = b[i * n + q] * inv_q
+                            alpha_u += bp * bp
+                            beta_u += bq * bq
+                            gamma_u += bp * bq
+                        }
+                        let denom_u = (alpha_u * beta_u).sqrt()
+                        if gamma_u != 0.0 && denom_u > 0.0 && gamma_u.abs() > 1e-14 * denom_u {
+                            rotated = true
+                            let ratio_qp = max_q / max_p
+                            let ratio_pq = max_p / max_q
+                            let zeta = (beta_u * ratio_qp - alpha_u * ratio_pq) / (2.0 * gamma_u)
+                            let t: f64 = if zeta == 0.0 {
+                                1.0
+                            } else if zeta.abs() > 1e150 {
+                                0.5 / zeta
+                            } else if zeta > 0.0 {
+                                1.0 / (zeta + (1.0 + zeta * zeta).sqrt())
+                            } else {
+                                -1.0 / (-zeta + (1.0 + zeta * zeta).sqrt())
+                            }
+                            let c = 1.0 / (1.0 + t * t).sqrt()
+                            let sn = t * c
+                            for i in 0..m {
+                                let bp = b[i * n + p]
+                                let bq = b[i * n + q]
+                                b[i * n + p] = c * bp - sn * bq
+                                b[i * n + q] = sn * bp + c * bq
+                            }
+                            for i in 0..n {
+                                let vp = v[i * n + p]
+                                let vq = v[i * n + q]
+                                v[i * n + p] = c * vp - sn * vq
+                                v[i * n + q] = sn * vp + c * vq
+                            }
+                        }
                     }
                 }
             }
@@ -171,20 +193,35 @@ priv fn svd_tall(av: [f64], m: u64, n: u64) -> Svd fails { bml.core.Error } {
     if !converged {
         fail bml.core.Error.NoConvergence { iterations: max_sweeps }
     }
+
     let sv: Vec<f64> = []
     for j in 0..n {
-        let acc: f64 = 0.0
+        let cmax: f64 = 0.0
         for i in 0..m {
-            let x = b[i * n + j]
-            acc += x * x
+            let ax = b[i * n + j].abs()
+            if ax > cmax {
+                cmax = ax
+            }
         }
-        sv.push(acc.sqrt() * amax)
+        let col_norm = if cmax == 0.0 {
+            0.0
+        } else {
+            let inv_cmax = 1.0 / cmax
+            let ssq: f64 = 0.0
+            for i in 0..m {
+                let q = b[i * n + j] * inv_cmax
+                ssq += q * q
+            }
+            cmax * ssq.sqrt()
+        }
+        sv.push(col_norm * scale)
     }
+
     // Selection sort descending, permuting columns of b and v with the values.
     for i in 0..n {
         let max_idx = i
         let max_val = sv[i]
-        for j in i + 1..n {
+        for j in (i + 1)..n {
             if sv[j] > max_val {
                 max_idx = j
                 max_val = sv[j]
@@ -206,43 +243,115 @@ priv fn svd_tall(av: [f64], m: u64, n: u64) -> Svd fails { bml.core.Error } {
             }
         }
     }
+
     let smax = sv[0]
-    let rank_tol = 1e-12 * smax
-    let u: Vec<f64> = []
-    for _ in 0..(m * n) {
-        u.push(0.0)
-    }
+    let u = std.Vec.filled<f64>(m * n, 0.0)
     for j in 0..n {
-        if sv[j] > rank_tol {
-            let scale_u = amax / sv[j]
-            for i in 0..m {
-                u[i * n + j] = b[i * n + j] * scale_u
+        let cmax: f64 = 0.0
+        for i in 0..m {
+            let ax = b[i * n + j].abs()
+            if ax > cmax {
+                cmax = ax
             }
-        } else {
+        }
+        if cmax == 0.0 {
             sv[j] = 0.0
             complete_basis_column(mut u, m, n, j)?
+        } else {
+            let inv_cmax = 1.0 / cmax
+            let ssq: f64 = 0.0
+            for i in 0..m {
+                let q = b[i * n + j] * inv_cmax
+                ssq += q * q
+            }
+            let inv_norm = inv_cmax / ssq.sqrt()
+            for i in 0..m {
+                u[i * n + j] = b[i * n + j] * inv_norm
+            }
+            // Re-orthogonalize columns associated with small singular values against u[:, 0..j]
+            // without clamping sv[j] to zero, ensuring U^T U = I holds to machine precision.
+            if j > 0 && smax > 0.0 && sv[j] <= 1e-5 * smax {
+                for _pass in 0..2 {
+                    for col in 0..j {
+                        let dot: f64 = 0.0
+                        for i in 0..m {
+                            dot += u[i * n + col] * u[i * n + j]
+                        }
+                        for i in 0..m {
+                            u[i * n + j] = u[i * n + j] - dot * u[i * n + col]
+                        }
+                    }
+                }
+                let rssq: f64 = 0.0
+                for i in 0..m {
+                    let x = u[i * n + j]
+                    rssq += x * x
+                }
+                let rnorm = rssq.sqrt()
+                if rnorm > 1e-3 {
+                    let inv_rn = 1.0 / rnorm
+                    for i in 0..m {
+                        u[i * n + j] = u[i * n + j] * inv_rn
+                    }
+                } else {
+                    complete_basis_column(mut u, m, n, j)?
+                }
+            }
         }
     }
+
     let vt: Vec<f64> = []
     for j in 0..n {
         for i in 0..n {
             vt.push(v[i * n + j])
         }
     }
-    let ua = bml.array.Array.from_f64(m, n, u)?
-    let ss = bml.array.Vector.from_f64(sv)
-    let vta = bml.array.Array.from_f64(n, n, vt)?
+    let ua = bml.array.Array.from_vec_f64(m, n, move u)?
+    let ss = bml.array.Vector.from_vec_f64(move sv)
+    let vta = bml.array.Array.from_vec_f64(n, n, move vt)?
     Svd { u: ua, s: ss, vt: vta }
 }
 
-/// Reduced SVD A = U diag(s) V^T for any m x n nonzero-shape matrix, using
-/// one-sided Jacobi rotations in f64. k = min(m, n); u is m x k with orthonormal
-/// columns, s has length k sorted descending and nonnegative, vt is k x n with
-/// orthonormal rows. When m < n the decomposition is computed from A^T.
-/// Singular values <= 1e-12 * s_max are clamped to 0.0 and their U columns are
-/// completed to an orthonormal basis. Fails EmptyInput for a zero-sized matrix
-/// and NonFinite for non-finite entries; NoConvergence { iterations: 60 } if
-/// Jacobi sweeps do not converge. f32 inputs are promoted to f64 outputs.
+/// Reduced SVD for a tall matrix (`m >= n >= 1`, `av` finite with `max_abs(av) > 0`).
+/// When `n >= 2 && m >= 2 * n`, preconditions with a reduced Householder QR factorization
+/// `A / amax = Q R` (`O(m n^2)` SIMD dot/axpy), runs one-sided Jacobi on the small `n x n`
+/// triangular factor `R` (`O(n^3)`), and reconstructs `U = Q U_R`.
+priv fn svd_tall(av: [f64], m: u64, n: u64) -> Svd fails { bml.core.Error } {
+    let amax = max_abs(av)
+    let inv_scale = 1.0 / amax
+    let a_unit: Vec<f64> = []
+    for i in 0..(m * n) {
+        a_unit.push(av[i] * inv_scale)
+    }
+    if n >= 2 && m >= 2 * n {
+        let a_scaled = bml.array.Array.from_vec_f64(m, n, move a_unit)?
+        let qrf = qr(a_scaled)?
+        let rv = qrf.r.to_f64_vec()
+        let rmax = max_abs(rv)
+        if rmax == 0.0 {
+            return svd_zero(m, n)?
+        }
+        let inv_rmax = 1.0 / rmax
+        let r_unit: Vec<f64> = []
+        for i in 0..(n * n) {
+            r_unit.push(rv[i] * inv_rmax)
+        }
+        let r_svd = svd_jacobi_core(r_unit, n, n, amax * rmax)?
+        let u_full = qrf.q.matmul(r_svd.u)?
+        return Svd { u: u_full, s: r_svd.s, vt: r_svd.vt }
+    }
+    svd_jacobi_core(a_unit, m, n, amax)?
+}
+
+/// Reduced SVD `A = U diag(s) V^T` for any `m x n` nonzero-shape matrix, using
+/// tall-matrix Householder QR preconditioning (`m >= 2 * n`, or `n >= 2 * m` via `A^T`)
+/// and one-sided Jacobi rotations in `f64`. `k = min(m, n)`; `u` is `m x k` with orthonormal
+/// columns, `s` has length `k` sorted descending and nonnegative, and `vt` is `k x n` with
+/// orthonormal rows. Preserves true small singular values without arbitrary zero-clamping
+/// (rank/tolerance cutoffs are applied by `matrix_rank`, `pinv`, and `lstsq_rcond`).
+/// Fails `EmptyInput` for a zero-sized matrix, `NonFinite` for non-finite entries, and
+/// `NoConvergence { iterations: 60 }` if Jacobi sweeps do not converge. `f32` inputs are
+/// promoted to `f64` outputs.
 pub fn svd(a: bml.array.Array) -> Svd fails { bml.core.Error } {
     let m = a.rows()
     let n = a.cols()

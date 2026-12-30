@@ -258,6 +258,22 @@ pub layer SimdBlas: blas.Blas {
         if len_y == 0u64 { return }
         blas.scale_or_zero_vec_f32(len_y, beta, mut y, incy)?
         if alpha == 0.0f32 || len_x == 0u64 { return }
+        if incx == 1u64 && incy == 1u64 {
+            match trans {
+                .NoTrans => {
+                    for i in 0u64..m {
+                        y[i] += alpha * dot_f32_offset(a, i * lda, x, 0, n)
+                    }
+                    return
+                }
+                .Trans => {
+                    for i in 0u64..m {
+                        axpy_f32_offset(mut y, 0, a, i * lda, alpha * x[i], n)
+                    }
+                    return
+                }
+            }
+        }
         let (as_i, as_j) = simd_blas_strides(trans, lda)
         for i in 0u64..len_y {
             let acc: f32 = 0.0f32
@@ -334,9 +350,16 @@ pub layer SimdBlas: blas.Blas {
         if m == 0u64 || n == 0u64 { return }
         blas.scale_or_zero_matrix_f32(m, n, beta, mut c, ldc)?
         if alpha == 0.0f32 || k == 0u64 { return }
-        if trans_a == .NoTrans && trans_b == .NoTrans && lda == k && ldb == n && ldc == n && alpha == 1.0f32 && beta == 0.0f32 {
-            gemm_f32_into(a, b, mut c, m, k, n)
-            return
+        let a_packed = match trans_a { .NoTrans => lda == k, .Trans => lda == m }
+        let b_packed = match trans_b { .NoTrans => ldb == n, .Trans => ldb == k }
+        let acc = beta != 0.0f32
+        if a_packed && b_packed && ldc == n && alpha == 1.0f32 {
+            match (trans_a, trans_b) {
+                (.NoTrans, .NoTrans) => { gemm_f32_acc_into(a, b, mut c, m, k, n, acc); return }
+                (.NoTrans, .Trans) => { gemm_f32_nt_into(a, b, mut c, m, k, n, acc); return }
+                (.Trans, .NoTrans) => { gemm_f32_tn_into(a, b, mut c, m, k, n, acc); return }
+                (.Trans, .Trans) => {}
+            }
         }
         gemm_f32_general_into(
             a,
@@ -351,7 +374,7 @@ pub layer SimdBlas: blas.Blas {
             k,
             n,
             alpha,
-            beta != 0.0f32,
+            acc,
         )
     }
 

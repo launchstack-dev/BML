@@ -1,16 +1,52 @@
 namespace bml.array
 
 /// General N-dimensional complex f64 array (`re + i * im`) with explicit shape,
-/// strides, and storage offset.
+/// strides, storage offset, and zero-copy shared immutable strided views.
 /// Supports 0-D scalars (`shape == []`, 1 element) and arbitrary N-D tensors,
-/// strided views (`transpose`, `permute`), NumPy-style N-D broadcasting arithmetic,
+/// zero-copy strided views (`transpose`, `permute`, `slice`, `slice_axis`),
+/// copy-on-write mutation (`set`), NumPy-style N-D broadcasting arithmetic,
 /// 2-D complex matrix multiplication, and reductions.
 pub struct ComplexNdArray {
-    priv re: Vec<f64>
-    priv im: Vec<f64>
+    priv owned_re: Vec<f64>
+    priv owned_im: Vec<f64>
+    priv shared_re: Option<[f64]>
+    priv shared_im: Option<[f64]>
     priv shape: Vec<u64>
     priv strides: Vec<u64>
     priv offset: u64
+}
+
+@inline(always)
+priv fn cnd_re_slice(a: ComplexNdArray) -> [f64] from { a } {
+    match a.shared_re {
+        .Some(xs) => xs,
+        .None => a.owned_re.view_of(),
+    }
+}
+
+@inline(always)
+priv fn cnd_im_slice(a: ComplexNdArray) -> [f64] from { a } {
+    match a.shared_im {
+        .Some(xs) => xs,
+        .None => a.owned_im.view_of(),
+    }
+}
+
+priv fn cnd_from_owned_parts(
+    move re: Vec<f64>,
+    move im: Vec<f64>,
+    move shape: Vec<u64>,
+    move strides: Vec<u64>,
+) -> ComplexNdArray {
+    ComplexNdArray {
+        owned_re: move re,
+        owned_im: move im,
+        shared_re: .None,
+        shared_im: .None,
+        shape: move shape,
+        strides: move strides,
+        offset: 0,
+    }
 }
 
 priv fn cnd_flat_index(a: ComplexNdArray, indices: [u64]) -> u64 fails { bml.core.Error } {
@@ -32,35 +68,32 @@ priv fn cnd_flat_index(a: ComplexNdArray, indices: [u64]) -> u64 fails { bml.cor
 
 priv fn cnd_collect_contiguous(a: ComplexNdArray) -> (Vec<f64>, Vec<f64>) {
     let total = a.len()
-    let out_re: Vec<f64> = []
-    let out_im: Vec<f64> = []
     if total == 0 {
-        return (move out_re, move out_im)
+        return ([], [])
     }
-    if a.is_contiguous() {
-        for i in 0..total {
-            out_re.push(a.re[a.offset + i])
-            out_im.push(a.im[a.offset + i])
-        }
-        return (move out_re, move out_im)
+    let re_src = cnd_re_slice(a)
+    let im_src = cnd_im_slice(a)
+    if nd_strides_are_c_order(a.shape, a.strides) {
+        let r = re_src[a.offset..(a.offset + total)].to_vec()
+        let i = im_src[a.offset..(a.offset + total)].to_vec()
+        return (move r, move i)
     }
+    let out_re = std.Vec.with_capacity<f64>(total)
+    let out_im = std.Vec.with_capacity<f64>(total)
     let ndim = a.shape.len()
     if ndim == 0 {
-        out_re.push(a.re[a.offset])
-        out_im.push(a.im[a.offset])
+        out_re.push(re_src[a.offset])
+        out_im.push(im_src[a.offset])
         return (move out_re, move out_im)
     }
-    let coords: Vec<u64> = []
-    for _ in 0..ndim {
-        coords.push(0)
-    }
+    let coords = std.Vec.filled<u64>(ndim, 0)
     for step in 0..total {
         let pos = a.offset
         for ax in 0..ndim {
             pos += coords[ax] * a.strides[ax]
         }
-        out_re.push(a.re[pos])
-        out_im.push(a.im[pos])
+        out_re.push(re_src[pos])
+        out_im.push(im_src[pos])
         if step + 1 < total {
             nd_advance_coords(mut coords, a.shape)
         }
@@ -93,17 +126,9 @@ pub fn ComplexNdArray.from_re_im(shape: [u64], re: [f64], im: [f64]) -> ComplexN
     if expected != im.len() {
         fail bml.core.Error.ShapeMismatch { rows: expected, cols: shape.len(), len: im.len() }
     }
-    let re_data: Vec<f64> = []
-    let im_data: Vec<f64> = []
-    for x in re {
-        re_data.push(x)
-    }
-    for y in im {
-        im_data.push(y)
-    }
     let sh = nd_copy_u64(shape)
     let st = nd_contiguous_strides(shape)
-    ComplexNdArray { re: move re_data, im: move im_data, shape: move sh, strides: move st, offset: 0 }
+    cnd_from_owned_parts(re.to_vec(), im.to_vec(), move sh, move st)
 }
 
 /// Construct a C-contiguous N-D complex array from matching-shape real and imaginary `NdArray`s.
@@ -121,7 +146,7 @@ pub fn ComplexNdArray.from_ndarrays(re: NdArray, im: NdArray) -> ComplexNdArray 
     let rvals = re.to_f64_vec()
     let ivals = im.to_f64_vec()
     let st = nd_contiguous_strides(rsh)
-    ComplexNdArray { re: move rvals, im: move ivals, shape: move rsh, strides: move st, offset: 0 }
+    cnd_from_owned_parts(move rvals, move ivals, move rsh, move st)
 }
 
 /// Construct a C-contiguous N-D complex array with real part `re` and zero imaginary part.
@@ -131,7 +156,7 @@ pub fn ComplexNdArray.from_real(re: NdArray) -> ComplexNdArray {
     let ivals = std.Vec.filled<f64>(total, 0.0)
     let sh = re.shape()
     let st = nd_contiguous_strides(sh)
-    ComplexNdArray { re: move rvals, im: move ivals, shape: move sh, strides: move st, offset: 0 }
+    cnd_from_owned_parts(move rvals, move ivals, move sh, move st)
 }
 
 /// Construct a C-contiguous N-D complex array from `shape` and `(re, im)` pairs.
@@ -140,15 +165,15 @@ pub fn ComplexNdArray.from_pairs(shape: [u64], values: [(f64, f64)]) -> ComplexN
     if expected != values.len() {
         fail bml.core.Error.ShapeMismatch { rows: expected, cols: shape.len(), len: values.len() }
     }
-    let re_data: Vec<f64> = []
-    let im_data: Vec<f64> = []
+    let re_data = std.Vec.with_capacity<f64>(expected)
+    let im_data = std.Vec.with_capacity<f64>(expected)
     for p in values {
         re_data.push(p.0)
         im_data.push(p.1)
     }
     let sh = nd_copy_u64(shape)
     let st = nd_contiguous_strides(shape)
-    ComplexNdArray { re: move re_data, im: move im_data, shape: move sh, strides: move st, offset: 0 }
+    cnd_from_owned_parts(move re_data, move im_data, move sh, move st)
 }
 
 /// Construct a C-contiguous N-D complex array filled with `re + i * im`.
@@ -158,7 +183,7 @@ pub fn ComplexNdArray.full(shape: [u64], re: f64, im: f64) -> ComplexNdArray fai
     let im_data = std.Vec.filled<f64>(total, im)
     let sh = nd_copy_u64(shape)
     let st = nd_contiguous_strides(shape)
-    ComplexNdArray { re: move re_data, im: move im_data, shape: move sh, strides: move st, offset: 0 }
+    cnd_from_owned_parts(move re_data, move im_data, move sh, move st)
 }
 
 /// Construct a C-contiguous N-D complex array filled with `0 + 0i`.
@@ -173,11 +198,14 @@ pub fn ComplexNdArray.ones(shape: [u64]) -> ComplexNdArray fails { bml.core.Erro
 
 pub fn ComplexNdArray.ndim(a: ComplexNdArray) -> u64 { a.shape.len() }
 
-pub fn ComplexNdArray.shape(a: ComplexNdArray) -> Vec<u64> { a.shape.clone() }
+pub fn ComplexNdArray.shape(a: ComplexNdArray) -> Vec<u64> { nd_copy_u64(a.shape) }
 
-pub fn ComplexNdArray.strides(a: ComplexNdArray) -> Vec<u64> { a.strides.clone() }
+pub fn ComplexNdArray.strides(a: ComplexNdArray) -> Vec<u64> { nd_copy_u64(a.strides) }
 
 pub fn ComplexNdArray.offset(a: ComplexNdArray) -> u64 { a.offset }
+
+/// True when `a` borrows shared immutable backing storage rather than owning its buffers.
+pub fn ComplexNdArray.is_shared_view(a: ComplexNdArray) -> bool { a.shared_re.is_some() }
 
 pub fn ComplexNdArray.len(a: ComplexNdArray) -> u64 {
     if a.shape.len() == 0 {
@@ -202,27 +230,31 @@ pub fn ComplexNdArray.is_contiguous(a: ComplexNdArray) -> bool {
     if total == 0 {
         return a.offset == 0
     }
-    if a.offset != 0 || a.re.len() != total {
+    let backing_len = cnd_re_slice(a).len()
+    if a.offset != 0 || backing_len != total {
         return false
     }
-    let expected = nd_contiguous_strides(a.shape)
-    for ax in 0..a.shape.len() {
-        if a.shape[ax] > 1 && a.strides[ax] != expected[ax] {
-            return false
-        }
-    }
-    true
+    nd_strides_are_c_order(a.shape, a.strides)
 }
 
 pub fn ComplexNdArray.get(a: ComplexNdArray, indices: [u64]) -> (f64, f64) fails { bml.core.Error } {
     let pos = cnd_flat_index(a, indices)?
-    (a.re[pos], a.im[pos])
+    (cnd_re_slice(a)[pos], cnd_im_slice(a)[pos])
 }
 
+/// Set element at `indices` to `re + i * im` (in-place when owned, copy-on-write when shared view).
 pub fn ComplexNdArray.set(mut a: ComplexNdArray, indices: [u64], re: f64, im: f64) fails { bml.core.Error } {
     let pos = cnd_flat_index(a, indices)?
-    a.re[pos] = re
-    a.im[pos] = im
+    if a.shared_re is .Some(rs) {
+        a.owned_re = rs.to_vec()
+        a.shared_re = .None
+    }
+    if a.shared_im is .Some(is_slice) {
+        a.owned_im = is_slice.to_vec()
+        a.shared_im = .None
+    }
+    a.owned_re[pos] = re
+    a.owned_im[pos] = im
 }
 
 /// Real components in C-contiguous row-major logical order.
@@ -237,64 +269,86 @@ pub fn ComplexNdArray.to_im_vec(a: ComplexNdArray) -> Vec<f64> {
     i
 }
 
-/// Materialize an arbitrary strided or offset `ComplexNdArray` into a packed C-contiguous copy.
+/// Materialize an arbitrary strided or shared-view `ComplexNdArray` into a packed owned C-contiguous copy.
 pub fn ComplexNdArray.to_contiguous(a: ComplexNdArray) -> ComplexNdArray {
     let (r, i) = cnd_collect_contiguous(a)
-    let sh = a.shape.clone()
+    let sh = nd_copy_u64(a.shape)
     let st = nd_contiguous_strides(sh)
-    ComplexNdArray { re: move r, im: move i, shape: move sh, strides: move st, offset: 0 }
+    cnd_from_owned_parts(move r, move i, move sh, move st)
 }
 
-/// Real part as a contiguous f64 `NdArray` with the same shape.
+/// Real part as a contiguous owned f64 `NdArray` with the same shape.
 pub fn ComplexNdArray.real(a: ComplexNdArray) -> NdArray {
     let (r, _) = cnd_collect_contiguous(a)
-    let sh = a.shape.clone()
+    let sh = nd_copy_u64(a.shape)
     let st = nd_contiguous_strides(sh)
-    NdArray { data: move r, shape: move sh, strides: move st, offset: 0 }
+    nd_from_owned_parts(move r, move sh, move st)
 }
 
-/// Imaginary part as a contiguous f64 `NdArray` with the same shape.
+/// Imaginary part as a contiguous owned f64 `NdArray` with the same shape.
 pub fn ComplexNdArray.imag(a: ComplexNdArray) -> NdArray {
     let (_, i) = cnd_collect_contiguous(a)
-    let sh = a.shape.clone()
+    let sh = nd_copy_u64(a.shape)
     let st = nd_contiguous_strides(sh)
-    NdArray { data: move i, shape: move sh, strides: move st, offset: 0 }
+    nd_from_owned_parts(move i, move sh, move st)
+}
+
+/// Zero-copy strided `NdArray` view of the real component sharing `a`'s backing storage.
+pub fn ComplexNdArray.real_view(a: ComplexNdArray) -> NdArray from { a } {
+    NdArray {
+        owned: [],
+        shared: .Some(cnd_re_slice(a)),
+        shape: nd_copy_u64(a.shape),
+        strides: nd_copy_u64(a.strides),
+        offset: a.offset,
+    }
+}
+
+/// Zero-copy strided `NdArray` view of the imaginary component sharing `a`'s backing storage.
+pub fn ComplexNdArray.imag_view(a: ComplexNdArray) -> NdArray from { a } {
+    NdArray {
+        owned: [],
+        shared: .Some(cnd_im_slice(a)),
+        shape: nd_copy_u64(a.shape),
+        strides: nd_copy_u64(a.strides),
+        offset: a.offset,
+    }
 }
 
 /// Elementwise complex conjugate `re - i * im`.
 pub fn ComplexNdArray.conj(a: ComplexNdArray) -> ComplexNdArray {
     let (r, i) = cnd_collect_contiguous(a)
-    let neg_i: Vec<f64> = []
+    let neg_i = std.Vec.with_capacity<f64>(i.len())
     for y in i {
         neg_i.push(-y)
     }
-    let sh = a.shape.clone()
+    let sh = nd_copy_u64(a.shape)
     let st = nd_contiguous_strides(sh)
-    ComplexNdArray { re: move r, im: move neg_i, shape: move sh, strides: move st, offset: 0 }
+    cnd_from_owned_parts(move r, move neg_i, move sh, move st)
 }
 
 /// Elementwise modulus `sqrt(re^2 + im^2)` via overflow-safe `hypot`, returned as an f64 `NdArray`.
 pub fn ComplexNdArray.abs(a: ComplexNdArray) -> NdArray {
     let (r, i) = cnd_collect_contiguous(a)
-    let out: Vec<f64> = []
+    let out = std.Vec.with_capacity<f64>(r.len())
     for idx in 0..r.len() {
         out.push(std.f64.hypot(r[idx], i[idx]))
     }
-    let sh = a.shape.clone()
+    let sh = nd_copy_u64(a.shape)
     let st = nd_contiguous_strides(sh)
-    NdArray { data: move out, shape: move sh, strides: move st, offset: 0 }
+    nd_from_owned_parts(move out, move sh, move st)
 }
 
 /// Elementwise phase angle `atan2(im, re)` in radians `(-pi, pi]`, returned as an f64 `NdArray`.
 pub fn ComplexNdArray.angle(a: ComplexNdArray) -> NdArray {
     let (r, i) = cnd_collect_contiguous(a)
-    let out: Vec<f64> = []
+    let out = std.Vec.with_capacity<f64>(r.len())
     for idx in 0..r.len() {
         out.push(std.f64.atan2(i[idx], r[idx]))
     }
-    let sh = a.shape.clone()
+    let sh = nd_copy_u64(a.shape)
     let st = nd_contiguous_strides(sh)
-    NdArray { data: move out, shape: move sh, strides: move st, offset: 0 }
+    nd_from_owned_parts(move out, move sh, move st)
 }
 
 /// Reshape preserving logical row-major element order.
@@ -307,59 +361,76 @@ pub fn ComplexNdArray.reshape(a: ComplexNdArray, new_shape: [u64]) -> ComplexNdA
     let (r, i) = cnd_collect_contiguous(a)
     let sh = nd_copy_u64(new_shape)
     let st = nd_contiguous_strides(new_shape)
-    ComplexNdArray { re: move r, im: move i, shape: move sh, strides: move st, offset: 0 }
+    cnd_from_owned_parts(move r, move i, move sh, move st)
 }
 
-/// Permute axes according to `axes` (must be a permutation of `0..ndim`), returning a strided view.
-pub fn ComplexNdArray.permute(a: ComplexNdArray, axes: [u64]) -> ComplexNdArray fails { bml.core.Error } {
-    let ndim = a.shape.len()
-    if axes.len() != ndim {
-        fail bml.core.Error.DimensionMismatch { lhs: ndim, rhs: axes.len() }
-    }
-    let seen: Vec<bool> = []
-    for _ in 0..ndim {
-        seen.push(false)
-    }
-    let new_shape: Vec<u64> = []
-    let new_strides: Vec<u64> = []
-    for i in 0..ndim {
-        let ax = axes[i]
-        if ax >= ndim {
-            fail bml.core.Error.IndexOutOfBounds { index: ax, len: ndim }
-        }
-        if seen[ax] {
-            fail bml.core.Error.InvalidConfig { code: 1001 }
-        }
-        seen[ax] = true
-        new_shape.push(a.shape[ax])
-        new_strides.push(a.strides[ax])
-    }
+/// Permute axes according to `axes` (must be a permutation of `0..ndim`), returning a zero-copy strided view.
+pub fn ComplexNdArray.permute(a: ComplexNdArray, axes: [u64]) -> ComplexNdArray from { a } fails { bml.core.Error } {
+    let (new_shape, new_strides) = nd_validate_perm(a.shape, a.strides, axes)?
     ComplexNdArray {
-        re: a.re.clone(),
-        im: a.im.clone(),
+        owned_re: [],
+        owned_im: [],
+        shared_re: .Some(cnd_re_slice(a)),
+        shared_im: .Some(cnd_im_slice(a)),
         shape: move new_shape,
         strides: move new_strides,
         offset: a.offset,
     }
 }
 
-/// Reverse all axes (`[ndim-1, ..., 0]`, matching `numpy.ndarray.T`), returning a strided view.
-pub fn ComplexNdArray.transpose(a: ComplexNdArray) -> ComplexNdArray {
+/// Reverse all axes (`[ndim-1, ..., 0]`, matching `numpy.ndarray.T`), returning a zero-copy strided view.
+pub fn ComplexNdArray.transpose(a: ComplexNdArray) -> ComplexNdArray from { a } {
     let ndim = a.shape.len()
-    let new_shape: Vec<u64> = []
-    let new_strides: Vec<u64> = []
+    let new_shape = std.Vec.with_capacity<u64>(ndim)
+    let new_strides = std.Vec.with_capacity<u64>(ndim)
     for step in 0..ndim {
         let ax = ndim - 1 - step
         new_shape.push(a.shape[ax])
         new_strides.push(a.strides[ax])
     }
     ComplexNdArray {
-        re: a.re.clone(),
-        im: a.im.clone(),
+        owned_re: [],
+        owned_im: [],
+        shared_re: .Some(cnd_re_slice(a)),
+        shared_im: .Some(cnd_im_slice(a)),
         shape: move new_shape,
         strides: move new_strides,
         offset: a.offset,
     }
+}
+
+/// Slice `[starts[ax] .. ends[ax])` along every axis `ax in 0..ndim`, returning a zero-copy offset/strided view.
+pub fn ComplexNdArray.slice(a: ComplexNdArray, starts: [u64], ends: [u64]) -> ComplexNdArray from { a } fails { bml.core.Error } {
+    let (new_shape, new_strides, final_offset) = nd_validate_slice(a.shape, a.strides, a.offset, starts, ends)?
+    ComplexNdArray {
+        owned_re: [],
+        owned_im: [],
+        shared_re: .Some(cnd_re_slice(a)),
+        shared_im: .Some(cnd_im_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: final_offset,
+    }
+}
+
+/// Slice `[start .. end)` along a single `axis` (zero-copy view).
+pub fn ComplexNdArray.slice_axis(a: ComplexNdArray, axis: u64, start: u64, end: u64) -> ComplexNdArray from { a } fails { bml.core.Error } {
+    let ndim = a.shape.len()
+    if axis >= ndim {
+        fail bml.core.Error.IndexOutOfBounds { index: axis, len: ndim }
+    }
+    let starts = std.Vec.with_capacity<u64>(ndim)
+    let ends = std.Vec.with_capacity<u64>(ndim)
+    for ax in 0..ndim {
+        if ax == axis {
+            starts.push(start)
+            ends.push(end)
+        } else {
+            starts.push(0)
+            ends.push(a.shape[ax])
+        }
+    }
+    a.slice(starts, ends)?
 }
 
 priv fn cnd_binary_broadcast(a: ComplexNdArray, b: ComplexNdArray, op: u64) -> ComplexNdArray fails { bml.core.Error } {
@@ -368,9 +439,9 @@ priv fn cnd_binary_broadcast(a: ComplexNdArray, b: ComplexNdArray, op: u64) -> C
     let out_ndim = if na > nb { na } else { nb }
     let pad_a = out_ndim - na
     let pad_b = out_ndim - nb
-    let out_shape: Vec<u64> = []
-    let b_stra: Vec<u64> = []
-    let b_strb: Vec<u64> = []
+    let out_shape = std.Vec.with_capacity<u64>(out_ndim)
+    let b_stra = std.Vec.with_capacity<u64>(out_ndim)
+    let b_strb = std.Vec.with_capacity<u64>(out_ndim)
     for k in 0..out_ndim {
         let da = if k < pad_a { 1 } else { a.shape[k - pad_a] }
         let sa = if k < pad_a || da == 1 { 0 } else { a.strides[k - pad_a] }
@@ -393,27 +464,26 @@ priv fn cnd_binary_broadcast(a: ComplexNdArray, b: ComplexNdArray, op: u64) -> C
     if total == 0 {
         return ComplexNdArray.zeros(out_shape)?
     }
-    let out_re: Vec<f64> = []
-    let out_im: Vec<f64> = []
+    let are = cnd_re_slice(a)
+    let aim = cnd_im_slice(a)
+    let bre = cnd_re_slice(b)
+    let bim = cnd_im_slice(b)
     if out_ndim == 0 {
-        let ar = a.re[a.offset]
-        let ai = a.im[a.offset]
-        let br = b.re[b.offset]
-        let bi = b.im[b.offset]
+        let ar = are[a.offset]
+        let ai = aim[a.offset]
+        let br = bre[b.offset]
+        let bi = bim[b.offset]
         let (rr, ri) = match op {
             0 => (ar + br, ai + bi),
             1 => (ar - br, ai - bi),
             2 => (ar * br - ai * bi, ar * bi + ai * br),
             _ => cnd_div_scalar(ar, ai, br, bi),
         }
-        out_re.push(rr)
-        out_im.push(ri)
-        return ComplexNdArray.from_re_im([], out_re, out_im)?
+        return cnd_from_owned_parts([rr], [ri], [], [])
     }
-    let coords: Vec<u64> = []
-    for _ in 0..out_ndim {
-        coords.push(0)
-    }
+    let out_re = std.Vec.with_capacity<f64>(total)
+    let out_im = std.Vec.with_capacity<f64>(total)
+    let coords = std.Vec.filled<u64>(out_ndim, 0)
     for step in 0..total {
         let pa = a.offset
         let pb = b.offset
@@ -421,10 +491,10 @@ priv fn cnd_binary_broadcast(a: ComplexNdArray, b: ComplexNdArray, op: u64) -> C
             pa += coords[k] * b_stra[k]
             pb += coords[k] * b_strb[k]
         }
-        let ar = a.re[pa]
-        let ai = a.im[pa]
-        let br = b.re[pb]
-        let bi = b.im[pb]
+        let ar = are[pa]
+        let ai = aim[pa]
+        let br = bre[pb]
+        let bi = bim[pb]
         let (rr, ri) = match op {
             0 => (ar + br, ai + bi),
             1 => (ar - br, ai - bi),
@@ -438,7 +508,7 @@ priv fn cnd_binary_broadcast(a: ComplexNdArray, b: ComplexNdArray, op: u64) -> C
         }
     }
     let st = nd_contiguous_strides(out_shape)
-    ComplexNdArray { re: move out_re, im: move out_im, shape: move out_shape, strides: move st, offset: 0 }
+    cnd_from_owned_parts(move out_re, move out_im, move out_shape, move st)
 }
 
 /// Broadcasted elementwise complex addition.
@@ -482,8 +552,12 @@ pub fn ComplexNdArray.matmul_2d(a: ComplexNdArray, b: ComplexNdArray) -> Complex
     if total == 0 {
         return ComplexNdArray.zeros(out_shape)?
     }
-    let out_re: Vec<f64> = []
-    let out_im: Vec<f64> = []
+    let are = cnd_re_slice(a)
+    let aim = cnd_im_slice(a)
+    let bre = cnd_re_slice(b)
+    let bim = cnd_im_slice(b)
+    let out_re = std.Vec.with_capacity<f64>(total)
+    let out_im = std.Vec.with_capacity<f64>(total)
     let as0 = a.strides[0]
     let as1 = a.strides[1]
     let bs0 = b.strides[0]
@@ -497,10 +571,10 @@ pub fn ComplexNdArray.matmul_2d(a: ComplexNdArray, b: ComplexNdArray) -> Complex
             for p in 0..k {
                 let ap = a_row + p * as1
                 let bp = b_col + p * bs0
-                let ar = a.re[ap]
-                let ai = a.im[ap]
-                let br = b.re[bp]
-                let bi = b.im[bp]
+                let ar = are[ap]
+                let ai = aim[ap]
+                let br = bre[bp]
+                let bi = bim[bp]
                 acc_re += ar * br - ai * bi
                 acc_im += ar * bi + ai * br
             }
@@ -509,19 +583,13 @@ pub fn ComplexNdArray.matmul_2d(a: ComplexNdArray, b: ComplexNdArray) -> Complex
         }
     }
     let st = nd_contiguous_strides(out_shape)
-    ComplexNdArray { re: move out_re, im: move out_im, shape: move out_shape, strides: move st, offset: 0 }
+    cnd_from_owned_parts(move out_re, move out_im, move out_shape, move st)
 }
 
 /// Sum over all elements, returning `(0.0, 0.0)` when empty.
 pub fn ComplexNdArray.sum_all(a: ComplexNdArray) -> (f64, f64) {
     let (r, i) = cnd_collect_contiguous(a)
-    let acc_re: f64 = 0.0
-    let acc_im: f64 = 0.0
-    for idx in 0..r.len() {
-        acc_re += r[idx]
-        acc_im += i[idx]
-    }
-    (acc_re, acc_im)
+    (sum_f64_slice(r.view_of()), sum_f64_slice(i.view_of()))
 }
 
 /// Sum along `axis`, optionally keeping the reduced dimension of size 1 (`keepdims`).
@@ -531,8 +599,8 @@ pub fn ComplexNdArray.sum_axis(a: ComplexNdArray, axis: u64, keepdims: bool) -> 
         fail bml.core.Error.IndexOutOfBounds { index: axis, len: ndim }
     }
     let axis_len = a.shape[axis]
-    let kept_shape: Vec<u64> = []
-    let out_shape: Vec<u64> = []
+    let kept_shape = std.Vec.with_capacity<u64>(ndim)
+    let out_shape = std.Vec.with_capacity<u64>(ndim)
     for ax in 0..ndim {
         if ax == axis {
             kept_shape.push(1)
@@ -548,13 +616,12 @@ pub fn ComplexNdArray.sum_axis(a: ComplexNdArray, axis: u64, keepdims: bool) -> 
     if out_total == 0 || axis_len == 0 {
         return ComplexNdArray.zeros(out_shape)?
     }
-    let coords: Vec<u64> = []
-    for _ in 0..ndim {
-        coords.push(0)
-    }
+    let are = cnd_re_slice(a)
+    let aim = cnd_im_slice(a)
+    let coords = std.Vec.filled<u64>(ndim, 0)
     let axis_stride = a.strides[axis]
-    let out_re: Vec<f64> = []
-    let out_im: Vec<f64> = []
+    let out_re = std.Vec.with_capacity<f64>(out_total)
+    let out_im = std.Vec.with_capacity<f64>(out_total)
     for step in 0..out_total {
         let base_pos = a.offset
         for ax in 0..ndim {
@@ -566,8 +633,8 @@ pub fn ComplexNdArray.sum_axis(a: ComplexNdArray, axis: u64, keepdims: bool) -> 
         let acc_im: f64 = 0.0
         for t in 0..axis_len {
             let pos = base_pos + t * axis_stride
-            acc_re += a.re[pos]
-            acc_im += a.im[pos]
+            acc_re += are[pos]
+            acc_im += aim[pos]
         }
         out_re.push(acc_re)
         out_im.push(acc_im)
@@ -576,5 +643,5 @@ pub fn ComplexNdArray.sum_axis(a: ComplexNdArray, axis: u64, keepdims: bool) -> 
         }
     }
     let st = nd_contiguous_strides(out_shape)
-    ComplexNdArray { re: move out_re, im: move out_im, shape: move out_shape, strides: move st, offset: 0 }
+    cnd_from_owned_parts(move out_re, move out_im, move out_shape, move st)
 }

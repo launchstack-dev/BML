@@ -1,0 +1,277 @@
+namespace bml.array
+
+priv fn ulp_diff_nonneg_f64(a: f64, b: f64) -> u64 {
+    if a == 0.0 && b == 0.0 {
+        return 0
+    }
+    let ba = a.to_bits()
+    let bb = b.to_bits()
+    if ba >= bb { ba - bb } else { bb - ba }
+}
+
+priv fn ulp_diff_nonneg_f32(a: f32, b: f32) -> u32 {
+    if a == 0.0f32 && b == 0.0f32 {
+        return 0
+    }
+    let ba = a.to_bits()
+    let bb = b.to_bits()
+    if ba >= bb { ba - bb } else { bb - ba }
+}
+
+test "native f32x8 FMA GEMM, matmul_nt, matmul_tn, matvec, and vecmul across tile boundaries" {
+    let m: u64 = 149
+    let k: u64 = 261
+    let n: u64 = 259
+    let rng = bml.core.SplitMix64.new(0xF328_6E44_1234_5678)
+    let av = std.Vec.with_capacity<f32>(m * k)
+    let bv = std.Vec.with_capacity<f32>(k * n)
+    for _ in 0..(m * k) {
+        av.push((rng.next_f64() - 0.5).to_f32())
+    }
+    for _ in 0..(k * n) {
+        bv.push((rng.next_f64() - 0.5).to_f32())
+    }
+    let a = Array.from_f32(m, k, av.view_of())?
+    let b = Array.from_f32(k, n, bv.view_of())?
+    let c = a.matmul(b)?
+    assert c.dtype() == .F32 && c.shape() == (m, n)
+    let cs = match c.as_f32_slice() {
+        .Some(xs) => xs,
+        .None => fail bml.core.Error.InvalidFormat,
+    }
+
+    // Spot-check interior, MR/NR edge tails, and MC/KC/NC block-crossing coordinates against f64 oracle
+    let rows_check: [u64; 6] = [0, 5, 6, 143, 144, 148]
+    let cols_check: [u64; 6] = [0, 7, 15, 16, 255, 258]
+    for ri in 0..6 {
+        let r = rows_check[ri]
+        for ci in 0..6 {
+            let col = cols_check[ci]
+            let ref_acc: f64 = 0.0
+            for p in 0..k {
+                ref_acc += av[r * k + p].to_f64() * bv[p * n + col].to_f64()
+            }
+            let diff = (cs[r * n + col].to_f64() - ref_acc).abs()
+            assert diff <= 2e-4
+        }
+    }
+
+    // Verify f32 matmul_nt and matmul_tn agree with explicit transpose + matmul
+    let b_t = b.transpose()
+    let c_nt = a.matmul_nt(b_t)?
+    let a_t = a.transpose()
+    let c_tn = a_t.matmul_tn(b)?
+    assert c_nt.dtype() == .F32 && c_tn.dtype() == .F32
+    let cnt_s = c_nt.to_f32_vec()
+    let ctn_s = c_tn.to_f32_vec()
+    for idx in 0..(m * n) {
+        assert (cs[idx] - cnt_s[idx]).abs() <= 1e-4f32
+        assert (cs[idx] - ctn_s[idx]).abs() <= 1e-4f32
+    }
+
+    // Verify vectorized f32 matvec and vecmul
+    let xv = std.Vec.with_capacity<f32>(k)
+    for _ in 0..k {
+        xv.push((rng.next_f64() - 0.5).to_f32())
+    }
+    let x = Vector.from_f32(xv.view_of())
+    let mv = a.matvec(x)?
+    let vm = Array.vecmul(x, b)?
+    assert mv.dtype() == .F32 && mv.len() == m
+    assert vm.dtype() == .F32 && vm.len() == n
+    for i in 0..m {
+        let acc: f64 = 0.0
+        for p in 0..k {
+            acc += av[i * k + p].to_f64() * xv[p].to_f64()
+        }
+        assert (mv.get(i)? - acc).abs() <= 1e-4
+    }
+    for j in 0..n {
+        let acc: f64 = 0.0
+        for p in 0..k {
+            acc += xv[p].to_f64() * bv[p * n + j].to_f64()
+        }
+        assert (vm.get(j)? - acc).abs() <= 1e-4
+    }
+
+    // IEEE-754 0.0f32 * NaN = NaN propagation across partial edge tiles (7 x 19)
+    let za = Array.zeros(.F32, 7, 5)?
+    let nb_vec = std.Vec.filled<f32>(5 * 19, 1.0f32)
+    nb_vec[2 * 19 + 18] = std.f32.NAN
+    let nb = Array.from_vec_f32(5, 19, move nb_vec)?
+    let zc = za.matmul(nb)?
+    for i in 0..7 {
+        assert std.f64.is_nan(zc.get(i, 18)?)
+        assert zc.get(i, 17)? == 0.0
+    }
+}
+
+test "exp_f64x4 and exp_f32x8 achieve <= 2 ULP vs stdlib across normals, subnormals, and specials" {
+    // 1. Dense f64 sweep across [-755.0, 715.0] covering subnormals, normal range, and underflow/overflow
+    let n64: u64 = 24003 // non-multiple of 4 to exercise tail handling in exp_f64_into
+    let in64 = std.Vec.with_capacity<f64>(n64)
+    for i in 0..n64 {
+        let t = i.to_f64() / (n64 - 1).to_f64()
+        in64.push(-755.0 + t * (715.0 - (-755.0)))
+    }
+    let arr64 = Array.from_f64(3, n64 / 3, in64.view_of())?
+    let out64 = arr64.exp().to_f64_vec()
+    let max_ulp64: u64 = 0
+    for i in 0..n64 {
+        let got = out64[i]
+        let expected = std.f64.exp(in64[i])
+        let u = ulp_diff_nonneg_f64(got, expected)
+        if u > max_ulp64 {
+            max_ulp64 = u
+        }
+    }
+    assert max_ulp64 <= 2
+
+    // Fine sweep around f64 subnormal/underflow (-745.5..-707.5) and overflow (709.0..710.5)
+    let edge64 = std.Vec.with_capacity<f64>(4000)
+    for i in 0..2000 {
+        edge64.push(-745.5 + (i.to_f64() / 1999.0) * 38.0)
+    }
+    for i in 0..2000 {
+        edge64.push(709.0 + (i.to_f64() / 1999.0) * 1.5)
+    }
+    let v_edge64 = Vector.from_f64(edge64.view_of()).exp().to_f64_vec()
+    for i in 0..4000 {
+        assert ulp_diff_nonneg_f64(v_edge64[i], std.f64.exp(edge64[i])) <= 2
+    }
+
+    // Special values for exp_f64x4: +0.0, -0.0, +Inf, -Inf, NaN
+    let sp64 = Vector.from_f64([0.0, -0.0, std.f64.INFINITY, -std.f64.INFINITY, std.f64.NAN]).exp()
+    assert sp64.get(0)? == 1.0
+    assert sp64.get(1)? == 1.0
+    assert sp64.get(2)? == std.f64.INFINITY
+    assert sp64.get(3)? == 0.0 && sp64.get(3)?.to_bits() == 0u64
+    assert std.f64.is_nan(sp64.get(4)?)
+
+    // 2. Dense f32 sweep across [-108.0, 92.0] covering f32 subnormals, normals, and underflow/overflow
+    let n32: u64 = 24005 // non-multiple of 8 to exercise tail handling in exp_f32_into
+    let in32 = std.Vec.with_capacity<f32>(n32)
+    for i in 0..n32 {
+        let t = i.to_f64() / (n32 - 1).to_f64()
+        in32.push((-108.0 + t * 200.0).to_f32())
+    }
+    let vec32 = Vector.from_f32(in32.view_of())
+    let out32 = vec32.exp().to_f32_vec()
+    let max_ulp32: u32 = 0
+    for i in 0..n32 {
+        let got = out32[i]
+        let expected = std.f32.exp(in32[i])
+        let u = ulp_diff_nonneg_f32(got, expected)
+        if u > max_ulp32 {
+            max_ulp32 = u
+        }
+    }
+    assert max_ulp32 <= 2u32
+
+    // Special values for exp_f32x8: +0.0, -0.0, +Inf, -Inf, NaN
+    let sp32 = Array.from_f32(1, 5, [0.0f32, -0.0f32, std.f32.INFINITY, -std.f32.INFINITY, std.f32.NAN])?.exp().to_f32_vec()
+    assert sp32[0] == 1.0f32
+    assert sp32[1] == 1.0f32
+    assert sp32[2] == std.f32.INFINITY
+    assert sp32[3] == 0.0f32 && sp32[3].to_bits() == 0u32
+    assert std.f32.is_nan(sp32[4])
+}
+
+priv fn assert_f64_arrays_bit_identical(a: Array, b: Array) {
+    assert a.shape() == b.shape() && a.dtype() == .F64 && b.dtype() == .F64
+    let av = a.to_f64_vec()
+    let bv = b.to_f64_vec()
+    assert av.len() == bv.len()
+    for i in 0..av.len() {
+        assert av[i].to_bits() == bv[i].to_bits()
+    }
+}
+
+priv fn assert_f32_arrays_bit_identical(a: Array, b: Array) {
+    assert a.shape() == b.shape() && a.dtype() == .F32 && b.dtype() == .F32
+    let av = a.to_f32_vec()
+    let bv = b.to_f32_vec()
+    assert av.len() == bv.len()
+    for i in 0..av.len() {
+        assert av[i].to_bits() == bv[i].to_bits()
+    }
+}
+
+test "matmul_par and matmul_nt_par produce bit-identical IEEE-754 output under Tasks.Deterministic (1T) and PoolTasks (4T)" {
+    let rng = bml.core.SplitMix64.new(0x1444_B17E_CAFE_BEEF)
+
+    // 1. 128 x 128 f64 and f32
+    let a128_v = std.Vec.with_capacity<f64>(128 * 128)
+    let b128_v = std.Vec.with_capacity<f64>(128 * 128)
+    let a128_f = std.Vec.with_capacity<f32>(128 * 128)
+    let b128_f = std.Vec.with_capacity<f32>(128 * 128)
+    for _ in 0..(128 * 128) {
+        let x = rng.next_f64() * 2.0 - 1.0
+        let y = rng.next_f64() * 2.0 - 1.0
+        a128_v.push(x)
+        b128_v.push(y)
+        a128_f.push(x.to_f32())
+        b128_f.push(y.to_f32())
+    }
+    let a128 = Array.from_vec_f64(128, 128, move a128_v)?
+    let b128 = Array.from_vec_f64(128, 128, move b128_v)?
+    let a128_32 = Array.from_vec_f32(128, 128, move a128_f)?
+    let b128_32 = Array.from_vec_f32(128, 128, move b128_f)?
+
+    let c128_1t = provide { std.tasks.Tasks.Deterministic } { a128.matmul_par(b128)? }
+    let c128_4t = provide { std.tasks.PoolTasks } { a128.matmul_par(b128)? }
+    assert_f64_arrays_bit_identical(c128_1t, c128_4t)
+
+    let c128_32_1t = provide { std.tasks.Tasks.Deterministic } { a128_32.matmul_par(b128_32)? }
+    let c128_32_4t = provide { std.tasks.PoolTasks } { a128_32.matmul_par(b128_32)? }
+    assert_f32_arrays_bit_identical(c128_32_1t, c128_32_4t)
+
+    // 2. 192 x 160 = (192 x 147) @ (147 x 160) f64 and f32 (plus matmul_nt_par)
+    let m2: u64 = 192
+    let k2: u64 = 147
+    let n2: u64 = 160
+    let a192_v = std.Vec.with_capacity<f64>(m2 * k2)
+    let b160_v = std.Vec.with_capacity<f64>(k2 * n2)
+    let a192_f = std.Vec.with_capacity<f32>(m2 * k2)
+    let b160_f = std.Vec.with_capacity<f32>(k2 * n2)
+    for _ in 0..(m2 * k2) {
+        let x = rng.next_f64() * 3.0 - 1.5
+        a192_v.push(x)
+        a192_f.push(x.to_f32())
+    }
+    for _ in 0..(k2 * n2) {
+        let y = rng.next_f64() * 3.0 - 1.5
+        b160_v.push(y)
+        b160_f.push(y.to_f32())
+    }
+    let a192 = Array.from_vec_f64(m2, k2, move a192_v)?
+    let b160 = Array.from_vec_f64(k2, n2, move b160_v)?
+    let bt160 = b160.transpose()
+    let a192_32 = Array.from_vec_f32(m2, k2, move a192_f)?
+    let b160_32 = Array.from_vec_f32(k2, n2, move b160_f)?
+    let bt160_32 = b160_32.transpose()
+
+    let c192_1t = provide { std.tasks.Tasks.Deterministic } { a192.matmul_par(b160)? }
+    let c192_4t = provide { std.tasks.PoolTasks } { a192.matmul_par(b160)? }
+    assert_f64_arrays_bit_identical(c192_1t, c192_4t)
+
+    let cnt192_1t = provide { std.tasks.Tasks.Deterministic } { a192.matmul_nt_par(bt160)? }
+    let cnt192_4t = provide { std.tasks.PoolTasks } { a192.matmul_nt_par(bt160)? }
+    assert_f64_arrays_bit_identical(cnt192_1t, cnt192_4t)
+
+    let c192_32_1t = provide { std.tasks.Tasks.Deterministic } { a192_32.matmul_par(b160_32)? }
+    let c192_32_4t = provide { std.tasks.PoolTasks } { a192_32.matmul_par(b160_32)? }
+    assert_f32_arrays_bit_identical(c192_32_1t, c192_32_4t)
+
+    let cnt192_32_1t = provide { std.tasks.Tasks.Deterministic } { a192_32.matmul_nt_par(bt160_32)? }
+    let cnt192_32_4t = provide { std.tasks.PoolTasks } { a192_32.matmul_nt_par(bt160_32)? }
+    assert_f32_arrays_bit_identical(cnt192_32_1t, cnt192_32_4t)
+
+    // Also verify accuracy against sequential matmul
+    let c192_seq = a192.matmul(b160)?
+    let seq_v = c192_seq.to_f64_vec()
+    let par_v = c192_4t.to_f64_vec()
+    for i in 0..(m2 * n2) {
+        assert (seq_v[i] - par_v[i]).abs() <= 1e-12
+    }
+}

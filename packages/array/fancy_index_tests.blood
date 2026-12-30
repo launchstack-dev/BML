@@ -155,3 +155,56 @@ test "argsort_f64 is stable with ties and places NaN last" {
     let zeros = Vector.from_f64([0.0, -0.0, 0.0])
     assert argsort_f64(zeros) == [0i64, 1, 2]
 }
+
+@budget(max_buffer_copies: 0)
+priv fn multi_dtype_nd_zero_copy_views(
+    b: BoolNdArray,
+    ia: I64NdArray,
+    ua: U8NdArray,
+) -> (bool, i64, u8) fails { bml.core.Error } {
+    let bv = b.slice([2, 4], [60, 60])?.transpose()
+    let iv = ia.slice([3, 5], [60, 60])?.permute([1, 0])?
+    let uv = ua.slice_axis(0, 1, 50)?.transpose()
+    assert bv.is_shared_view() && iv.is_shared_view() && uv.is_shared_view()
+    (bv.get([1, 2])?, iv.get([2, 1])?, uv.get([3, 2])?)
+}
+
+test "BoolNdArray, I64NdArray, and U8NdArray zero-copy strided views and copy-on-write set" {
+    let n: u64 = 64 * 64
+    let bdata = std.Vec.with_capacity<bool>(n)
+    let idata = std.Vec.with_capacity<i64>(n)
+    let udata = std.Vec.with_capacity<u8>(n)
+    for idx in 0..n {
+        bdata.push(idx % 3 == 0)
+        idata.push(idx.to_i64() * 10)
+        udata.push((idx % 251).to_u8())
+    }
+    let b = BoolNdArray.from_vec_bool([64, 64], move bdata)?
+    let ia = I64NdArray.from_vec_i64([64, 64], move idata)?
+    let ua = U8NdArray.from_vec_u8([64, 64], move udata)?
+    assert b.dtype() == .Bool && ia.dtype() == .I64 && ua.dtype() == .U8
+
+    let (b_elem, i_elem, u_elem) = multi_dtype_nd_zero_copy_views(b, ia, ua)?
+    // bv[1, 2] == b[2 + 2, 4 + 1] == b[4, 5]
+    assert b_elem == ((4u64 * 64 + 5) % 3 == 0)
+    // iv[2, 1] == ia[3 + 1, 5 + 2] == ia[4, 7]
+    assert i_elem == ((4u64 * 64 + 7).to_i64() * 10)
+    // uv[3, 2] == ua[1 + 2, 3] == ua[3, 3]
+    assert u_elem == ((3u64 * 64 + 3) % 251).to_u8()
+
+    // Copy-on-write set on shared views
+    let iv_sub = ia.slice([1, 1], [4, 4])?
+    assert iv_sub.is_shared_view()
+    iv_sub.set([0, 1], -777)?
+    assert !iv_sub.is_shared_view()
+    assert iv_sub.get([0, 1])? == -777
+    assert ia.get([1, 2])? == ((1u64 * 64 + 2).to_i64() * 10)
+
+    let uv_sub = ua.slice([2, 2], [5, 5])?.transpose()
+    assert uv_sub.is_shared_view()
+    uv_sub.set([1, 0], 255u8)?
+    assert !uv_sub.is_shared_view()
+    assert uv_sub.get([1, 0])? == 255u8
+    assert ua.get([2, 3])? == ((2u64 * 64 + 3) % 251).to_u8()
+    assert uv_sub.to_contiguous().is_contiguous()
+}

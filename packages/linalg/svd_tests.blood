@@ -99,12 +99,12 @@ test "svd matches known tall, square, wide, and rank-deficient matrices" {
     let rt_s = drt.s.to_f64_vec()
     let seventy: f64 = 70.0
     assert (rt_s[0] - seventy.sqrt()).abs() < 1e-9
-    assert rt_s[1] == 0.0
+    assert rt_s[1] <= 1e-14 * rt_s[0]
     let rank1_wide = bml.array.Array.from_f64(2, 3, [1.0, 2.0, 3.0, 2.0, 4.0, 6.0])?
     let drw = svd(rank1_wide)?
     check_svd_properties(rank1_wide, drw, 1e-9)?
     let rw_s = drw.s.to_f64_vec()
-    assert rw_s[1] == 0.0
+    assert rw_s[1] <= 1e-14 * rw_s[0]
     let one = bml.array.Array.from_f64(1, 1, [-5.0])?
     let d1 = svd(one)?
     check_svd_properties(one, d1, 1e-12)?
@@ -173,4 +173,62 @@ test "svd reports typed shape and non-finite errors" {
     let inf_m = bml.array.Array.from_f64(3, 1, [1.0, std.f64.INFINITY, 2.0])?
     let bad_inf = try { svd(inf_m)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, err => fail err }
     assert bad_inf
+}
+
+test "svd preserves true small singular values below 1e-12 without zero-clamping" {
+    // 1. Diagonal matrix with singular values spanning [1.0, 1e-13, 1e-20, 1e-60]
+    let diag_small = bml.array.Array.from_f64(
+        4,
+        4,
+        [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1e-13, 0.0, 0.0,
+            0.0, 0.0, 1e-20, 0.0,
+            0.0, 0.0, 0.0, 1e-60,
+        ],
+    )?
+    let ds = svd(diag_small)?
+    check_svd_properties(diag_small, ds, 1e-13)?
+    assert (ds.s.get(0)? - 1.0).abs() <= 1e-15
+    assert (ds.s.get(1)? - 1e-13).abs() <= 1e-27
+    assert (ds.s.get(2)? - 1e-20).abs() <= 1e-34
+    assert (ds.s.get(3)? - 1e-60).abs() <= 1e-74
+
+    // 2. Orthogonally rotated 3x3 matrix U * diag(10.0, 1e-13, 1e-14) * V^T
+    let q1 = qr(svd_t_random(3, 3, 9101)?)?.q
+    let q2 = qr(svd_t_random(3, 3, 9102)?)?.q
+    let d3 = bml.array.Array.from_f64(3, 3, [10.0, 0.0, 0.0, 0.0, 1e-13, 0.0, 0.0, 0.0, 1e-14])?
+    let a_rot = q1.matmul(d3)?.matmul_nt(q2)?
+    let dr = svd(a_rot)?
+    check_svd_properties(a_rot, dr, 1e-11)?
+    assert (dr.s.get(0)? - 10.0).abs() <= 1e-13
+    assert dr.s.get(1)? > 5e-14 && dr.s.get(1)? < 2e-13
+    assert dr.s.get(2)? > 5e-15 && dr.s.get(2)? < 2e-14
+}
+
+test "svd tall-matrix QR preconditioning (m >= 2*n and wide transpose) reconstructs accurately" {
+    let tall_24_4 = svd_t_random(24, 4, 7701)?
+    let d_24_4 = svd(tall_24_4)?
+    check_svd_properties(tall_24_4, d_24_4, 1e-11)?
+
+    let wide_4_24 = tall_24_4.transpose()
+    let d_4_24 = svd(wide_4_24)?
+    check_svd_properties(wide_4_24, d_4_24, 1e-11)?
+    for j in 0..4 {
+        assert (d_24_4.s.get(j)? - d_4_24.s.get(j)?).abs() <= 1e-12
+    }
+
+    let tall_45_9 = svd_t_random(45, 9, 7702)?
+    let d_45_9 = svd(tall_45_9)?
+    check_svd_properties(tall_45_9, d_45_9, 1e-11)?
+
+    // Rank-deficient tall 20 x 5 matrix (rank 3) through QR-preconditioned path
+    let left = svd_t_random(20, 3, 7703)?
+    let right = svd_t_random(3, 5, 7704)?
+    let tall_rdef = left.matmul(right)?
+    let d_rdef = svd(tall_rdef)?
+    check_svd_properties(tall_rdef, d_rdef, 1e-11)?
+    assert d_rdef.s.get(2)? > 0.1
+    assert d_rdef.s.get(3)? <= 1e-14 * d_rdef.s.get(0)?
+    assert d_rdef.s.get(4)? <= 1e-14 * d_rdef.s.get(0)?
 }

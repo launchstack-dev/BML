@@ -103,3 +103,24 @@ test "lstsq, pinv, and matrix_rank report typed errors" {
     let bad_empty = try { pinv(empty, 1e-12)?; false } catch { bml.core.Error.EmptyInput => true, err => fail err }
     assert bad_empty
 }
+
+test "matrix_rank, pinv, and lstsq_rcond honor tight tolerances on sub-1e-12 singular values" {
+    // Singular values 1.0 and 1e-14: preserved by svd, filtered only when rcond/tol >= 1e-14
+    let a = bml.array.Array.from_f64(2, 2, [1.0, 0.0, 0.0, 1e-14])?
+    assert matrix_rank(a, 0.0)? == 1 // default 1e-12 * s_max drops 1e-14
+    assert matrix_rank(a, 1e-15)? == 2 // explicit tol = 1e-15 retains 1e-14
+
+    let p_default = pinv(a, 1e-12)?
+    assert p_default.get(1, 1)? == 0.0
+    let p_tight = pinv(a, 1e-15)?
+    assert (p_tight.get(1, 1)? - 1e14).abs() <= 1.0
+
+    let b = bml.array.Vector.from_f64([2.0, 3e-14])
+    let r_default = lstsq_rcond(a, b, 1e-12)?
+    assert r_default.rank == 1
+    assert r_default.solution.get(1)? == 0.0
+    let r_tight = lstsq_rcond(a, b, 1e-15)?
+    assert r_tight.rank == 2
+    assert (r_tight.solution.get(0)? - 2.0).abs() <= 1e-12
+    assert (r_tight.solution.get(1)? - 3.0).abs() <= 1e-10
+}

@@ -2,6 +2,7 @@ Package {
     name: "bml.array"
     version: "0.1.0"
     caps: []
+    test_caps: [.Scheduler]
     deps: [
         Dep { name: "bml.core", source: .Path { path: "../core" } }
         Dep { name: "blas", source: .Blood }

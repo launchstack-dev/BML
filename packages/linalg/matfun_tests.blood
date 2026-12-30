@@ -182,3 +182,78 @@ test "matfun reports typed errors for invalid shapes, negative real eigenvalues,
     let bad_sylv_dim = try { solve_sylvester(sa, sb, bad_q)?; false } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true, err => fail err }
     assert bad_sylv_dim
 }
+
+test "sqrtm handles zero matrices, rank-deficient PSD matrices, semi-simple zero eigenvalues, and rejects defective zero Jordan blocks" {
+    // 1. All-zero matrices of sizes 1x1, 2x2, 4x4
+    for n in [1u64, 2u64, 4u64] {
+        let z = bml.array.Array.zeros(.F64, n, n)?
+        let sz = sqrtm(z)?
+        assert sz.shape() == (n, n)
+        assert mf_t_max_diff(sz, z)? == 0.0
+    }
+
+    // 2. 4x4 rank-2 symmetric PSD matrix (two zero eigenvalues!): A = B B^T where B is 4x2
+    let b42 = bml.array.Array.from_f64(
+        4,
+        2,
+        [
+            1.0, -0.5,
+            2.0, 1.5,
+            -1.0, 2.0,
+            0.5, -1.0,
+        ],
+    )?
+    let psd4 = b42.matmul_nt(b42)?
+    let s_psd4 = sqrtm(psd4)?
+    assert mf_t_max_diff(s_psd4.matmul(s_psd4)?, psd4)? < 1e-12
+    assert mf_t_max_diff(s_psd4, s_psd4.transpose())? < 1e-12
+
+    // 3. 5x5 rank-2 symmetric PSD matrix (three zero eigenvalues!)
+    let b52 = bml.array.Array.from_f64(
+        5,
+        2,
+        [
+            1.5, 0.0,
+            -0.5, 2.0,
+            1.0, -1.0,
+            0.0, 1.5,
+            -2.0, 0.5,
+        ],
+    )?
+    let psd5 = b52.matmul_nt(b52)?
+    let s_psd5 = sqrtm(psd5)?
+    assert mf_t_max_diff(s_psd5.matmul(s_psd5)?, psd5)? < 1e-12
+    assert mf_t_max_diff(s_psd5, s_psd5.transpose())? < 1e-12
+
+    // 4. Non-symmetric semi-simple 4x4 matrix with two zero eigenvalues: S * diag(4, 0, 9, 0) * S^{-1}
+    // Using upper unitriangular S = [[1, 1, 0, -1], [0, 1, 2, 0], [0, 0, 1, 1], [0, 0, 0, 1]]
+    let s_mat = bml.array.Array.from_f64(
+        4,
+        4,
+        [
+            1.0, 1.0, 0.0, -1.0,
+            0.0, 1.0, 2.0, 0.0,
+            0.0, 0.0, 1.0, 1.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    )?
+    let s_inv = inv(s_mat)?
+    let d_semi = bml.array.Array.from_f64(
+        4,
+        4,
+        [
+            4.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 9.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ],
+    )?
+    let a_semi = s_mat.matmul(d_semi)?.matmul(s_inv)?
+    let x_semi = sqrtm(a_semi)?
+    assert mf_t_max_diff(x_semi.matmul(x_semi)?, a_semi)? < 1e-11
+
+    // 5. Defective 2x2 nilpotent Jordan block [[0, 1], [0, 0]] has NO square root -> Error.Singular
+    let jordan0 = bml.array.Array.from_f64(2, 2, [0.0, 1.0, 0.0, 0.0])?
+    let bad_jordan = try { sqrtm(jordan0)?; false } catch { bml.core.Error.Singular { pivot: _ } => true, err => fail err }
+    assert bad_jordan
+}

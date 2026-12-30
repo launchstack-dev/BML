@@ -194,3 +194,111 @@ test "ndarray typed error handling" {
     let bad_min = try { empty.min_axis(0, false)?; false } catch { bml.core.Error.EmptyInput => true, err => fail err }
     assert bad_min
 }
+
+@budget(max_buffer_copies: 0)
+priv fn nd_zero_copy_view_chain(a: NdArray) -> (f64, f64, bool, bool) fails { bml.core.Error } {
+    let s = a.slice([16, 32], [496, 480])?
+    let sa = s.slice_axis(0, 4, 200)?
+    let t = sa.transpose()
+    let p = t.permute([1, 0])?
+    (s.get([0, 0])?, p.get([10, 20])?, s.is_shared_view(), p.is_shared_view())
+}
+
+@budget(max_buffer_copies: 0)
+priv fn f32_nd_zero_copy_view_chain(a: F32NdArray) -> (f32, f32, bool, bool) fails { bml.core.Error } {
+    let s = a.slice([8, 16], [500, 496])?
+    let sa = s.slice_axis(1, 2, 300)?
+    let t = sa.transpose()
+    let p = t.permute([1, 0])?
+    (s.get([0, 0])?, p.get([5, 7])?, s.is_shared_view(), p.is_shared_view())
+}
+
+test "ndarray large slice, transpose, and permute are zero-copy with copy-on-write set" {
+    // 512 x 512 f64 = 262,144 elements (2 MiB backing buffer)
+    let total: u64 = 512 * 512
+    let data = std.Vec.with_capacity<f64>(total)
+    for idx in 0..total {
+        data.push(idx.to_f64())
+    }
+    let big = NdArray.from_vec_f64([512, 512], move data)?
+    assert big.dtype() == .F64
+    assert !big.is_shared_view()
+    assert big.is_contiguous()
+    assert big.as_f64_slice() is .Some(bs) && bs.len() == total
+
+    let (v_s0, v_p, s_shared, p_shared) = nd_zero_copy_view_chain(big)?
+    assert s_shared
+    assert p_shared
+    assert v_s0 == (16u64 * 512 + 32).to_f64()
+    // sa starts at row 16+4=20, col 32; p is transpose(transpose(sa)) == sa, so p[10, 20] = big[30, 52]
+    assert v_p == (30u64 * 512 + 52).to_f64()
+
+    // Copy-on-write mutation on a shared view detaches the view without modifying parent `big`
+    let view = big.slice([10, 20], [20, 30])?.transpose()
+    assert view.is_shared_view()
+    view.set([2, 1], -999.0)?
+    assert !view.is_shared_view()
+    assert view.get([2, 1])? == -999.0
+    assert big.get([11, 22])? == (11u64 * 512 + 22).to_f64()
+
+    // to_contiguous materializes a packed owned buffer
+    let packed = big.slice([1, 2], [4, 5])?.to_contiguous()
+    assert !packed.is_shared_view()
+    assert packed.is_contiguous()
+    assert packed.shape() == [3u64, 3]
+    assert packed.get([2, 2])? == (3u64 * 512 + 4).to_f64()
+}
+
+test "F32NdArray zero-copy views, broadcasting, SIMD scalar ops, reductions, and conversions" {
+    // 1. Large 512 x 512 zero-copy view chain under @budget(max_buffer_copies: 0)
+    let total: u64 = 512 * 512
+    let fdata = std.Vec.with_capacity<f32>(total)
+    for idx in 0..total {
+        fdata.push((idx % 1024).to_f64().to_f32())
+    }
+    let big = F32NdArray.from_vec_f32([512, 512], move fdata)?
+    assert big.dtype() == .F32
+    assert !big.is_shared_view()
+    assert big.as_f32_slice() is .Some(fs) && fs.len() == total
+
+    let (fv0, fvp, fs_sh, fp_sh) = f32_nd_zero_copy_view_chain(big)?
+    assert fs_sh && fp_sh
+    assert fv0 == ((8u64 * 512 + 16) % 1024).to_f64().to_f32()
+    assert fvp == ((13u64 * 512 + 25) % 1024).to_f64().to_f32()
+
+    // Copy-on-write set on shared F32NdArray view
+    let sub = big.slice([2, 3], [5, 7])?
+    assert sub.is_shared_view()
+    sub.set([1, 2], -123.5f32)?
+    assert !sub.is_shared_view()
+    assert sub.get([1, 2])? == -123.5f32
+    assert big.get([3, 5])? == ((3u64 * 512 + 5) % 1024).to_f64().to_f32()
+
+    // 2. Broadcasting & SIMD scalar ops
+    let a = F32NdArray.from_f32([2, 1, 3], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])?
+    let b = F32NdArray.from_f32([2, 3], [10.0f32, 20.0f32, 30.0f32, 40.0f32, 50.0f32, 60.0f32])?
+    let c = a.add(b)?
+    assert c.shape() == [2u64, 2, 3]
+    assert c.get([0, 0, 0])? == 11.0f32
+    assert c.get([1, 1, 2])? == 66.0f32
+    let scaled = c.mul_scalar(0.5f32).add_scalar(1.0f32)
+    assert scaled.get([0, 0, 0])? == 6.5f32
+
+    // 3. Axis reductions & conversions
+    let r = F32NdArray.from_f32([2, 3], [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32])?
+    assert r.sum_all() == 21.0f32
+    assert (r.mean_all()? - 3.5f32).abs() < 1e-6f32
+    assert r.sum_axis(0, false)?.to_f32_vec() == [5.0f32, 7.0f32, 9.0f32]
+    assert r.max_axis(1, true)?.to_f32_vec() == [3.0f32, 6.0f32]
+    assert r.min_axis(1, false)?.to_f32_vec() == [1.0f32, 4.0f32]
+
+    let arr2 = r.transpose().to_array_2d()?
+    assert arr2.dtype() == .F32 && arr2.shape() == (3, 2) && arr2.get(2, 1)? == 6.0
+    let round_nd = r.to_ndarray().to_f32_ndarray()
+    assert round_nd.to_f32_vec() == [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]
+
+    let sp = F32NdArray.from_f32([3], [1.0f32, std.f32.NAN, -std.f32.INFINITY])?
+    assert sp.is_nan_mask().to_vec() == [false, true, false]
+    assert sp.is_neg_inf_mask().to_vec() == [false, false, true]
+    assert sp.first_non_finite() is .Some(1)
+}

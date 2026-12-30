@@ -1,25 +1,38 @@
 namespace bml.array
 
-/// General N-dimensional boolean array stored in C-contiguous row-major order.
+/// General N-dimensional boolean array with zero-copy shared strided view support.
 pub struct BoolNdArray {
-    priv data: Vec<bool>
+    priv owned: Vec<bool>
+    priv shared: Option<[bool]>
     priv shape: Vec<u64>
     priv strides: Vec<u64>
+    priv offset: u64
 }
 
-/// General N-dimensional 64-bit signed integer array stored in C-contiguous row-major order.
+/// General N-dimensional 64-bit signed integer array with zero-copy shared strided view support.
 pub struct I64NdArray {
-    priv data: Vec<i64>
+    priv owned: Vec<i64>
+    priv shared: Option<[i64]>
     priv shape: Vec<u64>
     priv strides: Vec<u64>
+    priv offset: u64
 }
 
-priv fn flat_checked_index(shape: [u64], strides: [u64], indices: [u64]) -> u64 fails { bml.core.Error } {
+/// General N-dimensional 8-bit unsigned integer array with zero-copy shared strided view support.
+pub struct U8NdArray {
+    priv owned: Vec<u8>
+    priv shared: Option<[u8]>
+    priv shape: Vec<u64>
+    priv strides: Vec<u64>
+    priv offset: u64
+}
+
+priv fn offset_checked_index(offset: u64, shape: [u64], strides: [u64], indices: [u64]) -> u64 fails { bml.core.Error } {
     let ndim = shape.len()
     if indices.len() != ndim {
         fail bml.core.Error.DimensionMismatch { lhs: ndim, rhs: indices.len() }
     }
-    let pos: u64 = 0
+    let pos = offset
     for ax in 0..ndim {
         let idx = indices[ax]
         let dim = shape[ax]
@@ -31,44 +44,217 @@ priv fn flat_checked_index(shape: [u64], strides: [u64], indices: [u64]) -> u64 
     pos
 }
 
+priv fn shape_total_len(shape: [u64]) -> u64 {
+    if shape.len() == 0 {
+        return 1
+    }
+    let acc: u64 = 1
+    for d in shape {
+        if d == 0 {
+            return 0
+        }
+        acc *= d
+    }
+    acc
+}
+
+@inline(always)
+priv fn bool_nd_slice(a: BoolNdArray) -> [bool] from { a } {
+    match a.shared {
+        .Some(xs) => xs,
+        .None => a.owned.view_of(),
+    }
+}
+
+priv fn bool_nd_from_owned(move data: Vec<bool>, move shape: Vec<u64>, move strides: Vec<u64>) -> BoolNdArray {
+    BoolNdArray { owned: move data, shared: .None, shape: move shape, strides: move strides, offset: 0 }
+}
+
+priv fn bool_nd_collect_contiguous(a: BoolNdArray) -> Vec<bool> {
+    let total = a.len()
+    if total == 0 {
+        return []
+    }
+    let src = bool_nd_slice(a)
+    if nd_strides_are_c_order(a.shape, a.strides) {
+        return src[a.offset..(a.offset + total)].to_vec()
+    }
+    let out = std.Vec.with_capacity<bool>(total)
+    let ndim = a.shape.len()
+    if ndim == 0 {
+        out.push(src[a.offset])
+        return out
+    }
+    let coords = std.Vec.filled<u64>(ndim, 0)
+    for step in 0..total {
+        let pos = a.offset
+        for ax in 0..ndim {
+            pos += coords[ax] * a.strides[ax]
+        }
+        out.push(src[pos])
+        if step + 1 < total {
+            nd_advance_coords(mut coords, a.shape)
+        }
+    }
+    out
+}
+
 /// Construct a C-contiguous row-major `BoolNdArray` from `shape` and flat `values`.
 pub fn BoolNdArray.from_bool(shape: [u64], values: [bool]) -> BoolNdArray fails { bml.core.Error } {
     let expected = nd_checked_size(shape)?
     if expected != values.len() {
         fail bml.core.Error.ShapeMismatch { rows: expected, cols: shape.len(), len: values.len() }
     }
-    let data: Vec<bool> = []
-    for x in values {
-        data.push(x)
+    let sh = nd_copy_u64(shape)
+    let st = nd_contiguous_strides(shape)
+    bool_nd_from_owned(values.to_vec(), move sh, move st)
+}
+
+/// Zero-copy constructor taking ownership of a `Vec<bool>`.
+pub fn BoolNdArray.from_vec_bool(shape: [u64], move values: Vec<bool>) -> BoolNdArray fails { bml.core.Error } {
+    let expected = nd_checked_size(shape)?
+    if expected != values.len() {
+        fail bml.core.Error.ShapeMismatch { rows: expected, cols: shape.len(), len: values.len() }
     }
     let sh = nd_copy_u64(shape)
     let st = nd_contiguous_strides(shape)
-    BoolNdArray { data: move data, shape: move sh, strides: move st }
+    bool_nd_from_owned(move values, move sh, move st)
 }
 
-pub fn BoolNdArray.shape(a: BoolNdArray) -> Vec<u64> { a.shape.clone() }
+pub fn BoolNdArray.full(shape: [u64], value: bool) -> BoolNdArray fails { bml.core.Error } {
+    let total = nd_checked_size(shape)?
+    let sh = nd_copy_u64(shape)
+    let st = nd_contiguous_strides(shape)
+    bool_nd_from_owned(std.Vec.filled<bool>(total, value), move sh, move st)
+}
+
+pub fn BoolNdArray.zeros(shape: [u64]) -> BoolNdArray fails { bml.core.Error } {
+    BoolNdArray.full(shape, false)?
+}
+
+pub fn BoolNdArray.dtype(a: BoolNdArray) -> NdDType {
+    let _ = a.offset
+    .Bool
+}
+
+pub fn BoolNdArray.shape(a: BoolNdArray) -> Vec<u64> { nd_copy_u64(a.shape) }
+
+pub fn BoolNdArray.strides(a: BoolNdArray) -> Vec<u64> { nd_copy_u64(a.strides) }
+
+pub fn BoolNdArray.offset(a: BoolNdArray) -> u64 { a.offset }
+
+pub fn BoolNdArray.is_shared_view(a: BoolNdArray) -> bool { a.shared.is_some() }
 
 pub fn BoolNdArray.ndim(a: BoolNdArray) -> u64 { a.shape.len() }
 
-pub fn BoolNdArray.len(a: BoolNdArray) -> u64 { a.data.len() }
+pub fn BoolNdArray.len(a: BoolNdArray) -> u64 { shape_total_len(a.shape) }
 
-pub fn BoolNdArray.get(a: BoolNdArray, indices: [u64]) -> bool fails { bml.core.Error } {
-    let pos = flat_checked_index(a.shape, a.strides, indices)?
-    a.data[pos]
+pub fn BoolNdArray.is_empty(a: BoolNdArray) -> bool { a.len() == 0 }
+
+pub fn BoolNdArray.is_contiguous(a: BoolNdArray) -> bool {
+    let total = a.len()
+    if total == 0 {
+        return a.offset == 0
+    }
+    if a.offset != 0 || bool_nd_slice(a).len() != total {
+        return false
+    }
+    nd_strides_are_c_order(a.shape, a.strides)
 }
 
-pub fn BoolNdArray.to_vec(a: BoolNdArray) -> Vec<bool> { a.data.clone() }
+pub fn BoolNdArray.get(a: BoolNdArray, indices: [u64]) -> bool fails { bml.core.Error } {
+    let pos = offset_checked_index(a.offset, a.shape, a.strides, indices)?
+    bool_nd_slice(a)[pos]
+}
+
+pub fn BoolNdArray.set(mut a: BoolNdArray, indices: [u64], value: bool) fails { bml.core.Error } {
+    let pos = offset_checked_index(a.offset, a.shape, a.strides, indices)?
+    if a.shared is .Some(xs) {
+        a.owned = xs.to_vec()
+        a.shared = .None
+    }
+    a.owned[pos] = value
+}
+
+pub fn BoolNdArray.to_vec(a: BoolNdArray) -> Vec<bool> { bool_nd_collect_contiguous(a) }
+
+pub fn BoolNdArray.to_contiguous(a: BoolNdArray) -> BoolNdArray {
+    let vals = bool_nd_collect_contiguous(a)
+    let sh = nd_copy_u64(a.shape)
+    let st = nd_contiguous_strides(sh)
+    bool_nd_from_owned(move vals, move sh, move st)
+}
 
 /// Reshape preserving row-major logical element order.
 pub fn BoolNdArray.reshape(a: BoolNdArray, new_shape: [u64]) -> BoolNdArray fails { bml.core.Error } {
     let new_len = nd_checked_size(new_shape)?
-    let cur_len = a.data.len()
+    let cur_len = a.len()
     if new_len != cur_len {
         fail bml.core.Error.ShapeMismatch { rows: cur_len, cols: new_shape.len(), len: new_len }
     }
+    let vals = bool_nd_collect_contiguous(a)
     let sh = nd_copy_u64(new_shape)
     let st = nd_contiguous_strides(new_shape)
-    BoolNdArray { data: a.data.clone(), shape: move sh, strides: move st }
+    bool_nd_from_owned(move vals, move sh, move st)
+}
+
+pub fn BoolNdArray.permute(a: BoolNdArray, axes: [u64]) -> BoolNdArray from { a } fails { bml.core.Error } {
+    let (new_shape, new_strides) = nd_validate_perm(a.shape, a.strides, axes)?
+    BoolNdArray {
+        owned: [],
+        shared: .Some(bool_nd_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: a.offset,
+    }
+}
+
+pub fn BoolNdArray.transpose(a: BoolNdArray) -> BoolNdArray from { a } {
+    let ndim = a.shape.len()
+    let new_shape = std.Vec.with_capacity<u64>(ndim)
+    let new_strides = std.Vec.with_capacity<u64>(ndim)
+    for step in 0..ndim {
+        let ax = ndim - 1 - step
+        new_shape.push(a.shape[ax])
+        new_strides.push(a.strides[ax])
+    }
+    BoolNdArray {
+        owned: [],
+        shared: .Some(bool_nd_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: a.offset,
+    }
+}
+
+pub fn BoolNdArray.slice(a: BoolNdArray, starts: [u64], ends: [u64]) -> BoolNdArray from { a } fails { bml.core.Error } {
+    let (new_shape, new_strides, final_offset) = nd_validate_slice(a.shape, a.strides, a.offset, starts, ends)?
+    BoolNdArray {
+        owned: [],
+        shared: .Some(bool_nd_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: final_offset,
+    }
+}
+
+pub fn BoolNdArray.slice_axis(a: BoolNdArray, axis: u64, start: u64, end: u64) -> BoolNdArray from { a } fails { bml.core.Error } {
+    let ndim = a.shape.len()
+    if axis >= ndim {
+        fail bml.core.Error.IndexOutOfBounds { index: axis, len: ndim }
+    }
+    let starts = std.Vec.with_capacity<u64>(ndim)
+    let ends = std.Vec.with_capacity<u64>(ndim)
+    for ax in 0..ndim {
+        if ax == axis {
+            starts.push(start)
+            ends.push(end)
+        } else {
+            starts.push(0)
+            ends.push(a.shape[ax])
+        }
+    }
+    a.slice(starts, ends)?
 }
 
 /// Broadcasted logical binary op on `BoolNdArray`: op 0 = and, 1 = or.
@@ -78,9 +264,9 @@ priv fn bool_binary_broadcast(a: BoolNdArray, b: BoolNdArray, op: u64) -> BoolNd
     let out_ndim = if na > nb { na } else { nb }
     let pad_a = out_ndim - na
     let pad_b = out_ndim - nb
-    let out_shape: Vec<u64> = []
-    let b_stra: Vec<u64> = []
-    let b_strb: Vec<u64> = []
+    let out_shape = std.Vec.with_capacity<u64>(out_ndim)
+    let b_stra = std.Vec.with_capacity<u64>(out_ndim)
+    let b_strb = std.Vec.with_capacity<u64>(out_ndim)
     for k in 0..out_ndim {
         let da = if k < pad_a { 1 } else { a.shape[k - pad_a] }
         let sa = if k < pad_a || da == 1 { 0 } else { a.strides[k - pad_a] }
@@ -100,37 +286,35 @@ priv fn bool_binary_broadcast(a: BoolNdArray, b: BoolNdArray, op: u64) -> BoolNd
         b_strb.push(sb)
     }
     let total = nd_checked_size(out_shape)?
-    let out_vals: Vec<bool> = []
     if total == 0 {
         let st = nd_contiguous_strides(out_shape)
-        return BoolNdArray { data: move out_vals, shape: move out_shape, strides: move st }
+        return bool_nd_from_owned([], move out_shape, move st)
     }
+    let asrc = bool_nd_slice(a)
+    let bsrc = bool_nd_slice(b)
     if out_ndim == 0 {
-        let x = a.data[0]
-        let y = b.data[0]
-        out_vals.push(if op == 0 { x && y } else { x || y })
-        return BoolNdArray { data: move out_vals, shape: [], strides: [] }
+        let x = asrc[a.offset]
+        let y = bsrc[b.offset]
+        return bool_nd_from_owned([if op == 0 { x && y } else { x || y }], [], [])
     }
-    let coords: Vec<u64> = []
-    for _ in 0..out_ndim {
-        coords.push(0)
-    }
+    let out_vals = std.Vec.with_capacity<bool>(total)
+    let coords = std.Vec.filled<u64>(out_ndim, 0)
     for step in 0..total {
-        let pa: u64 = 0
-        let pb: u64 = 0
+        let pa = a.offset
+        let pb = b.offset
         for k in 0..out_ndim {
             pa += coords[k] * b_stra[k]
             pb += coords[k] * b_strb[k]
         }
-        let x = a.data[pa]
-        let y = b.data[pb]
+        let x = asrc[pa]
+        let y = bsrc[pb]
         out_vals.push(if op == 0 { x && y } else { x || y })
         if step + 1 < total {
             nd_advance_coords(mut coords, out_shape)
         }
     }
     let st = nd_contiguous_strides(out_shape)
-    BoolNdArray { data: move out_vals, shape: move out_shape, strides: move st }
+    bool_nd_from_owned(move out_vals, move out_shape, move st)
 }
 
 /// Elementwise broadcasted logical AND (`np.logical_and`).
@@ -145,13 +329,55 @@ pub fn BoolNdArray.or(a: BoolNdArray, b: BoolNdArray) -> BoolNdArray fails { bml
 
 /// Elementwise logical NOT (`np.logical_not`).
 pub fn BoolNdArray.not(a: BoolNdArray) -> BoolNdArray {
-    let out: Vec<bool> = []
-    for x in a.data {
+    let vals = bool_nd_collect_contiguous(a)
+    let out = std.Vec.with_capacity<bool>(vals.len())
+    for x in vals {
         out.push(!x)
     }
-    let sh = a.shape.clone()
-    let st = a.strides.clone()
-    BoolNdArray { data: move out, shape: move sh, strides: move st }
+    let sh = nd_copy_u64(a.shape)
+    let st = nd_contiguous_strides(sh)
+    bool_nd_from_owned(move out, move sh, move st)
+}
+
+@inline(always)
+priv fn i64_nd_slice(a: I64NdArray) -> [i64] from { a } {
+    match a.shared {
+        .Some(xs) => xs,
+        .None => a.owned.view_of(),
+    }
+}
+
+priv fn i64_nd_from_owned(move data: Vec<i64>, move shape: Vec<u64>, move strides: Vec<u64>) -> I64NdArray {
+    I64NdArray { owned: move data, shared: .None, shape: move shape, strides: move strides, offset: 0 }
+}
+
+priv fn i64_nd_collect_contiguous(a: I64NdArray) -> Vec<i64> {
+    let total = a.len()
+    if total == 0 {
+        return []
+    }
+    let src = i64_nd_slice(a)
+    if nd_strides_are_c_order(a.shape, a.strides) {
+        return src[a.offset..(a.offset + total)].to_vec()
+    }
+    let out = std.Vec.with_capacity<i64>(total)
+    let ndim = a.shape.len()
+    if ndim == 0 {
+        out.push(src[a.offset])
+        return out
+    }
+    let coords = std.Vec.filled<u64>(ndim, 0)
+    for step in 0..total {
+        let pos = a.offset
+        for ax in 0..ndim {
+            pos += coords[ax] * a.strides[ax]
+        }
+        out.push(src[pos])
+        if step + 1 < total {
+            nd_advance_coords(mut coords, a.shape)
+        }
+    }
+    out
 }
 
 /// Construct a C-contiguous row-major `I64NdArray` from `shape` and flat `values`.
@@ -160,44 +386,373 @@ pub fn I64NdArray.from_i64(shape: [u64], values: [i64]) -> I64NdArray fails { bm
     if expected != values.len() {
         fail bml.core.Error.ShapeMismatch { rows: expected, cols: shape.len(), len: values.len() }
     }
-    let data: Vec<i64> = []
-    for x in values {
-        data.push(x)
+    let sh = nd_copy_u64(shape)
+    let st = nd_contiguous_strides(shape)
+    i64_nd_from_owned(values.to_vec(), move sh, move st)
+}
+
+/// Zero-copy constructor taking ownership of a `Vec<i64>`.
+pub fn I64NdArray.from_vec_i64(shape: [u64], move values: Vec<i64>) -> I64NdArray fails { bml.core.Error } {
+    let expected = nd_checked_size(shape)?
+    if expected != values.len() {
+        fail bml.core.Error.ShapeMismatch { rows: expected, cols: shape.len(), len: values.len() }
     }
     let sh = nd_copy_u64(shape)
     let st = nd_contiguous_strides(shape)
-    I64NdArray { data: move data, shape: move sh, strides: move st }
+    i64_nd_from_owned(move values, move sh, move st)
 }
 
-pub fn I64NdArray.shape(a: I64NdArray) -> Vec<u64> { a.shape.clone() }
+pub fn I64NdArray.full(shape: [u64], value: i64) -> I64NdArray fails { bml.core.Error } {
+    let total = nd_checked_size(shape)?
+    let sh = nd_copy_u64(shape)
+    let st = nd_contiguous_strides(shape)
+    i64_nd_from_owned(std.Vec.filled<i64>(total, value), move sh, move st)
+}
+
+pub fn I64NdArray.zeros(shape: [u64]) -> I64NdArray fails { bml.core.Error } {
+    I64NdArray.full(shape, 0i64)?
+}
+
+pub fn I64NdArray.ones(shape: [u64]) -> I64NdArray fails { bml.core.Error } {
+    I64NdArray.full(shape, 1i64)?
+}
+
+pub fn I64NdArray.dtype(a: I64NdArray) -> NdDType {
+    let _ = a.offset
+    .I64
+}
+
+pub fn I64NdArray.shape(a: I64NdArray) -> Vec<u64> { nd_copy_u64(a.shape) }
+
+pub fn I64NdArray.strides(a: I64NdArray) -> Vec<u64> { nd_copy_u64(a.strides) }
+
+pub fn I64NdArray.offset(a: I64NdArray) -> u64 { a.offset }
+
+pub fn I64NdArray.is_shared_view(a: I64NdArray) -> bool { a.shared.is_some() }
 
 pub fn I64NdArray.ndim(a: I64NdArray) -> u64 { a.shape.len() }
 
-pub fn I64NdArray.len(a: I64NdArray) -> u64 { a.data.len() }
+pub fn I64NdArray.len(a: I64NdArray) -> u64 { shape_total_len(a.shape) }
 
-pub fn I64NdArray.get(a: I64NdArray, indices: [u64]) -> i64 fails { bml.core.Error } {
-    let pos = flat_checked_index(a.shape, a.strides, indices)?
-    a.data[pos]
+pub fn I64NdArray.is_empty(a: I64NdArray) -> bool { a.len() == 0 }
+
+pub fn I64NdArray.is_contiguous(a: I64NdArray) -> bool {
+    let total = a.len()
+    if total == 0 {
+        return a.offset == 0
+    }
+    if a.offset != 0 || i64_nd_slice(a).len() != total {
+        return false
+    }
+    nd_strides_are_c_order(a.shape, a.strides)
 }
 
-pub fn I64NdArray.to_vec(a: I64NdArray) -> Vec<i64> { a.data.clone() }
+pub fn I64NdArray.get(a: I64NdArray, indices: [u64]) -> i64 fails { bml.core.Error } {
+    let pos = offset_checked_index(a.offset, a.shape, a.strides, indices)?
+    i64_nd_slice(a)[pos]
+}
+
+pub fn I64NdArray.set(mut a: I64NdArray, indices: [u64], value: i64) fails { bml.core.Error } {
+    let pos = offset_checked_index(a.offset, a.shape, a.strides, indices)?
+    if a.shared is .Some(xs) {
+        a.owned = xs.to_vec()
+        a.shared = .None
+    }
+    a.owned[pos] = value
+}
+
+pub fn I64NdArray.to_vec(a: I64NdArray) -> Vec<i64> { i64_nd_collect_contiguous(a) }
+
+pub fn I64NdArray.to_contiguous(a: I64NdArray) -> I64NdArray {
+    let vals = i64_nd_collect_contiguous(a)
+    let sh = nd_copy_u64(a.shape)
+    let st = nd_contiguous_strides(sh)
+    i64_nd_from_owned(move vals, move sh, move st)
+}
 
 /// Reshape preserving row-major logical element order.
 pub fn I64NdArray.reshape(a: I64NdArray, new_shape: [u64]) -> I64NdArray fails { bml.core.Error } {
     let new_len = nd_checked_size(new_shape)?
-    let cur_len = a.data.len()
+    let cur_len = a.len()
     if new_len != cur_len {
         fail bml.core.Error.ShapeMismatch { rows: cur_len, cols: new_shape.len(), len: new_len }
     }
+    let vals = i64_nd_collect_contiguous(a)
     let sh = nd_copy_u64(new_shape)
     let st = nd_contiguous_strides(new_shape)
-    I64NdArray { data: a.data.clone(), shape: move sh, strides: move st }
+    i64_nd_from_owned(move vals, move sh, move st)
+}
+
+pub fn I64NdArray.permute(a: I64NdArray, axes: [u64]) -> I64NdArray from { a } fails { bml.core.Error } {
+    let (new_shape, new_strides) = nd_validate_perm(a.shape, a.strides, axes)?
+    I64NdArray {
+        owned: [],
+        shared: .Some(i64_nd_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: a.offset,
+    }
+}
+
+pub fn I64NdArray.transpose(a: I64NdArray) -> I64NdArray from { a } {
+    let ndim = a.shape.len()
+    let new_shape = std.Vec.with_capacity<u64>(ndim)
+    let new_strides = std.Vec.with_capacity<u64>(ndim)
+    for step in 0..ndim {
+        let ax = ndim - 1 - step
+        new_shape.push(a.shape[ax])
+        new_strides.push(a.strides[ax])
+    }
+    I64NdArray {
+        owned: [],
+        shared: .Some(i64_nd_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: a.offset,
+    }
+}
+
+pub fn I64NdArray.slice(a: I64NdArray, starts: [u64], ends: [u64]) -> I64NdArray from { a } fails { bml.core.Error } {
+    let (new_shape, new_strides, final_offset) = nd_validate_slice(a.shape, a.strides, a.offset, starts, ends)?
+    I64NdArray {
+        owned: [],
+        shared: .Some(i64_nd_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: final_offset,
+    }
+}
+
+pub fn I64NdArray.slice_axis(a: I64NdArray, axis: u64, start: u64, end: u64) -> I64NdArray from { a } fails { bml.core.Error } {
+    let ndim = a.shape.len()
+    if axis >= ndim {
+        fail bml.core.Error.IndexOutOfBounds { index: axis, len: ndim }
+    }
+    let starts = std.Vec.with_capacity<u64>(ndim)
+    let ends = std.Vec.with_capacity<u64>(ndim)
+    for ax in 0..ndim {
+        if ax == axis {
+            starts.push(start)
+            ends.push(end)
+        } else {
+            starts.push(0)
+            ends.push(a.shape[ax])
+        }
+    }
+    a.slice(starts, ends)?
+}
+
+pub fn I64NdArray.sum_all(a: I64NdArray) -> i64 {
+    let vals = i64_nd_collect_contiguous(a)
+    let acc: i64 = 0
+    for x in vals {
+        acc = acc.wrapping_add(x)
+    }
+    acc
+}
+
+@inline(always)
+priv fn u8_nd_slice(a: U8NdArray) -> [u8] from { a } {
+    match a.shared {
+        .Some(xs) => xs,
+        .None => a.owned.view_of(),
+    }
+}
+
+priv fn u8_nd_from_owned(move data: Vec<u8>, move shape: Vec<u64>, move strides: Vec<u64>) -> U8NdArray {
+    U8NdArray { owned: move data, shared: .None, shape: move shape, strides: move strides, offset: 0 }
+}
+
+priv fn u8_nd_collect_contiguous(a: U8NdArray) -> Vec<u8> {
+    let total = a.len()
+    if total == 0 {
+        return []
+    }
+    let src = u8_nd_slice(a)
+    if nd_strides_are_c_order(a.shape, a.strides) {
+        return src[a.offset..(a.offset + total)].to_vec()
+    }
+    let out = std.Vec.with_capacity<u8>(total)
+    let ndim = a.shape.len()
+    if ndim == 0 {
+        out.push(src[a.offset])
+        return out
+    }
+    let coords = std.Vec.filled<u64>(ndim, 0)
+    for step in 0..total {
+        let pos = a.offset
+        for ax in 0..ndim {
+            pos += coords[ax] * a.strides[ax]
+        }
+        out.push(src[pos])
+        if step + 1 < total {
+            nd_advance_coords(mut coords, a.shape)
+        }
+    }
+    out
+}
+
+/// Construct a C-contiguous row-major `U8NdArray` from `shape` and flat `values`.
+pub fn U8NdArray.from_u8(shape: [u64], values: [u8]) -> U8NdArray fails { bml.core.Error } {
+    let expected = nd_checked_size(shape)?
+    if expected != values.len() {
+        fail bml.core.Error.ShapeMismatch { rows: expected, cols: shape.len(), len: values.len() }
+    }
+    let sh = nd_copy_u64(shape)
+    let st = nd_contiguous_strides(shape)
+    u8_nd_from_owned(values.to_vec(), move sh, move st)
+}
+
+/// Zero-copy constructor taking ownership of a `Vec<u8>`.
+pub fn U8NdArray.from_vec_u8(shape: [u64], move values: Vec<u8>) -> U8NdArray fails { bml.core.Error } {
+    let expected = nd_checked_size(shape)?
+    if expected != values.len() {
+        fail bml.core.Error.ShapeMismatch { rows: expected, cols: shape.len(), len: values.len() }
+    }
+    let sh = nd_copy_u64(shape)
+    let st = nd_contiguous_strides(shape)
+    u8_nd_from_owned(move values, move sh, move st)
+}
+
+pub fn U8NdArray.full(shape: [u64], value: u8) -> U8NdArray fails { bml.core.Error } {
+    let total = nd_checked_size(shape)?
+    let sh = nd_copy_u64(shape)
+    let st = nd_contiguous_strides(shape)
+    u8_nd_from_owned(std.Vec.filled<u8>(total, value), move sh, move st)
+}
+
+pub fn U8NdArray.zeros(shape: [u64]) -> U8NdArray fails { bml.core.Error } {
+    U8NdArray.full(shape, 0u8)?
+}
+
+pub fn U8NdArray.dtype(a: U8NdArray) -> NdDType {
+    let _ = a.offset
+    .U8
+}
+
+pub fn U8NdArray.shape(a: U8NdArray) -> Vec<u64> { nd_copy_u64(a.shape) }
+
+pub fn U8NdArray.strides(a: U8NdArray) -> Vec<u64> { nd_copy_u64(a.strides) }
+
+pub fn U8NdArray.offset(a: U8NdArray) -> u64 { a.offset }
+
+pub fn U8NdArray.is_shared_view(a: U8NdArray) -> bool { a.shared.is_some() }
+
+pub fn U8NdArray.ndim(a: U8NdArray) -> u64 { a.shape.len() }
+
+pub fn U8NdArray.len(a: U8NdArray) -> u64 { shape_total_len(a.shape) }
+
+pub fn U8NdArray.is_empty(a: U8NdArray) -> bool { a.len() == 0 }
+
+pub fn U8NdArray.is_contiguous(a: U8NdArray) -> bool {
+    let total = a.len()
+    if total == 0 {
+        return a.offset == 0
+    }
+    if a.offset != 0 || u8_nd_slice(a).len() != total {
+        return false
+    }
+    nd_strides_are_c_order(a.shape, a.strides)
+}
+
+pub fn U8NdArray.get(a: U8NdArray, indices: [u64]) -> u8 fails { bml.core.Error } {
+    let pos = offset_checked_index(a.offset, a.shape, a.strides, indices)?
+    u8_nd_slice(a)[pos]
+}
+
+pub fn U8NdArray.set(mut a: U8NdArray, indices: [u64], value: u8) fails { bml.core.Error } {
+    let pos = offset_checked_index(a.offset, a.shape, a.strides, indices)?
+    if a.shared is .Some(xs) {
+        a.owned = xs.to_vec()
+        a.shared = .None
+    }
+    a.owned[pos] = value
+}
+
+pub fn U8NdArray.to_vec(a: U8NdArray) -> Vec<u8> { u8_nd_collect_contiguous(a) }
+
+pub fn U8NdArray.to_contiguous(a: U8NdArray) -> U8NdArray {
+    let vals = u8_nd_collect_contiguous(a)
+    let sh = nd_copy_u64(a.shape)
+    let st = nd_contiguous_strides(sh)
+    u8_nd_from_owned(move vals, move sh, move st)
+}
+
+pub fn U8NdArray.reshape(a: U8NdArray, new_shape: [u64]) -> U8NdArray fails { bml.core.Error } {
+    let new_len = nd_checked_size(new_shape)?
+    let cur_len = a.len()
+    if new_len != cur_len {
+        fail bml.core.Error.ShapeMismatch { rows: cur_len, cols: new_shape.len(), len: new_len }
+    }
+    let vals = u8_nd_collect_contiguous(a)
+    let sh = nd_copy_u64(new_shape)
+    let st = nd_contiguous_strides(new_shape)
+    u8_nd_from_owned(move vals, move sh, move st)
+}
+
+pub fn U8NdArray.permute(a: U8NdArray, axes: [u64]) -> U8NdArray from { a } fails { bml.core.Error } {
+    let (new_shape, new_strides) = nd_validate_perm(a.shape, a.strides, axes)?
+    U8NdArray {
+        owned: [],
+        shared: .Some(u8_nd_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: a.offset,
+    }
+}
+
+pub fn U8NdArray.transpose(a: U8NdArray) -> U8NdArray from { a } {
+    let ndim = a.shape.len()
+    let new_shape = std.Vec.with_capacity<u64>(ndim)
+    let new_strides = std.Vec.with_capacity<u64>(ndim)
+    for step in 0..ndim {
+        let ax = ndim - 1 - step
+        new_shape.push(a.shape[ax])
+        new_strides.push(a.strides[ax])
+    }
+    U8NdArray {
+        owned: [],
+        shared: .Some(u8_nd_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: a.offset,
+    }
+}
+
+pub fn U8NdArray.slice(a: U8NdArray, starts: [u64], ends: [u64]) -> U8NdArray from { a } fails { bml.core.Error } {
+    let (new_shape, new_strides, final_offset) = nd_validate_slice(a.shape, a.strides, a.offset, starts, ends)?
+    U8NdArray {
+        owned: [],
+        shared: .Some(u8_nd_slice(a)),
+        shape: move new_shape,
+        strides: move new_strides,
+        offset: final_offset,
+    }
+}
+
+pub fn U8NdArray.slice_axis(a: U8NdArray, axis: u64, start: u64, end: u64) -> U8NdArray from { a } fails { bml.core.Error } {
+    let ndim = a.shape.len()
+    if axis >= ndim {
+        fail bml.core.Error.IndexOutOfBounds { index: axis, len: ndim }
+    }
+    let starts = std.Vec.with_capacity<u64>(ndim)
+    let ends = std.Vec.with_capacity<u64>(ndim)
+    for ax in 0..ndim {
+        if ax == axis {
+            starts.push(start)
+            ends.push(end)
+        } else {
+            starts.push(0)
+            ends.push(a.shape[ax])
+        }
+    }
+    a.slice(starts, ends)?
 }
 
 /// Scalar comparison op on `NdArray`: 0=gt, 1=ge, 2=lt, 3=le, 4=eq.
 priv fn nd_compare_scalar(a: NdArray, s: f64, op: u64) -> BoolNdArray {
     let vals = nd_collect_contiguous(a)
-    let out: Vec<bool> = []
+    let out = std.Vec.with_capacity<bool>(vals.len())
     for x in vals {
         let r = match op {
             0 => x > s,
@@ -208,9 +763,9 @@ priv fn nd_compare_scalar(a: NdArray, s: f64, op: u64) -> BoolNdArray {
         }
         out.push(r)
     }
-    let sh = a.shape.clone()
+    let sh = nd_copy_u64(a.shape)
     let st = nd_contiguous_strides(sh)
-    BoolNdArray { data: move out, shape: move sh, strides: move st }
+    bool_nd_from_owned(move out, move sh, move st)
 }
 
 pub fn NdArray.gt_scalar(a: NdArray, s: f64) -> BoolNdArray { nd_compare_scalar(a, s, 0) }
@@ -226,9 +781,9 @@ priv fn nd_compare_broadcast(a: NdArray, b: NdArray, op: u64) -> BoolNdArray fai
     let out_ndim = if na > nb { na } else { nb }
     let pad_a = out_ndim - na
     let pad_b = out_ndim - nb
-    let out_shape: Vec<u64> = []
-    let b_stra: Vec<u64> = []
-    let b_strb: Vec<u64> = []
+    let out_shape = std.Vec.with_capacity<u64>(out_ndim)
+    let b_stra = std.Vec.with_capacity<u64>(out_ndim)
+    let b_strb = std.Vec.with_capacity<u64>(out_ndim)
     for k in 0..out_ndim {
         let da = if k < pad_a { 1 } else { a.shape[k - pad_a] }
         let sa = if k < pad_a || da == 1 { 0 } else { a.strides[k - pad_a] }
@@ -248,22 +803,20 @@ priv fn nd_compare_broadcast(a: NdArray, b: NdArray, op: u64) -> BoolNdArray fai
         b_strb.push(sb)
     }
     let total = nd_checked_size(out_shape)?
-    let out_vals: Vec<bool> = []
     if total == 0 {
         let st = nd_contiguous_strides(out_shape)
-        return BoolNdArray { data: move out_vals, shape: move out_shape, strides: move st }
+        return bool_nd_from_owned([], move out_shape, move st)
     }
+    let asrc = nd_data_slice(a)
+    let bsrc = nd_data_slice(b)
     if out_ndim == 0 {
-        let x = a.data[a.offset]
-        let y = b.data[b.offset]
+        let x = asrc[a.offset]
+        let y = bsrc[b.offset]
         let r = match op { 0 => x > y, 1 => x >= y, 2 => x < y, 3 => x <= y, _ => x == y }
-        out_vals.push(r)
-        return BoolNdArray { data: move out_vals, shape: [], strides: [] }
+        return bool_nd_from_owned([r], [], [])
     }
-    let coords: Vec<u64> = []
-    for _ in 0..out_ndim {
-        coords.push(0)
-    }
+    let out_vals = std.Vec.with_capacity<bool>(total)
+    let coords = std.Vec.filled<u64>(out_ndim, 0)
     for step in 0..total {
         let pa = a.offset
         let pb = b.offset
@@ -271,8 +824,8 @@ priv fn nd_compare_broadcast(a: NdArray, b: NdArray, op: u64) -> BoolNdArray fai
             pa += coords[k] * b_stra[k]
             pb += coords[k] * b_strb[k]
         }
-        let x = a.data[pa]
-        let y = b.data[pb]
+        let x = asrc[pa]
+        let y = bsrc[pb]
         let r = match op { 0 => x > y, 1 => x >= y, 2 => x < y, 3 => x <= y, _ => x == y }
         out_vals.push(r)
         if step + 1 < total {
@@ -280,7 +833,7 @@ priv fn nd_compare_broadcast(a: NdArray, b: NdArray, op: u64) -> BoolNdArray fai
         }
     }
     let st = nd_contiguous_strides(out_shape)
-    BoolNdArray { data: move out_vals, shape: move out_shape, strides: move st }
+    bool_nd_from_owned(move out_vals, move out_shape, move st)
 }
 
 pub fn NdArray.gt(a: NdArray, b: NdArray) -> BoolNdArray fails { bml.core.Error } { nd_compare_broadcast(a, b, 0)? }
@@ -303,9 +856,10 @@ pub fn NdArray.mask_select(a: NdArray, mask: BoolNdArray) -> Vector fails { bml.
         }
     }
     let vals = nd_collect_contiguous(a)
+    let mvals = bool_nd_collect_contiguous(mask)
     let out: Vec<f64> = []
     for i in 0..vals.len() {
-        if mask.data[i] {
+        if mvals[i] {
             out.push(vals[i])
         }
     }
@@ -323,10 +877,10 @@ pub fn NdArray.where_mask(cond: BoolNdArray, x: NdArray, y: NdArray) -> NdArray 
     let pad_c = out_ndim - nc
     let pad_x = out_ndim - nx
     let pad_y = out_ndim - ny
-    let out_shape: Vec<u64> = []
-    let str_c: Vec<u64> = []
-    let str_x: Vec<u64> = []
-    let str_y: Vec<u64> = []
+    let out_shape = std.Vec.with_capacity<u64>(out_ndim)
+    let str_c = std.Vec.with_capacity<u64>(out_ndim)
+    let str_x = std.Vec.with_capacity<u64>(out_ndim)
+    let str_y = std.Vec.with_capacity<u64>(out_ndim)
     for k in 0..out_ndim {
         let dc = if k < pad_c { 1 } else { cond.shape[k - pad_c] }
         let sc = if k < pad_c || dc == 1 { 0 } else { cond.strides[k - pad_c] }
@@ -362,18 +916,17 @@ pub fn NdArray.where_mask(cond: BoolNdArray, x: NdArray, y: NdArray) -> NdArray 
     if total == 0 {
         return NdArray.zeros(out_shape)?
     }
-    let out_vals: Vec<f64> = []
+    let csrc = bool_nd_slice(cond)
+    let xsrc = nd_data_slice(x)
+    let ysrc = nd_data_slice(y)
     if out_ndim == 0 {
-        let v = if cond.data[0] { x.data[x.offset] } else { y.data[y.offset] }
-        out_vals.push(v)
-        return NdArray.from_f64([], out_vals)?
+        let v = if csrc[cond.offset] { xsrc[x.offset] } else { ysrc[y.offset] }
+        return NdArray.from_vec_f64([], [v])?
     }
-    let coords: Vec<u64> = []
-    for _ in 0..out_ndim {
-        coords.push(0)
-    }
+    let out_vals = std.Vec.with_capacity<f64>(total)
+    let coords = std.Vec.filled<u64>(out_ndim, 0)
     for step in 0..total {
-        let pc: u64 = 0
+        let pc = cond.offset
         let px = x.offset
         let py = y.offset
         for k in 0..out_ndim {
@@ -381,12 +934,13 @@ pub fn NdArray.where_mask(cond: BoolNdArray, x: NdArray, y: NdArray) -> NdArray 
             px += coords[k] * str_x[k]
             py += coords[k] * str_y[k]
         }
-        out_vals.push(if cond.data[pc] { x.data[px] } else { y.data[py] })
+        out_vals.push(if csrc[pc] { xsrc[px] } else { ysrc[py] })
         if step + 1 < total {
             nd_advance_coords(mut coords, out_shape)
         }
     }
-    NdArray.from_f64(out_shape, out_vals)?
+    let st = nd_contiguous_strides(out_shape)
+    nd_from_owned_parts(move out_vals, move out_shape, move st)
 }
 
 /// Normalize a possibly negative index into `[0, dim)`, failing `IndexOutOfBounds`
@@ -414,7 +968,7 @@ priv fn normalize_axis_index(idx: i64, dim: u64) -> u64 fails { bml.core.Error }
 pub fn NdArray.take_flat(a: NdArray, indices: [i64]) -> Vector fails { bml.core.Error } {
     let flat = nd_collect_contiguous(a)
     let n = flat.len()
-    let out: Vec<f64> = []
+    let out = std.Vec.with_capacity<f64>(indices.len())
     for idx in indices {
         let u = normalize_axis_index(idx, n)?
         out.push(flat[u])
@@ -430,11 +984,11 @@ pub fn NdArray.take_axis(a: NdArray, indices: [i64], axis: u64) -> NdArray fails
         fail bml.core.Error.IndexOutOfBounds { index: axis, len: ndim }
     }
     let dim = a.shape[axis]
-    let norm: Vec<u64> = []
+    let norm = std.Vec.with_capacity<u64>(indices.len())
     for idx in indices {
         norm.push(normalize_axis_index(idx, dim)?)
     }
-    let out_shape: Vec<u64> = []
+    let out_shape = std.Vec.with_capacity<u64>(ndim)
     for ax in 0..ndim {
         if ax == axis {
             out_shape.push(norm.len())
@@ -446,23 +1000,22 @@ pub fn NdArray.take_axis(a: NdArray, indices: [i64], axis: u64) -> NdArray fails
     if out_total == 0 {
         return NdArray.zeros(out_shape)?
     }
-    let coords: Vec<u64> = []
-    for _ in 0..ndim {
-        coords.push(0)
-    }
-    let out_vals: Vec<f64> = []
+    let src = nd_data_slice(a)
+    let coords = std.Vec.filled<u64>(ndim, 0)
+    let out_vals = std.Vec.with_capacity<f64>(out_total)
     for step in 0..out_total {
         let pos = a.offset
         for ax in 0..ndim {
             let c = if ax == axis { norm[coords[ax]] } else { coords[ax] }
             pos += c * a.strides[ax]
         }
-        out_vals.push(a.data[pos])
+        out_vals.push(src[pos])
         if step + 1 < out_total {
             nd_advance_coords(mut coords, out_shape)
         }
     }
-    NdArray.from_f64(out_shape, out_vals)?
+    let st = nd_contiguous_strides(out_shape)
+    nd_from_owned_parts(move out_vals, move out_shape, move st)
 }
 
 /// Stable ordering predicate: non-NaN values sort ascending, ties preserve input order,
@@ -482,11 +1035,10 @@ priv fn argsort_le(lhs: f64, rhs: f64) -> bool {
 pub fn argsort_f64(v: Vector) -> Vec<i64> {
     let vals = v.to_f64_vec()
     let n = vals.len()
-    let idx: Vec<i64> = []
-    let buf: Vec<i64> = []
+    let idx = std.Vec.with_capacity<i64>(n)
+    let buf = std.Vec.filled<i64>(n, 0)
     for i in 0..n {
         idx.push(i.to_i64())
-        buf.push(0)
     }
     let width: u64 = 1
     while width < n {

@@ -186,3 +186,49 @@ test "complex ndarray typed error handling" {
     let bad_ax = try { a.sum_axis(2, false)?; false } catch { bml.core.Error.IndexOutOfBounds { index: 2, len: 2 } => true, err => fail err }
     assert bad_ax
 }
+
+@budget(max_buffer_copies: 0)
+priv fn cnd_zero_copy_view_chain(c: ComplexNdArray) -> ((f64, f64), f64, f64, bool, bool) fails { bml.core.Error } {
+    let s = c.slice([12, 24], [480, 490])?
+    let sa = s.slice_axis(0, 3, 200)?
+    let t = sa.transpose()
+    let p = t.permute([1, 0])?
+    let rv = p.real_view()
+    let iv = p.imag_view()
+    (p.get([4, 6])?, rv.get([4, 6])?, iv.get([4, 6])?, p.is_shared_view(), rv.is_shared_view())
+}
+
+test "complex ndarray large slice, transpose, permute, and real_view/imag_view are zero-copy" {
+    // 512 x 512 complex128 = 262,144 elements (4 MiB total across re and im)
+    let total: u64 = 512 * 512
+    let re = std.Vec.with_capacity<f64>(total)
+    let im = std.Vec.with_capacity<f64>(total)
+    for idx in 0..total {
+        let f = idx.to_f64()
+        re.push(f)
+        im.push(-0.5 * f)
+    }
+    let big = ComplexNdArray.from_re_im([512, 512], re, im)?
+    assert !big.is_shared_view()
+    assert big.is_contiguous()
+
+    let (pair_val, rv_val, iv_val, p_shared, rv_shared) = cnd_zero_copy_view_chain(big)?
+    assert p_shared
+    assert rv_shared
+    // row = 12 + 3 + 4 = 19, col = 24 + 6 = 30
+    let expected = (19u64 * 512 + 30).to_f64()
+    assert pair_val.0 == expected && pair_val.1 == -0.5 * expected
+    assert rv_val == expected
+    assert iv_val == -0.5 * expected
+
+    // Copy-on-write mutation on shared ComplexNdArray view preserves parent
+    let view = big.slice([4, 5], [10, 12])?.transpose()
+    assert view.is_shared_view()
+    view.set([1, 2], 777.0, -888.0)?
+    assert !view.is_shared_view()
+    let got_v = view.get([1, 2])?
+    assert got_v.0 == 777.0 && got_v.1 == -888.0
+    let orig_idx = (6u64 * 512 + 6).to_f64()
+    let got_orig = big.get([6, 6])?
+    assert got_orig.0 == orig_idx && got_orig.1 == -0.5 * orig_idx
+}

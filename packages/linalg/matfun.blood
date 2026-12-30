@@ -419,6 +419,9 @@ priv fn mf_schur_blocks(t: [f64], n: u64) -> (Vec<u64>, Vec<u64>) {
 }
 
 /// Solve small `(r_sz x s_sz)` Sylvester block `R Y + Y S = F` where `r_sz, s_sz in {1, 2}`.
+/// When both `R + S` and `F` are identically zero (`0 * Y = 0`), returns the principal zero
+/// block `Y = 0` so semi-simple zero eigenvalues in `sqrtm` succeed cleanly while non-zero
+/// `F` (defective zero Jordan blocks or singular inhomogeneous Sylvester blocks) fails `Singular`.
 priv fn mf_solve_small_sylvester(
     r_blk: [f64],
     r_sz: u64,
@@ -428,6 +431,9 @@ priv fn mf_solve_small_sylvester(
 ) -> Vec<f64> fails { bml.core.Error } {
     if r_sz == 1 && s_sz == 1 {
         let denom = r_blk[0] + s_blk[0]
+        if denom == 0.0 && rhs_blk[0] == 0.0 {
+            return [0.0]
+        }
         let scale = r_blk[0].abs() + s_blk[0].abs()
         if denom == 0.0 || (scale > 0.0 && denom.abs() <= SINGULAR_TOL * scale) {
             fail bml.core.Error.Singular { pivot: 0 }
@@ -449,12 +455,17 @@ priv fn mf_solve_small_sylvester(
             }
         }
     }
+    if max_abs(mat.view_of()) == 0.0 && max_abs(rhs_blk) == 0.0 {
+        return std.Vec.filled<f64>(d, 0.0)
+    }
     solve_core_slices(mat.view_of(), rhs_blk, d, 1)?
 }
 
 /// Principal real square root of an `n x n` real quasi-triangular Schur matrix `t`.
 /// Fails `InvalidConfig { code: 2001 }` if `t` has a negative real eigenvalue.
 priv fn mf_sqrtm_quasi_tri(t: [f64], n: u64) -> Vec<f64> fails { bml.core.Error } {
+    let tnorm = max_abs(t)
+    let zero_tol = 128.0 * 2.220446049250313e-16 * tnorm
     let (starts, sizes) = mf_schur_blocks(t, n)
     let nb = starts.len()
     let u = std.Vec.filled<f64>(n * n, 0.0)
@@ -465,10 +476,10 @@ priv fn mf_sqrtm_quasi_tri(t: [f64], n: u64) -> Vec<f64> fails { bml.core.Error 
         let sz = sizes[p]
         if sz == 1 {
             let lam = t[i * n + i]
-            if lam < 0.0 {
+            if lam < -zero_tol {
                 fail bml.core.Error.InvalidConfig { code: 2001 }
             }
-            u[i * n + i] = lam.sqrt()
+            u[i * n + i] = if lam > zero_tol { lam.sqrt() } else { 0.0 }
         } else {
             let alpha = 0.5 * (t[i * n + i] + t[(i + 1) * n + (i + 1)])
             let beta = t[i * n + (i + 1)]
@@ -525,6 +536,9 @@ priv fn mf_sqrtm_quasi_tri(t: [f64], n: u64) -> Vec<f64> fails { bml.core.Error 
                     rhs.push(val)
                 }
             }
+            if psz == 1 && qsz == 1 && u_pp[0] == 0.0 && u_qq[0] == 0.0 && rhs[0].abs() <= zero_tol {
+                rhs[0] = 0.0
+            }
             let sol = mf_solve_small_sylvester(u_pp, psz, u_qq, qsz, rhs)?
             for a in 0..psz {
                 for b in 0..qsz {
@@ -552,11 +566,13 @@ priv fn mf_norm1_minus_eye(s: [f64], n: u64) -> f64 {
     best
 }
 
-/// Principal real matrix square root `X = sqrtm(A)` satisfying `X^2 = A`, computed via
-/// real Schur decomposition and the Bjorck-Hammarling triangular Sylvester recursion.
+/// Principal real matrix square root `X = sqrtm(A)` satisfying `X^2 = A`.
+/// Uses a symmetric `eigh` spectral fast path (`V diag(sqrt(max(lambda, 0))) V^T`) for symmetric
+/// SPD and rank-deficient PSD matrices, and real Schur decomposition with the Bjorck-Hammarling
+/// triangular Sylvester recursion for general non-symmetric matrices.
 /// Fails `InvalidShape` for non-square `a`, `EmptyInput` for `0 x 0`, `NonFinite` for
-/// non-finite entries, and `InvalidConfig { code: 2001 }` when `a` has a negative real
-/// eigenvalue (where no real principal square root exists).
+/// non-finite entries, `Singular` for defective zero Jordan blocks, and `InvalidConfig { code: 2001 }`
+/// when `a` has a negative real eigenvalue (where no real principal square root exists).
 pub fn sqrtm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
     let n = a.rows()
     let acols = a.cols()
@@ -567,6 +583,53 @@ pub fn sqrtm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
         fail bml.core.Error.EmptyInput
     }
     let av = a.to_f64_vec()
+    check_finite(av)?
+    let amax = max_abs(av)
+    if amax == 0.0 {
+        return bml.array.Array.zeros(.F64, n, n)?
+    }
+
+    let sym_tol = 64.0 * 2.220446049250313e-16 * amax
+    let is_sym = true
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if (av[i * n + j] - av[j * n + i]).abs() > sym_tol {
+                is_sym = false
+            }
+        }
+    }
+    if is_sym {
+        let eig = eigh(a)?
+        let evals = eig.values.to_f64_vec()
+        let zero_tol = 128.0 * 2.220446049250313e-16 * amax
+        let sqrt_evals: Vec<f64> = []
+        for i in 0..n {
+            let lam = evals[i]
+            if lam < -zero_tol {
+                fail bml.core.Error.InvalidConfig { code: 2001 }
+            }
+            sqrt_evals.push(if lam > 0.0 { lam.sqrt() } else { 0.0 })
+        }
+        let vv = eig.vectors.to_f64_vec()
+        let vs = std.Vec.filled<f64>(n * n, 0.0)
+        for i in 0..n {
+            let row_base = i * n
+            for j in 0..n {
+                vs[row_base + j] = vv[row_base + j] * sqrt_evals[j]
+            }
+        }
+        let v_scaled = bml.array.Array.from_vec_f64(n, n, move vs)?
+        let raw = v_scaled.matmul_nt(eig.vectors)?
+        let rv = raw.to_f64_vec()
+        let sym_out = std.Vec.filled<f64>(n * n, 0.0)
+        for i in 0..n {
+            for j in 0..n {
+                sym_out[i * n + j] = 0.5 * (rv[i * n + j] + rv[j * n + i])
+            }
+        }
+        return bml.array.Array.from_vec_f64(n, n, move sym_out)?
+    }
+
     let (tv, zv) = mf_schur_core(av, n)?
     let uv = mf_sqrtm_quasi_tri(tv, n)?
     let z = bml.array.Array.from_vec_f64(n, n, move zv)?

@@ -315,6 +315,23 @@ pub fn Vector.sub_scalar(v: Vector, s: f64) -> Vector { vec_scalar_op(v, s, 1) }
 pub fn Vector.mul_scalar(v: Vector, s: f64) -> Vector { vec_scalar_op(v, s, 2) }
 pub fn Vector.div_scalar(v: Vector, s: f64) -> Vector { vec_scalar_op(v, s, 3) }
 
+/// Elementwise exponential `exp(v)` using pure-Blood Cody-Waite FMA SIMD (`exp_f64x4` / `exp_f32x8`).
+pub fn Vector.exp(v: Vector) -> Vector {
+    let n = v.len
+    match v.data {
+        .F64(xs) => {
+            let out = std.Vec.filled<f64>(n, 0.0)
+            exp_f64_into(xs.view_of(), mut out.view_of_mut(), n)
+            Vector { data: Data.F64(move out), len: n }
+        }
+        .F32(xs) => {
+            let out = std.Vec.filled<f32>(n, 0.0f32)
+            exp_f32_into(xs.view_of(), mut out.view_of_mut(), n)
+            Vector { data: Data.F32(move out), len: n }
+        }
+    }
+}
+
 @overflow(wrap)
 pub fn Vector.dot(a: Vector, b: Vector) -> f64 fails { bml.core.Error } {
     if a.len != b.len {
