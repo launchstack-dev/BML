@@ -59,6 +59,9 @@ if [ -f "$root/blood-lint.json" ]; then
 fi
 cp -r "$root/packages/"* "$ws/packages/"
 cp -r "$root/benchmarks/kaggle/blood" "$ws/benchmarks/kaggle/blood"
+if [ -d "$root/benchmarks/micro" ]; then
+  cp -r "$root/benchmarks/micro" "$ws/benchmarks/micro"
+fi
 ln -sfn "$data_src" "$ws/data"
 
 echo "[1/8] Fetch verified official .Blood dependencies and build release binary (--release --opt 3 --lto thin)"

@@ -43,17 +43,44 @@ jobs:
       - name: Check workspace
         run: blood --db /tmp/bml-ci-db check --all-errors
 
+      - name: Check freestanding wasm32-unknown-unknown core & numeric target
+        run: |
+          mkdir -p artifacts
+          if ! command -v wasm-ld >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq lld
+          fi
+          blood --db /tmp/bml-ci-db build bml.micro --target wasm32-unknown-unknown --emit cdylib -o artifacts/bml-wasm-core.wasm
+          blood --db /tmp/bml-ci-db build bml.micro.wasm_core_entry --target wasm32-unknown-unknown --emit ir -o artifacts/bml-wasm-core.ll
+          python3 -c 'b=open("artifacts/bml-wasm-core.wasm","rb").read(8); assert b[:4]==b"\x00asm", f"bad wasm magic: {b!r}"; print("ok: wasm32 cdylib", len(open("artifacts/bml-wasm-core.wasm","rb").read()), "bytes")'
+          grep -rq 'target triple = "wasm32-unknown-unknown"' artifacts/bml-wasm-core.ll
+
       - name: Run pure-Blood and CPU-fallback unit tests
         env:
           BLOOD_RT_SCRUB: "1"
           BLOOD_RT_NOCACHE: "1"
         run: blood --db /tmp/bml-ci-db test
 
-      - name: Lint every workspace member (packages/* and benchmarks/kaggle/blood)
+      - name: Verify opt-in packages/openblas lint, CPU fallback, and optional live dlopen
+        env:
+          BLOOD_RT_SCRUB: "1"
+          BLOOD_RT_NOCACHE: "1"
+        run: |
+          set -o pipefail
+          blood --db /tmp/bml-ci-db lint packages/openblas 2>&1 | tee /tmp/bml-openblas-lint.txt
+          grep -qx "ok: 0 lint findings" /tmp/bml-openblas-lint.txt
+          BML_OPENBLAS_DISABLE=1 blood --db /tmp/bml-ci-db test packages/openblas
+          if ldconfig -p 2>/dev/null | grep -q 'libopenblas\.so\.0'; then
+            blood --db /tmp/bml-ci-db test packages/openblas
+          fi
+
+      - name: Lint every workspace member (packages/*, benchmarks/kaggle/blood, benchmarks/micro)
         run: |
           set -o pipefail
           blood --db /tmp/bml-ci-db lint 2>&1 | tee /tmp/bml-lint.txt
           grep -qx "ok: 0 lint findings" /tmp/bml-lint.txt
+          blood --db /tmp/bml-ci-db lint benchmarks/micro 2>&1 | tee /tmp/bml-micro-lint.txt
+          grep -qx "ok: 0 lint findings" /tmp/bml-micro-lint.txt
 
       - name: Build and run real-dataset examples
         run: |
@@ -61,16 +88,31 @@ jobs:
           blood --db /tmp/bml-ci-db build bml.examples.main -o artifacts/bml-examples
           ./artifacts/bml-examples
 
-      - name: Verify pure-Blood binary link purity
+      - name: Verify pure-Blood binary link purity (sole DT_NEEDED = [libc.so.6])
         run: |
           blood --db /tmp/bml-ci-db build bml.conformance.main -o artifacts/bml-conformance
-          readelf -d artifacts/bml-examples | grep NEEDED | tee /tmp/examples-needed.txt
-          readelf -d artifacts/bml-conformance | grep NEEDED | tee /tmp/conformance-needed.txt
-          ! grep -E "libcuda|libpython|libtorch|libopenblas" /tmp/examples-needed.txt /tmp/conformance-needed.txt
-          test "$(grep -c 'Shared library:' /tmp/examples-needed.txt)" -eq 1
-          test "$(grep -c 'Shared library:' /tmp/conformance-needed.txt)" -eq 1
-          grep -q "\[libc.so.6\]" /tmp/examples-needed.txt
-          grep -q "\[libc.so.6\]" /tmp/conformance-needed.txt
+          blood --db /tmp/bml-ci-db build bml.kaggle_bench.main -o artifacts/bml-kaggle-bench
+          blood --db /tmp/bml-ci-db build bml.micro.main -o artifacts/bml-micro-bench
+          for bin in artifacts/bml-examples artifacts/bml-conformance artifacts/bml-kaggle-bench artifacts/bml-micro-bench; do
+            needed="$(readelf -d "$bin" | grep NEEDED || true)"
+            echo "=== $bin ==="
+            echo "$needed"
+            ! printf '%s\n' "$needed" | grep -E "libcuda|libpython|libtorch|libopenblas"
+            test "$(printf '%s\n' "$needed" | grep -c 'Shared library:')" -eq 1
+            printf '%s\n' "$needed" | grep -q "\[libc.so.6\]"
+          done
+
+      - name: Verify microbenchmark 1T == 4T full-element SHA-256 invariance & Mutant 5 catch
+        run: |
+          BLOOD_THREADS=4 ./artifacts/bml-micro-bench --verify-1t-4t
+          if BLOOD_THREADS=4 ./artifacts/bml-micro-bench --verify-1t-4t --plant-bug thread-drift; then
+            echo "ERROR: Mutant 5 thread-drift was not caught" >&2
+            exit 1
+          fi
+          if BLOOD_THREADS=4 ./artifacts/bml-micro-bench --verify-1t-4t --plant-bug hash-mismatch; then
+            echo "ERROR: Mutant 5 hash-mismatch was not caught" >&2
+            exit 1
+          fi
 
       - name: Replay oracle conformance suite
         run: |

@@ -1,0 +1,226 @@
+namespace bml.micro
+
+// Native Blood 0.0.26 `std.perf.Bencher` microbenchmark suite.
+// Run via: `blood bench benchmarks/micro` (or `--json --samples 10`).
+// Every `bench_*` returns the leading 64 bits of the full-element IEEE-754 SHA-256
+// digest so dead-code elimination cannot bypass any element computation.
+
+priv fn trap_core_error(e: bml.core.Error) -> u64 {
+    let _ = e
+    assert false
+    0u64
+}
+
+priv fn run_bench_matmul_f64_128(mut b: std.perf.Bencher) -> u64 fails { bml.core.Error } {
+    let a = gen_f64_matrix(101, 128, 128, 0.0)?
+    let mat_b = gen_f64_matrix(102, 128, 128, 0.0)?
+    b.set_bytes_per_iter(128u64 * 128u64 * 8u64 * 3u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let c = a.matmul(mat_b)?
+        let h = digest_prefix_u64(sha256_array_raw(c, false))
+        acc = acc.wrapping_add(h.black_box())
+    }
+    acc
+}
+
+/// Native `blood bench`: 128x128 f64 BLIS GEMM.
+pub fn bench_matmul_f64_128(mut b: std.perf.Bencher) -> u64 {
+    try { run_bench_matmul_f64_128(mut b)? } catch { e => trap_core_error(e) }
+}
+
+priv fn run_bench_matmul_f32x8_128(mut b: std.perf.Bencher) -> u64 fails { bml.core.Error } {
+    let a = gen_f32_matrix(103, 128, 128)?
+    let mat_b = gen_f32_matrix(104, 128, 128)?
+    b.set_bytes_per_iter(128u64 * 128u64 * 4u64 * 3u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let c = a.matmul(mat_b)?
+        let h = digest_prefix_u64(sha256_array_raw(c, false))
+        acc = acc.wrapping_add(h.black_box())
+    }
+    acc
+}
+
+/// Native `blood bench`: 128x128 f32x8 SIMD GEMM.
+pub fn bench_matmul_f32x8_128(mut b: std.perf.Bencher) -> u64 {
+    try { run_bench_matmul_f32x8_128(mut b)? } catch { e => trap_core_error(e) }
+}
+
+priv fn run_bench_matmul_f64_256(mut b: std.perf.Bencher) -> u64 fails { bml.core.Error } {
+    let a = gen_f64_matrix(201, 256, 256, 0.0)?
+    let mat_b = gen_f64_matrix(202, 256, 256, 0.0)?
+    b.set_bytes_per_iter(256u64 * 256u64 * 8u64 * 3u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let c = a.matmul(mat_b)?
+        let h = digest_prefix_u64(sha256_array_raw(c, false))
+        acc = acc.wrapping_add(h.black_box())
+    }
+    acc
+}
+
+/// Native `blood bench`: 256x256 f64 BLIS GEMM.
+pub fn bench_matmul_f64_256(mut b: std.perf.Bencher) -> u64 {
+    try { run_bench_matmul_f64_256(mut b)? } catch { e => trap_core_error(e) }
+}
+
+priv fn run_bench_matmul_f32x8_256(mut b: std.perf.Bencher) -> u64 fails { bml.core.Error } {
+    let a = gen_f32_matrix(203, 256, 256)?
+    let mat_b = gen_f32_matrix(204, 256, 256)?
+    b.set_bytes_per_iter(256u64 * 256u64 * 4u64 * 3u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let c = a.matmul(mat_b)?
+        let h = digest_prefix_u64(sha256_array_raw(c, false))
+        acc = acc.wrapping_add(h.black_box())
+    }
+    acc
+}
+
+/// Native `blood bench`: 256x256 f32x8 SIMD GEMM.
+pub fn bench_matmul_f32x8_256(mut b: std.perf.Bencher) -> u64 {
+    try { run_bench_matmul_f32x8_256(mut b)? } catch { e => trap_core_error(e) }
+}
+
+priv fn run_bench_linalg_cholesky_64(mut b: std.perf.Bencher) -> u64 fails { bml.core.Error } {
+    let m = gen_spd_matrix(601, 64, 32.0)?
+    b.set_bytes_per_iter(64u64 * 64u64 * 8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let l = bml.linalg.cholesky(m)?
+        let h = digest_prefix_u64(sha256_array_raw(l, false))
+        acc = acc.wrapping_add(h.black_box())
+    }
+    acc
+}
+
+/// Native `blood bench`: 64x64 SPD Cholesky factorization.
+pub fn bench_linalg_cholesky_64(mut b: std.perf.Bencher) -> u64 {
+    try { run_bench_linalg_cholesky_64(mut b)? } catch { e => trap_core_error(e) }
+}
+
+priv fn run_bench_linalg_lu_64(mut b: std.perf.Bencher) -> u64 fails { bml.core.Error } {
+    let m = gen_f64_matrix(602, 64, 64, 8.0)?
+    b.set_bytes_per_iter(64u64 * 64u64 * 8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let (_, _, u) = bml.linalg.lu(m)?
+        let h = digest_prefix_u64(sha256_array_raw(u, false))
+        acc = acc.wrapping_add(h.black_box())
+    }
+    acc
+}
+
+/// Native `blood bench`: 64x64 partial-pivoting LU factorization.
+pub fn bench_linalg_lu_64(mut b: std.perf.Bencher) -> u64 {
+    try { run_bench_linalg_lu_64(mut b)? } catch { e => trap_core_error(e) }
+}
+
+priv fn run_bench_linalg_eigh_32(mut b: std.perf.Bencher) -> u64 fails { bml.core.Error } {
+    let m = gen_spd_matrix(603, 32, 16.0)?
+    b.set_bytes_per_iter(32u64 * 32u64 * 8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let eig = bml.linalg.eigh(m)?
+        let h = digest_prefix_u64(sha256_array_raw(eig.vectors, false))
+        acc = acc.wrapping_add(h.black_box())
+    }
+    acc
+}
+
+/// Native `blood bench`: 32x32 symmetric eigendecomposition (`eigh`).
+pub fn bench_linalg_eigh_32(mut b: std.perf.Bencher) -> u64 {
+    try { run_bench_linalg_eigh_32(mut b)? } catch { e => trap_core_error(e) }
+}
+
+priv fn run_bench_linalg_svd_32(mut b: std.perf.Bencher) -> u64 fails { bml.core.Error } {
+    let m = gen_f64_matrix(604, 32, 32, 4.0)?
+    b.set_bytes_per_iter(32u64 * 32u64 * 8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let f = bml.linalg.svd(m)?
+        let h = digest_prefix_u64(sha256_f64_raw(f.s.to_f64_vec(), false))
+        acc = acc.wrapping_add(h.black_box())
+    }
+    acc
+}
+
+/// Native `blood bench`: 32x32 SVD.
+pub fn bench_linalg_svd_32(mut b: std.perf.Bencher) -> u64 {
+    try { run_bench_linalg_svd_32(mut b)? } catch { e => trap_core_error(e) }
+}
+
+priv fn run_bench_sci_fft_4096(mut b: std.perf.Bencher) -> u64 fails { bml.core.Error } {
+    let v = bml.array.Vector.from_vec_f64(gen_f64_vec(4096, 4096, 1.0))
+    b.set_bytes_per_iter(4096u64 * 8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        let spec = bml.sci.fft(v)?
+        let d = sha256_complex(spec, false)
+        let h = std.bytes.of_str(d)[0].to_u64()
+        acc = acc.wrapping_add(h.black_box())
+    }
+    acc
+}
+
+/// Native `blood bench`: 4096-point real FFT (`bml.sci.fft`).
+pub fn bench_sci_fft_4096(mut b: std.perf.Bencher) -> u64 {
+    try { run_bench_sci_fft_4096(mut b)? } catch { e => trap_core_error(e) }
+}
+
+priv fn run_bench_ml_hgb_256x8(mut b: std.perf.Bencher) -> u64 fails { bml.core.Error } {
+    let (x, y) = gen_hgb_dataset(750, 256, 8)?
+    let model = bml.ml.HistGradientBoostingRegressor {
+        loss: .SquaredError,
+        n_estimators: 20,
+        learning_rate: 0.1,
+        max_leaves: 15,
+        max_depth: 5,
+        max_bins: 255,
+        l2_regularization: 1.0,
+        min_samples_leaf: 8,
+        min_hessian_leaf: 1e-3,
+        min_split_gain: 0.0,
+        subsample: 1.0,
+        colsample_bytree: 1.0,
+        validation_fraction: 0.0,
+        n_iter_no_change: 0,
+        tol: 1e-7,
+        seed: 42,
+    }
+    let acc: u64 = 0u64
+    while b.step() {
+        let fit = model.fit(x, y)?
+        let pred = fit.predict(x)?
+        let h = digest_prefix_u64(sha256_f64_raw(pred.to_f64_vec(), false))
+        acc = acc.wrapping_add(h.black_box())
+    }
+    acc
+}
+
+/// Native `blood bench`: HistGradientBoostingRegressor fit+predict (256x8, 20 trees).
+pub fn bench_ml_hgb_256x8(mut b: std.perf.Bencher) -> u64 {
+    try { run_bench_ml_hgb_256x8(mut b)? } catch { e => trap_core_error(e) }
+}
+
+priv fn run_bench_torch_mlp_step(mut b: std.perf.Bencher) -> u64 fails { bml.core.Error } {
+    let x = gen_f64_matrix(901, 64, 16, 0.0)?
+    let yv: Vec<f64> = []
+    for i in 0..64u64 {
+        yv.push(if x.get(i, 0)? > 0.0 { 1.0 } else { 0.0 })
+    }
+    let y = bml.array.Array.from_vec_f64(64, 1, move yv)?
+    let acc: u64 = 0u64
+    while b.step() {
+        let (d, _) = run_torch_mlp_step(x, y, false)?
+        let h = std.bytes.of_str(d)[0].to_u64()
+        acc = acc.wrapping_add(h.black_box())
+    }
+    acc
+}
+
+/// Native `blood bench`: `bml.torch.Mlp` forward + backward + SGD step (64x16->32->1).
+pub fn bench_torch_mlp_step(mut b: std.perf.Bencher) -> u64 {
+    try { run_bench_torch_mlp_step(mut b)? } catch { e => trap_core_error(e) }
+}

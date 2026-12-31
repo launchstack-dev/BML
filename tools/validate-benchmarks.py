@@ -1,12 +1,20 @@
 #!/usr/bin/env python3
-"""Receipt-to-Markdown validator and deterministic table renderer for Kaggle benchmarks.
+"""Receipt-to-Markdown validator and deterministic table renderer for BML benchmarks.
 
-Verifies `artifacts/kaggle-benchmarks-raw.json` invariants (zero-leakage proof,
-DT_NEEDED == [libc.so.6], BLOOD_THREADS 1T == 4T bit-equality, all 6 KPI score
-thresholds, strict ensemble dominance over every constituent model, Huber parity,
-full prediction SHA-256 digests, paired bootstrap 95% confidence intervals, and
-ABBA interleaving) and checks Markdown documentation (`docs/kaggle-benchmarks.md`
-or `--doc`) for `0` hand-typed numerical drift against the JSON receipt.
+Verifies:
+1. `artifacts/kaggle-benchmarks-raw.json` invariants (zero-leakage proof,
+   DT_NEEDED == [libc.so.6], BLOOD_THREADS 1T == 4T bit-equality, all 6 KPI score
+   thresholds, strict ensemble dominance, Huber parity, full prediction SHA-256
+   digests, paired bootstrap 95% CIs, ABBA interleaving) and 0 Markdown drift in
+   `docs/kaggle-benchmarks.md`.
+2. `artifacts/benchmarks-raw.json` (`bml.benchmarks.v2`): 1T == 4T full-element
+   IEEE-754 SHA-256 bit-equality, DT_NEEDED == [libc.so.6], full-element digests
+   on every microbenchmark row, and optional generated block sync in `docs/benchmarks.md`.
+3. `artifacts/gpu-benchmarks-raw.json`: live zero-PCIe training proof
+   (`pci_step_transfers == 0`, `zero_pcie_steps.pass == true`), finite metrics,
+   and optional generated block sync in `docs/gpu-benchmarks.md`.
+4. SVG freshness across `docs/plots/*.svg` (rejects stale hardcoded strings or
+   outdated Blood version/count mismatches relative to active receipts).
 """
 
 from __future__ import annotations
@@ -22,9 +30,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_RECEIPT = ROOT / "artifacts" / "kaggle-benchmarks-raw.json"
 DEFAULT_DOC = ROOT / "docs" / "kaggle-benchmarks.md"
+DEFAULT_BENCH_RECEIPT = ROOT / "artifacts" / "benchmarks-raw.json"
+DEFAULT_BENCH_DOC = ROOT / "docs" / "benchmarks.md"
+DEFAULT_GPU_RECEIPT = ROOT / "artifacts" / "gpu-benchmarks-raw.json"
+DEFAULT_GPU_DOC = ROOT / "docs" / "gpu-benchmarks.md"
+DEFAULT_PLOTS_DIR = ROOT / "docs" / "plots"
 
 BEGIN_MARKER = "<!-- BEGIN_GENERATED_KAGGLE_RECEIPT_SUMMARY -->"
 END_MARKER = "<!-- END_GENERATED_KAGGLE_RECEIPT_SUMMARY -->"
+BEGIN_MICRO_MARKER = "<!-- BEGIN_GENERATED_MICROBENCH_RECEIPT_SUMMARY -->"
+END_MICRO_MARKER = "<!-- END_GENERATED_MICROBENCH_RECEIPT_SUMMARY -->"
+BEGIN_GPU_MARKER = "<!-- BEGIN_GENERATED_GPU_RECEIPT_SUMMARY -->"
+END_GPU_MARKER = "<!-- END_GENERATED_GPU_RECEIPT_SUMMARY -->"
+
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def index_metrics(doc: dict) -> dict[tuple[str, str], float]:
@@ -41,20 +60,17 @@ def validate_receipt(receipt: dict) -> list[str]:
     if receipt.get("schema") != "bml.kaggle_benchmarks_report.v1":
         errors.append(f"unexpected schema: {receipt.get('schema')!r}")
 
-    # 1. Pure-Blood linkage gate: sole DT_NEEDED = [libc.so.6]
     env = receipt.get("environment", {})
     needed = env.get("dt_needed", [])
     if needed != ["libc.so.6"]:
         errors.append(f"DT_NEEDED gate failed: expected ['libc.so.6'], got {needed!r}")
 
-    # 2. Thread-count bit-invariance gate (1T == 4T)
     inv = receipt.get("invariance", {})
     if not inv.get("pass", False):
         errors.append("thread-count invariance gate failed (invariance.pass != true)")
     if not inv.get("t1") or inv.get("t1") != inv.get("t4"):
         errors.append(f"BLOOD_THREADS=1 vs BLOOD_THREADS=4 mismatch: t1={inv.get('t1')!r} t4={inv.get('t4')!r}")
 
-    # 3. Executable zero-leakage perturbation invariance proof
     zl = receipt.get("zero_leakage", {})
     if not zl.get("pass", False):
         errors.append("zero-leakage perturbation invariance gate failed (zero_leakage.pass != true)")
@@ -63,12 +79,10 @@ def validate_receipt(receipt: dict) -> list[str]:
         if not cz.get("pass", False) or cz.get("weight_bit_diffs", 1) != 0 or cz.get("val_tail_bit_diffs", 1) != 0:
             errors.append(f"zero-leakage failed on {case_name}: {cz!r}")
 
-    # 4. ABBA interleaved ordering receipt
     abba = receipt.get("abba", {})
     if abba.get("order") != "ABBA" or int(abba.get("rounds", 0)) < 1:
         errors.append(f"missing ABBA interleaved ordering metadata: {abba!r}")
 
-    # 5. Extract BML & Python metrics
     bml_m = index_metrics(receipt.get("bml", {}))
     py_m: dict[tuple[str, str], float] = {}
     for sub in receipt.get("python", {}).values():
@@ -82,15 +96,12 @@ def validate_receipt(receipt: dict) -> list[str]:
             return float("nan")
         return val
 
-    # 6. Mandatory Wave P1 KPI thresholds & strict blend dominance
-    # 6a. vision_digits: 5000 / 1000, val_accuracy >= 0.985
     if req_bml("vision_digits", "train_rows") != 5000.0 or req_bml("vision_digits", "val_rows") != 1000.0:
         errors.append("vision_digits must use stratified 5,000 train / 1,000 val split")
     vd_acc = req_bml("vision_digits", "val_accuracy")
     if vd_acc < 0.985:
         errors.append(f"vision_digits.val_accuracy {vd_acc:.6f} < 0.985 KPI floor")
 
-    # 6b. audio_fsdd: 6 LOSO folds, 3000 OOF clips, accuracy >= 0.900, train loss >= 0.02, blend > constituents
     if req_bml("audio_fsdd", "test_clips") != 3000.0:
         errors.append(f"audio_fsdd.test_clips must be 3000 (6-fold LOSO OOF), got {bml_m.get(('audio_fsdd', 'test_clips'))}")
     ad_loss = req_bml("audio_fsdd", "conv1d_final_loss")
@@ -105,7 +116,6 @@ def validate_receipt(receipt: dict) -> list[str]:
     if not (ad_bl > max(ad_lr, ad_hgb, ad_c1)):
         errors.append(f"audio_fsdd blend_acc ({ad_bl:.6f}) did not strictly beat max constituent ({max(ad_lr, ad_hgb, ad_c1):.6f})")
 
-    # 6c. bike_sharing: 9519 / 1367, blend_rmsle <= 0.340, strictly beats all constituents
     if req_bml("bike_sharing", "train_rows") != 9519.0 or req_bml("bike_sharing", "val_rows") != 1367.0:
         errors.append("bike_sharing must use 9,519 / 1,367 Q4-2012 chronological split")
     bk_const = [req_bml("bike_sharing", k) for k in ("ols_rmsle", "rf_rmsle", "gbr_rmsle", "mlp_rmsle")]
@@ -115,7 +125,6 @@ def validate_receipt(receipt: dict) -> list[str]:
     if not (bk_bl < min(bk_const)):
         errors.append(f"bike_sharing.blend_rmsle ({bk_bl:.6f}) did not strictly beat min constituent ({min(bk_const):.6f})")
 
-    # 6d. march_mania: val_rows == 802, blend_brier <= 0.188, strictly beats all constituents
     if req_bml("march_mania", "val_rows") != 802.0:
         errors.append(f"march_mania.val_rows must be 802, got {bml_m.get(('march_mania', 'val_rows'))}")
     mm_const = [req_bml("march_mania", k) for k in ("seed_lr_brier", "sm_logit_brier", "lr_brier", "hgb_brier", "mlp_brier")]
@@ -125,7 +134,6 @@ def validate_receipt(receipt: dict) -> list[str]:
     if not (mm_bl < min(mm_const)):
         errors.append(f"march_mania.blend_brier ({mm_bl:.6f}) did not strictly beat min constituent ({min(mm_const):.6f})")
 
-    # 6e. house_prices: untouched 1460 rows, blend_rmsle <= 0.122, strictly beats all constituents, huber parity <= 5e-3
     if req_bml("house_prices", "rows") != 1460.0:
         errors.append(f"house_prices.rows must be 1460 (untouched validation), got {bml_m.get(('house_prices', 'rows'))}")
     hp_const = [req_bml("house_prices", k) for k in ("ridge_rmsle", "lasso_rmsle", "enet_rmsle", "huber_rmsle", "gbr_rmsle")]
@@ -138,7 +146,6 @@ def validate_receipt(receipt: dict) -> list[str]:
     if py_huber is None or abs(req_bml("house_prices", "huber_rmsle") - py_huber) > 5e-3:
         errors.append(f"house_prices.huber_rmsle parity > 5e-3: bml={bml_m.get(('house_prices', 'huber_rmsle'))} py={py_huber}")
 
-    # 6f. titanic: 891 rows, blend_auc >= 0.875, strictly beats all constituents
     if req_bml("titanic", "rows") != 891.0:
         errors.append(f"titanic.rows must be 891, got {bml_m.get(('titanic', 'rows'))}")
     ti_const = [req_bml("titanic", k) for k in ("lr_auc", "svm_auc", "rf_auc", "hgb_auc", "mlp_auc")]
@@ -148,7 +155,6 @@ def validate_receipt(receipt: dict) -> list[str]:
     if not (ti_bl > max(ti_const)):
         errors.append(f"titanic.blend_auc ({ti_bl:.6f}) did not strictly beat max constituent ({max(ti_const):.6f})")
 
-    # 7. Parity checks, prediction SHA-256 digests, and paired bootstrap 95% CIs
     for chk in receipt.get("parity_checks", []):
         if not chk.get("pass", False):
             errors.append(f"parity_check failed: {chk!r}")
@@ -158,7 +164,7 @@ def validate_receipt(receipt: dict) -> list[str]:
         cd = digests.get(case_name, {})
         b_sha = cd.get("bml_sha256", "")
         p_sha = cd.get("python_sha256", "")
-        if not (isinstance(b_sha, str) and len(b_sha) == 64 and isinstance(p_sha, str) and len(p_sha) == 64):
+        if not (isinstance(b_sha, str) and HEX64_RE.match(b_sha) and isinstance(p_sha, str) and HEX64_RE.match(p_sha)):
             errors.append(f"missing/invalid prediction SHA-256 digest for {case_name}: {cd!r}")
 
     boot = receipt.get("paired_bootstrap_cis", [])
@@ -168,6 +174,133 @@ def validate_receipt(receipt: dict) -> list[str]:
         dc = entry.get("delta_bml_minus_py", {})
         if not (dc.get("low") is not None and dc.get("high") is not None and dc["low"] <= dc["mean"] <= dc["high"]):
             errors.append(f"malformed paired bootstrap CI: {entry!r}")
+
+    return errors
+
+
+def validate_microbench_receipt(bench: dict) -> list[str]:
+    errors: list[str] = []
+    if bench.get("schema") != "bml.benchmarks.v2":
+        errors.append(f"benchmarks-raw.json schema expected 'bml.benchmarks.v2', got {bench.get('schema')!r}")
+
+    env = bench.get("environment", {})
+    needed = env.get("dt_needed", [])
+    if needed != ["libc.so.6"]:
+        errors.append(f"microbench DT_NEEDED gate failed: expected ['libc.so.6'], got {needed!r}")
+
+    inv = bench.get("invariance_1t_4t", {})
+    if not inv.get("pass", False):
+        errors.append("microbench 1T == 4T invariance gate failed (invariance_1t_4t.pass != true)")
+    checks = inv.get("checks", [])
+    if len(checks) < 3:
+        errors.append(f"expected >= 3 1T == 4T SHA-256 invariance checks, found {len(checks)}")
+    for chk in checks:
+        s1 = chk.get("sha256_1t", "")
+        s4 = chk.get("sha256_4t", "")
+        if not chk.get("pass", False) or not HEX64_RE.match(str(s1)) or s1 != s4:
+            errors.append(f"1T == 4T full-element SHA-256 check failed on {chk.get('name')!r}: 1T={s1!r} 4T={s4!r}")
+        if int(chk.get("element_count", 0)) <= 0:
+            errors.append(f"invalid element_count on invariance check {chk.get('name')!r}")
+
+    cp_inv = bench.get("cross_process_invariance", {})
+    if cp_inv:
+        if not cp_inv.get("pass", False) or not cp_inv.get("t1") or cp_inv.get("t1") != cp_inv.get("t4"):
+            errors.append(f"cross-process microbench invariance failed: {cp_inv!r}")
+
+    rows = bench.get("results", [])
+    if len(rows) < 10:
+        errors.append(f"expected >= 10 microbenchmark result rows, found {len(rows)}")
+    for r in rows:
+        sha = str(r.get("sha256", ""))
+        if not HEX64_RE.match(sha):
+            errors.append(f"missing/invalid full-element SHA-256 on microbench row {r.get('name')!r}: {sha!r}")
+        if int(r.get("element_count", 0)) <= 0:
+            errors.append(f"missing element_count on microbench row {r.get('name')!r}")
+        for k in ("median_ms", "p95_ms", "min_ms", "max_ms"):
+            if not math.isfinite(float(r.get(k, float("nan")))):
+                errors.append(f"non-finite {k} on microbench row {r.get('name')!r}")
+
+    # Verify paired 1T vs 4T rows in results match SHA-256 bit-for-bit
+    r1_map = {(r["name"].replace("_1t", ""), r["shape"], r["dtype"]): r for r in rows if r["name"].endswith("_1t")}
+    for r4 in rows:
+        if r4["name"].endswith("_4t"):
+            key = (r4["name"].replace("_4t", ""), r4["shape"], r4["dtype"])
+            r1 = r1_map.get(key)
+            if r1 is None or r1["sha256"] != r4["sha256"]:
+                errors.append(f"1T vs 4T result row SHA-256 mismatch for {key}")
+
+    return errors
+
+
+def validate_gpu_receipt(gpu: dict) -> list[str]:
+    errors: list[str] = []
+    if gpu.get("schema") not in ("bml.gpu_benchmarks.v2", "bml.gpu_benchmarks.v3"):
+        errors.append(f"unexpected gpu receipt schema: {gpu.get('schema')!r}")
+
+    if "pci_step_transfers" not in gpu:
+        errors.append("gpu-benchmarks-raw.json missing top-level pci_step_transfers field")
+    elif int(gpu["pci_step_transfers"]) != 0:
+        errors.append(f"GPU zero-PCIe gate failed: pci_step_transfers={gpu['pci_step_transfers']} != 0")
+
+    zpcie = gpu.get("zero_pcie_steps", {})
+    if not zpcie.get("pass", False):
+        errors.append(f"GPU zero_pcie_steps gate failed: {zpcie!r}")
+    for fld in ("cnn_h2d", "cnn_d2h", "sdpa_h2d", "sdpa_d2h"):
+        if int(zpcie.get(fld, -1)) != 0:
+            errors.append(f"GPU zero-PCIe field {fld}={zpcie.get(fld)!r} != 0")
+
+    ag_rows = [r for r in gpu.get("results", []) if r.get("workload") == "gpu_autograd_zero_pcie"]
+    if len(ag_rows) < 2:
+        errors.append(f"expected >= 2 gpu_autograd_zero_pcie rows (CNN + SDPA), found {len(ag_rows)}")
+    for r in gpu.get("results", []):
+        for k in ("median_ms", "p95_ms", "min_ms", "max_ms"):
+            if not math.isfinite(float(r.get(k, float("nan")))):
+                errors.append(f"non-finite {k} on GPU row {r.get('workload')}/{r.get('dtype')}")
+
+    return errors
+
+
+def validate_svgs(plots_dir: Path, kaggle: dict | None, bench: dict | None, gpu: dict | None) -> list[str]:
+    errors: list[str] = []
+    if not plots_dir.exists():
+        return [f"missing plots directory: {plots_dir}"]
+
+    expected_svgs = [
+        "kaggle_speedup_diverging.svg",
+        "kaggle_latency_range.svg",
+        "kaggle_score_parity.svg",
+        "numerical_parity_precision.svg",
+        "microbench_cpu_vs_gpu.svg",
+        "conformance_kpi_coverage.svg",
+        "gpu_ptx_vs_cpu_scaling.svg",
+        "gpu_tensorcore_precisions.svg",
+        "blood_nvptx64_kernels.svg",
+    ]
+    banned_stale = [
+        "idle WSL2 host (warmup=1, samples=5; SVM 0/3)",
+        "496 / 496",
+        "477 pure + 19 bml.gpu",
+    ]
+
+    active_bv = ""
+    for src in (kaggle, bench, gpu):
+        if isinstance(src, dict):
+            bv = str(src.get("environment", {}).get("blood_version", ""))
+            if bv:
+                active_bv = bv.split("(", 1)[0].strip()
+                break
+
+    for name in expected_svgs:
+        p = plots_dir / name
+        if not p.exists():
+            errors.append(f"missing SVG plot: {p}")
+            continue
+        txt = p.read_text(encoding="utf-8")
+        for stale in banned_stale:
+            if stale in txt:
+                errors.append(f"stale hardcoded text {stale!r} found in {p.name}; regenerate with tools/generate-benchmark-plots.py")
+        if active_bv and "0.0.26" in active_bv and "blood 0.0.25" in txt:
+            errors.append(f"stale 'blood 0.0.25' string found in {p.name} while active receipt is {active_bv!r}")
 
     return errors
 
@@ -246,40 +379,102 @@ def render_receipt_block(receipt: dict, receipt_sha256: str) -> str:
     return "\n".join(lines)
 
 
-def check_or_update_doc(doc_path: Path, expected_block: str, receipt: dict, receipt_sha: str, update: bool) -> list[str]:
+def render_microbench_block(bench: dict, bench_sha: str) -> str:
+    env = bench.get("environment", {})
+    inv = bench.get("invariance_1t_4t", {})
+    py_map = {(r["name"], r["shape"], r["dtype"]): r for r in bench.get("python_oracle_results", [])}
+    lines = [
+        BEGIN_MICRO_MARKER,
+        "## Receipt-verified microbenchmark & 1T == 4T SHA-256 summary",
+        "",
+        f"- **Receipt SHA-256**: `{bench_sha}`",
+        f"- **Blood compiler**: `{env.get('blood_version', 'unknown')}` (`DT_NEEDED = {env.get('dt_needed', [])}`)",
+        f"- **CPU**: `{env.get('cpu', 'unknown')}` | **ABBA**: `{bench.get('abba', {}).get('order', 'n/a')}`",
+        f"- **Full-element `1T == 4T` SHA-256 invariance**: `pass={inv.get('pass')}` (`{len(inv.get('checks', []))}` checks, `0` bit diffs)",
+        "",
+        "| Kernel | Shape | Dtype | Threads | Median (ms) | p95 (ms) | Python (ms) | Full-Element SHA-256 |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for r in bench.get("results", []):
+        pr = py_map.get((r["name"], r["shape"], r["dtype"]))
+        py_s = f"`{float(pr['median_ms']):.3f}`" if pr is not None else "`n/a`"
+        lines.append(
+            f"| `{r['name']}` | `{r['shape']}` | `{r['dtype']}` | `{r.get('threads', 1)}` | "
+            f"`{float(r['median_ms']):.3f}` | `{float(r['p95_ms']):.3f}` | {py_s} | `{str(r.get('sha256', ''))[:16]}` |"
+        )
+    lines.append(END_MICRO_MARKER)
+    return "\n".join(lines)
+
+
+def render_gpu_block(gpu: dict, gpu_sha: str) -> str:
+    env = gpu.get("environment", {})
+    z = gpu.get("zero_pcie_steps", {})
+    lines = [
+        BEGIN_GPU_MARKER,
+        "## Receipt-verified live GPU & zero-PCIe summary",
+        "",
+        f"- **Receipt SHA-256**: `{gpu_sha}`",
+        f"- **Device**: `{gpu.get('cuda_device', 'unknown')}` (`sm_{str(gpu.get('cuda_compute_cap', '')).replace('.', '')}`, `{gpu.get('cuda_sm_count', 0)}` SMs)",
+        f"- **Blood compiler**: `{env.get('blood_version', 'unknown')}`",
+        f"- **Zero-PCIe training steps**: `pass={z.get('pass')}`, `pci_step_transfers={gpu.get('pci_step_transfers')}` (`cnn_h2d={z.get('cnn_h2d')}`, `cnn_d2h={z.get('cnn_d2h')}`, `sdpa_h2d={z.get('sdpa_h2d')}`, `sdpa_d2h={z.get('sdpa_d2h')}`)",
+        "",
+        "| Workload | Mode | Shape | Dtype | Median (ms) | GFLOP/s | Max abs err |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: |",
+    ]
+    for r in gpu.get("results", []):
+        if r.get("workload") in ("gpu_autograd_zero_pcie", "gemm") and (r.get("workload") == "gpu_autograd_zero_pcie" or r.get("shape") == "1024x1024@1024x1024"):
+            lines.append(
+                f"| `{r['workload']}` | `{r['mode']}` | `{r['shape']}` | `{r['dtype']}` | "
+                f"`{float(r['median_ms']):.3f}` | `{float(r.get('gflops', 0.0)):.1f}` | `{float(r.get('max_abs_err', 0.0)):.2e}` |"
+            )
+    lines.append(END_GPU_MARKER)
+    return "\n".join(lines)
+
+
+def check_or_update_marked_block(
+    doc_path: Path,
+    begin_marker: str,
+    end_marker: str,
+    expected_block: str,
+    receipt_rel: str,
+    receipt_sha: str,
+    update: bool,
+    require_markers: bool,
+    default_title: str,
+) -> list[str]:
     errors: list[str] = []
     if not doc_path.exists():
         if update:
             doc_path.parent.mkdir(parents=True, exist_ok=True)
-            doc_path.write_text("# Kaggle competition end-to-end benchmarks\n\n" + expected_block + "\n", encoding="utf-8")
+            doc_path.write_text(f"# {default_title}\n\n" + expected_block + "\n", encoding="utf-8")
             return []
-        return [f"missing Markdown document: {doc_path}"]
+        return [f"missing Markdown document: {doc_path}"] if require_markers else []
 
     text = doc_path.read_text(encoding="utf-8")
     if update:
-        if BEGIN_MARKER in text and END_MARKER in text:
-            pattern = re.compile(re.escape(BEGIN_MARKER) + r".*?" + re.escape(END_MARKER), re.DOTALL)
+        if begin_marker in text and end_marker in text:
+            pattern = re.compile(re.escape(begin_marker) + r".*?" + re.escape(end_marker), re.DOTALL)
             new_text = pattern.sub(expected_block, text, count=1)
         else:
             new_text = text.rstrip() + "\n\n" + expected_block + "\n"
-        # Also refresh artifact SHA-256 line if present in doc
         new_text = re.sub(
-            r"(`artifacts/kaggle-benchmarks-raw\.json`:\s*`)[0-9a-f]{64}(`)",
+            rf"(`{re.escape(receipt_rel)}`:\s*`)[0-9a-f]{{64}}(`)",
             rf"\g<1>{receipt_sha}\2",
             new_text,
         )
         doc_path.write_text(new_text, encoding="utf-8")
         return []
 
-    if BEGIN_MARKER not in text or END_MARKER not in text:
-        errors.append(
-            f"{doc_path} is missing generated receipt block markers ({BEGIN_MARKER} .. {END_MARKER}); "
-            "run `python3 tools/validate-benchmarks.py --update` to eliminate hand-typed drift"
-        )
+    if begin_marker not in text or end_marker not in text:
+        if require_markers:
+            errors.append(
+                f"{doc_path} is missing generated receipt block markers ({begin_marker} .. {end_marker}); "
+                "run `python3 tools/validate-benchmarks.py --update` to eliminate hand-typed drift"
+            )
         return errors
 
-    start = text.index(BEGIN_MARKER)
-    end = text.index(END_MARKER) + len(END_MARKER)
+    start = text.index(begin_marker)
+    end = text.index(end_marker) + len(end_marker)
     actual_block = text[start:end]
     if actual_block != expected_block:
         act_lines = actual_block.splitlines()
@@ -291,20 +486,29 @@ def check_or_update_doc(doc_path: Path, expected_block: str, receipt: dict, rece
         if len(act_lines) != len(exp_lines):
             errors.append(f"Markdown line-count drift in {doc_path}: doc={len(act_lines)} vs receipt={len(exp_lines)}")
 
-    m_sha = re.search(r"`artifacts/kaggle-benchmarks-raw\.json`:\s*`([0-9a-f]{64})`", text)
+    m_sha = re.search(rf"`{re.escape(receipt_rel)}`:\s*`([0-9a-f]{{64}})`", text)
     if m_sha and m_sha.group(1) != receipt_sha:
-        errors.append(f"stale artifacts/kaggle-benchmarks-raw.json SHA-256 in {doc_path}: {m_sha.group(1)} != {receipt_sha}")
+        errors.append(f"stale {receipt_rel} SHA-256 in {doc_path}: {m_sha.group(1)} != {receipt_sha}")
 
     return errors
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Validate Kaggle benchmark JSON receipts and Markdown docs for 0 drift.")
+    ap = argparse.ArgumentParser(description="Validate BML benchmark JSON receipts, Markdown docs, and SVGs for 0 drift.")
     ap.add_argument("--receipt", type=Path, default=DEFAULT_RECEIPT)
     ap.add_argument("--doc", type=Path, default=DEFAULT_DOC)
+    ap.add_argument("--bench-receipt", type=Path, default=DEFAULT_BENCH_RECEIPT)
+    ap.add_argument("--bench-doc", type=Path, default=DEFAULT_BENCH_DOC)
+    ap.add_argument("--gpu-receipt", type=Path, default=DEFAULT_GPU_RECEIPT)
+    ap.add_argument("--gpu-doc", type=Path, default=DEFAULT_GPU_DOC)
+    ap.add_argument("--plots-dir", type=Path, default=DEFAULT_PLOTS_DIR)
     ap.add_argument("--check", action="store_true", help="Verify receipt gates and 0 Markdown drift")
-    ap.add_argument("--update", action="store_true", help="Deterministically update Markdown doc from receipt")
-    ap.add_argument("--receipt-only", action="store_true", help="Verify receipt KPI/leakage/blend/parity gates only")
+    ap.add_argument("--update", action="store_true", help="Deterministically update Markdown doc(s) from receipts")
+    ap.add_argument("--receipt-only", action="store_true", help="Verify receipt gates only (skip Markdown & SVG checks)")
+    ap.add_argument("--check-micro", action="store_true", help="Require v2 microbench receipt validation")
+    ap.add_argument("--check-gpu", action="store_true", help="Require GPU zero-PCIe receipt validation")
+    ap.add_argument("--check-svgs", action="store_true", help="Verify docs/plots/*.svg freshness against receipts")
+    ap.add_argument("--strict-all", action="store_true", help="Enforce Kaggle + microbench + GPU + SVG checks")
     args = ap.parse_args()
 
     if not args.receipt.exists():
@@ -316,33 +520,95 @@ def main() -> int:
     receipt = json.loads(raw_bytes.decode("utf-8"))
 
     errs = validate_receipt(receipt)
+
+    bench_doc_json: dict | None = None
+    bench_sha = ""
+    if args.bench_receipt.exists():
+        b_bytes = args.bench_receipt.read_bytes()
+        bench_sha = hashlib.sha256(b_bytes).hexdigest()
+        bench_doc_json = json.loads(b_bytes.decode("utf-8"))
+        if args.strict_all or args.check_micro or bench_doc_json.get("schema") == "bml.benchmarks.v2":
+            errs.extend(validate_microbench_receipt(bench_doc_json))
+    elif args.strict_all or args.check_micro:
+        errs.append(f"missing microbench receipt: {args.bench_receipt}")
+
+    gpu_doc_json: dict | None = None
+    gpu_sha = ""
+    if args.gpu_receipt.exists():
+        g_bytes = args.gpu_receipt.read_bytes()
+        gpu_sha = hashlib.sha256(g_bytes).hexdigest()
+        gpu_doc_json = json.loads(g_bytes.decode("utf-8"))
+        if args.strict_all or args.check_gpu or "zero_pcie_steps" in gpu_doc_json:
+            errs.extend(validate_gpu_receipt(gpu_doc_json))
+    elif args.strict_all or args.check_gpu:
+        errs.append(f"missing GPU receipt: {args.gpu_receipt}")
+
     if errs:
         print(f"FAILED receipt validation ({len(errs)} error(s)):", file=sys.stderr)
         for e in errs:
             print(f"  - {e}", file=sys.stderr)
         return 1
 
-    expected_block = render_receipt_block(receipt, receipt_sha)
+    expected_kaggle = render_receipt_block(receipt, receipt_sha)
     if args.update:
-        doc_errs = check_or_update_doc(args.doc, expected_block, receipt, receipt_sha, update=True)
+        doc_errs = check_or_update_marked_block(
+            args.doc, BEGIN_MARKER, END_MARKER, expected_kaggle,
+            "artifacts/kaggle-benchmarks-raw.json", receipt_sha,
+            update=True, require_markers=True,
+            default_title="Kaggle competition end-to-end benchmarks",
+        )
+        if bench_doc_json is not None and bench_doc_json.get("schema") == "bml.benchmarks.v2":
+            doc_errs.extend(check_or_update_marked_block(
+                args.bench_doc, BEGIN_MICRO_MARKER, END_MICRO_MARKER,
+                render_microbench_block(bench_doc_json, bench_sha),
+                "artifacts/benchmarks-raw.json", bench_sha,
+                update=True, require_markers=False, default_title="Benchmarks",
+            ))
+        if gpu_doc_json is not None and "zero_pcie_steps" in gpu_doc_json and args.gpu_doc.exists():
+            doc_errs.extend(check_or_update_marked_block(
+                args.gpu_doc, BEGIN_GPU_MARKER, END_GPU_MARKER,
+                render_gpu_block(gpu_doc_json, gpu_sha),
+                "artifacts/gpu-benchmarks-raw.json", gpu_sha,
+                update=True, require_markers=False, default_title="GPU Benchmarks",
+            ))
         if doc_errs:
             for e in doc_errs:
                 print(f"  - {e}", file=sys.stderr)
             return 1
-        print(f"Updated {args.doc} from {args.receipt} (sha256={receipt_sha[:16]}...)")
+        print(f"Updated docs from receipts (kaggle={receipt_sha[:16]}...)")
 
     if (args.check or not args.update) and not args.receipt_only:
-        doc_errs = check_or_update_doc(args.doc, expected_block, receipt, receipt_sha, update=False)
+        doc_errs = check_or_update_marked_block(
+            args.doc, BEGIN_MARKER, END_MARKER, expected_kaggle,
+            "artifacts/kaggle-benchmarks-raw.json", receipt_sha,
+            update=False, require_markers=True,
+            default_title="Kaggle competition end-to-end benchmarks",
+        )
+        if bench_doc_json is not None and bench_doc_json.get("schema") == "bml.benchmarks.v2":
+            doc_errs.extend(check_or_update_marked_block(
+                args.bench_doc, BEGIN_MICRO_MARKER, END_MICRO_MARKER,
+                render_microbench_block(bench_doc_json, bench_sha),
+                "artifacts/benchmarks-raw.json", bench_sha,
+                update=False, require_markers=False, default_title="Benchmarks",
+            ))
+        if gpu_doc_json is not None and "zero_pcie_steps" in gpu_doc_json and args.gpu_doc.exists():
+            doc_errs.extend(check_or_update_marked_block(
+                args.gpu_doc, BEGIN_GPU_MARKER, END_GPU_MARKER,
+                render_gpu_block(gpu_doc_json, gpu_sha),
+                "artifacts/gpu-benchmarks-raw.json", gpu_sha,
+                update=False, require_markers=False, default_title="GPU Benchmarks",
+            ))
+        if args.check_svgs or args.strict_all or (bench_doc_json is not None and bench_doc_json.get("schema") == "bml.benchmarks.v2"):
+            doc_errs.extend(validate_svgs(args.plots_dir, receipt, bench_doc_json, gpu_doc_json))
         if doc_errs:
-            print(f"FAILED Markdown drift check ({len(doc_errs)} error(s)):", file=sys.stderr)
+            print(f"FAILED Markdown/SVG drift check ({len(doc_errs)} error(s)):", file=sys.stderr)
             for e in doc_errs:
                 print(f"  - {e}", file=sys.stderr)
             return 1
 
     print(
-        f"OK: receipt {args.receipt.name} (sha256={receipt_sha[:16]}...) passed all KPI, "
-        "zero-leakage, strict-blend, thread-invariance, digest, and bootstrap-CI checks"
-        + ("" if args.receipt_only else f" with 0 Markdown drift against {args.doc.name}")
+        f"OK: receipt {args.receipt.name} (sha256={receipt_sha[:16]}...) passed all checks"
+        + ("" if args.receipt_only else f" with 0 drift against {args.doc.name}")
     )
     return 0
 

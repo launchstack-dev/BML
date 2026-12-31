@@ -1,0 +1,45 @@
+namespace bml.micro
+
+test "full-element IEEE-754 SHA-256 detects 1-ULP interior element flip" {
+    let a = gen_f64_matrix(11, 32, 32, 0.0)?
+    let h_clean = sha256_array(a, false)
+    let h_flip = sha256_array(a, true)
+    assert h_clean.len() == 64
+    assert h_flip.len() == 64
+    assert h_clean != h_flip
+
+    let af = gen_f32_matrix(12, 32, 32)?
+    let hf_clean = sha256_array(af, false)
+    let hf_flip = sha256_array(af, true)
+    assert hf_clean != hf_flip
+}
+
+test "1T == 4T PoolTasks full-element SHA-256 invariance passes clean and fails on Mutant 5" {
+    provide { std.tasks.PoolTasks } {
+        let clean = run_1t_vs_4t_verification(.Clean)?
+        assert clean.len() == 4
+        for item in clean {
+            assert item.passed
+            assert item.sha256_1t == item.sha256_4t
+            assert item.sha256_1t.len() == 64
+        }
+
+        let drift = run_1t_vs_4t_verification(.ThreadDrift)?
+        let any_drift_fail = false
+        for item in drift {
+            if !item.passed { any_drift_fail = true }
+        }
+        assert any_drift_fail
+
+        let corrupt = run_1t_vs_4t_verification(.HashMismatch)?
+        let any_corrupt_fail = false
+        for item in corrupt {
+            if !item.passed { any_corrupt_fail = true }
+        }
+        assert any_corrupt_fail
+    }
+}
+
+test "wasm_core_entry pure-Blood numeric smoke succeeds" {
+    assert wasm_core_entry() == 0u8
+}

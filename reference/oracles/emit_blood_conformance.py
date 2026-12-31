@@ -876,6 +876,34 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append(f"let _ = bml.linalg.schur({a})?")
         elif op == "error_qr_wide":
             lines.append(f"let _ = bml.linalg.qr({a})?")
+        elif op == "logm_complex_schur_near_singular":
+            lines.append(f"let logm_a = bml.linalg.logm({a})?")
+            lines.append("let expm_logm_recon = bml.linalg.expm(logm_a)?")
+            outputs += [
+                ("logm_a", "logm_a", "jarray"),
+                ("expm_logm_recon", "expm_logm_recon", "jarray"),
+            ]
+        elif op == "eigh_householder_10x10":
+            lines.append(f"let eig_res = bml.linalg.eigh({a})?")
+            lines.append("let recon_a = eigh_reconstruct_sym(eig_res.vectors, eig_res.values)?")
+            lines.append("let vtv_eye = eig_res.vectors.transpose().matmul(eig_res.vectors)?")
+            outputs += [
+                ("values", "eig_res.values", "jvec_f64"),
+                ("recon_a", "recon_a", "jarray"),
+                ("vtv_eye", "vtv_eye", "jarray"),
+            ]
+        elif op == "eig_dgebal_vectors_5x5":
+            lines.append(f"let bal = bml.linalg.balance({a})?")
+            lines.append("let balance_recon = unbalance_similarity(bal.balanced, bal.scale)?")
+            lines.append(f"let ge = bml.linalg.eig_vectors({a})?")
+            lines.append(f"let (residual_frob, col_norms) = complex_eig_residual_and_norms({a}, ge)?")
+            outputs += [
+                ("balance_recon", "balance_recon", "jarray"),
+                ("values_re", "ge.values_re", "jvec_f64"),
+                ("values_im", "ge.values_im", "jvec_f64"),
+                ("residual_frob", "residual_frob", "jf64"),
+                ("col_norms", "col_norms", "jvec_f64"),
+            ]
         else:
             raise ValueError(f"unsupported linalg operation {op}")
     elif module == "sci":
@@ -1650,6 +1678,108 @@ def emit_case(fx: dict[str, Any]) -> str:
             lines.append(
                 f"let _ = bml.sci.linprog_ipm({v['c']}, .None, .None, .None, .None, .Some({v['lb']}), .Some({v['ub']}), 100u64, {tol_ipm})?"
             )
+        elif op == "ndimage_uniform_gaussian_3d":
+            cv = flit(float(opts["cval"]), "f64")
+            lines.append(f"let vol = {ndarray_expr(inputs['vol'])}")
+            lines.append("let uniform_reflect = bml.sci.uniform_filter_nd(vol.clone(), [2u64, 3u64, 2u64], .Reflect)?")
+            lines.append("let uniform_wrap = bml.sci.uniform_filter_nd(vol.clone(), [3u64, 2u64, 3u64], .Wrap)?")
+            lines.append("let gauss_reflect = bml.sci.gaussian_filter_nd(vol.clone(), [0.8f64, 1.1f64, 0.6f64], 4.0f64, .Reflect)?")
+            lines.append(f"let gauss_constant = bml.sci.gaussian_filter_nd(vol, [0.7f64, 0.0f64, 1.2f64], 3.5f64, .Constant {{ cval: {cv} }})?")
+            outputs += [
+                ("uniform_reflect", "uniform_reflect", "jndarray"),
+                ("uniform_wrap", "uniform_wrap", "jndarray"),
+                ("gauss_reflect", "gauss_reflect", "jndarray"),
+                ("gauss_constant", "gauss_constant", "jndarray"),
+            ]
+        elif op == "ndimage_morphology_3d":
+            lines.append(f"let gvol = {ndarray_expr(inputs['gvol'])}")
+            lines.append(f"let bmask = {ndarray_expr(inputs['bmask'])}")
+            lines.append("let grey_erosion = bml.sci.grey_erosion_nd(gvol.clone(), [2u64, 3u64, 2u64], .Reflect)?")
+            lines.append("let grey_dilation = bml.sci.grey_dilation_nd(gvol, [2u64, 3u64, 2u64], .Reflect)?")
+            lines.append("let binary_erosion = bml.sci.binary_erosion_nd(bmask.clone(), [3u64, 3u64, 3u64], .Constant { cval: 0.0f64 })?")
+            lines.append("let binary_dilation = bml.sci.binary_dilation_nd(bmask.clone(), [3u64, 3u64, 3u64], .Constant { cval: 0.0f64 })?")
+            lines.append("let binary_opening = bml.sci.binary_opening_nd(bmask.clone(), [3u64, 3u64, 3u64], .Constant { cval: 0.0f64 })?")
+            lines.append("let binary_closing = bml.sci.binary_closing_nd(bmask, [3u64, 3u64, 3u64], .Constant { cval: 0.0f64 })?")
+            outputs += [
+                ("grey_erosion", "grey_erosion", "jndarray"),
+                ("grey_dilation", "grey_dilation", "jndarray"),
+                ("binary_erosion", "binary_erosion", "jndarray"),
+                ("binary_dilation", "binary_dilation", "jndarray"),
+                ("binary_opening", "binary_opening", "jndarray"),
+                ("binary_closing", "binary_closing", "jndarray"),
+            ]
+        elif op == "ndimage_edt_anisotropic":
+            sp_lit = ", ".join(flit(float(s), "f64") for s in opts["sampling"])
+            lines.append(f"let mask3d = {ndarray_expr(inputs['mask3d'])}")
+            lines.append(f"let edt2d_iso = bml.sci.distance_transform_edt_2d({v['mask2d']})?")
+            lines.append(f"let edt3d_aniso = bml.sci.distance_transform_edt(mask3d, .Some([{sp_lit}]))?")
+            outputs += [
+                ("edt2d_iso", "edt2d_iso", "jarray"),
+                ("edt3d_aniso", "edt3d_aniso", "jndarray"),
+            ]
+        elif op == "csr_scale_add_sub_transpose":
+            alpha_s = flit(float(opts["alpha"]), "f64")
+            lines.append(f"let ca = bml.sci.Csr.from_dense({v['a_dense']})")
+            lines.append(f"let cb = bml.sci.Csr.from_dense({v['b_dense']})")
+            lines.append(f"let c_sc = bml.sci.Csr.scale(ca, {alpha_s})?")
+            lines.append("let c_add = bml.sci.Csr.add(ca, cb)?")
+            lines.append("let c_sub = bml.sci.Csr.sub(ca, cb)?")
+            lines.append("let c_tr = bml.sci.Csr.transpose(c_add)?")
+            lines.append("let scaled_dense = c_sc.to_dense()?")
+            lines.append("let add_dense = c_add.to_dense()?")
+            lines.append("let sub_dense = c_sub.to_dense()?")
+            lines.append("let trans_dense = c_tr.to_dense()?")
+            outputs += [
+                ("scaled_nnz", "c_sc.nnz()", "ju64"),
+                ("scaled_dense", "scaled_dense", "jarray"),
+                ("add_nnz", "c_add.nnz()", "ju64"),
+                ("add_dense", "add_dense", "jarray"),
+                ("sub_nnz", "c_sub.nnz()", "ju64"),
+                ("sub_dense", "sub_dense", "jarray"),
+                ("trans_indptr", "c_tr.indptr()", "jvec_u64"),
+                ("trans_indices", "c_tr.indices()", "jvec_u64"),
+                ("trans_dense", "trans_dense", "jarray"),
+            ]
+        elif op == "polyfit_centered_deg8":
+            deg = int(opts["degree"])
+            lines.append(f"let fit = bml.sci.polyfit_centered({v['x']}, {v['y']}, {deg}u64)?")
+            lines.append(f"let y_centered_eval = fit.eval({v['x_eval']})?")
+            lines.append(f"let y_polyfit_eval = bml.sci.polyfit_eval({v['x']}, {v['y']}, {deg}u64, {v['x_eval']})?")
+            lines.append("assert_vectors_bits_eq(y_centered_eval, y_polyfit_eval)?")
+            outputs += [
+                ("mean_x", "fit.mean_x", "jf64"),
+                ("scale_x", "fit.scale_x", "jf64"),
+                ("coeffs_u", "fit.coeffs", "jvec_f64"),
+                ("y_centered_eval", "y_centered_eval", "jvec_f64"),
+                ("y_polyfit_eval", "y_polyfit_eval", "jvec_f64"),
+            ]
+        elif op == "solve_ivp_rk45_dopri5":
+            t1_ho = flit(float(opts["t1_ho"]), "f64")
+            mu = flit(float(opts["mu"]), "f64")
+            rt = flit(float(opts["rtol"]), "f64")
+            at = flit(float(opts["atol"]), "f64")
+            lines.append(
+                f"let sol_ho = bml.sci.solve_ivp_rk45_rhs(rk45_harmonic_rhs, 0.0f64, {t1_ho}, {v['y0_ho']}, {rt}, {at}, 10000u64)?"
+            )
+            lines.append("let ho_y_end = last_row_as_vec(sol_ho.y)?")
+            lines.append(
+                f"let sol_vdp = bml.sci.solve_ivp_rk45_eval({{ t, y => rk45_vdp_rhs(t, y, {mu}) }}, 0.0f64, {v['t_eval_vdp']}, {v['y0_vdp']}, {rt}, {at}, 10000u64)?"
+            )
+            lines.append(
+                f"let sol_lv = bml.sci.solve_ivp_rk45_eval(rk45_lotka_volterra_rhs, 0.0f64, {v['t_eval_lv']}, {v['y0_lv']}, {rt}, {at}, 10000u64)?"
+            )
+            outputs += [
+                ("ho_y_end", "ho_y_end", "jvec_f64"),
+                ("vdp_y_dense", "sol_vdp.y", "jarray"),
+                ("lv_y_dense", "sol_lv.y", "jarray"),
+            ]
+        elif op == "error_rk45_try_rhs":
+            t0_v = flit(float(opts["t0"]), "f64")
+            t1_v = flit(float(opts["t1"]), "f64")
+            tf_v = flit(float(opts["fail_after_t"]), "f64")
+            lines.append(
+                f"let _ = bml.sci.solve_ivp_rk45_try_rhs({{ t, y => rk45_failing_rhs(t, y, {tf_v}) }}, {t0_v}, {t1_v}, {v['y0']}, 1.0e-6f64, 1.0e-9f64, 2000u64)?"
+            )
         else:
             raise ValueError(f"unsupported sci operation {op}")
     elif module == "torch":
@@ -2309,6 +2439,64 @@ def emit_case(fx: dict[str, Any]) -> str:
             ]
         elif op == "error_leaf_nan":
             lines.append(f"let _ = bml.torch.Session.leaf(mut s, {v['a']})?")
+        elif op == "gguf_quantized_decode":
+            gguf_hex_lit = json.dumps(str(inputs["gguf_hex"]))
+            lines.append(f"let raw = hex_to_bytes({gguf_hex_lit})?")
+            lines.append("let q8_id = bml.torch.load_gguf_tensor(mut s, raw.view_of(), \"w_q8_0\", true)?")
+            lines.append("let q40_id = bml.torch.load_gguf_tensor(mut s, raw.view_of(), \"w_q4_0\", true)?")
+            lines.append("let q41_id = bml.torch.load_gguf_tensor(mut s, raw.view_of(), \"w_q4_1\", false)?")
+            lines.append(f"let x_id = bml.torch.Session.leaf(mut s, {v['X']})?")
+            lines.append(f"let xh_id = bml.torch.Session.leaf(mut s, {v['X_half']})?")
+            lines.append(f"let t_id = bml.torch.Session.leaf(mut s, {v['target']})?")
+            lines.append("let y8 = bml.torch.matmul(mut s, q8_id, x_id)?")
+            lines.append("let y40 = bml.torch.matmul(mut s, q40_id, x_id)?")
+            lines.append("let y41 = bml.torch.matmul(mut s, q41_id, xh_id)?")
+            lines.append("let out_id = bml.torch.add(mut s, bml.torch.add(mut s, y8, y40)?, y41)?")
+            lines.append("let loss_id = bml.torch.mse(mut s, out_id, t_id)?")
+            lines.append("bml.torch.Session.backward(mut s, loss_id)?")
+            lines.append("let loss = bml.torch.Session.tensor(s, loss_id)?.get(0u64, 0u64)?")
+            lines.append("let w_q8_0 = bml.torch.Session.tensor(s, q8_id)?")
+            lines.append("let w_q4_0 = bml.torch.Session.tensor(s, q40_id)?")
+            lines.append("let w_q4_1 = bml.torch.Session.tensor(s, q41_id)?")
+            lines.append("let out = bml.torch.Session.tensor(s, out_id)?")
+            lines.append("let grad_q8_0 = bml.torch.Session.grad(s, q8_id)?")
+            lines.append("let grad_q4_0 = bml.torch.Session.grad(s, q40_id)?")
+            outputs += [
+                ("w_q8_0", "w_q8_0", "jarray"),
+                ("w_q4_0", "w_q4_0", "jarray"),
+                ("w_q4_1", "w_q4_1", "jarray"),
+                ("out", "out", "jarray"),
+                ("loss", "loss", "jf64"),
+                ("grad_q8_0", "grad_q8_0", "jarray"),
+                ("grad_q4_0", "grad_q4_0", "jarray"),
+            ]
+        elif op == "error_gguf_truncated":
+            raw_hex_lit = json.dumps(str(inputs["raw_hex"]))
+            nel = int(opts["numel"])
+            lines.append(f"let raw = hex_to_bytes({raw_hex_lit})?")
+            lines.append(f"let _ = bml.torch.dequantize_q4_0(raw.view_of(), {nel}u64)?")
+        elif op == "tensor_backend_parity":
+            t_lit = ", ".join(f"{int(t)}u64" for t in opts["targets"])
+            lr_v = flit(float(opts["lr"]), "f64")
+            wd_v = flit(float(opts["weight_decay"]), "f64")
+            x_flat = ", ".join(flit(val, "f64") for val in flatten_nested(inputs["X"]["data"]))
+            cw_flat = ", ".join(flit(val, "f64") for val in flatten_nested(inputs["conv_w"]["data"]))
+            lines.append(f"let x_vals: Vec<f64> = [{x_flat}]")
+            lines.append(f"let cw_vals: Vec<f64> = [{cw_flat}]")
+            lines.append(
+                f"let (logits, loss, grad_cw, grad_lw, upd_lw, rm_vec, rv_vec, pci_cnt, scaler_ok) = run_tensor_backend_parity_case(x_vals.view_of(), cw_vals.view_of(), {v['conv_b']}, {v['bn_g']}, {v['bn_b']}, {v['lin_w']}, {v['lin_b']}, [{t_lit}], {lr_v}, {wd_v})?"
+            )
+            outputs += [
+                ("logits", "logits", "jarray"),
+                ("loss", "loss", "jf64"),
+                ("grad_conv_w", "grad_cw", "jndarray"),
+                ("grad_lin_w", "grad_lw", "jarray"),
+                ("updated_lin_w", "upd_lw", "jarray"),
+                ("running_mean", "rm_vec", "jvec_f64"),
+                ("running_var", "rv_vec", "jvec_f64"),
+                ("pci_transfers", "pci_cnt", "ju64"),
+                ("fp16_scaler_skipped_and_recovered", "scaler_ok", "ju64"),
+            ]
         else:
             raise ValueError(f"unsupported torch operation {op}")
     elif module == "statsmodels":
@@ -3677,6 +3865,101 @@ def emit_case(fx: dict[str, Any]) -> str:
         elif op == "error_pca_k_gt_min_np":
             nc = int(opts["n_components"])
             lines.append(f"let _ = (bml.ml.PCA {{ n_components: {nc}u64 }}).fit({v['X']})?")
+        elif op == "truncated_svd_dense_and_csr":
+            nc = int(opts["n_components"])
+            ni = int(opts["n_iter"])
+            no = int(opts["n_oversamples"])
+            sd = int(opts["seed"])
+            lines.append(
+                f"let f_dense = (bml.ml.TruncatedSVD {{ n_components: {nc}u64, algorithm: bml.ml.SvdAlgorithm.Exact, n_iter: {ni}u64, n_oversamples: {no}u64, seed: {sd}u64 }}).fit({v['X']})?"
+            )
+            lines.append(f"let x_csr = bml.sci.Csr.from_dense({v['X']})")
+            lines.append(
+                f"let f_csr = (bml.ml.TruncatedSVD {{ n_components: {nc}u64, algorithm: bml.ml.SvdAlgorithm.Randomized, n_iter: {ni}u64, n_oversamples: {no}u64, seed: {sd}u64 }}).fit_csr(x_csr)?"
+            )
+            lines.append("let components = f_dense.components()?")
+            lines.append(f"let dense_transform = f_dense.transform({v['X']})?")
+            lines.append("let csr_transform = f_csr.transform_csr(x_csr)?")
+            outputs += [
+                ("singular_values", "f_dense.singular_values()", "jvec_f64"),
+                ("components", "components", "jarray"),
+                ("explained_variance", "f_dense.explained_variance()", "jvec_f64"),
+                ("explained_variance_ratio", "f_dense.explained_variance_ratio()", "jvec_f64"),
+                ("dense_transform", "dense_transform", "jarray"),
+                ("csr_transform", "csr_transform", "jarray"),
+            ]
+        elif op == "hnsw_ann_queries":
+            k_nn = int(opts["k"])
+            m_v = int(opts["m"])
+            efc = int(opts["ef_construction"])
+            efs = int(opts["ef_search"])
+            sd = int(opts["seed"])
+            lines.append(
+                f"let idx = (bml.ml.Hnsw {{ m: {m_v}u64, ef_construction: {efc}u64, ef_search: {efs}u64, seed: {sd}u64 }}).fit({v['data']})?"
+            )
+            lines.append(f"let res = idx.query({v['queries']}, {k_nn}u64)?")
+            lines.append(f"let scratch_ok = check_hnsw_scratch_matches_batch(idx, {v['queries']}, res, {k_nn}u64, {efs}u64)?")
+            outputs += [
+                ("distances", "res.distances", "jarray"),
+                ("indices", "jmat_u64(res.indices)", "jraw"),
+                ("scratch_matches_batch", "scratch_ok", "ju64"),
+            ]
+        elif op == "ridge_dual_high_dim":
+            al = flit(float(opts["alpha"]), "f64")
+            lines.append(f"let f_int = (bml.ml.Ridge {{ alpha: {al}, fit_intercept: true }}).fit({v['X_train']}, {v['y_train']})?")
+            lines.append(f"let f_noi = (bml.ml.Ridge {{ alpha: {al}, fit_intercept: false }}).fit({v['X_train']}, {v['y_train']})?")
+            lines.append(f"let pred_int = f_int.predict({v['X_eval']})?")
+            lines.append(f"let score_int = f_int.score({v['X_eval']}, {v['y_eval']})?")
+            lines.append(f"let pred_noi = f_noi.predict({v['X_eval']})?")
+            outputs += [
+                ("coef_intercept", "f_int.coefficients()", "jvec_f64"),
+                ("intercept", "f_int.intercept()", "jf64"),
+                ("pred_intercept", "pred_int", "jvec_f64"),
+                ("score_intercept", "score_int", "jf64"),
+                ("coef_no_intercept", "f_noi.coefficients()", "jvec_f64"),
+                ("pred_no_intercept", "pred_noi", "jvec_f64"),
+            ]
+        elif op == "svm_platt_and_rbf_svr":
+            cc = flit(float(opts["clf_C"]), "f64")
+            cg = flit(float(opts["clf_gamma"]), "f64")
+            sc = flit(float(opts["svr_C"]), "f64")
+            se = flit(float(opts["svr_eps"]), "f64")
+            sg = flit(float(opts["svr_gamma"]), "f64")
+            lines.append(
+                f"let f_clf = (bml.ml.SvmClassifier {{ C: {cc}, kernel: bml.ml.Kernel.Rbf {{ gamma: {cg} }}, max_iter: 2000u64, tol: 1.0e-5f64, cache_rows: 16u64 }}).fit({v['X_clf']}, {v['y_clf']})?"
+            )
+            lines.append(f"let clf_acc = f_clf.score({v['X_clf']}, {v['y_clf']})?")
+            lines.append(f"let platt_ok = check_svm_platt_proba(f_clf, {v['X_clf']})?")
+            lines.append(
+                f"let f_svr = (bml.ml.SvmRegressor {{ C: {sc}, epsilon: {se}, kernel: bml.ml.Kernel.Rbf {{ gamma: {sg} }}, max_iter: 4000u64, tol: 1.0e-6f64, cache_rows: 16u64 }}).fit({v['X_svr']}, {v['y_svr']})?"
+            )
+            lines.append(f"let svr_predict = f_svr.predict({v['X_svr_eval']})?")
+            lines.append(f"let svr_score = f_svr.score({v['X_svr_eval']}, {v['y_svr_eval']})?")
+            lines.append("let f_svr_rt = bml.ml.FittedSvmRegressor.from_bytes(f_svr.to_bytes())?")
+            lines.append(f"let svr_rt_pred = f_svr_rt.predict({v['X_svr_eval']})?")
+            lines.append("assert_vectors_bits_eq(svr_predict, svr_rt_pred)?")
+            lines.append("let svr_codec_exact: u64 = 1u64")
+            outputs += [
+                ("clf_acc", "clf_acc", "jf64"),
+                ("clf_proba_valid_and_ordered", "platt_ok", "ju64"),
+                ("svr_predict", "svr_predict", "jvec_f64"),
+                ("svr_score", "svr_score", "jf64"),
+                ("svr_codec_exact", "svr_codec_exact", "ju64"),
+            ]
+        elif op == "rf_oob_and_perm_importance":
+            ne = int(opts["n_estimators"])
+            md = int(opts["max_depth"])
+            sd = int(opts["seed"])
+            nr = int(opts["n_repeats"])
+            lines.append(
+                f"let (clf_oob_ok, reg_oob_ok, par_ok, sig_ok) = check_rf_oob_and_perm({v['X']}, {v['y_clf']}, {v['y_reg']}, {ne}u64, {md}u64, {sd}u64, {nr}u64)?"
+            )
+            outputs += [
+                ("clf_oob_high", "clf_oob_ok", "ju64"),
+                ("reg_oob_high", "reg_oob_ok", "ju64"),
+                ("par_oob_bit_exact", "par_ok", "ju64"),
+                ("signal_dominates_noise", "sig_ok", "ju64"),
+            ]
         else:
             raise ValueError(f"unsupported ml operation {op}")
     elif module == "frame":
@@ -4983,6 +5266,314 @@ pub fn stratified_kfold_summary(
         }
     }
     (tr_sz, te_sz, counts_all[0].clone(), counts_all[1].clone(), counts_all[2].clone(), ok)
+}
+
+pub fn rk45_harmonic_rhs(_t: f64, y: bml.array.Vector) -> bml.array.Vector {
+    let y0 = y.get(0) ?? 0.0
+    let y1 = y.get(1) ?? 0.0
+    bml.array.Vector.from_f64([y1, -y0])
+}
+
+pub fn rk45_vdp_rhs(_t: f64, y: bml.array.Vector, mu: f64) -> bml.array.Vector {
+    let y0 = y.get(0) ?? 0.0
+    let y1 = y.get(1) ?? 0.0
+    bml.array.Vector.from_f64([y1, mu * (1.0 - y0 * y0) * y1 - y0])
+}
+
+pub fn rk45_lotka_volterra_rhs(_t: f64, y: bml.array.Vector) -> bml.array.Vector {
+    let y0 = y.get(0) ?? 0.0
+    let y1 = y.get(1) ?? 0.0
+    bml.array.Vector.from_f64([1.5 * y0 - y0 * y1, -3.0 * y1 + y0 * y1])
+}
+
+pub fn rk45_failing_rhs(
+    t: f64,
+    y: bml.array.Vector,
+    fail_after_t: f64,
+) -> Result<bml.array.Vector, bml.core.Error> {
+    if t > fail_after_t {
+        Result.Err(bml.core.Error.InvalidConfig { code: 777 })
+    } else {
+        Result.Ok(rk45_harmonic_rhs(t, y))
+    }
+}
+
+pub fn last_row_as_vec(mat: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+    let r = mat.rows() - 1u64
+    let vals = std.Vec.with_capacity<f64>(mat.cols())
+    for c in 0..mat.cols() {
+        vals.push(mat.get(r, c)?)
+    }
+    bml.array.Vector.from_vec_f64(move vals)
+}
+
+pub fn eigh_reconstruct_sym(v: bml.array.Array, w: bml.array.Vector) -> bml.array.Array fails { bml.core.Error } {
+    let n = v.rows()
+    let scaled = std.Vec.with_capacity<f64>(n * n)
+    for i in 0..n {
+        for j in 0..n {
+            scaled.push(v.get(i, j)? * w.get(j)?)
+        }
+    }
+    let vd = bml.array.Array.from_vec_f64(n, n, move scaled)?
+    vd.matmul(v.transpose())?
+}
+
+pub fn unbalance_similarity(balanced: bml.array.Array, scale: bml.array.Vector) -> bml.array.Array fails { bml.core.Error } {
+    let n = balanced.rows()
+    let vals = std.Vec.with_capacity<f64>(n * n)
+    for i in 0..n {
+        let si = scale.get(i)?
+        for j in 0..n {
+            vals.push(si * balanced.get(i, j)? / scale.get(j)?)
+        }
+    }
+    bml.array.Array.from_vec_f64(n, n, move vals)?
+}
+
+pub fn complex_eig_residual_and_norms(
+    a: bml.array.Array,
+    ge: bml.linalg.GeneralEigen,
+) -> (f64, bml.array.Vector) fails { bml.core.Error } {
+    let n = a.rows()
+    let res_sq: f64 = 0.0
+    let norms = std.Vec.with_capacity<f64>(n)
+    for col in 0..n {
+        let l_re = ge.values_re.get(col)?
+        let l_im = ge.values_im.get(col)?
+        let col_sq: f64 = 0.0
+        for i in 0..n {
+            let vr_ic = ge.vectors_re.get(i, col)?
+            let vi_ic = ge.vectors_im.get(i, col)?
+            col_sq += vr_ic * vr_ic + vi_ic * vi_ic
+            let av_re: f64 = 0.0
+            let av_im: f64 = 0.0
+            for k in 0..n {
+                let aik = a.get(i, k)?
+                av_re += aik * ge.vectors_re.get(k, col)?
+                av_im += aik * ge.vectors_im.get(k, col)?
+            }
+            let lv_re = l_re * vr_ic - l_im * vi_ic
+            let lv_im = l_re * vi_ic + l_im * vr_ic
+            let dr = av_re - lv_re
+            let di = av_im - lv_im
+            res_sq += dr * dr + di * di
+        }
+        norms.push(col_sq.sqrt())
+    }
+    (res_sq.sqrt(), bml.array.Vector.from_vec_f64(move norms))
+}
+
+pub fn check_hnsw_scratch_matches_batch(
+    idx: bml.ml.HnswIndex,
+    queries: bml.array.Array,
+    batch_res: bml.ml.HnswQueryResult,
+    k: u64,
+    ef: u64,
+) -> u64 fails { bml.core.Error } {
+    let scratch = idx.new_scratch()
+    let out_idx = std.Vec.filled<u64>(k, 0u64)
+    let out_dst = std.Vec.filled<f64>(k, 0.0)
+    let n_q = queries.rows()
+    let p = queries.cols()
+    let qv = queries.to_f64_vec()
+    let qs = qv.view_of()
+    for qi in 0..n_q {
+        idx.query_one_into(qs[(qi * p)..((qi + 1u64) * p)], k, ef, mut scratch, mut out_idx.view_of_mut(), mut out_dst.view_of_mut())?
+        for j in 0..k {
+            if out_idx[j] != batch_res.indices[qi][j] {
+                return 0u64
+            }
+            if std.f64.to_bits(out_dst[j]) != std.f64.to_bits(batch_res.distances.get(qi, j)?) {
+                return 0u64
+            }
+        }
+    }
+    1u64
+}
+
+pub fn check_svm_platt_proba(f: bml.ml.FittedSvmClassifier, x: bml.array.Array) -> u64 fails { bml.core.Error } {
+    let dec = f.decision_function(x)?
+    let proba = f.predict_proba(x)?
+    let n = x.rows()
+    for i in 0..n {
+        let p0 = proba.get(i, 0u64)?
+        let p1 = proba.get(i, 1u64)?
+        if !p0.is_finite() || !p1.is_finite() || p0 <= 0.0 || p1 <= 0.0 || (p0 + p1 - 1.0).abs() > 1.0e-12 {
+            return 0u64
+        }
+        for j in (i + 1u64)..n {
+            let di = dec.get(i)?
+            let dj = dec.get(j)?
+            let p1j = proba.get(j, 1u64)?
+            if di + 1.0e-9 < dj && p1 > p1j + 1.0e-12 {
+                return 0u64
+            }
+            if dj + 1.0e-9 < di && p1j > p1 + 1.0e-12 {
+                return 0u64
+            }
+        }
+    }
+    1u64
+}
+
+pub fn check_rf_oob_and_perm(
+    x: bml.array.Array,
+    y_clf: bml.array.Vector,
+    y_reg: bml.array.Vector,
+    n_estimators: u64,
+    max_depth: u64,
+    seed: u64,
+    n_repeats: u64,
+) -> (u64, u64, u64, u64) fails { bml.core.Error } {
+    let m_clf = bml.ml.RandomForestClassifier { n_estimators, max_depth, seed, oob_score: true }
+    let f_clf = m_clf.fit(x, y_clf)?
+    let f_clf_par = provide { std.tasks.Tasks.Deterministic } { m_clf.fit_par(x, y_clf)? }
+    let oob_c = f_clf.oob_score()?
+    let oob_c_par = f_clf_par.oob_score()?
+    let m_reg = bml.ml.RandomForestRegressor { n_estimators, max_depth, seed, oob_score: true }
+    let f_reg = m_reg.fit(x, y_reg)?
+    let f_reg_par = provide { std.tasks.Tasks.Deterministic } { m_reg.fit_par(x, y_reg)? }
+    let oob_r = f_reg.oob_score()?
+    let oob_r_par = f_reg_par.oob_score()?
+
+    let par_ok = if std.f64.to_bits(oob_c) == std.f64.to_bits(oob_c_par)
+        && std.f64.to_bits(oob_r) == std.f64.to_bits(oob_r_par) {
+        1u64
+    } else {
+        0u64
+    }
+    let perm = f_clf.permutation_importance(x, y_clf, n_repeats, 11u64)?
+    let sig_min = if perm.importances_mean.get(0)? < perm.importances_mean.get(1)? {
+        perm.importances_mean.get(0)?
+    } else {
+        perm.importances_mean.get(1)?
+    }
+    let noise_max = if perm.importances_mean.get(2)? > perm.importances_mean.get(3)? {
+        perm.importances_mean.get(2)?
+    } else {
+        perm.importances_mean.get(3)?
+    }
+    let clf_ok = if oob_c >= 0.82 { 1u64 } else { 0u64 }
+    let reg_ok = if oob_r >= 0.80 { 1u64 } else { 0u64 }
+    let sig_ok = if sig_min > noise_max + 0.05 { 1u64 } else { 0u64 }
+    (clf_ok, reg_ok, par_ok, sig_ok)
+}
+
+pub fn run_tensor_backend_parity_case(
+    x_vals: [f64],
+    cw_vals: [f64],
+    conv_b: bml.array.Array,
+    bn_g: bml.array.Array,
+    bn_b: bml.array.Array,
+    lin_w: bml.array.Array,
+    lin_b: bml.array.Array,
+    targets: [u64],
+    lr: f64,
+    wd: f64,
+) -> (
+    bml.array.Array,
+    f64,
+    bml.array.NdArray,
+    bml.array.Array,
+    bml.array.Array,
+    bml.array.Vector,
+    bml.array.Vector,
+    u64,
+    u64,
+) fails { bml.core.Error } {
+    let (logits, loss, grad_cw, grad_lw, upd_lw, rm_vec, rv_vec, pci_cnt) = provide {
+        bml.torch.CpuTensorBackend(bml.torch.MixedPrecisionConfig.fp32())
+    } {
+        let cw_sh = bml.torch.TensorShape.d4(3u64, 2u64, 3u64, 3u64)?
+        let cb_sh = bml.torch.TensorShape.d2(1u64, 3u64)?
+        let lw_sh = bml.torch.TensorShape.d2(12u64, 3u64)?
+        let cw_id = bml.torch.TensorBackend.param_nd(cw_sh, cw_vals)?
+        let cb_id = bml.torch.TensorBackend.param_nd(cb_sh, conv_b.to_f64_vec())?
+        let bn = bml.torch.BackendBatchNorm2d.new(3u64)?
+        bml.torch.TensorBackend.set_param_nd(bn.gamma, cb_sh, bn_g.to_f64_vec())?
+        bml.torch.TensorBackend.set_param_nd(bn.beta, cb_sh, bn_b.to_f64_vec())?
+        let lw_id = bml.torch.TensorBackend.param_nd(lw_sh, lin_w.to_f64_vec())?
+        let lb_id = bml.torch.TensorBackend.param_nd(cb_sh, lin_b.to_f64_vec())?
+
+        let y_oh = std.Vec.filled<f64>(targets.len() * 3u64, 0.0f64)
+        for bi in 0..targets.len() {
+            y_oh[bi * 3u64 + targets[bi]] = 1.0f64
+        }
+        bml.torch.TensorBackend.reset_pci_counters()
+        let x_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d4(2u64, 2u64, 4u64, 4u64)?, x_vals)?
+        let y_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(targets.len(), 3u64)?, y_oh.view_of())?
+        let h_conv = bml.torch.TensorBackend.conv2d(x_id, cw_id, .Some(cb_id), 1u64, 1u64, 0u64, 0u64, 1u64, 1u64, 1u64)?
+        let h_bn = bml.torch.BackendBatchNorm2d.forward_mode(bn, h_conv, bml.torch.TrainMode.Train)?
+        let h_act = bml.torch.TensorBackend.relu(h_bn)?
+        let h_flat = bml.torch.TensorBackend.flatten(h_act)?
+        let logits_id = bml.torch.TensorBackend.linear(h_flat, lw_id, lb_id)?
+        let loss_id = bml.torch.TensorBackend.cross_entropy_logits(logits_id, y_id, 0.0f64)?
+        bml.torch.TensorBackend.backward(loss_id)?
+
+        let logits_arr = bml.array.Array.from_vec_f64(2u64, 3u64, bml.torch.TensorBackend.read_f64_vec(logits_id)?)?
+        let loss_v = bml.torch.TensorBackend.read_f64_vec(loss_id)?[0]
+        let g_cw = bml.array.NdArray.from_vec_f64([3u64, 2u64, 3u64, 3u64], bml.torch.TensorBackend.grad_f64_vec(cw_id)?)?
+        let g_lw = bml.array.Array.from_vec_f64(12u64, 3u64, bml.torch.TensorBackend.grad_f64_vec(lw_id)?)?
+
+        bml.torch.TensorBackend.adamw_step_group([cw_id, lw_id], lr, 0.9f64, 0.999f64, 1.0e-8f64, wd)?
+        bml.torch.TensorBackend.adamw_step_group([cb_id, bn.gamma, bn.beta, lb_id], lr, 0.9f64, 0.999f64, 1.0e-8f64, 0.0f64)?
+        let u_lw = bml.array.Array.from_vec_f64(12u64, 3u64, bml.torch.TensorBackend.read_f64_vec(lw_id)?)?
+        let rm = bml.array.Vector.from_vec_f64(bml.torch.TensorBackend.read_f64_vec(bn.run_mean)?)
+        let rv = bml.array.Vector.from_vec_f64(bml.torch.TensorBackend.read_f64_vec(bn.run_var)?)
+        let pci = bml.torch.TensorBackend.pci_step_transfers()
+        (logits_arr, loss_v, g_cw, g_lw, u_lw, rm, rv, pci)
+    }
+
+    // Fp16 GradScaler + Trainer overflow (65536 * 3.0 = 196608 > 65504 -> Inf), step skip, backoff, and growth recovery
+    let gs = bml.torch.GradScaler.new(65536.0f64, 2.0f64, 0.5f64, 2u64)?
+    let mp = bml.torch.MixedPrecisionConfig.with_scaler(bml.torch.PrecisionMode.Fp16, gs)
+    let cfg = bml.torch.FitConfig {
+        epochs: 1u64,
+        batch_size: 1u64,
+        lr: 0.1f64,
+        weight_decay: 0.0f64,
+        max_grad_norm: 10.0f64,
+        mixed_precision: mp,
+    }
+    let scaler_ok = provide { bml.torch.CpuTensorBackend(mp) } {
+        let w_id = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(1u64, 1u64)?, [1.5f64])?
+        let x_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(1u64, 1u64)?, [1.0f64])?
+        let y_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(1u64, 1u64)?, [0.0f64])?
+        let mark = bml.torch.TensorBackend.mark_tape()
+        let trainer = bml.torch.Trainer.new_backend(["weight"], [w_id], cfg)?
+
+        let r0 = bml.torch.Trainer.backward_and_step_backend(
+            mut trainer,
+            bml.torch.TensorBackend.mse(bml.torch.TensorBackend.matmul(x_id, w_id)?, y_id)?,
+            mark,
+        )?
+        let w_skip0 = bml.torch.TensorBackend.read_f64_vec(w_id)?[0]
+        let r1 = bml.torch.Trainer.backward_and_step_backend(
+            mut trainer,
+            bml.torch.TensorBackend.mse(bml.torch.TensorBackend.matmul(x_id, w_id)?, y_id)?,
+            mark,
+        )?
+        let r2 = bml.torch.Trainer.backward_and_step_backend(
+            mut trainer,
+            bml.torch.TensorBackend.mse(bml.torch.TensorBackend.matmul(x_id, w_id)?, y_id)?,
+            mark,
+        )?
+        let r3 = bml.torch.Trainer.backward_and_step_backend(
+            mut trainer,
+            bml.torch.TensorBackend.mse(bml.torch.TensorBackend.matmul(x_id, w_id)?, y_id)?,
+            mark,
+        )?
+        let w_final = bml.torch.TensorBackend.read_f64_vec(w_id)?[0]
+        if !r0.stepped && !r1.stepped && w_skip0 == 1.5 && r2.stepped && r3.stepped
+            && w_final < 1.5 && bml.torch.Trainer.skipped_steps(trainer) == 2u64
+            && bml.torch.Trainer.grad_scaler(trainer).scale() == 32768.0 {
+            1u64
+        } else {
+            0u64
+        }
+    }
+    (logits, loss, grad_cw, grad_lw, upd_lw, rm_vec, rv_vec, pci_cnt, scaler_ok)
 }
 
 pub fn jstr(s: str) -> str {

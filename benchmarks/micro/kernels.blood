@@ -1,0 +1,363 @@
+namespace bml.micro
+
+/// Static metadata identifying a microbenchmark configuration.
+pub struct BenchSpec {
+    pub name: str
+    pub backend: str
+    pub shape: str
+    pub dtype: str
+    pub seed: u64
+    pub threads: u64
+}
+
+/// Summary statistics and full-element IEEE-754 SHA-256 receipt for a microbenchmark.
+pub struct Row {
+    pub name: str
+    pub backend: str
+    pub shape: str
+    pub dtype: str
+    pub seed: u64
+    pub threads: u64
+    pub warmup: u64
+    pub samples: u64
+    pub element_count: u64
+    pub median_ms: f64
+    pub p95_ms: f64
+    pub min_ms: f64
+    pub max_ms: f64
+    pub sha256: str
+}
+
+/// 1T vs 4T exact full-element SHA-256 invariance record for one kernel.
+pub struct InvarianceItem {
+    pub name: str
+    pub element_count: u64
+    pub sha256_1t: str
+    pub sha256_4t: str
+    pub passed: bool
+}
+
+pub fn gen_f64_vec(seed: u64, n: u64, scale: f64) -> Vec<f64> {
+    let rng = bml.core.SplitMix64.new(seed)
+    let out = std.Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        out.push((2.0 * rng.next_f64() - 1.0) * scale)
+    }
+    out
+}
+
+pub fn gen_f32_vec(seed: u64, n: u64, scale: f64) -> Vec<f32> {
+    let rng = bml.core.SplitMix64.new(seed)
+    let out = std.Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        out.push(((2.0 * rng.next_f64() - 1.0) * scale).to_f32())
+    }
+    out
+}
+
+pub fn gen_f64_matrix(seed: u64, rows: u64, cols: u64, diag_boost: f64) -> bml.array.Array fails { bml.core.Error } {
+    let vals = gen_f64_vec(seed, rows * cols, 1.0)
+    if diag_boost != 0.0 {
+        let d = if rows < cols { rows } else { cols }
+        for i in 0..d {
+            vals[i * cols + i] = vals[i * cols + i] + diag_boost
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, cols, move vals)?
+}
+
+pub fn gen_f32_matrix(seed: u64, rows: u64, cols: u64) -> bml.array.Array fails { bml.core.Error } {
+    let vals = gen_f32_vec(seed, rows * cols, 1.0)
+    bml.array.Array.from_vec_f32(rows, cols, move vals)?
+}
+
+/// Generate a symmetric positive-definite `n x n` matrix `A = 0.5*(M + M^T) + boost*I`.
+pub fn gen_spd_matrix(seed: u64, n: u64, diag_boost: f64) -> bml.array.Array fails { bml.core.Error } {
+    let raw = gen_f64_vec(seed, n * n, 0.5)
+    let sym = std.Vec.filled<f64>(n * n, 0.0)
+    for i in 0..n {
+        for j in 0..n {
+            let v = 0.5 * (raw[i * n + j] + raw[j * n + i])
+            sym[i * n + j] = if i == j { v + diag_boost } else { v }
+        }
+    }
+    bml.array.Array.from_vec_f64(n, n, move sym)?
+}
+
+pub fn gen_hgb_dataset(seed: u64, n: u64, p: u64) -> (bml.array.Array, bml.array.Vector) fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let x_vals = std.Vec.with_capacity<f64>(n * p)
+    let y_vals = std.Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        let f0 = rng.next_f64() * 4.0 - 2.0
+        let f1 = rng.next_f64() * 4.0 - 2.0
+        let f2 = rng.next_f64() * 2.0 - 1.0
+        let f3 = rng.next_f64() * 2.0 - 1.0
+        x_vals.push(f0)
+        x_vals.push(f1)
+        x_vals.push(f2)
+        x_vals.push(f3)
+        for _ in 4..p {
+            x_vals.push(rng.next_f64() * 2.0 - 1.0)
+        }
+        let target = 1.8 * f0 * f0 - 1.2 * f1 + (if f2 > 0.0 { 2.5 } else { -1.5 }) + 0.4 * f3
+        y_vals.push(target)
+    }
+    (
+        bml.array.Array.from_vec_f64(n, p, move x_vals)?,
+        bml.array.Vector.from_vec_f64(move y_vals),
+    )
+}
+
+pub fn gen_audio_signal(n: u64) -> Vec<f64> {
+    let out = std.Vec.with_capacity<f64>(n)
+    let two_pi: f64 = 6.283185307179586
+    for i in 0..n {
+        let t = i.to_f64() / 16000.0
+        let p1 = two_pi * 440.0 * t
+        let p2 = two_pi * 1000.0 * t
+        out.push(0.5 * p1.sin() + 0.25 * p2.sin())
+    }
+    out
+}
+
+pub fn build_row(
+    spec: BenchSpec,
+    warmup: u64,
+    mut times_ns: Vec<u64>,
+    element_count: u64,
+    sha256: str,
+) -> Row {
+    times_ns.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let n = times_ns.len()
+    let med_ns: f64 = if n % 2 == 1 {
+        times_ns[n / 2].to_f64()
+    } else {
+        0.5 * (times_ns[n / 2 - 1].to_f64() + times_ns[n / 2].to_f64())
+    }
+    let idx95 = ((n * 95 + 99) / 100) - 1
+    Row {
+        name: spec.name.clone(),
+        backend: spec.backend.clone(),
+        shape: spec.shape.clone(),
+        dtype: spec.dtype.clone(),
+        seed: spec.seed,
+        threads: spec.threads,
+        warmup,
+        samples: n,
+        element_count,
+        median_ms: med_ns / 1.0e6,
+        p95_ms: times_ns[idx95].to_f64() / 1.0e6,
+        min_ms: times_ns[0].to_f64() / 1.0e6,
+        max_ms: times_ns[n - 1].to_f64() / 1.0e6,
+        sha256: sha256.clone(),
+    }
+}
+
+pub fn run_torch_mlp_step(x_arr: bml.array.Array, y_arr: bml.array.Array, flip_bit: bool) -> (str, u64) fails { bml.core.Error } {
+    let s = bml.torch.Session.new()
+    let x = bml.torch.Session.leaf(mut s, x_arr)?
+    let y = bml.torch.Session.leaf(mut s, y_arr)?
+    let mlp = bml.torch.Mlp.new(mut s, 19, 16, 32, 1)?
+    let params = bml.torch.Mlp.parameters(mlp)
+    let opt = bml.torch.Sgd { lr: 0.05, momentum: 0.9, weight_decay: 0.0 }
+    let state = bml.torch.Sgd.init(opt, s, params)
+    let logits = bml.torch.Mlp.forward(mlp, mut s, x)?
+    let loss = bml.torch.bce_with_logits(mut s, logits, y)?
+    bml.torch.Session.zero_grad(mut s)
+    bml.torch.Session.backward(mut s, loss)?
+    bml.torch.Sgd.step(opt, mut s, params, mut state)?
+    let parts: Vec<str> = []
+    let elems: u64 = 0
+    let loss_t = bml.torch.Session.tensor(s, loss)?
+    parts.push(sha256_array(loss_t, flip_bit))
+    elems += loss_t.rows() * loss_t.cols()
+    for pid in params {
+        let pt = bml.torch.Session.tensor(s, pid)?
+        parts.push(sha256_array(pt, false))
+        elems += pt.rows() * pt.cols()
+    }
+    (sha256_combine(parts), elems)
+}
+
+pub fn run_torch_conv2d_step(img_vals: [f64], tgt_vals: [f64], flip_bit: bool) -> (str, u64) fails { bml.core.Error } {
+    let s = bml.torch.Session.new()
+    let x = bml.torch.Session.leaf_4d(mut s, 4, 3, 16, 16, img_vals)?
+    let tgt = bml.torch.Session.leaf_4d(mut s, 4, 8, 16, 16, tgt_vals)?
+    let conv = bml.torch.Conv2d.new(mut s, 17, 3, 8, 3, 1, 1, true)?
+    let params = bml.torch.Conv2d.parameters(conv)
+    let opt = bml.torch.Sgd { lr: 0.05, momentum: 0.0, weight_decay: 0.0 }
+    let state = bml.torch.Sgd.init(opt, s, params)
+    let h = bml.torch.Conv2d.forward(conv, mut s, x)?
+    let a = bml.torch.relu(mut s, h)?
+    let loss = bml.torch.mse(mut s, a, tgt)?
+    bml.torch.Session.zero_grad(mut s)
+    bml.torch.Session.backward(mut s, loss)?
+    bml.torch.Sgd.step(opt, mut s, params, mut state)?
+    let parts: Vec<str> = []
+    let elems: u64 = 0
+    let loss_t = bml.torch.Session.tensor(s, loss)?
+    parts.push(sha256_array(loss_t, flip_bit))
+    elems += loss_t.rows() * loss_t.cols()
+    for pid in params {
+        let pt = bml.torch.Session.tensor(s, pid)?
+        parts.push(sha256_array(pt, false))
+        elems += pt.rows() * pt.cols()
+    }
+    (sha256_combine(parts), elems)
+}
+
+/// Run full-element IEEE-754 SHA-256 `1T` (`Tasks.Deterministic`) vs `4T` (`PoolTasks`)
+/// bit-equality verification across parallel and core numeric kernels.
+pub fn run_1t_vs_4t_verification(bug: BugMode) -> Vec<InvarianceItem> needs { std.tasks.Tasks } fails { bml.core.Error } {
+    let items: Vec<InvarianceItem> = []
+    let flip_4t = bug == .ThreadDrift || bug == .HashMismatch
+
+    // 1. matmul_par 256x256 f64 (65,536 elements)
+    let a256_64 = gen_f64_matrix(201, 256, 256, 0.0)?
+    let b256_64 = gen_f64_matrix(202, 256, 256, 0.0)?
+    let c256_64_1t = provide { std.tasks.Tasks.Deterministic } { a256_64.matmul_par(b256_64)? }
+    let c256_64_4t = a256_64.matmul_par(b256_64)?
+    let h1_mm64 = sha256_array(c256_64_1t, false)
+    let h4_mm64 = sha256_array(c256_64_4t, flip_4t)
+    items.push(InvarianceItem {
+        name: "bml.array.matmul_par_f64_256",
+        element_count: 256 * 256,
+        sha256_1t: h1_mm64.clone(),
+        sha256_4t: h4_mm64.clone(),
+        passed: h1_mm64 == h4_mm64,
+    })
+
+    // 2. matmul_par 256x256 f32 (f32x8 SIMD, 65,536 elements)
+    let a256_32 = gen_f32_matrix(203, 256, 256)?
+    let b256_32 = gen_f32_matrix(204, 256, 256)?
+    let c256_32_1t = provide { std.tasks.Tasks.Deterministic } { a256_32.matmul_par(b256_32)? }
+    let c256_32_4t = a256_32.matmul_par(b256_32)?
+    let h1_mm32 = sha256_array(c256_32_1t, false)
+    let h4_mm32 = sha256_array(c256_32_4t, bug == .ThreadDrift)
+    items.push(InvarianceItem {
+        name: "bml.array.matmul_par_f32x8_256",
+        element_count: 256 * 256,
+        sha256_1t: h1_mm32.clone(),
+        sha256_4t: h4_mm32.clone(),
+        passed: h1_mm32 == h4_mm32,
+    })
+
+    // 3. HistGradientBoostingRegressor.fit_par (512x12, 50 trees, 512 predictions)
+    let (x_hgb, y_hgb) = gen_hgb_dataset(750, 512, 12)?
+    let hgb_cfg = bml.ml.HistGradientBoostingRegressor {
+        loss: .SquaredError,
+        n_estimators: 50,
+        learning_rate: 0.1,
+        max_leaves: 15,
+        max_depth: 6,
+        max_bins: 255,
+        l2_regularization: 1.0,
+        min_samples_leaf: 10,
+        min_hessian_leaf: 1e-3,
+        min_split_gain: 0.0,
+        subsample: 1.0,
+        colsample_bytree: 1.0,
+        validation_fraction: 0.0,
+        n_iter_no_change: 0,
+        tol: 1e-7,
+        seed: 42,
+    }
+    let fit_1t = provide { std.tasks.Tasks.Deterministic } { hgb_cfg.fit_par(x_hgb, y_hgb)? }
+    let fit_4t = hgb_cfg.fit_par(x_hgb, y_hgb)?
+    let pred_1t = fit_1t.predict(x_hgb)?
+    let pred_4t = fit_4t.predict(x_hgb)?
+    let h1_hgb = sha256_vector(pred_1t, false)
+    let h4_hgb = sha256_vector(pred_4t, bug == .HashMismatch)
+    items.push(InvarianceItem {
+        name: "bml.ml.HistGradientBoosting.fit_par_512x12",
+        element_count: 512,
+        sha256_1t: h1_hgb.clone(),
+        sha256_4t: h4_hgb.clone(),
+        passed: h1_hgb == h4_hgb,
+    })
+
+    // 4. Linalg full-element determinism (cholesky + lu + eigh + svd on 32x32)
+    let spd32 = gen_spd_matrix(611, 32, 16.0)?
+    let chol = bml.linalg.cholesky(spd32)?
+    let (_, lu_l, lu_u) = bml.linalg.lu(spd32)?
+    let eig = bml.linalg.eigh(spd32)?
+    let svd_f = bml.linalg.svd(spd32)?
+    let la_parts_1: Vec<str> = [
+        sha256_array(chol, false),
+        sha256_array(lu_l, false),
+        sha256_array(lu_u, false),
+        sha256_vector(eig.values, false),
+        sha256_array(eig.vectors, false),
+        sha256_vector(svd_f.s, false),
+        sha256_array(svd_f.u, false),
+        sha256_array(svd_f.vt, false),
+    ]
+    let la_parts_2: Vec<str> = [
+        sha256_array(chol, bug == .HashMismatch),
+        sha256_array(lu_l, false),
+        sha256_array(lu_u, false),
+        sha256_vector(eig.values, false),
+        sha256_array(eig.vectors, false),
+        sha256_vector(svd_f.s, false),
+        sha256_array(svd_f.u, false),
+        sha256_array(svd_f.vt, false),
+    ]
+    let h1_la = sha256_combine(la_parts_1)
+    let h4_la = sha256_combine(la_parts_2)
+    items.push(InvarianceItem {
+        name: "bml.linalg.chol_lu_eigh_svd_32",
+        element_count: 32 * 32 * 6 + 64,
+        sha256_1t: h1_la.clone(),
+        sha256_4t: h4_la.clone(),
+        passed: h1_la == h4_la,
+    })
+
+    items
+}
+
+/// Compute single cross-process full-element SHA-256 signature under the current
+/// `BLOOD_THREADS` runtime configuration (using `PoolTasks`).
+pub fn run_cross_process_signature(bug: BugMode) -> str needs { std.tasks.Tasks } fails { bml.core.Error } {
+    let flip = bug == .HashMismatch
+    let a256_64 = gen_f64_matrix(201, 256, 256, 0.0)?
+    let b256_64 = gen_f64_matrix(202, 256, 256, 0.0)?
+    let c64 = a256_64.matmul_par(b256_64)?
+    let h_mm64 = sha256_array(c64, flip)
+
+    let a256_32 = gen_f32_matrix(203, 256, 256)?
+    let b256_32 = gen_f32_matrix(204, 256, 256)?
+    let c32 = a256_32.matmul_par(b256_32)?
+    let h_mm32 = sha256_array(c32, false)
+
+    let (x_hgb, y_hgb) = gen_hgb_dataset(750, 256, 10)?
+    let hgb_cfg = bml.ml.HistGradientBoostingRegressor {
+        loss: .SquaredError,
+        n_estimators: 30,
+        learning_rate: 0.1,
+        max_leaves: 15,
+        max_depth: 5,
+        max_bins: 255,
+        l2_regularization: 1.0,
+        min_samples_leaf: 8,
+        min_hessian_leaf: 1e-3,
+        min_split_gain: 0.0,
+        subsample: 1.0,
+        colsample_bytree: 1.0,
+        validation_fraction: 0.0,
+        n_iter_no_change: 0,
+        tol: 1e-7,
+        seed: 42,
+    }
+    let fit = hgb_cfg.fit_par(x_hgb, y_hgb)?
+    let pred = fit.predict(x_hgb)?
+    let h_hgb = sha256_vector(pred, false)
+
+    let sig_vec = bml.array.Vector.from_vec_f64(gen_f64_vec(4096, 1024, 1.0))
+    let spec = bml.sci.fft(sig_vec)?
+    let h_fft = sha256_complex(spec, false)
+
+    "mm64=${h_mm64},mm32=${h_mm32},hgb=${h_hgb},fft=${h_fft}"
+}

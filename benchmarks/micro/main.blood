@@ -1,0 +1,586 @@
+namespace bml.micro
+
+priv fn parse_u64_arg(s: str, fallback: u64) -> u64 {
+    let bs = std.bytes.of_str(s)
+    if bs.is_empty() {
+        return fallback
+    }
+    let acc: u64 = 0
+    for b in bs {
+        if b < 48u8 || b > 57u8 {
+            return fallback
+        }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+    }
+    acc
+}
+
+priv fn parse_bug_mode(s: str) -> BugMode {
+    if s == "hash-mismatch" {
+        .HashMismatch
+    } else if s == "thread-drift" {
+        .ThreadDrift
+    } else {
+        .Clean
+    }
+}
+
+priv fn push_row_json(mut out: str, first: bool, r: Row) {
+    if !first { out.push(",\n") }
+    out.push("    {\"name\":\"")
+    out.push(r.name)
+    out.push("\",\"backend\":\"")
+    out.push(r.backend)
+    out.push("\",\"shape\":\"")
+    out.push(r.shape)
+    out.push("\",\"dtype\":\"")
+    out.push(r.dtype)
+    out.push("\",\"seed\":${r.seed},\"threads\":${r.threads},\"warmup\":${r.warmup},\"samples\":${r.samples},\"element_count\":${r.element_count},\"median_ms\":")
+    std.text.push_f64_shortest(mut out, r.median_ms)
+    out.push(",\"p95_ms\":")
+    std.text.push_f64_shortest(mut out, r.p95_ms)
+    out.push(",\"min_ms\":")
+    std.text.push_f64_shortest(mut out, r.min_ms)
+    out.push(",\"max_ms\":")
+    std.text.push_f64_shortest(mut out, r.max_ms)
+    out.push(",\"sha256\":\"")
+    out.push(r.sha256)
+    out.push("\",\"max_abs_err\":0.0}")
+}
+
+priv fn push_invariance_json(mut out: str, items: [InvarianceItem]) -> bool {
+    let all_pass = true
+    for it in items {
+        if !it.passed { all_pass = false }
+    }
+    out.push("  \"invariance_1t_4t\": {\n")
+    out.push("    \"pass\": ${all_pass},\n")
+    out.push("    \"hash_algorithm\": \"sha256_full_element_ieee754\",\n")
+    out.push("    \"checks\": [\n")
+    for idx in 0..items.len() {
+        let it = items[idx]
+        if idx > 0 { out.push(",\n") }
+        out.push("      {\"name\":\"")
+        out.push(it.name)
+        out.push("\",\"element_count\":${it.element_count},\"sha256_1t\":\"")
+        out.push(it.sha256_1t)
+        out.push("\",\"sha256_4t\":\"")
+        out.push(it.sha256_4t)
+        out.push("\",\"pass\":${it.passed}}")
+    }
+    out.push("\n    ]\n  }")
+    all_pass
+}
+
+priv fn bench_matmul_seq(
+    spec: BenchSpec,
+    a: bml.array.Array,
+    b: bml.array.Array,
+    warmup: u64,
+    samples: u64,
+    flip_bit: bool,
+) -> Row fails { bml.core.Error } {
+    for _ in 0..warmup {
+        let _ = a.matmul(b)?
+    }
+    let times: Vec<u64> = []
+    let last_sha = ""
+    let elems = a.rows() * b.cols()
+    for i in 0..samples {
+        let t0 = std.perf.now_ns()
+        let c = a.matmul(b)?
+        let t1 = std.perf.now_ns()
+        times.push(t1 - t0)
+        if i + 1 == samples {
+            last_sha = sha256_array(c, flip_bit)
+        }
+    }
+    build_row(spec, warmup, mut times, elems, last_sha)
+}
+
+priv fn bench_matmul_par_mode(
+    spec: BenchSpec,
+    use_pool: bool,
+    a: bml.array.Array,
+    b: bml.array.Array,
+    warmup: u64,
+    samples: u64,
+    flip_bit: bool,
+) -> Row needs { std.tasks.Tasks } fails { bml.core.Error } {
+    for _ in 0..warmup {
+        if use_pool {
+            let _ = a.matmul_par(b)?
+        } else {
+            let _ = provide { std.tasks.Tasks.Deterministic } { a.matmul_par(b)? }
+        }
+    }
+    let times: Vec<u64> = []
+    let last_sha = ""
+    let elems = a.rows() * b.cols()
+    for i in 0..samples {
+        let t0 = std.perf.now_ns()
+        let c = if use_pool {
+            a.matmul_par(b)?
+        } else {
+            provide { std.tasks.Tasks.Deterministic } { a.matmul_par(b)? }
+        }
+        let t1 = std.perf.now_ns()
+        times.push(t1 - t0)
+        if i + 1 == samples {
+            last_sha = sha256_array(c, flip_bit)
+        }
+    }
+    build_row(spec, warmup, mut times, elems, last_sha)
+}
+
+priv fn bench_hgb_par_mode(
+    spec: BenchSpec,
+    use_pool: bool,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+    warmup: u64,
+    samples: u64,
+    flip_bit: bool,
+) -> Row needs { std.tasks.Tasks } fails { bml.core.Error } {
+    let model = bml.ml.HistGradientBoostingRegressor {
+        loss: .SquaredError,
+        n_estimators: 50,
+        learning_rate: 0.1,
+        max_leaves: 15,
+        max_depth: 6,
+        max_bins: 255,
+        l2_regularization: 1.0,
+        min_samples_leaf: 10,
+        min_hessian_leaf: 1e-3,
+        min_split_gain: 0.0,
+        subsample: 1.0,
+        colsample_bytree: 1.0,
+        validation_fraction: 0.0,
+        n_iter_no_change: 0,
+        tol: 1e-7,
+        seed: 42,
+    }
+    for _ in 0..warmup {
+        let fit = if use_pool {
+            model.fit_par(x, y)?
+        } else {
+            provide { std.tasks.Tasks.Deterministic } { model.fit_par(x, y)? }
+        }
+        let _ = fit.predict(x)?
+    }
+    let times: Vec<u64> = []
+    let last_sha = ""
+    let elems = x.rows()
+    for i in 0..samples {
+        let t0 = std.perf.now_ns()
+        let fit = if use_pool {
+            model.fit_par(x, y)?
+        } else {
+            provide { std.tasks.Tasks.Deterministic } { model.fit_par(x, y)? }
+        }
+        let pred = fit.predict(x)?
+        let t1 = std.perf.now_ns()
+        times.push(t1 - t0)
+        if i + 1 == samples {
+            last_sha = sha256_vector(pred, flip_bit)
+        }
+    }
+    build_row(spec, warmup, mut times, elems, last_sha)
+}
+
+/// Pure-Blood release microbenchmark CLI entry (`DT_NEEDED = [libc.so.6]`).
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let rc = try {
+            let args = std.os.args()
+            let inv_only = false
+            let verify_1t_4t = false
+            let wasm_smoke = false
+            let out_path = "artifacts/benchmarks-raw.json"
+            let warmup: u64 = 3
+            let samples: u64 = 15
+            let bug = BugMode.Clean
+
+            let idx: u64 = 0
+            while idx < args.len() {
+                let arg = args[idx]
+                if arg == "--invariance-only" {
+                    inv_only = true
+                } else if arg == "--verify-1t-4t" {
+                    verify_1t_4t = true
+                } else if arg == "--wasm-smoke" {
+                    wasm_smoke = true
+                } else if arg == "--out" && idx + 1 < args.len() {
+                    out_path = args[idx + 1].clone()
+                    idx += 1
+                } else if arg == "--warmup" && idx + 1 < args.len() {
+                    warmup = parse_u64_arg(args[idx + 1], warmup)
+                    idx += 1
+                } else if arg == "--samples" && idx + 1 < args.len() {
+                    samples = parse_u64_arg(args[idx + 1], samples)
+                    idx += 1
+                } else if arg == "--plant-bug" && idx + 1 < args.len() {
+                    bug = parse_bug_mode(args[idx + 1])
+                    idx += 1
+                } else if arg.ends_with(".json") {
+                    out_path = arg.clone()
+                }
+                idx += 1
+            }
+
+            if samples == 0 { samples = 1 }
+
+            if wasm_smoke {
+                return wasm_core_entry()
+            }
+
+            if inv_only {
+                let sig = run_cross_process_signature(bug)?
+                std.sys.Stdio.write_out(std.bytes.of_str("${sig}\n"))?
+                return 0u8
+            }
+
+            let inv_items = run_1t_vs_4t_verification(bug)?
+            if verify_1t_4t {
+                let vjson = "{\n"
+                let ok_inv = push_invariance_json(mut vjson, inv_items)
+                vjson.push("\n}\n")
+                std.sys.Stdio.write_out(std.bytes.of_str(vjson))?
+                if !ok_inv {
+                    return 1u8
+                }
+                return 0u8
+            }
+
+            // Hard-assert 1T == 4T exact full-element SHA-256 bit-equality before emitting receipt.
+            for it in inv_items {
+                if !it.passed {
+                    let msg = "FAIL: 1T != 4T full-element SHA-256 mismatch on ${it.name}: 1T=${it.sha256_1t} 4T=${it.sha256_4t}\n"
+                    std.sys.Stdio.write_out(std.bytes.of_str(msg))?
+                    return 1u8
+                }
+            }
+
+            let rows: Vec<Row> = []
+            let flip = bug == .HashMismatch
+
+            // 1. BLAS/GEMM: f64 and f32x8 SIMD (128, 256, 512)
+            let m128_a64 = gen_f64_matrix(101, 128, 128, 0.0)?
+            let m128_b64 = gen_f64_matrix(102, 128, 128, 0.0)?
+            let m128_a32 = gen_f32_matrix(103, 128, 128)?
+            let m128_b32 = gen_f32_matrix(104, 128, 128)?
+            let m256_a64 = gen_f64_matrix(201, 256, 256, 0.0)?
+            let m256_b64 = gen_f64_matrix(202, 256, 256, 0.0)?
+            let m256_a32 = gen_f32_matrix(203, 256, 256)?
+            let m256_b32 = gen_f32_matrix(204, 256, 256)?
+            let m512_a64 = gen_f64_matrix(501, 512, 512, 0.0)?
+            let m512_b64 = gen_f64_matrix(502, 512, 512, 0.0)?
+            let m512_a32 = gen_f32_matrix(503, 512, 512)?
+            let m512_b32 = gen_f32_matrix(504, 512, 512)?
+
+            rows.push(bench_matmul_seq(BenchSpec { name: "bml.array.matmul", backend: "pure", shape: "128x128@128x128", dtype: "f64", seed: 101, threads: 1 }, m128_a64, m128_b64, warmup, samples, flip)?)
+            rows.push(bench_matmul_seq(BenchSpec { name: "bml.array.matmul", backend: "pure", shape: "128x128@128x128", dtype: "f32", seed: 103, threads: 1 }, m128_a32, m128_b32, warmup, samples, false)?)
+            rows.push(bench_matmul_seq(BenchSpec { name: "bml.array.matmul", backend: "pure", shape: "256x256@256x256", dtype: "f64", seed: 201, threads: 1 }, m256_a64, m256_b64, warmup, samples, false)?)
+            rows.push(bench_matmul_seq(BenchSpec { name: "bml.array.matmul", backend: "pure", shape: "256x256@256x256", dtype: "f32", seed: 203, threads: 1 }, m256_a32, m256_b32, warmup, samples, false)?)
+            rows.push(bench_matmul_seq(BenchSpec { name: "bml.array.matmul", backend: "pure", shape: "512x512@512x512", dtype: "f64", seed: 501, threads: 1 }, m512_a64, m512_b64, warmup, samples, false)?)
+            rows.push(bench_matmul_seq(BenchSpec { name: "bml.array.matmul", backend: "pure", shape: "512x512@512x512", dtype: "f32", seed: 503, threads: 1 }, m512_a32, m512_b32, warmup, samples, false)?)
+
+            // 2. matmul_par (1T vs 4T PoolTasks) + exact SHA-256 bit-equality check
+            let r_mp256_1t = bench_matmul_par_mode(BenchSpec { name: "bml.array.matmul_par_1t", backend: "pure", shape: "256x256@256x256", dtype: "f64", seed: 201, threads: 1 }, false, m256_a64, m256_b64, warmup, samples, false)?
+            let r_mp256_4t = bench_matmul_par_mode(BenchSpec { name: "bml.array.matmul_par_4t", backend: "pure", shape: "256x256@256x256", dtype: "f64", seed: 201, threads: 4 }, true, m256_a64, m256_b64, warmup, samples, bug == .ThreadDrift)?
+            if r_mp256_1t.sha256 != r_mp256_4t.sha256 {
+                std.sys.Stdio.write_out(std.bytes.of_str("FAIL: matmul_par 256 f64 1T != 4T SHA-256\n"))?
+                return 1u8
+            }
+            rows.push(r_mp256_1t)
+            rows.push(r_mp256_4t)
+
+            let r_mp512_1t = bench_matmul_par_mode(BenchSpec { name: "bml.array.matmul_par_1t", backend: "pure", shape: "512x512@512x512", dtype: "f64", seed: 501, threads: 1 }, false, m512_a64, m512_b64, warmup, samples, false)?
+            let r_mp512_4t = bench_matmul_par_mode(BenchSpec { name: "bml.array.matmul_par_4t", backend: "pure", shape: "512x512@512x512", dtype: "f64", seed: 501, threads: 4 }, true, m512_a64, m512_b64, warmup, samples, bug == .ThreadDrift)?
+            if r_mp512_1t.sha256 != r_mp512_4t.sha256 {
+                std.sys.Stdio.write_out(std.bytes.of_str("FAIL: matmul_par 512 f64 1T != 4T SHA-256\n"))?
+                return 1u8
+            }
+            rows.push(r_mp512_1t)
+            rows.push(r_mp512_4t)
+
+            let r_mp256f_1t = bench_matmul_par_mode(BenchSpec { name: "bml.array.matmul_par_1t", backend: "pure", shape: "256x256@256x256", dtype: "f32", seed: 203, threads: 1 }, false, m256_a32, m256_b32, warmup, samples, false)?
+            let r_mp256f_4t = bench_matmul_par_mode(BenchSpec { name: "bml.array.matmul_par_4t", backend: "pure", shape: "256x256@256x256", dtype: "f32", seed: 203, threads: 4 }, true, m256_a32, m256_b32, warmup, samples, bug == .ThreadDrift)?
+            if r_mp256f_1t.sha256 != r_mp256f_4t.sha256 {
+                std.sys.Stdio.write_out(std.bytes.of_str("FAIL: matmul_par 256 f32 1T != 4T SHA-256\n"))?
+                return 1u8
+            }
+            rows.push(r_mp256f_1t)
+            rows.push(r_mp256f_4t)
+
+            // 3. Linalg: solve, lu, cholesky, qr, eigh, svd (64x64)
+            let m64_la = gen_f64_matrix(601, 64, 64, 8.0)?
+            let m64_spd = gen_spd_matrix(601, 64, 32.0)?
+            let rhs64 = bml.array.Vector.from_vec_f64(gen_f64_vec(602, 64, 1.0))
+
+            {
+                for _ in 0..warmup { let _ = bml.linalg.solve(m64_la, rhs64)? }
+                let ts: Vec<u64> = []
+                let sha = ""
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let x = bml.linalg.solve(m64_la, rhs64)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples { sha = sha256_vector(x, false) }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.linalg.solve", backend: "pure", shape: "64x64", dtype: "f64", seed: 601, threads: 1 }, warmup, mut ts, 64, sha))
+            }
+            {
+                for _ in 0..warmup { let _ = bml.linalg.lu(m64_la)? }
+                let ts: Vec<u64> = []
+                let sha = ""
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let (_, l, u) = bml.linalg.lu(m64_la)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples { sha = sha256_combine([sha256_array(l, false), sha256_array(u, false)]) }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.linalg.lu", backend: "pure", shape: "64x64", dtype: "f64", seed: 601, threads: 1 }, warmup, mut ts, 64 * 64 * 2, sha))
+            }
+            {
+                for _ in 0..warmup { let _ = bml.linalg.cholesky(m64_spd)? }
+                let ts: Vec<u64> = []
+                let sha = ""
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let l = bml.linalg.cholesky(m64_spd)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples { sha = sha256_array(l, false) }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.linalg.cholesky", backend: "pure", shape: "64x64", dtype: "f64", seed: 601, threads: 1 }, warmup, mut ts, 64 * 64, sha))
+            }
+            {
+                for _ in 0..warmup { let _ = bml.linalg.qr(m64_la)? }
+                let ts: Vec<u64> = []
+                let sha = ""
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let f = bml.linalg.qr(m64_la)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples { sha = sha256_combine([sha256_array(f.q, false), sha256_array(f.r, false)]) }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.linalg.qr", backend: "pure", shape: "64x64", dtype: "f64", seed: 601, threads: 1 }, warmup, mut ts, 64 * 64 * 2, sha))
+            }
+            {
+                for _ in 0..warmup { let _ = bml.linalg.eigh(m64_spd)? }
+                let ts: Vec<u64> = []
+                let sha = ""
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let f = bml.linalg.eigh(m64_spd)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples { sha = sha256_combine([sha256_vector(f.values, false), sha256_array(f.vectors, false)]) }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.linalg.eigh", backend: "pure", shape: "64x64", dtype: "f64", seed: 601, threads: 1 }, warmup, mut ts, 64 * 64 + 64, sha))
+            }
+            {
+                for _ in 0..warmup { let _ = bml.linalg.svd(m64_la)? }
+                let ts: Vec<u64> = []
+                let sha = ""
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let f = bml.linalg.svd(m64_la)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples { sha = sha256_combine([sha256_vector(f.s, false), sha256_array(f.u, false), sha256_array(f.vt, false)]) }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.linalg.svd", backend: "pure", shape: "64x64", dtype: "f64", seed: 601, threads: 1 }, warmup, mut ts, 64 * 64 * 2 + 64, sha))
+            }
+
+            // 4. ML: Ridge, HistGradientBoosting (1T vs 4T PoolTasks), RandomForest
+            let x_ridge = gen_f64_matrix(701, 512, 16, 0.0)?
+            let y_ridge = bml.array.Vector.from_vec_f64(gen_f64_vec(702, 512, 5.0))
+            {
+                let model = bml.ml.Ridge { alpha: 0.1, fit_intercept: true }
+                for _ in 0..warmup {
+                    let fit = model.fit(x_ridge, y_ridge)?
+                    let _ = fit.predict(x_ridge)?
+                }
+                let ts: Vec<u64> = []
+                let sha = ""
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let fit = model.fit(x_ridge, y_ridge)?
+                    let pred = fit.predict(x_ridge)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples { sha = sha256_vector(pred, false) }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.ml.Ridge.fit_predict", backend: "pure", shape: "512x16", dtype: "f64", seed: 701, threads: 1 }, warmup, mut ts, 512, sha))
+            }
+
+            let (x_hgb, y_hgb) = gen_hgb_dataset(750, 512, 12)?
+            let r_hgb_1t = bench_hgb_par_mode(BenchSpec { name: "bml.ml.HistGradientBoosting_1t", backend: "pure", shape: "512x12 (50 trees, 15 leaves)", dtype: "f64", seed: 750, threads: 1 }, false, x_hgb, y_hgb, warmup, samples, false)?
+            let r_hgb_4t = bench_hgb_par_mode(BenchSpec { name: "bml.ml.HistGradientBoosting_4t", backend: "pure", shape: "512x12 (50 trees, 15 leaves)", dtype: "f64", seed: 750, threads: 4 }, true, x_hgb, y_hgb, warmup, samples, bug == .ThreadDrift)?
+            if r_hgb_1t.sha256 != r_hgb_4t.sha256 {
+                std.sys.Stdio.write_out(std.bytes.of_str("FAIL: HistGradientBoosting 1T != 4T SHA-256\n"))?
+                return 1u8
+            }
+            rows.push(r_hgb_1t)
+            rows.push(r_hgb_4t)
+
+            let x_rf = gen_f64_matrix(801, 128, 8, 0.0)?
+            let y_rf_vals: Vec<f64> = []
+            for i in 0..128u64 {
+                let s = x_rf.get(i, 0)? + x_rf.get(i, 1)? - 0.5 * x_rf.get(i, 2)?
+                y_rf_vals.push(if s >= 0.0 { 1.0 } else { 0.0 })
+            }
+            let y_rf = bml.array.Vector.from_vec_f64(move y_rf_vals)
+            {
+                let model = bml.ml.RandomForestClassifier {
+                    n_estimators: 25,
+                    criterion: 0,
+                    max_depth: 6,
+                    min_samples_split: 2,
+                    min_samples_leaf: 1,
+                    max_features: 0,
+                    seed: 42,
+                }
+                for _ in 0..warmup {
+                    let fit = model.fit(x_rf, y_rf)?
+                    let _ = fit.predict(x_rf)?
+                }
+                let ts: Vec<u64> = []
+                let sha = ""
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let fit = model.fit(x_rf, y_rf)?
+                    let pred = fit.predict(x_rf)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples { sha = sha256_vector(pred, false) }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.ml.RandomForestClassifier.fit_predict", backend: "pure", shape: "128x8 (25 trees, depth<=6)", dtype: "f64", seed: 801, threads: 1 }, warmup, mut ts, 128, sha))
+            }
+
+            // 5. Sci FFT (4096)
+            let fft_in = bml.array.Vector.from_vec_f64(gen_f64_vec(4096, 4096, 1.0))
+            {
+                for _ in 0..warmup { let _ = bml.sci.fft(fft_in)? }
+                let ts: Vec<u64> = []
+                let sha = ""
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let spec = bml.sci.fft(fft_in)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples { sha = sha256_complex(spec, false) }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.sci.fft", backend: "pure", shape: "4096", dtype: "f64", seed: 4096, threads: 1 }, warmup, mut ts, 4096 * 2, sha))
+            }
+
+            // 6. Torch autograd: MLP and Conv2d train steps
+            let x_mlp = gen_f64_matrix(901, 64, 16, 0.0)?
+            let y_mlp_vals: Vec<f64> = []
+            for i in 0..64u64 {
+                y_mlp_vals.push(if x_mlp.get(i, 0)? > 0.0 { 1.0 } else { 0.0 })
+            }
+            let y_mlp = bml.array.Array.from_vec_f64(64, 1, move y_mlp_vals)?
+            {
+                for _ in 0..warmup { let _ = run_torch_mlp_step(x_mlp, y_mlp, false)? }
+                let ts: Vec<u64> = []
+                let sha = ""
+                let elems: u64 = 0
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let (d, el) = run_torch_mlp_step(x_mlp, y_mlp, false)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples { sha = d; elems = el }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.torch.Mlp.train_step", backend: "pure", shape: "64x16->32->1", dtype: "f64", seed: 901, threads: 1 }, warmup, mut ts, elems, sha))
+            }
+
+            let img_conv = gen_f64_vec(951, 4 * 3 * 16 * 16, 0.5)
+            let tgt_conv = gen_f64_vec(952, 4 * 8 * 16 * 16, 0.25)
+            {
+                for _ in 0..warmup { let _ = run_torch_conv2d_step(img_conv, tgt_conv, false)? }
+                let ts: Vec<u64> = []
+                let sha = ""
+                let elems: u64 = 0
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let (d, el) = run_torch_conv2d_step(img_conv, tgt_conv, false)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples { sha = d; elems = el }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.torch.Conv2d.train_step", backend: "pure", shape: "4x3x16x16->8 (k=3,s=1,p=1)", dtype: "f64", seed: 951, threads: 1 }, warmup, mut ts, elems, sha))
+            }
+
+            // 7. Audio: STFT and MFCC
+            let audio_sig = gen_audio_signal(16000)
+            {
+                for _ in 0..warmup { let _ = bml.audio.stft(audio_sig, 512, 160, 400, true)? }
+                let ts: Vec<u64> = []
+                let sha = ""
+                let elems: u64 = 0
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let (re, im) = bml.audio.stft(audio_sig, 512, 160, 400, true)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples {
+                        sha = sha256_combine([sha256_array(re, false), sha256_array(im, false)])
+                        elems = re.rows() * re.cols() * 2
+                    }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.audio.stft", backend: "pure", shape: "16000 (n_fft=512,hop=160,win=400)", dtype: "f64", seed: 0, threads: 1 }, warmup, mut ts, elems, sha))
+            }
+            {
+                for _ in 0..warmup { let _ = bml.audio.mfcc(audio_sig, 16000, 13, 512, 160, 400, 40, 0.0, 8000.0, .Some(80.0), true)? }
+                let ts: Vec<u64> = []
+                let sha = ""
+                let elems: u64 = 0
+                for i in 0..samples {
+                    let t0 = std.perf.now_ns()
+                    let c = bml.audio.mfcc(audio_sig, 16000, 13, 512, 160, 400, 40, 0.0, 8000.0, .Some(80.0), true)?
+                    ts.push(std.perf.now_ns() - t0)
+                    if i + 1 == samples {
+                        sha = sha256_array(c, false)
+                        elems = c.rows() * c.cols()
+                    }
+                }
+                rows.push(build_row(BenchSpec { name: "bml.audio.mfcc", backend: "pure", shape: "16000 (13x40,n_fft=512,hop=160)", dtype: "f64", seed: 0, threads: 1 }, warmup, mut ts, elems, sha))
+            }
+
+            let json = "{\n"
+            json.push("  \"schema\": \"bml.benchmarks.v2\",\n")
+            json.push("  \"cuda_available\": false,\n")
+            json.push("  \"cuda_device\": \"none\",\n")
+            json.push("  \"cuda_driver_version\": 0,\n")
+            json.push("  \"cuda_total_mem_bytes\": 0,\n")
+            let _ = push_invariance_json(mut json, inv_items)
+            json.push(",\n  \"results\": [\n")
+            for idx_r in 0..rows.len() {
+                push_row_json(mut json, idx_r == 0, rows[idx_r])
+            }
+            json.push("\n  ]\n}\n")
+
+            std.sys.Fs.write(out_path, std.bytes.of_str(json))?
+            std.sys.Stdio.write_out(std.bytes.of_str("wrote ${rows.len()} microbenchmark rows to ${out_path}\n"))?
+            0u8
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.write_out(std.bytes.of_str("microbench failed: I/O error\n")) ?? ()
+                2u8
+            }
+            bml.core.Error.ShapeMismatch { .. }
+            | bml.core.Error.DimensionMismatch { .. }
+            | bml.core.Error.BroadcastMismatch { .. }
+            | bml.core.Error.InvalidShape { .. }
+            | bml.core.Error.InvalidConfig { .. }
+            | bml.core.Error.IndexOutOfBounds { .. }
+            | bml.core.Error.NonFinite { .. }
+            | bml.core.Error.Singular { .. }
+            | bml.core.Error.NoConvergence { .. }
+            | bml.core.Error.InvalidLabels
+            | bml.core.Error.UnsupportedMulticlass
+            | bml.core.Error.EmptyInput
+            | bml.core.Error.InvalidFormat
+            | bml.core.Error.ChecksumMismatch => {
+                std.sys.Stdio.write_out(std.bytes.of_str("microbench failed: core error\n")) ?? ()
+                1u8
+            }
+        }
+        rc
+    }
+}

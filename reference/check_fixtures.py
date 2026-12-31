@@ -235,6 +235,11 @@ ML_WAVE2_IDS = {
     "ml/error_kmeans_clusters_exceed_rows",
     "ml/error_logistic_nonfinite_nan",
     "ml/error_pca_components_exceed_dims",
+    "ml/truncated_svd_dense_and_csr",
+    "ml/hnsw_ann_recall_and_distances",
+    "ml/ridge_dual_high_dim_p_gt_n",
+    "ml/svm_platt_proba_and_rbf_svr",
+    "ml/rf_oob_and_permutation_importance",
 }
 FRAME_IDS = {
     "frame/csv_infer",
@@ -327,6 +332,9 @@ TORCH_IDS = {
     "torch/batch_norm2d_train_eval_backward",
     "torch/error_matmul_inner_dim_mismatch",
     "torch/error_leaf_nonfinite_nan",
+    "torch/gguf_quantized_q4_0_q4_1_q8_0",
+    "torch/error_gguf_truncated_quant_block",
+    "torch/tensor_backend_mlp_conv_grad_scaler",
 }
 NUMERIC_CORE_IDS = {
     "linalg/solve_3x3",
@@ -434,6 +442,16 @@ NUMERIC_CORE_IDS = {
     "sci/error_kdtree_query_dim_mismatch",
     "sci/error_linprog_ipm_bad_bounds",
     "sci/error_bdf_invalid_rtol",
+    "sci/ndimage_uniform_gaussian_3d",
+    "sci/ndimage_morphology_3d",
+    "sci/ndimage_edt_anisotropic_2d_3d",
+    "sci/csr_scale_add_sub_transpose_large",
+    "sci/polyfit_centered_ill_conditioned_deg8",
+    "sci/solve_ivp_rk45_dopri5_eval",
+    "sci/error_rk45_try_rhs_propagated",
+    "linalg/logm_complex_schur_and_near_singular",
+    "linalg/eigh_householder_vectors_10x10",
+    "linalg/eig_dgebal_vectors_unbalanced_5x5",
 }
 PIPELINE_OUTPUT_KEYS = {
     "pipeline/scaler_logistic": {
