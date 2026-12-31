@@ -853,6 +853,7 @@ pub struct FitConfig {
     pub patience: u64 = 0
     pub min_delta: f64 = 0.0
     pub seed: u64 = 42
+    pub mixed_precision: MixedPrecisionConfig = MixedPrecisionConfig.fp32()
 }
 
 /// Default `FitConfig` (`lr`, `weight_decay`, `epochs`, `batch_size`).
@@ -873,6 +874,7 @@ pub fn FitConfig.default(lr: f64, weight_decay: f64, epochs: u64, batch_size: u6
         patience: 0,
         min_delta: 0.0,
         seed: 42,
+        mixed_precision: MixedPrecisionConfig.fp32(),
     }
 }
 
@@ -891,6 +893,7 @@ priv fn validate_fit_config(config: FitConfig) -> () fails { bml.core.Error } {
         || !config.min_delta.is_finite() || config.min_delta < 0.0 {
         fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
     }
+    validate_grad_scaler(config.mixed_precision.scaler)?
     let _ = match config.schedule {
         .Constant => config.lr,
         .WarmupCosine(wc) => WarmupCosineLr.lr_at(wc, 0)?,
@@ -940,6 +943,7 @@ pub struct Trainer {
     priv groups: Vec<ParamGroup>
     priv opt_state: AdamState
     priv ema: Option<EmaWeights>
+    priv scaler: GradScaler
     priv train_mode: TrainMode
     priv global_step: u64
     priv accum_count: u64
@@ -994,6 +998,7 @@ pub fn Trainer.with_no_decay_ids(
         .None
     }
     let _ = ordered_ids
+    let scaler = config.mixed_precision.scaler
     Trainer {
         config: config.clone(),
         param_names: param_names.clone(),
@@ -1001,6 +1006,7 @@ pub fn Trainer.with_no_decay_ids(
         groups,
         opt_state,
         ema,
+        scaler,
         train_mode: TrainMode.Train,
         global_step: 0,
         accum_count: 0,
@@ -1043,6 +1049,7 @@ pub fn Trainer.from_groups(
     } else {
         .None
     }
+    let scaler = config.mixed_precision.scaler
     Trainer {
         config: config.clone(),
         param_names: param_names.clone(),
@@ -1050,10 +1057,62 @@ pub fn Trainer.from_groups(
         groups: groups.clone(),
         opt_state,
         ema,
+        scaler,
         train_mode: TrainMode.Train,
         global_step: 0,
         accum_count: 0,
     }
+}
+
+/// Construct a backend-agnostic `Trainer` over `TensorBackend` (`CpuTensorBackend`
+/// or `bml.gpu.GpuTensorBackend`), partitioning parameters into decoupled `AdamW`
+/// groups with automatic weight-decay exclusions and synchronizing `MixedPrecisionConfig`.
+pub fn Trainer.new_backend(
+    param_names: Vec<str>,
+    param_ids: Vec<u64>,
+    config: FitConfig,
+) -> Trainer needs { TensorBackend } fails { bml.core.Error } {
+    let empty_no_decay: [u64] = []
+    Trainer.with_no_decay_ids_backend(param_names, param_ids, empty_no_decay, config)?
+}
+
+/// Construct a backend-agnostic `Trainer` over `TensorBackend` with explicit `no_decay_ids`.
+pub fn Trainer.with_no_decay_ids_backend(
+    param_names: Vec<str>,
+    param_ids: Vec<u64>,
+    no_decay_ids: [u64],
+    config: FitConfig,
+) -> Trainer needs { TensorBackend } fails { bml.core.Error } {
+    validate_fit_config(config)?
+    TensorBackend.set_mixed_precision(config.mixed_precision)?
+    let groups = build_adamw_param_groups_backend(
+        param_names.view_of(),
+        param_ids.view_of(),
+        no_decay_ids,
+        config.weight_decay,
+    )?
+    Trainer {
+        config: config.clone(),
+        param_names: param_names.clone(),
+        param_ids: param_ids.clone(),
+        groups,
+        opt_state: AdamState.new(),
+        ema: .None,
+        scaler: config.mixed_precision.scaler,
+        train_mode: TrainMode.Train,
+        global_step: 0,
+        accum_count: 0,
+    }
+}
+
+/// Current `GradScaler` state managed by `trainer`.
+pub fn Trainer.grad_scaler(trainer: Trainer) -> GradScaler {
+    trainer.scaler
+}
+
+/// Number of optimizer steps skipped due to non-finite gradients in `GradScaler`.
+pub fn Trainer.skipped_steps(trainer: Trainer) -> u64 {
+    trainer.scaler.skipped_steps()
 }
 
 /// Current `TrainMode` (`Train` or `Eval`) on `trainer`.
@@ -1666,4 +1725,179 @@ pub fn Trainer.fit_regression(
         stopped_early,
         restored_best,
     }
+}
+
+// ============================================================================
+// 5. Unified `TensorBackend` Zero-PCIe Resident Training Loops
+// ============================================================================
+
+@overflow(wrap)
+priv fn apply_backend_optimizer_update(
+    mut trainer: Trainer,
+    tape_mark: u64,
+) -> StepResult needs { TensorBackend } fails { bml.core.Error } {
+    let lr = Trainer.lr_for_step(trainer, trainer.global_step)?
+    if trainer.scaler.is_enabled() {
+        let inv_scale = 1.0 / trainer.scaler.scale()
+        let finite = TensorBackend.unscale_and_check_grads(trainer.param_ids.view_of(), inv_scale)?
+        let proceed = GradScaler.observe_step(mut trainer.scaler, finite)
+        if !proceed {
+            trainer.accum_count = 0
+            TensorBackend.truncate_tape(tape_mark)
+            return StepResult {
+                stepped: false,
+                global_step: trainer.global_step,
+                lr,
+                grad_norm: std.f64.INFINITY,
+            }
+        }
+    }
+    let grad_norm = if trainer.config.max_grad_norm > 0.0 {
+        TensorBackend.clip_grad_norm(trainer.param_ids.view_of(), trainer.config.max_grad_norm)?
+    } else {
+        0.0
+    }
+    for g_i in 0..trainer.groups.len() {
+        let grp = trainer.groups[g_i].clone()
+        TensorBackend.adamw_step_group(
+            grp.params.view_of(),
+            lr * grp.lr_scale,
+            trainer.config.beta1,
+            trainer.config.beta2,
+            trainer.config.eps,
+            grp.weight_decay,
+        )?
+    }
+    trainer.accum_count = 0
+    trainer.global_step += 1
+    TensorBackend.truncate_tape(tape_mark)
+    StepResult {
+        stepped: true,
+        global_step: trainer.global_step,
+        lr,
+        grad_norm,
+    }
+}
+
+/// Differentiate `loss_id` on `TensorBackend` (applying `GradScaler` loss scaling
+/// and `1 / grad_accum_steps`), check gradient finiteness / skip steps on overflow,
+/// clip global L2 gradient norm, update decoupled `AdamW` parameter groups, and
+/// truncate transient tape nodes back to `tape_mark` (`0` PCIe transfers on GPU).
+@overflow(wrap)
+pub fn Trainer.backward_and_step_backend(
+    mut trainer: Trainer,
+    loss_id: u64,
+    tape_mark: u64,
+) -> StepResult needs { TensorBackend } fails { bml.core.Error } {
+    if trainer.accum_count == 0 {
+        TensorBackend.zero_grad()
+    }
+    let accum = trainer.config.grad_accum_steps
+    let loss_scale = if trainer.scaler.is_enabled() { trainer.scaler.scale() } else { 1.0 }
+    let factor = loss_scale / accum.to_f64()
+    let effective_loss = if factor != 1.0 {
+        TensorBackend.scale_const(loss_id, factor)?
+    } else {
+        loss_id
+    }
+    TensorBackend.backward(effective_loss)?
+    trainer.accum_count += 1
+    if trainer.accum_count >= accum {
+        return apply_backend_optimizer_update(mut trainer, tape_mark)?
+    }
+    let lr = Trainer.lr_for_step(trainer, trainer.global_step)?
+    StepResult {
+        stepped: false,
+        global_step: trainer.global_step,
+        lr,
+        grad_norm: 0.0,
+    }
+}
+
+/// Flush any pending accumulated micro-batches on `TensorBackend`.
+pub fn Trainer.flush_accum_backend(
+    mut trainer: Trainer,
+    tape_mark: u64,
+) -> StepResult needs { TensorBackend } fails { bml.core.Error } {
+    if trainer.accum_count == 0 {
+        let lr = Trainer.lr_for_step(trainer, trainer.global_step)?
+        return StepResult {
+            stepped: false,
+            global_step: trainer.global_step,
+            lr,
+            grad_norm: 0.0,
+        }
+    }
+    let accum = trainer.config.grad_accum_steps
+    if trainer.accum_count < accum {
+        let rescale = accum.to_f64() / trainer.accum_count.to_f64()
+        TensorBackend.scale_grads(trainer.param_ids.view_of(), rescale)?
+    }
+    apply_backend_optimizer_update(mut trainer, tape_mark)?
+}
+
+@overflow(wrap)
+priv fn backend_step_seed(base_seed: u64, ep: u64, b_idx: u64) -> u64 {
+    let ep_seed = base_seed + ep * 0x9E3779B97F4A7C15u64
+    ep_seed ^ ((b_idx + 1) * 0xBF58476D1CE4E5B9u64)
+}
+
+/// Multi-epoch resident classification loop over pre-uploaded `(x_id, one_hot_targets_id)`
+/// mini-batches on `TensorBackend`. Executes 100% in VRAM on `GpuTensorBackend` with
+/// `pci_step_transfers() == 0` (`h2d == 0 && d2h == 0`) when `GradScaler` is disabled,
+/// returning the total number of completed optimizer steps.
+@inline
+pub fn Trainer.fit_resident_classifier_backend(
+    mut trainer: Trainer,
+    resident_batches: [(u64, u64)],
+    tape_mark: u64,
+    forward_fn: (u64, TrainMode, u64) -> u64,
+) -> u64 needs { TensorBackend } fails { bml.core.Error } {
+    if resident_batches.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let nb = resident_batches.len()
+    for ep in 0..trainer.config.epochs {
+        trainer.train_mode = TrainMode.Train
+        for b_idx in 0..nb {
+            let (x_id, y_id) = resident_batches[b_idx]
+            let step_seed = backend_step_seed(trainer.config.seed, ep, b_idx)
+            let logits_id = forward_fn(x_id, TrainMode.Train, step_seed)
+            let loss_id = TensorBackend.cross_entropy_logits(
+                logits_id,
+                y_id,
+                trainer.config.label_smoothing,
+            )?
+            let _ = Trainer.backward_and_step_backend(mut trainer, loss_id, tape_mark)?
+        }
+        let _ = Trainer.flush_accum_backend(mut trainer, tape_mark)?
+    }
+    trainer.global_step
+}
+
+/// Multi-epoch resident MSE regression loop over pre-uploaded `(x_id, target_id)`
+/// mini-batches on `TensorBackend` (`pci_step_transfers() == 0` on `GpuTensorBackend`).
+@inline
+pub fn Trainer.fit_resident_regression_backend(
+    mut trainer: Trainer,
+    resident_batches: [(u64, u64)],
+    tape_mark: u64,
+    forward_fn: (u64, TrainMode, u64) -> u64,
+) -> u64 needs { TensorBackend } fails { bml.core.Error } {
+    if resident_batches.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let nb = resident_batches.len()
+    for ep in 0..trainer.config.epochs {
+        trainer.train_mode = TrainMode.Train
+        for b_idx in 0..nb {
+            let (x_id, y_id) = resident_batches[b_idx]
+            let step_seed = backend_step_seed(trainer.config.seed, ep, b_idx)
+            let pred_id = forward_fn(x_id, TrainMode.Train, step_seed)
+            let loss_id = TensorBackend.mse(pred_id, y_id)?
+            let _ = Trainer.backward_and_step_backend(mut trainer, loss_id, tape_mark)?
+        }
+        let _ = Trainer.flush_accum_backend(mut trainer, tape_mark)?
+    }
+    trainer.global_step
 }

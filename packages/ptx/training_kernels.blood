@@ -1166,12 +1166,14 @@ priv fn emit_mse_bwd_f32(mut mb: ModuleBuilder) {
 
 priv fn emit_cross_entropy_fwd_f32(mut mb: ModuleBuilder) {
     let kb = KernelBuilder.new(KERNEL_CROSS_ENTROPY_FWD_F32)
+    kb.set_reqntid(256u32)
     kb.add_param("param_logits", .U64)
     kb.add_param("param_targets", .U64)
     kb.add_param("param_out", .U64)
     kb.add_param("param_rows", .U64)
     kb.add_param("param_cols", .U64)
     kb.add_param("param_ls", .F32)
+    kb.add_shared("sbuf", 16u32, .F32, 256u64)
 
     let g_z = kb.cvta_global(kb.ld_param(.U64, "param_logits"))
     let g_t = kb.cvta_global(kb.ld_param(.U64, "param_targets"))
@@ -1272,13 +1274,18 @@ priv fn emit_cross_entropy_fwd_f32(mut mb: ModuleBuilder) {
     kb.bra(l_row)
     kb.label(l_done)
 
+    let zero_f = kb.mov_f32(0.0f32)
     let p_l0 = kb.reg(.Pred)
     kb.setp_imm_u64(.Eq, .U64, p_l0, lane, 0u64)
+    let lane_val = kb.reg(.F32)
+    kb.selp(.F32, lane_val, warp_acc, zero_f, p_l0)
+    let tid = kb.mov_sr(.TidX)
+    let (p_t0, block_sum) = tk_block_reduce_sum_256(mut kb, "sbuf", tid, lane_val)
     let rows_f = tk_cvt_f32_u64(mut kb, rows)
     let contrib = kb.reg(.F32)
-    kb.bin(.Div, .Rn, .F32, contrib, warp_acc, rows_f)
+    kb.bin(.Div, .Rn, .F32, contrib, block_sum, rows_f)
     let old = kb.reg(.F32)
-    kb.atom_global_add(.Some(p_l0), .F32, old, g_out, contrib)
+    kb.atom_global_add(.Some(p_t0), .F32, old, g_out, contrib)
     kb.ret()
     mb.add_kernel(move kb.finish())
 }

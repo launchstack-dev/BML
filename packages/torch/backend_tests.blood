@@ -1,0 +1,127 @@
+namespace bml.torch
+
+test "GradScaler and MixedPrecisionConfig handle Fp16 overflow step-skip, backoff, and growth on CpuTensorBackend" {
+    let scaler = GradScaler.new(65536.0, 2.0, 0.5, 2)?
+    let mp = MixedPrecisionConfig.with_scaler(.Fp16, scaler)
+    let cfg = FitConfig {
+        epochs: 1,
+        batch_size: 1,
+        lr: 0.1,
+        weight_decay: 0.0,
+        max_grad_norm: 10.0,
+        mixed_precision: mp,
+    }
+
+    provide { CpuTensorBackend(mp) } {
+        assert !TensorBackend.is_gpu()
+        assert TensorBackend.mixed_precision().mode == .Fp16
+
+        // Parameter w = [1.5], input x = [1.0], target y = [0.0] -> mse = 2.25, d(mse)/dw = 3.0.
+        // At init_scale = 65536.0: scaled grad = 196608.0 > 65504.0 -> overflows IEEE-754 f16 to +Inf!
+        let w_id = TensorBackend.param_nd(TensorShape.d2(1, 1)?, [1.5])?
+        let x_id = TensorBackend.input_nd(TensorShape.d2(1, 1)?, [1.0])?
+        let y_id = TensorBackend.input_nd(TensorShape.d2(1, 1)?, [0.0])?
+        let mark = TensorBackend.mark_tape()
+
+        let trainer = Trainer.new_backend(["weight"], [w_id], cfg)?
+
+        // Step 0 (scale 65536): overflows f16 -> step skipped, w unchanged, scale backs off to 32768
+        let pred0 = TensorBackend.matmul(x_id, w_id)?
+        let loss0 = TensorBackend.mse(pred0, y_id)?
+        let r0 = Trainer.backward_and_step_backend(mut trainer, loss0, mark)?
+        assert !r0.stepped
+        assert Trainer.skipped_steps(trainer) == 1
+        assert Trainer.grad_scaler(trainer).scale() == 32768.0
+        assert TensorBackend.read_f64_vec(w_id)?[0] == 1.5
+
+        // Step 1 (scale 32768): 32768 * 3.0 = 98304 > 65504 -> still overflows f16 -> backs off to 16384
+        let pred1 = TensorBackend.matmul(x_id, w_id)?
+        let loss1 = TensorBackend.mse(pred1, y_id)?
+        let r1 = Trainer.backward_and_step_backend(mut trainer, loss1, mark)?
+        assert !r1.stepped
+        assert Trainer.skipped_steps(trainer) == 2
+        assert Trainer.grad_scaler(trainer).scale() == 16384.0
+        assert TensorBackend.read_f64_vec(w_id)?[0] == 1.5
+
+        // Step 2 (scale 16384): 16384 * 3.0 = 49152 <= 65504 -> finite! Optimizer steps and updates w.
+        let pred2 = TensorBackend.matmul(x_id, w_id)?
+        let loss2 = TensorBackend.mse(pred2, y_id)?
+        let r2 = Trainer.backward_and_step_backend(mut trainer, loss2, mark)?
+        assert r2.stepped
+        assert Trainer.global_step(trainer) == 1
+        let w_after_2 = TensorBackend.read_f64_vec(w_id)?[0]
+        assert w_after_2 < 1.5
+        assert Trainer.grad_scaler(trainer).growth_tracker() == 1
+        assert Trainer.grad_scaler(trainer).scale() == 16384.0
+
+        // Step 3 (2nd consecutive finite step -> reaches growth_interval = 2 -> scale grows to 32768!)
+        let pred3 = TensorBackend.matmul(x_id, w_id)?
+        let loss3 = TensorBackend.mse(pred3, y_id)?
+        let r3 = Trainer.backward_and_step_backend(mut trainer, loss3, mark)?
+        assert r3.stepped
+        assert Trainer.global_step(trainer) == 2
+        assert TensorBackend.read_f64_vec(w_id)?[0] < w_after_2
+        assert Trainer.grad_scaler(trainer).scale() == 32768.0
+        assert Trainer.grad_scaler(trainer).growth_tracker() == 0
+    }
+}
+
+test "CpuTensorBackend trains BackendMlp in Fp32 and Bf16 via Trainer.fit_resident_classifier_backend" {
+    for mode_idx in 0..2u64 {
+        let mp = if mode_idx == 0 { MixedPrecisionConfig.fp32() } else { MixedPrecisionConfig.bf16() }
+        provide { CpuTensorBackend(mp) } {
+            let mlp = BackendMlp.new_kaiming(1234, 4, 8, 2)?
+            let x_id = TensorBackend.input_nd(
+                TensorShape.d2(4, 4)?,
+                [
+                    1.0, 0.5, -1.0, -0.5,
+                    0.8, 0.4, -0.9, -0.4,
+                    -1.0, -0.5, 1.0, 0.5,
+                    -0.9, -0.4, 0.8, 0.4,
+                ],
+            )?
+            let y_id = TensorBackend.input_nd(
+                TensorShape.d2(4, 2)?,
+                [1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0],
+            )?
+            let mark = TensorBackend.mark_tape()
+
+            let l0_id = TensorBackend.cross_entropy_logits(
+                BackendMlp.forward_mode(mlp, x_id, 0.0, .Eval, 0)?,
+                y_id,
+                0.0,
+            )?
+            let loss0 = TensorBackend.read_f64_vec(l0_id)?[0]
+            TensorBackend.truncate_tape(mark)
+
+            let cfg = FitConfig {
+                epochs: 20,
+                batch_size: 4,
+                lr: 0.05,
+                weight_decay: 0.01,
+                max_grad_norm: 1.0,
+                mixed_precision: mp,
+            }
+            let trainer = Trainer.new_backend(
+                ["fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"],
+                BackendMlp.parameters(mlp),
+                cfg,
+            )?
+            let batches: Vec<(u64, u64)> = [(x_id, y_id)]
+            let steps = Trainer.fit_resident_classifier_backend(mut trainer, batches.view_of(), mark) { bx, m, sd =>
+                BackendMlp.forward_mode(mlp, bx, 0.0, m, sd)?
+            }?
+            assert steps == 20
+            assert TensorBackend.pci_step_transfers() == 0
+            assert TensorBackend.node_count() == mark
+
+            let l1_id = TensorBackend.cross_entropy_logits(
+                BackendMlp.forward_mode(mlp, x_id, 0.0, .Eval, 0)?,
+                y_id,
+                0.0,
+            )?
+            let loss1 = TensorBackend.read_f64_vec(l1_id)?[0]
+            assert loss1 < loss0 * 0.4
+        }
+    }
+}

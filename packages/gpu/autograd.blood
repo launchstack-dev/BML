@@ -104,6 +104,15 @@ priv enum GpuOp {
     Embedding(u64, u64)
     Dropout(DropoutOpMeta)
     Sdpa(SdpaOpMeta)
+    ScaleConst(u64, u32)
+    Sigmoid(u64)
+    MeanCols(u64)
+    SplitHeads(u64, u32)
+    MergeHeads(u64)
+    SliceCols(u64, u32, u32)
+    RepeatRows(u64)
+    ConcatCols(u64, u64)
+    RoundPrecision(u64)
 }
 
 priv struct GpuNode {
@@ -751,6 +760,92 @@ pub fn Autograd.reset_pci_counters(mut ag: Autograd) needs { CudaDriver } {
     }
 }
 
+/// Whether topological scratch-lifetime VRAM buffer aliasing is active on `ag`.
+pub fn Autograd.scratch_aliasing_enabled(ag: Autograd) -> bool {
+    match ag.session {
+        .Some(s) => s.scratch_aliasing_enabled(),
+        .None => false,
+    }
+}
+
+/// Number of recycled VRAM buffers currently parked in `ag`'s backing `Session` scratch pool.
+pub fn Autograd.scratch_pool_count(ag: Autograd) -> u64 {
+    match ag.session {
+        .Some(s) => s.scratch_pool_count(),
+        .None => 0u64,
+    }
+}
+
+/// Total number of `DeviceArray` allocations satisfied from `ag`'s scratch-aliasing pool.
+pub fn Autograd.reuse_hits(ag: Autograd) -> u64 {
+    match ag.session {
+        .Some(s) => s.reuse_hits(),
+        .None => 0u64,
+    }
+}
+
+/// Total physical `cuMemAlloc` calls made by `ag`'s backing `Session`.
+pub fn Autograd.cuda_alloc_count(ag: Autograd) -> u64 {
+    match ag.session {
+        .Some(s) => s.cuda_alloc_count(),
+        .None => 0u64,
+    }
+}
+
+/// Current aligned physical VRAM bytes held across live + pooled buffers in `ag`.
+pub fn Autograd.current_alloc_bytes(ag: Autograd) -> u64 {
+    match ag.session {
+        .Some(s) => s.current_alloc_bytes(),
+        .None => 0u64,
+    }
+}
+
+/// High-water-mark aligned physical VRAM bytes allocated by `ag`'s backing `Session`.
+pub fn Autograd.peak_alloc_bytes(ag: Autograd) -> u64 {
+    match ag.session {
+        .Some(s) => s.peak_alloc_bytes(),
+        .None => 0u64,
+    }
+}
+
+/// Drain active stream work and free all idle buffers in `ag`'s scratch-aliasing pool.
+pub fn Autograd.clear_scratch_pool(mut ag: Autograd) -> () needs { CudaDriver } fails { bml.core.Error } {
+    if !ag.use_cuda {
+        return
+    }
+    let s = take_session(mut ag)?
+    let res: Result<(), bml.core.Error> = try {
+        s.clear_scratch_pool()?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    put_session(mut ag, move s)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
+/// Enable or disable topological scratch-lifetime buffer aliasing on `ag`.
+pub fn Autograd.set_scratch_aliasing(mut ag: Autograd, enabled: bool) -> () needs { CudaDriver } fails { bml.core.Error } {
+    if !ag.use_cuda {
+        return
+    }
+    let s = take_session(mut ag)?
+    let res: Result<(), bml.core.Error> = try {
+        s.set_scratch_aliasing(enabled)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    put_session(mut ag, move s)
+    match res {
+        .Ok(_) => {}
+        .Err(e) => fail e,
+    }
+}
+
 /// Consume the linear `Autograd`, destroy every resident `DeviceArray` owned
 /// by the tape and optimizers, assert zero leaked VRAM buffers, and close `Session`.
 pub fn Autograd.close(move ag: Autograd) needs { CudaDriver } {
@@ -1084,6 +1179,21 @@ pub fn Autograd.input(mut ag: Autograd, value: bml.array.Array) -> u64 needs { C
     }
 }
 
+priv fn bcast_nd_shape(ag: Autograd, a_id: u64, b_id: u64, out_rows: u64, out_cols: u64) -> bml.torch.TensorShape {
+    let ash = ag.nodes[a_id].shape.clone()
+    let bsh = ag.nodes[b_id].shape.clone()
+    if ash == bsh {
+        return ash
+    }
+    if ash.ndim() > 2u64 && ag.nodes[a_id].rows == out_rows && ag.nodes[a_id].cols == out_cols {
+        return ash
+    }
+    if bsh.ndim() > 2u64 && ag.nodes[b_id].rows == out_rows && ag.nodes[b_id].cols == out_cols {
+        return bsh
+    }
+    bml.torch.TensorShape { dims: [out_rows, out_cols] }
+}
+
 /// Elementwise addition supporting full 2D NumPy-style broadcasting
 /// (`(R, C)`, `(1, C)`, `(R, 1)`, `(1, 1)`), 100% on-device with zero PCIe.
 pub fn Autograd.add(mut ag: Autograd, a_id: u64, b_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
@@ -1095,6 +1205,7 @@ pub fn Autograd.add(mut ag: Autograd, a_id: u64, b_id: u64) -> u64 needs { CudaD
         ag.nodes[b_id].rows,
         ag.nodes[b_id].cols,
     )?
+    let out_sh = bcast_nd_shape(ag, a_id, b_id, out_rows, out_cols)
     if ag.use_cuda {
         let ra = node_dev_val(ag, a_id)?
         let rb = node_dev_val(ag, b_id)?
@@ -1109,12 +1220,12 @@ pub fn Autograd.add(mut ag: Autograd, a_id: u64, b_id: u64) -> u64 needs { CudaD
             .Ok(v) => v,
             .Err(e) => fail e,
         }
-        push_dev_node(mut ag, out_rows, out_cols, false, .Add(a_id, b_id), slot)
+        push_dev_node_nd(mut ag, out_rows, out_cols, out_sh, false, .Add(a_id, b_id), slot, .None, .None)
     } else {
         let a = node_cpu_val(ag, a_id)?
         let b = node_cpu_val(ag, b_id)?
         let out = a.add(b)?
-        push_cpu_node(mut ag, false, .Add(a_id, b_id), move out)
+        push_cpu_node_nd(mut ag, out_sh, false, .Add(a_id, b_id), move out, .None, .None, .None)
     }
 }
 
@@ -1129,6 +1240,7 @@ pub fn Autograd.mul(mut ag: Autograd, a_id: u64, b_id: u64) -> u64 needs { CudaD
         ag.nodes[b_id].rows,
         ag.nodes[b_id].cols,
     )?
+    let out_sh = bcast_nd_shape(ag, a_id, b_id, out_rows, out_cols)
     if ag.use_cuda {
         let ra = node_dev_val(ag, a_id)?
         let rb = node_dev_val(ag, b_id)?
@@ -1143,12 +1255,12 @@ pub fn Autograd.mul(mut ag: Autograd, a_id: u64, b_id: u64) -> u64 needs { CudaD
             .Ok(v) => v,
             .Err(e) => fail e,
         }
-        push_dev_node(mut ag, out_rows, out_cols, false, .Mul(a_id, b_id), slot)
+        push_dev_node_nd(mut ag, out_rows, out_cols, out_sh, false, .Mul(a_id, b_id), slot, .None, .None)
     } else {
         let a = node_cpu_val(ag, a_id)?
         let b = node_cpu_val(ag, b_id)?
         let out = a.mul(b)?
-        push_cpu_node(mut ag, false, .Mul(a_id, b_id), move out)
+        push_cpu_node_nd(mut ag, out_sh, false, .Mul(a_id, b_id), move out, .None, .None, .None)
     }
 }
 
@@ -1796,6 +1908,33 @@ priv fn backward_cuda_pass(
                 .Sdpa(meta) => {
                     backward_cuda_sdpa(mut s, mut nodes, idx, meta, g_slot, epoch)?
                 }
+                .ScaleConst(x, alpha_bits) => {
+                    backward_cuda_scale_const(mut s, mut nodes, x, alpha_bits, g_slot, epoch)?
+                }
+                .Sigmoid(x) => {
+                    backward_cuda_sigmoid(mut s, mut nodes, idx, x, g_slot, epoch)?
+                }
+                .MeanCols(x) => {
+                    backward_cuda_mean_cols(mut s, mut nodes, x, g_slot, epoch)?
+                }
+                .SplitHeads(x, num_heads) => {
+                    backward_cuda_split_heads(mut s, mut nodes, idx, x, num_heads, g_slot, epoch)?
+                }
+                .MergeHeads(x) => {
+                    backward_cuda_merge_heads(mut s, mut nodes, x, g_slot, epoch)?
+                }
+                .SliceCols(x, start, width) => {
+                    backward_cuda_slice_cols(mut s, mut nodes, x, start, width, g_slot, epoch)?
+                }
+                .RepeatRows(x) => {
+                    backward_cuda_repeat_rows(mut s, mut nodes, x, g_slot, epoch)?
+                }
+                .ConcatCols(a, b) => {
+                    backward_cuda_concat_cols(mut s, mut nodes, a, b, g_slot, epoch)?
+                }
+                .RoundPrecision(x) => {
+                    backward_cuda_round_precision(mut s, mut nodes, x, g_slot, epoch)?
+                }
             }
         }
         if idx == 0u64 {
@@ -1931,6 +2070,33 @@ priv fn backward_cpu_pass(
                 }
                 .Sdpa(meta) => {
                     backward_cpu_sdpa(mut nodes, idx, meta, g, epoch)?
+                }
+                .ScaleConst(x, alpha_bits) => {
+                    backward_cpu_scale_const(mut nodes, x, alpha_bits, g, epoch)?
+                }
+                .Sigmoid(x) => {
+                    backward_cpu_sigmoid(mut nodes, idx, x, g, epoch)?
+                }
+                .MeanCols(x) => {
+                    backward_cpu_mean_cols(mut nodes, x, g, epoch)?
+                }
+                .SplitHeads(x, num_heads) => {
+                    backward_cpu_split_heads(mut nodes, idx, x, num_heads, g, epoch)?
+                }
+                .MergeHeads(x) => {
+                    backward_cpu_merge_heads(mut nodes, x, g, epoch)?
+                }
+                .SliceCols(x, start, width) => {
+                    backward_cpu_slice_cols(mut nodes, x, start, width, g, epoch)?
+                }
+                .RepeatRows(x) => {
+                    backward_cpu_repeat_rows(mut nodes, x, g, epoch)?
+                }
+                .ConcatCols(a, b) => {
+                    backward_cpu_concat_cols(mut nodes, a, b, g, epoch)?
+                }
+                .RoundPrecision(x) => {
+                    backward_cpu_round_precision(mut nodes, x, g, epoch)?
                 }
             }
         }

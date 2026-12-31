@@ -1,0 +1,617 @@
+namespace bml.gpu
+
+@overflow(wrap)
+priv fn make_vision_pattern_batch() -> bml.vision.ImageBatch fails { bml.core.Error } {
+    let n: u64 = 4
+    let c: u64 = 2
+    let h: u64 = 8
+    let w: u64 = 8
+    let chw = c * h * w
+    let pixels = std.Vec.filled<f64>(n * chw, 0.0)
+    let targets = std.Vec.filled<f64>(n * 3, 0.0)
+    let labels = std.Vec.with_capacity<u64>(n)
+    for b in 0..n {
+        let cls = b % 3
+        labels.push(cls)
+        targets[b * 3 + cls] = 1.0
+        for ch in 0..c {
+            for r in 0..h {
+                for col in 0..w {
+                    let base = if cls == 0 {
+                        if r < 4 { 0.85 } else { -0.65 }
+                    } else if cls == 1 {
+                        if col < 4 { 0.85 } else { -0.65 }
+                    } else {
+                        if (r + col) % 2 == 0 { 0.75 } else { -0.75 }
+                    }
+                    let jitter = ((b * 13 + ch * 7 + r * 3 + col) % 9).to_f64() * 0.02
+                    pixels[((b * c + ch) * h + r) * w + col] = base + jitter
+                }
+            }
+        }
+    }
+    bml.vision.ImageBatch {
+        batch_size: n,
+        channels: c,
+        height: h,
+        width: w,
+        num_classes: 3,
+        nchw_values: move pixels,
+        labels: move labels,
+        one_hot_targets: bml.array.Array.from_vec_f64(n, 3, move targets)?,
+        indices: [0, 1, 2, 3],
+    }
+}
+
+@overflow(wrap)
+priv fn make_audio_1d_batch() -> bml.audio.Batch fails { bml.core.Error } {
+    let n: u64 = 4
+    let frames: u64 = 16
+    let samples = std.Vec.filled<f64>(n * frames, 0.0)
+    let targets = std.Vec.filled<f64>(n * 3, 0.0)
+    let labels = std.Vec.with_capacity<u64>(n)
+    for b in 0..n {
+        let cls = b % 3
+        labels.push(cls)
+        targets[b * 3 + cls] = 1.0
+        for t in 0..frames {
+            let tf = t.to_f64()
+            let v = if cls == 0 {
+                (tf * 0.4).sin() * 0.9
+            } else if cls == 1 {
+                if t % 2 == 0 { 0.8 } else { -0.8 }
+            } else {
+                (tf / 16.0) * 1.4 - 0.7
+            }
+            samples[b * frames + t] = v
+        }
+    }
+    bml.audio.Batch {
+        batch_size: n,
+        feature_dim: frames,
+        num_classes: 3,
+        features: bml.array.Array.from_vec_f64(n, frames, move samples)?,
+        labels: move labels,
+        one_hot_targets: bml.array.Array.from_vec_f64(n, 3, move targets)?,
+        indices: [0, 1, 2, 3],
+    }
+}
+
+@overflow(wrap)
+priv fn make_conformer_3d_batch() -> (u64, u64) needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let n: u64 = 4
+    let seq_len: u64 = 6
+    let feat_dim: u64 = 6
+    let xs = std.Vec.filled<f64>(n * seq_len * feat_dim, 0.0)
+    let ys = std.Vec.filled<f64>(n * 3, 0.0)
+    for b in 0..n {
+        let cls = b % 3
+        ys[b * 3 + cls] = 1.0
+        for t in 0..seq_len {
+            for f in 0..feat_dim {
+                let signal = if cls == 0 {
+                    if f < 2 { 0.9 } else { -0.4 }
+                } else if cls == 1 {
+                    if f >= 2 && f < 4 { 0.9 } else { -0.4 }
+                } else {
+                    if f >= 4 { 0.9 } else { -0.4 }
+                }
+                let mod_t = ((t + b) % 3).to_f64() * 0.05
+                xs[(b * seq_len + t) * feat_dim + f] = signal + mod_t
+            }
+        }
+    }
+    let x_id = bml.torch.TensorBackend.input_nd(
+        bml.torch.TensorShape.d3(n, seq_len, feat_dim)?,
+        xs.view_of(),
+    )?
+    let y_id = bml.torch.TensorBackend.input_nd(
+        bml.torch.TensorShape.d2(n, 3)?,
+        ys.view_of(),
+    )?
+    (x_id, y_id)
+}
+
+priv fn eval_ce_loss_backend(logits_id: u64, y_id: u64, mark: u64) -> f64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let loss_id = bml.torch.TensorBackend.cross_entropy_logits(logits_id, y_id, 0.0)?
+    let v = bml.torch.TensorBackend.read_f64_vec(loss_id)?[0]
+    bml.torch.TensorBackend.truncate_tape(mark)
+    v
+}
+
+priv fn verify_all_five_models_on_active_backend(
+    mp: bml.torch.MixedPrecisionConfig,
+) -> (f64, f64, f64, f64, f64) needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let img_batch = make_vision_pattern_batch()?
+    let aud_batch = make_audio_1d_batch()?
+
+    // 1. bml.vision.SmallConvNet
+    let cnn = bml.vision.SmallConvNet.new_backend(101, 2, 8, 8, 6, 3, 1, 1, 2, 3)?
+    let (cnn_x, cnn_y) = bml.vision.ImageBatch.to_backend_leaves(img_batch)?
+    let cnn_mark = bml.torch.TensorBackend.mark_tape()
+    let cnn_l0 = eval_ce_loss_backend(bml.vision.SmallConvNet.forward_backend(cnn, cnn_x, .Eval, 0)?, cnn_y, cnn_mark)?
+    let cnn_fit = bml.torch.FitConfig {
+        epochs: 12,
+        batch_size: 4,
+        lr: 0.03,
+        weight_decay: 0.01,
+        max_grad_norm: 2.0,
+        mixed_precision: mp,
+    }
+    let cnn_trainer = bml.torch.Trainer.new_backend(
+        bml.vision.SmallConvNet.param_names(),
+        bml.vision.SmallConvNet.parameters(cnn),
+        cnn_fit,
+    )?
+    let cnn_batches: Vec<(u64, u64)> = [(cnn_x, cnn_y)]
+    bml.torch.TensorBackend.reset_pci_counters()
+    let cnn_steps = bml.torch.Trainer.fit_resident_classifier_backend(mut cnn_trainer, cnn_batches.view_of(), cnn_mark) { bx, m, sd =>
+        bml.vision.SmallConvNet.forward_backend(cnn, bx, m, sd)?
+    }?
+    assert cnn_steps == 12
+    assert bml.torch.TensorBackend.h2d_transfers() == 0u64
+    assert bml.torch.TensorBackend.d2h_transfers() == 0u64
+    assert bml.torch.TensorBackend.pci_step_transfers() == 0u64
+    assert bml.torch.TensorBackend.node_count() == cnn_mark
+    let cnn_l1 = eval_ce_loss_backend(bml.vision.SmallConvNet.forward_backend(cnn, cnn_x, .Eval, 0)?, cnn_y, cnn_mark)?
+    assert cnn_l1 < cnn_l0
+
+    // 2. bml.vision.ResNet (via ResNet.new_backend / BackendResNet with resident BatchNorm2d)
+    let rn_cfg = bml.vision.ResNetConfig {
+        in_channels: 2,
+        num_classes: 3,
+        stem_channels: 4,
+        stem_kernel: 3,
+        stem_stride: 1,
+        stem_padding: 1,
+        use_stem_maxpool: false,
+        stage_channels: [4, 8],
+        stage_blocks: [1, 1],
+        stage_strides: [1, 2],
+    }
+    let rn = bml.vision.ResNet.new_backend(202, rn_cfg)?
+    let (rn_x, rn_y) = bml.vision.ImageBatch.to_backend_leaves(img_batch)?
+    let rn_mark = bml.torch.TensorBackend.mark_tape()
+    let rn_l0 = eval_ce_loss_backend(bml.vision.BackendResNet.forward_mode(rn, rn_x, .Train)?, rn_y, rn_mark)?
+    let rn_fit = bml.torch.FitConfig {
+        epochs: 10,
+        batch_size: 4,
+        lr: 0.025,
+        weight_decay: 0.01,
+        max_grad_norm: 2.0,
+        mixed_precision: mp,
+    }
+    let rn_trainer = bml.torch.Trainer.new_backend(
+        bml.vision.BackendResNet.param_names(rn),
+        bml.vision.BackendResNet.parameters(rn),
+        rn_fit,
+    )?
+    let rn_batches: Vec<(u64, u64)> = [(rn_x, rn_y)]
+    bml.torch.TensorBackend.reset_pci_counters()
+    let rn_steps = bml.torch.Trainer.fit_resident_classifier_backend(mut rn_trainer, rn_batches.view_of(), rn_mark) { bx, m, _sd =>
+        bml.vision.BackendResNet.forward_mode(rn, bx, m)?
+    }?
+    assert rn_steps == 10
+    assert bml.torch.TensorBackend.h2d_transfers() == 0u64
+    assert bml.torch.TensorBackend.d2h_transfers() == 0u64
+    assert bml.torch.TensorBackend.pci_step_transfers() == 0u64
+    assert bml.torch.TensorBackend.node_count() == rn_mark
+    let rn_l1 = eval_ce_loss_backend(bml.vision.BackendResNet.forward_mode(rn, rn_x, .Train)?, rn_y, rn_mark)?
+    let rn_eval = eval_ce_loss_backend(bml.vision.BackendResNet.forward_mode(rn, rn_x, .Eval)?, rn_y, rn_mark)?
+    assert rn_l1 < rn_l0
+    assert rn_eval.is_finite()
+
+    // 3. bml.vision.Transformer (ViT with [CLS] token, SDPA, LayerNorm, Linear head)
+    let vit_cfg = bml.vision.ViTConfig {
+        in_channels: 2,
+        image_height: 8,
+        image_width: 8,
+        patch_size: 4,
+        embed_dim: 8,
+        depth: 1,
+        num_heads: 2,
+        mlp_dim: 16,
+        num_classes: 3,
+    }
+    let vit = bml.vision.Transformer.new_backend(303, vit_cfg)?
+    let (vit_x, vit_y) = bml.vision.ImageBatch.to_backend_leaves(img_batch)?
+    let vit_mark = bml.torch.TensorBackend.mark_tape()
+    let vit_l0 = eval_ce_loss_backend(bml.vision.Transformer.forward_backend(vit, vit_x, .Eval, 0)?, vit_y, vit_mark)?
+    let vit_fit = bml.torch.FitConfig {
+        epochs: 12,
+        batch_size: 4,
+        lr: 0.02,
+        weight_decay: 0.01,
+        max_grad_norm: 2.0,
+        mixed_precision: mp,
+    }
+    let vit_trainer = bml.torch.Trainer.new_backend(
+        bml.vision.Transformer.param_names(vit),
+        bml.vision.Transformer.parameters(vit),
+        vit_fit,
+    )?
+    let vit_batches: Vec<(u64, u64)> = [(vit_x, vit_y)]
+    bml.torch.TensorBackend.reset_pci_counters()
+    let vit_steps = bml.torch.Trainer.fit_resident_classifier_backend(mut vit_trainer, vit_batches.view_of(), vit_mark) { bx, m, sd =>
+        bml.vision.Transformer.forward_backend(vit, bx, m, sd)?
+    }?
+    assert vit_steps == 12
+    assert bml.torch.TensorBackend.h2d_transfers() == 0u64
+    assert bml.torch.TensorBackend.d2h_transfers() == 0u64
+    assert bml.torch.TensorBackend.pci_step_transfers() == 0u64
+    assert bml.torch.TensorBackend.node_count() == vit_mark
+    let vit_l1 = eval_ce_loss_backend(bml.vision.Transformer.forward_backend(vit, vit_x, .Eval, 0)?, vit_y, vit_mark)?
+    assert vit_l1 < vit_l0
+
+    // 4. bml.audio.Classifier (audio feature MLP classifier)
+    let ac = bml.audio.Classifier.new_backend(404, 16, 12, 3)?
+    let (ac_x, ac_y) = bml.audio.Batch.to_backend_leaves(aud_batch)?
+    let ac_mark = bml.torch.TensorBackend.mark_tape()
+    let ac_l0 = eval_ce_loss_backend(bml.audio.Classifier.forward_backend(ac, ac_x, .Eval, 0)?, ac_y, ac_mark)?
+    let ac_fit = bml.torch.FitConfig {
+        epochs: 12,
+        batch_size: 4,
+        lr: 0.03,
+        weight_decay: 0.01,
+        max_grad_norm: 2.0,
+        mixed_precision: mp,
+    }
+    let ac_trainer = bml.torch.Trainer.new_backend(
+        bml.audio.Classifier.param_names(),
+        bml.audio.Classifier.parameters(ac),
+        ac_fit,
+    )?
+    let ac_batches: Vec<(u64, u64)> = [(ac_x, ac_y)]
+    bml.torch.TensorBackend.reset_pci_counters()
+    let ac_steps = bml.torch.Trainer.fit_resident_classifier_backend(mut ac_trainer, ac_batches.view_of(), ac_mark) { bx, m, sd =>
+        bml.audio.Classifier.forward_backend(ac, bx, m, sd)?
+    }?
+    assert ac_steps == 12
+    assert bml.torch.TensorBackend.h2d_transfers() == 0u64
+    assert bml.torch.TensorBackend.d2h_transfers() == 0u64
+    assert bml.torch.TensorBackend.pci_step_transfers() == 0u64
+    assert bml.torch.TensorBackend.node_count() == ac_mark
+    let ac_l1 = eval_ce_loss_backend(bml.audio.Classifier.forward_backend(ac, ac_x, .Eval, 0)?, ac_y, ac_mark)?
+    assert ac_l1 < ac_l0
+
+    // 5. bml.audio.ConformerEncoder + ConformerClassifier (Macaron FFN + MHSA + GLU Depthwise Conv1d)
+    let conf = bml.audio.ConformerClassifier.new_backend(505, 6, 8, 2, 16, 3, 1, 3)?
+    let (cf_x, cf_y) = make_conformer_3d_batch()?
+    let cf_mark = bml.torch.TensorBackend.mark_tape()
+    let cf_l0 = eval_ce_loss_backend(bml.audio.ConformerClassifier.forward_backend(conf, cf_x, .Eval, 0)?, cf_y, cf_mark)?
+    let cf_fit = bml.torch.FitConfig {
+        epochs: 12,
+        batch_size: 4,
+        lr: 0.02,
+        weight_decay: 0.01,
+        grad_accum_steps: 2,
+        max_grad_norm: 2.0,
+        mixed_precision: mp,
+    }
+    let cf_trainer = bml.torch.Trainer.new_backend(
+        bml.audio.ConformerClassifier.param_names(conf),
+        bml.audio.ConformerClassifier.parameters(conf),
+        cf_fit,
+    )?
+    let cf_batches: Vec<(u64, u64)> = [(cf_x, cf_y), (cf_x, cf_y)]
+    bml.torch.TensorBackend.reset_pci_counters()
+    let cf_steps = bml.torch.Trainer.fit_resident_classifier_backend(mut cf_trainer, cf_batches.view_of(), cf_mark) { bx, m, sd =>
+        bml.audio.ConformerClassifier.forward_backend(conf, bx, m, sd)?
+    }?
+    assert cf_steps == 12
+    assert bml.torch.TensorBackend.h2d_transfers() == 0u64
+    assert bml.torch.TensorBackend.d2h_transfers() == 0u64
+    assert bml.torch.TensorBackend.pci_step_transfers() == 0u64
+    assert bml.torch.TensorBackend.node_count() == cf_mark
+    let cf_l1 = eval_ce_loss_backend(bml.audio.ConformerClassifier.forward_backend(conf, cf_x, .Eval, 0)?, cf_y, cf_mark)?
+    assert cf_l1 < cf_l0
+
+    (cnn_l1, rn_l1, vit_l1, ac_l1, cf_l1)
+}
+
+test "Trainer trains SmallConvNet, ResNet, Transformer, AudioClassifier, and ConformerEncoder on GpuTensorBackend and CpuTensorBackend with 0 PCIe step transfers" {
+    let mp = bml.torch.MixedPrecisionConfig.fp32()
+
+    let cpu_losses = provide { bml.torch.CpuTensorBackend(mp) } {
+        assert !bml.torch.TensorBackend.is_gpu()
+        verify_all_five_models_on_active_backend(mp)?
+    }
+
+    let gpu_losses = provide { LiveCuda } {
+        let info = probe_cuda()
+        provide { GpuTensorBackend(mp) } {
+            assert bml.torch.TensorBackend.is_gpu() == info.available
+            verify_all_five_models_on_active_backend(mp)?
+        }
+    }
+
+    let fb_losses = provide { CudaDriver.Disabled } {
+        provide { GpuTensorBackend(mp) } {
+            assert !bml.torch.TensorBackend.is_gpu()
+            verify_all_five_models_on_active_backend(mp)?
+        }
+    }
+
+    assert (gpu_losses.0 - fb_losses.0).abs() <= 1.0e-3
+    assert (gpu_losses.1 - fb_losses.1).abs() <= 1.0e-3
+    assert (gpu_losses.2 - fb_losses.2).abs() <= 1.0e-3
+    assert (gpu_losses.3 - fb_losses.3).abs() <= 1.0e-3
+    assert (gpu_losses.4 - fb_losses.4).abs() <= 1.0e-3
+    assert (cpu_losses.0 - gpu_losses.0).abs() <= 2.0e-2
+    assert (cpu_losses.4 - gpu_losses.4).abs() <= 2.0e-2
+}
+
+priv fn run_fp16_grad_scaler_overflow_check() -> () needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let w_id = bml.torch.TensorBackend.param_nd(bml.torch.TensorShape.d2(1, 1)?, [1.5])?
+    let x_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(1, 1)?, [1.0])?
+    let y_id = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(1, 1)?, [0.0])?
+    let mark = bml.torch.TensorBackend.mark_tape()
+
+    let mp = bml.torch.TensorBackend.mixed_precision()
+    let cfg = bml.torch.FitConfig {
+        epochs: 1,
+        batch_size: 1,
+        lr: 0.1,
+        weight_decay: 0.0,
+        max_grad_norm: 10.0,
+        mixed_precision: mp,
+    }
+    let trainer = bml.torch.Trainer.new_backend(["weight"], [w_id], cfg)?
+
+    // Scale 65536 * grad 3.0 = 196608 > 65504 -> overflows IEEE-754 f16 -> step skipped, scale -> 32768
+    let r0 = bml.torch.Trainer.backward_and_step_backend(
+        mut trainer,
+        bml.torch.TensorBackend.mse(bml.torch.TensorBackend.matmul(x_id, w_id)?, y_id)?,
+        mark,
+    )?
+    assert !r0.stepped
+    assert bml.torch.Trainer.skipped_steps(trainer) == 1
+    assert bml.torch.Trainer.grad_scaler(trainer).scale() == 32768.0
+    assert (bml.torch.TensorBackend.read_f64_vec(w_id)?[0] - 1.5).abs() <= 1.0e-6
+
+    // Scale 32768 * grad 3.0 = 98304 > 65504 -> overflows f16 -> step skipped, scale -> 16384
+    let r1 = bml.torch.Trainer.backward_and_step_backend(
+        mut trainer,
+        bml.torch.TensorBackend.mse(bml.torch.TensorBackend.matmul(x_id, w_id)?, y_id)?,
+        mark,
+    )?
+    assert !r1.stepped
+    assert bml.torch.Trainer.skipped_steps(trainer) == 2
+    assert bml.torch.Trainer.grad_scaler(trainer).scale() == 16384.0
+    assert (bml.torch.TensorBackend.read_f64_vec(w_id)?[0] - 1.5).abs() <= 1.0e-6
+
+    // Scale 16384 * grad 3.0 = 49152 <= 65504 -> finite! Updates weight, growth_tracker -> 1
+    let r2 = bml.torch.Trainer.backward_and_step_backend(
+        mut trainer,
+        bml.torch.TensorBackend.mse(bml.torch.TensorBackend.matmul(x_id, w_id)?, y_id)?,
+        mark,
+    )?
+    assert r2.stepped
+    let w2 = bml.torch.TensorBackend.read_f64_vec(w_id)?[0]
+    assert w2 < 1.5
+    assert bml.torch.Trainer.grad_scaler(trainer).growth_tracker() == 1
+    assert bml.torch.Trainer.grad_scaler(trainer).scale() == 16384.0
+
+    // 2nd consecutive finite step -> reaches growth_interval == 2 -> scale doubles to 32768!
+    let r3 = bml.torch.Trainer.backward_and_step_backend(
+        mut trainer,
+        bml.torch.TensorBackend.mse(bml.torch.TensorBackend.matmul(x_id, w_id)?, y_id)?,
+        mark,
+    )?
+    assert r3.stepped
+    assert bml.torch.TensorBackend.read_f64_vec(w_id)?[0] < w2
+    assert bml.torch.Trainer.grad_scaler(trainer).scale() == 32768.0
+    assert bml.torch.Trainer.grad_scaler(trainer).growth_tracker() == 0
+}
+
+test "GpuTensorBackend MixedPrecisionConfig Bf16 zero-PCIe training, Fp16 GradScaler overflow recovery, and PCIe falsification" {
+    let scaler = bml.torch.GradScaler.new(65536.0, 2.0, 0.5, 2)?
+    let mp_fp16 = bml.torch.MixedPrecisionConfig.with_scaler(.Fp16, scaler)
+
+    provide { LiveCuda } {
+        provide { GpuTensorBackend(mp_fp16) } {
+            run_fp16_grad_scaler_overflow_check()?
+        }
+    }
+
+    provide { CudaDriver.Disabled } {
+        provide { GpuTensorBackend(mp_fp16) } {
+            run_fp16_grad_scaler_overflow_check()?
+        }
+    }
+
+    // Bf16 multi-step training + covert host-transfer detection on LiveCuda
+    let mp_bf16 = bml.torch.MixedPrecisionConfig.bf16()
+    provide { LiveCuda } {
+        let info = probe_cuda()
+        provide { GpuTensorBackend(mp_bf16) } {
+            let img_batch = make_vision_pattern_batch()?
+            let cnn = bml.vision.SmallConvNet.new_backend(707, 2, 8, 8, 4, 3, 1, 1, 2, 3)?
+            let (x_id, y_id) = bml.vision.ImageBatch.to_backend_leaves(img_batch)?
+            let mark = bml.torch.TensorBackend.mark_tape()
+            let fit = bml.torch.FitConfig {
+                epochs: 8,
+                batch_size: 4,
+                lr: 0.03,
+                weight_decay: 0.01,
+                max_grad_norm: 2.0,
+                mixed_precision: mp_bf16,
+            }
+            let trainer = bml.torch.Trainer.new_backend(
+                bml.vision.SmallConvNet.param_names(),
+                bml.vision.SmallConvNet.parameters(cnn),
+                fit,
+            )?
+            let batches: Vec<(u64, u64)> = [(x_id, y_id)]
+            bml.torch.TensorBackend.reset_pci_counters()
+            let steps = bml.torch.Trainer.fit_resident_classifier_backend(mut trainer, batches.view_of(), mark) { bx, m, sd =>
+                bml.vision.SmallConvNet.forward_backend(cnn, bx, m, sd)?
+            }?
+            assert steps == 8
+            assert bml.torch.TensorBackend.pci_step_transfers() == 0u64
+
+            // Falsification check: when live CUDA is active, any D2H readback or H2D upload MUST increment pci_step_transfers!
+            if info.available {
+                let _ = bml.torch.TensorBackend.read_f64_vec(cnn.head.weight)?
+                assert bml.torch.TensorBackend.d2h_transfers() == 1u64
+                assert bml.torch.TensorBackend.pci_step_transfers() == 1u64
+                let tmp_in = bml.torch.TensorBackend.input_nd(bml.torch.TensorShape.d2(1, 2)?, [1.0, 2.0])?
+                let _ = tmp_in
+                assert bml.torch.TensorBackend.h2d_transfers() == 1u64
+                assert bml.torch.TensorBackend.pci_step_transfers() == 2u64
+                bml.torch.TensorBackend.truncate_tape(mark)
+            }
+        }
+    }
+}
+
+priv struct ScratchAliasRunStats {
+    priv is_cuda: bool
+    priv live_after_step2: u64
+    priv live_after_step8: u64
+    priv allocs_after_step2: u64
+    priv allocs_after_step8: u64
+    priv peak_bytes_step2: u64
+    priv peak_bytes_step8: u64
+    priv reuse_hits_step8: u64
+    priv pool_count_step8: u64
+    priv final_w1: Vec<f32>
+    priv final_w2: Vec<f32>
+    priv final_loss: f32
+}
+
+@overflow(wrap)
+priv fn run_scratch_aliasing_body(
+    mut ag: Autograd,
+    enable_aliasing: bool,
+) -> ScratchAliasRunStats needs { CudaDriver } fails { bml.core.Error } {
+    ag.set_scratch_aliasing(enable_aliasing)?
+    let is_cuda = ag.is_cuda()
+
+    let w_conv_vals = std.Vec.with_capacity<f32>(4 * 2 * 3 * 3)
+    for i in 0..(4 * 2 * 3 * 3) {
+        w_conv_vals.push((((i * 7 + 3) % 13).to_f32() - 6.0f32) * 0.05f32)
+    }
+    let w_fc_vals = std.Vec.with_capacity<f32>(16 * 3)
+    for i in 0..(16 * 3) {
+        w_fc_vals.push((((i * 11 + 5) % 17).to_f32() - 8.0f32) * 0.04f32)
+    }
+    let x_vals = std.Vec.with_capacity<f32>(4 * 2 * 6 * 6)
+    for i in 0..(4 * 2 * 6 * 6) {
+        x_vals.push((((i * 5 + 1) % 11).to_f32() - 5.0f32) * 0.1f32)
+    }
+    let y_vals: Vec<f32> = [
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        1.0f32, 0.0f32, 0.0f32,
+    ]
+
+    let w1 = ag.param_4d(4, 2, 3, 3, w_conv_vals.view_of())?
+    let b1 = ag.param(bml.array.Array.zeros(.F32, 1, 4)?)?
+    let bn_g = ag.param(bml.array.Array.filled(.F32, 1, 4, 1.0)?)?
+    let bn_b = ag.param(bml.array.Array.zeros(.F32, 1, 4)?)?
+    let w2 = ag.param(bml.array.Array.from_f32(16, 3, w_fc_vals.view_of())?)?
+    let b2 = ag.param(bml.array.Array.zeros(.F32, 1, 3)?)?
+    let x_id = ag.input_4d(4, 2, 6, 6, x_vals.view_of())?
+    let y_id = ag.input(bml.array.Array.from_f32(4, 3, y_vals.view_of())?)?
+    let mark = ag.mark_tape()
+    let params: Vec<u64> = [w1, b1, bn_g, bn_b, w2, b2]
+
+    ag.reset_pci_counters()
+
+    let live_2: u64 = 0
+    let allocs_2: u64 = 0
+    let peak_2: u64 = 0
+
+    for step in 0..8u64 {
+        let c_out = ag.conv2d(x_id, w1, .Some(b1), 1, 1, 0, 0, 1, 1, 1)?
+        let bn_out = ag.batch_norm2d_train(c_out, bn_g, bn_b, 1.0e-5f32)?
+        let act = ag.silu(bn_out)?
+        let pooled = ag.max_pool2d(act, 2, 2, 2, 2, 0, 0)?
+        let flat = ag.flatten(pooled)?
+        let logits = ag.linear(flat, w2, b2)?
+        let loss = ag.cross_entropy_logits_smooth(logits, y_id, 0.05f32)?
+        ag.backward(loss)?
+        ag.clip_grad_norm(params.view_of(), 2.0f32)?
+        ag.adamw_step(params.view_of(), 0.02f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.01f32)?
+        ag.truncate_tape(mark)
+
+        // Step 0 lazily initializes persistent AdamW m/v moments; steady-state scratch pool stabilizes at step 1!
+        if step == 1u64 {
+            live_2 = ag.live_buffer_count()
+            allocs_2 = ag.cuda_alloc_count()
+            peak_2 = ag.peak_alloc_bytes()
+        }
+    }
+
+    assert ag.pci_transfer_count() == 0u64
+    let live_8 = ag.live_buffer_count()
+    let allocs_8 = ag.cuda_alloc_count()
+    let peak_8 = ag.peak_alloc_bytes()
+    let hits_8 = ag.reuse_hits()
+    let pool_8 = ag.scratch_pool_count()
+
+    let c_ev = ag.conv2d(x_id, w1, .Some(b1), 1, 1, 0, 0, 1, 1, 1)?
+    let bn_ev = ag.batch_norm2d_train(c_ev, bn_g, bn_b, 1.0e-5f32)?
+    let act_ev = ag.silu(bn_ev)?
+    let pool_ev = ag.max_pool2d(act_ev, 2, 2, 2, 2, 0, 0)?
+    let flat_ev = ag.flatten(pool_ev)?
+    let logits_ev = ag.linear(flat_ev, w2, b2)?
+    let loss_ev = ag.cross_entropy_logits_smooth(logits_ev, y_id, 0.05f32)?
+    let final_loss = ag.value(loss_ev)?.to_f32_vec()[0]
+    let final_w1 = ag.value(w1)?.to_f32_vec()
+    let final_w2 = ag.value(w2)?.to_f32_vec()
+
+    ScratchAliasRunStats {
+        is_cuda,
+        live_after_step2: live_2,
+        live_after_step8: live_8,
+        allocs_after_step2: allocs_2,
+        allocs_after_step8: allocs_8,
+        peak_bytes_step2: peak_2,
+        peak_bytes_step8: peak_8,
+        reuse_hits_step8: hits_8,
+        pool_count_step8: pool_8,
+        final_w1: move final_w1,
+        final_w2: move final_w2,
+        final_loss,
+    }
+}
+
+priv fn run_scratch_aliasing_experiment(enable_aliasing: bool) -> ScratchAliasRunStats needs { CudaDriver } fails { bml.core.Error } {
+    let ag = Autograd.new()?
+    defer Autograd.close(move ag)
+    run_scratch_aliasing_body(mut ag, enable_aliasing)?
+}
+
+test "Session topological scratch-lifetime VRAM buffer aliasing recycles buffers with flat peak VRAM and exact parity vs unaliased" {
+    provide { LiveCuda } {
+        let aliased = run_scratch_aliasing_experiment(true)?
+        let unaliased = run_scratch_aliasing_experiment(false)?
+
+        if aliased.is_cuda {
+            // 8 leaf buffers (6 params + 2 inputs) + 12 AdamW moment buffers (m, v for 6 params) = 20 live buffers!
+            assert aliased.live_after_step2 == 20u64
+            assert aliased.live_after_step8 == 20u64
+            assert aliased.reuse_hits_step8 > 0u64
+            assert aliased.pool_count_step8 > 0u64
+            // Zero new physical cuMemAlloc calls and flat peak_alloc_bytes across steady-state steps 2..8!
+            assert aliased.allocs_after_step8 == aliased.allocs_after_step2
+            assert aliased.peak_bytes_step8 == aliased.peak_bytes_step2
+            assert unaliased.reuse_hits_step8 == 0u64
+            assert unaliased.pool_count_step8 == 0u64
+            assert unaliased.allocs_after_step8 > aliased.allocs_after_step8 * 4u64
+        }
+
+        assert aliased.final_loss == unaliased.final_loss
+        assert aliased.final_w1.len() == unaliased.final_w1.len()
+        for i in 0..aliased.final_w1.len() {
+            assert aliased.final_w1[i] == unaliased.final_w1[i]
+        }
+        assert aliased.final_w2.len() == unaliased.final_w2.len()
+        for i in 0..aliased.final_w2.len() {
+            assert aliased.final_w2[i] == unaliased.final_w2[i]
+        }
+    }
+}
