@@ -379,29 +379,50 @@ pub fn Vector.variance(v: Vector, ddof: u64) -> f64 fails { bml.core.Error } {
     if v.len <= ddof { fail bml.core.Error.EmptyInput }
     let m = v.mean()?
     let n = v.len
-    let acc: f64 = match v.data {
+    let moments = match v.data {
         .F64(xs) => {
             let src = xs.view_of()
             let mv = std.simd.f64x4.splat(m)
             let sv = std.simd.f64x4.splat(0.0)
+            let residuals = std.simd.f64x4.splat(0.0)
             let i: u64 = 0
             while i + 4 <= n {
                 let d = std.simd.f64x4.sub(std.simd.f64x4.load_slice(src, i), mv)
+                residuals = std.simd.f64x4.add(residuals, d)
                 sv = std.simd.f64x4.fma(d, d, sv)
                 i += 4
             }
             let total = std.simd.f64x4.reduce_add(sv)
-            while i < n { let d = src[i] - m; total += d * d; i += 1 }
-            total
+            let residual = std.simd.f64x4.reduce_add(residuals)
+            while i < n {
+                let d = src[i] - m
+                residual += d
+                total += d * d
+                i += 1
+            }
+            (total, residual)
         }
         .F32(xs) => {
             let total: f64 = 0.0
+            let residual: f64 = 0.0
             let i: u64 = 0
-            while i < n { let d = xs[i].to_f64() - m; total += d * d; i += 1 }
-            total
+            while i < n {
+                let d = xs[i].to_f64() - m
+                residual += d
+                total += d * d
+                i += 1
+            }
+            (total, residual)
         }
     }
-    acc / (n - ddof).to_f64()
+    // Correct for rounding of the first-pass mean. Divide first to avoid
+    // overflowing the squared residual. Keep nonfinite propagation unchanged.
+    let ss = moments.0
+    if std.f64.is_finite(ss) {
+        ss -= (moments.1 / n.to_f64()) * moments.1
+        if ss < 0.0 { ss = 0.0 }
+    }
+    ss / (n - ddof).to_f64()
 }
 
 pub fn Vector.std(v: Vector, ddof: u64) -> f64 fails { bml.core.Error } {
