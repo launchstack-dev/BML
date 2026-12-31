@@ -1,0 +1,116 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "sci/bdf_variable_order_stiff_decay",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.integrate.solve_ivp"
+  },
+  "operation": "bdf_stiff_linear3",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        3
+      ],
+      "data": [
+        [
+          -10.18361581920904,
+          1.8785310734463283,
+          48.4180790960452
+        ],
+        [
+          26.836158192090394,
+          -43.78531073446328,
+          -134.18079096045196
+        ],
+        [
+          94.20621468926554,
+          -63.49435028248588,
+          -471.53107344632764
+        ]
+      ]
+    },
+    "y0": {
+      "dtype": "f64",
+      "shape": [
+        3
+      ],
+      "data": [
+        1.5,
+        -0.8,
+        2.2
+      ]
+    },
+    "t_eval": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0.02,
+        0.1,
+        0.5,
+        1.5
+      ]
+    }
+  },
+  "options": {
+    "rtol": 1e-07,
+    "atol": 1e-09,
+    "max_steps": 5000
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "y": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          3
+        ],
+        "data": [
+          [
+            1.751858467140667,
+            -0.7915509786140841,
+            0.46127001412826607
+          ],
+          [
+            1.81385605113332,
+            -0.10712789311825024,
+            0.3777691152638365
+          ],
+          [
+            1.5026005380777099,
+            -4.863817401195983e-06,
+            0.30052078854997816
+          ],
+          [
+            0.9113738743770661,
+            -1.6146270199720298e-12,
+            0.18227477487563928
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "y": {
+      "kind": "close",
+      "rtol": 5e-05,
+      "atol": 5e-06
+    }
+  },
+  "tolerance": {
+    "rtol": 5e-05,
+    "atol": 5e-06
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "Stiff 3x3 coupled ODE y' = A y (eigenvalues -0.5, -25, -500) integrated with variable-order BDF1..=5.",
+    "notes": "Verifies cached-LU Nordsieck variable-order BDF accuracy across fast boundary layer and slow decay.",
+    "generated_on": "2026-12-30"
+  }
+}

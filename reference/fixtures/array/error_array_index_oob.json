@@ -1,0 +1,56 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "array/error_array_index_oob",
+  "module": "array",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.ndarray.__getitem__"
+  },
+  "operation": "error_array_oob",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        3
+      ],
+      "data": [
+        [
+          0.0,
+          1.0,
+          2.0
+        ],
+        [
+          3.0,
+          4.0,
+          5.0
+        ],
+        [
+          6.0,
+          7.0,
+          8.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "row": 5,
+    "col": 1
+  },
+  "expected": {
+    "status": "error",
+    "error_category": "IndexOutOfBounds"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "Array.get(5, 1) on a 3x3 matrix fails with IndexOutOfBounds.",
+    "notes": "Adversarial bounds-checking error cassette.",
+    "generated_on": "2026-12-30"
+  }
+}

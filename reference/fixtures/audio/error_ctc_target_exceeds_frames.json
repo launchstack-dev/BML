@@ -1,0 +1,64 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "audio/error_ctc_target_exceeds_frames",
+  "module": "audio",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.nn.functional.ctc_loss"
+  },
+  "operation": "error_ctc_short_frames",
+  "inputs": {
+    "log_probs": {
+      "dtype": "f64",
+      "shape": [
+        1,
+        2,
+        4
+      ],
+      "data": [
+        [
+          [
+            -1.3862943611198906,
+            -1.3862943611198906,
+            -1.3862943611198906,
+            -1.3862943611198906
+          ],
+          [
+            -1.3862943611198906,
+            -1.3862943611198906,
+            -1.3862943611198906,
+            -1.3862943611198906
+          ]
+        ]
+      ]
+    }
+  },
+  "options": {
+    "input_lengths": [
+      2
+    ],
+    "targets": [
+      [
+        1,
+        1
+      ]
+    ],
+    "blank": 0
+  },
+  "expected": {
+    "status": "error",
+    "error_category": "InvalidConfig"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "ctc_loss with target [1, 1] (min CTC frames = 3 with mandatory blank between repeats) and T=2 fails with InvalidConfig.",
+    "notes": "Adversarial CTC frame-budget error cassette.",
+    "generated_on": "2026-12-30"
+  }
+}

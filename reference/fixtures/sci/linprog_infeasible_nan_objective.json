@@ -1,0 +1,108 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "sci/linprog_infeasible_nan_objective",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.optimize.linprog"
+  },
+  "operation": "linprog_infeasible",
+  "inputs": {
+    "c": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        1.0,
+        1.0
+      ]
+    },
+    "a_ub": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          1.0
+        ],
+        [
+          -1.0,
+          -1.0
+        ]
+      ]
+    },
+    "b_ub": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        1.0,
+        -3.0
+      ]
+    },
+    "lb": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        0.0,
+        0.0
+      ]
+    },
+    "ub": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        10.0,
+        10.0
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "simplex_status": 2,
+      "simplex_fun": "NaN",
+      "ipm_status": 2,
+      "ipm_fun": "NaN"
+    }
+  },
+  "comparators": {
+    "simplex_status": {
+      "kind": "int_exact"
+    },
+    "simplex_fun": {
+      "kind": "close",
+      "rtol": 0.0,
+      "atol": 0.0
+    },
+    "ipm_status": {
+      "kind": "int_exact"
+    },
+    "ipm_fun": {
+      "kind": "close",
+      "rtol": 0.0,
+      "atol": 0.0
+    }
+  },
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "Infeasible LP (x0 + x1 <= 1 and x0 + x1 >= 3, 0 <= x <= 10) -> status 2 (Infeasible), fun = NaN.",
+    "notes": "Adversarial infeasible LP cassette testing both primal Simplex and Mehrotra IPM.",
+    "generated_on": "2026-12-30"
+  }
+}

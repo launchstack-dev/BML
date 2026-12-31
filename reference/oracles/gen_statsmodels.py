@@ -1012,7 +1012,9 @@ def build() -> list[dict[str, Any]]:
 
 
 def main() -> int:
-    count = write_module_fixtures("statsmodels", build())
+    import gen_p1_v2
+
+    count = write_module_fixtures("statsmodels", build() + gen_p1_v2.statsmodels_p1_fixtures())
     print(f"[statsmodels] wrote {count} fixtures (statsmodels {VERSION})")
     return 0
 

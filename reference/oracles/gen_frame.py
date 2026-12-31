@@ -556,7 +556,14 @@ def build() -> list[dict[str, Any]]:
 
 
 def main() -> int:
-    count = write_module_fixtures("frame", build())
+    import gen_p1_v2
+
+    extra = []
+    try:
+        extra = gen_p1_v2.frame_p1_fixtures()
+    except ImportError:
+        pass
+    count = write_module_fixtures("frame", build() + extra)
     print(f"[frame] wrote {count} fixtures (pandas {VERSION})")
     return 0
 

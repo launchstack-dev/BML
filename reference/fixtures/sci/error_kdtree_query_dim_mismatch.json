@@ -1,0 +1,103 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "sci/error_kdtree_query_dim_mismatch",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.spatial.KDTree.query"
+  },
+  "operation": "error_kdtree_dim",
+  "inputs": {
+    "data": {
+      "dtype": "f64",
+      "shape": [
+        8,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0
+        ]
+      ]
+    },
+    "queries": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        5
+      ],
+      "data": [
+        [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "k": 2
+  },
+  "expected": {
+    "status": "error",
+    "error_category": "DimensionMismatch"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "KDTree(8x3).query_k(2x5, k=2) fails with DimensionMismatch.",
+    "notes": "Adversarial spatial tree dimension mismatch error cassette.",
+    "generated_on": "2026-12-30"
+  }
+}

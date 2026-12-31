@@ -374,7 +374,9 @@ def build() -> list[dict[str, Any]]:
 
 
 def main() -> int:
-    fixtures = build()
+    import gen_p1_v2
+
+    fixtures = build() + gen_p1_v2.audio_p1_fixtures()
     count = write_module_fixtures(MODULE, fixtures)
     print(f"[{MODULE}] wrote {count} fixtures")
     return 0

@@ -54,6 +54,7 @@ def main(argv: list[str] | None = None) -> int:
     import gen_ml_wave3
     import gen_numeric_core
     import gen_p0_v2
+    import gen_p1_v2
     import gen_pipeline
     import gen_preprocessing
     import gen_sci_ext
@@ -65,6 +66,7 @@ def main(argv: list[str] | None = None) -> int:
             + gen_numeric_core.array_fancy_fixtures()
             + gen_linalg_array_ext.array_ext_fixtures()
             + gen_p0_v2.array_p0_fixtures()
+            + gen_p1_v2.array_p1_fixtures()
         ),
         "preprocessing": gen_preprocessing.build,
         "linear": gen_linear.build,
@@ -76,13 +78,20 @@ def main(argv: list[str] | None = None) -> int:
             gen_numeric_core.linalg_fixtures()
             + gen_linalg_array_ext.linalg_ext_fixtures()
             + gen_p0_v2.linalg_p0_fixtures()
+            + gen_p1_v2.linalg_p1_fixtures()
         ),
         "sci": lambda: (
             gen_numeric_core.sci_fixtures()
             + gen_sci_ext.sci_ext_fixtures()
             + gen_p0_v2.sci_p0_fixtures()
+            + gen_p1_v2.sci_p1_fixtures()
         ),
-        "ml": lambda: gen_ml_wave2.build() + gen_ml_wave3.build() + gen_p0_v2.ml_p0_fixtures(),
+        "ml": lambda: (
+            gen_ml_wave2.build()
+            + gen_ml_wave3.build()
+            + gen_p0_v2.ml_p0_fixtures()
+            + gen_p1_v2.ml_p1_fixtures()
+        ),
     }
     if list(builders) != MODULES:
         raise SystemExit("module order mismatch")

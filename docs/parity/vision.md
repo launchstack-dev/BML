@@ -2,7 +2,7 @@
 
 - Upstream reference: `torchvision` (`torchvision.transforms.functional`, `torchvision.ops`, `torchvision.models`).
 - Pinned oracle version: `torchvision==0.29.2+cpu` (paired with `torch==2.16.0+cpu` and `pillow==13.0.0` in `reference/.venv-vision-audio`).
-- Blood package state: built with **17 passing unit tests** and **8 passing torchvision 0.29.2+cpu cassettes** (`vision/*`), pure Blood (`caps: []`, zero FFI).
+- Blood package state: built with **23 passing unit tests** and **8 passing torchvision 0.29.2+cpu cassettes** (`vision/*`), pure Blood (`caps: []`, zero FFI).
 - Comparator and cassettes: [parity README](README.md).
 
 ## Comparator notes
@@ -21,10 +21,10 @@ Vision backbones in `packages/vision/backbones.blood` build directly on `bml.tor
 | Seeded random augmentations (`random_crop`, `random_horizontal_flip`, `color_jitter`) | adapted | built (`SplitMix64` draws delegating to parity-checked deterministic kernels) | unit tests + deterministic draw helpers covered by cassettes |
 | Detection ops (`Box`, `box_area`, pairwise `box_iou`, `nms` with lowest-index tie-break) | parity | built | 2 cassettes pass (`box_iou_pairwise`, `nms_with_score_ties`) |
 | Local dataset batching and CNN model (`ImageDataset`, `ImageBatch`, `SmallConvNet` over `bml.torch` `Conv2d` + `MaxPool2d` + `Linear`, sealed `BMV1` weights) | adapted | built | `vision_tests.blood` end-to-end training and bit-exact `BMV1` reload test |
-| Official `image` codecs and Lanczos resize (`decode_image`, `decode_image_rgb`, `encode_png`, `encode_jpeg`, `resize_lanczos`) | adapted | built (`source: .Blood` official `image@v0.0.25`: PNG, JPEG, GIF, WebP, BMP, QOI, PPM + Lanczos, zero FFI) | `codecs_tests.blood` PNG RGB/RGBA lossless, JPEG MAE, Lanczos, corruption tests pass |
+| Official `image` codecs and Lanczos resize (`decode_image`, `decode_image_rgb`, `encode_png`, `encode_jpeg`, `resize_lanczos`) | adapted | built (`source: .Blood` official `image@v0.0.26`: PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, TIFF + Lanczos, zero FFI) | `codecs_tests.blood` PNG RGB/RGBA lossless, TGA uncompressed/RLE & TIFF RGB/RGBA lossless, JPEG MAE, Lanczos, corruption tests pass |
 | `ResNet` backbone (`BatchNorm2d`, `ResidualBasicBlock` with identity and 1x1 projection skips, `ResNetConfig` with `tiny`/`resnet18`/`resnet34` presets, `ResNet` with global average pooling, linear head, autograd, and `BMT2` save/load including BN running stats) | adapted | built (`packages/vision/backbones.blood`, pure Blood over `bml.torch`) | `backbones_tests.blood` forward shape, finite-difference autograd, training loss reduction, and bit-exact `BMT2` round-trip/corruption tests pass |
 | `bml.vision.Transformer` backbone (`ViTConfig` with `tiny`/`vit_b_16` presets, `bml.vision.Transformer` with `Conv2d` patch embedding, learnable `[CLS]` token and positional embeddings, stacked `TransformerEncoderLayer` blocks, final LayerNorm, linear head, autograd, and `BMT2` save/load) | adapted | built (`packages/vision/backbones.blood`, pure Blood over `bml.torch`) | `backbones_tests.blood` forward shape, finite-difference autograd, training loss reduction, and bit-exact `BMT2` round-trip/corruption tests pass |
-| Video decoding | pending | not started | none yet |
+| Video clips, 5D `Conv3d` bridges, RFC 9043 FFV1 v3 codec, and YUV4MPEG2 (`.y4m`) container (`VideoClip` `.new`/`.num_frames`/`.channels`/`.height`/`.width`/`.frame`/`.slice_frames`/`.temporal_subsample`/`.resize_bilinear`/`.to_ncthw_leaf`/`.to_ntchw_leaf`, `Ffv1PixelFormat`, `encode_ffv1_video`, `decode_ffv1_video`, `Y4mColorSpace`, `encode_y4m`, `decode_y4m`) | adapted | built (`packages/vision/video.blood`, official `ffv1@v0.0.26` intra `gop=1` & inter `gop>1` in CRC-32 sealed `BMFV` across `Gray8`/`Rgb8`/`Rgba8`/`Yuv420p`, pure-Blood `.y4m` for `C420`/`C420jpeg`/`C444`/`Cmono`, zero FFI) | `video_tests.blood` (4 tests: `VideoClip` ops & 5D NCTHW/NTCHW bridges, FFV1 intra/inter lossless round-trips, `BMFV` CRC/corruption checks, Y4M round-trips & error rejection pass) |
 
 ## Explicit exclusions
 

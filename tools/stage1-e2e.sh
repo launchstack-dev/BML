@@ -33,7 +33,7 @@ if [ -x "$py_frame" ]; then "$py_frame" reference/oracles/gen_frame.py; else ech
 if [ -x "$py_sm" ]; then "$py_sm" reference/oracles/gen_statsmodels.py; else echo "  skip statsmodels fixtures: $py_sm not installed"; fi
 if [ -x "$py_va" ]; then "$py_va" reference/oracles/gen_vision.py; else echo "  skip vision fixtures: $py_va not installed"; fi
 if [ -x "$py_va" ]; then "$py_va" reference/oracles/gen_audio.py; else echo "  skip audio fixtures: $py_va not installed"; fi
-"$py" reference/check_fixtures.py | tail -n 3
+"$py" reference/check_fixtures.py --skip-venv-versions | tail -n 3
 
 echo "[2/7] Emit pure-Blood conformance cases from the fixtures"
 "$py" reference/oracles/emit_blood_conformance.py

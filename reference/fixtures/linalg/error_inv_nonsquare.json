@@ -1,0 +1,59 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "linalg/error_inv_nonsquare",
+  "module": "linalg",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.linalg.inv"
+  },
+  "operation": "error_inv_nonsquare",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        5
+      ],
+      "data": [
+        [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "error",
+    "error_category": "InvalidShape"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "inv(3x5) non-square matrix fails with InvalidShape.",
+    "notes": "Adversarial shape check for bml.linalg.inv.",
+    "generated_on": "2026-12-30"
+  }
+}

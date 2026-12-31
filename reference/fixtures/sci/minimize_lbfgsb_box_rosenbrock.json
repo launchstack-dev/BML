@@ -1,0 +1,170 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "sci/minimize_lbfgsb_box_rosenbrock",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.optimize.minimize"
+  },
+  "operation": "minimize_lbfgsb_box",
+  "inputs": {
+    "target_q": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        3.0,
+        -2.5,
+        1.2,
+        4.0
+      ]
+    },
+    "x0_q": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        0.0,
+        0.0,
+        0.0,
+        0.5
+      ]
+    },
+    "lb_q": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        -1.0,
+        -1.5,
+        -2.0,
+        0.0
+      ]
+    },
+    "ub_q": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        2.0,
+        2.0,
+        2.0,
+        2.5
+      ]
+    },
+    "x0_r": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        -0.5,
+        1.0
+      ]
+    },
+    "lb_r": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        -1.5,
+        -0.5
+      ]
+    },
+    "ub_r": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        0.75,
+        1.5
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "quad_x": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          1.5000000005481793,
+          -1.5,
+          1.3857142858000313,
+          2.5
+        ]
+      },
+      "quad_fun": 9.237142857142857,
+      "quad_fd_x": {
+        "dtype": "f64",
+        "shape": [
+          4
+        ],
+        "data": [
+          1.5000000005481793,
+          -1.5,
+          1.3857142858000313,
+          2.5
+        ]
+      },
+      "rosen_x": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.75,
+          0.562499995438758
+        ]
+      },
+      "rosen_fun": 0.06250000000000051
+    }
+  },
+  "comparators": {
+    "quad_x": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "quad_fun": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "quad_fd_x": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "rosen_x": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "rosen_fun": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-05,
+    "atol": 1e-05
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "scipy.optimize.minimize(method='L-BFGS-B') on a 4D coupled quadratic with two active box bounds (both analytical gradient and FD gradient) and a 2D box-constrained Rosenbrock (x0 <= 0.75).",
+    "notes": "Direct coverage for Wave P1a bml.sci.minimize_lbfgsb and minimize_lbfgsb_fd.",
+    "generated_on": "2026-12-30"
+  }
+}

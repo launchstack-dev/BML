@@ -1,0 +1,199 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "ml/kmeans_centroids_and_inertia",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.cluster.KMeans"
+  },
+  "operation": "kmeans_clustering",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        15,
+        2
+      ],
+      "data": [
+        [
+          -6.0,
+          -4.0
+        ],
+        [
+          -5.8,
+          -4.2
+        ],
+        [
+          -6.2,
+          -3.8
+        ],
+        [
+          -5.9,
+          -3.9
+        ],
+        [
+          -6.1,
+          -4.1
+        ],
+        [
+          0.0,
+          5.0
+        ],
+        [
+          0.2,
+          4.8
+        ],
+        [
+          -0.2,
+          5.2
+        ],
+        [
+          0.1,
+          5.1
+        ],
+        [
+          -0.1,
+          4.9
+        ],
+        [
+          7.0,
+          -2.0
+        ],
+        [
+          7.2,
+          -1.8
+        ],
+        [
+          6.8,
+          -2.2
+        ],
+        [
+          7.1,
+          -2.1
+        ],
+        [
+          6.9,
+          -1.9
+        ]
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        2
+      ],
+      "data": [
+        [
+          -5.95,
+          -4.05
+        ],
+        [
+          0.05,
+          4.95
+        ],
+        [
+          7.05,
+          -1.95
+        ]
+      ]
+    }
+  },
+  "options": {
+    "n_clusters": 3,
+    "n_init": 5,
+    "max_iter": 100,
+    "tol": 1e-08,
+    "seed": 7
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "sorted_centers": {
+        "dtype": "f64",
+        "shape": [
+          3,
+          2
+        ],
+        "data": [
+          [
+            -6.000000000000001,
+            -4.0
+          ],
+          [
+            -5.551115123125783e-17,
+            5.0
+          ],
+          [
+            7.000000000000001,
+            -2.0000000000000004
+          ]
+        ]
+      },
+      "canonical_labels": {
+        "dtype": "i64",
+        "shape": [
+          15
+        ],
+        "data": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          1,
+          1,
+          1,
+          1,
+          1,
+          2,
+          2,
+          2,
+          2,
+          2
+        ]
+      },
+      "eval_sorted_labels": {
+        "dtype": "i64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0,
+          1,
+          2
+        ]
+      },
+      "inertia": 0.6000000000000001
+    }
+  },
+  "comparators": {
+    "sorted_centers": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    },
+    "canonical_labels": {
+      "kind": "int_exact"
+    },
+    "eval_sorted_labels": {
+      "kind": "int_exact"
+    },
+    "inertia": {
+      "kind": "close",
+      "rtol": 1e-09,
+      "atol": 1e-10
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-09,
+    "atol": 1e-10
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "KMeans(n_clusters=3, n_init=5) on 15x2 3-cluster data: centroids sorted by col 0, canonical labels, inertia.",
+    "notes": "Direct coverage for bml.ml.KMeans.",
+    "generated_on": "2026-12-30"
+  }
+}

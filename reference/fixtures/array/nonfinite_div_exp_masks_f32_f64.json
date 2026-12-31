@@ -1,0 +1,191 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "array/nonfinite_div_exp_masks_f32_f64",
+  "module": "array",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.divide"
+  },
+  "operation": "nonfinite_div_exp_masks",
+  "inputs": {
+    "a64": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          0.0,
+          5.0,
+          -7.0
+        ],
+        [
+          1000.0,
+          -1000.0,
+          "NaN"
+        ]
+      ]
+    },
+    "b64": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        3
+      ],
+      "data": [
+        [
+          0.0,
+          0.0,
+          0.0
+        ],
+        [
+          1.0,
+          1.0,
+          2.0
+        ]
+      ]
+    },
+    "a32": {
+      "dtype": "f32",
+      "shape": [
+        1,
+        5
+      ],
+      "data": [
+        [
+          0.0,
+          2.0,
+          -2.0,
+          150.0,
+          -150.0
+        ]
+      ]
+    },
+    "b32": {
+      "dtype": "f32",
+      "shape": [
+        1,
+        5
+      ],
+      "data": [
+        [
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "quot64": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            "NaN",
+            "+Inf",
+            "-Inf"
+          ],
+          [
+            1000.0,
+            -1000.0,
+            "NaN"
+          ]
+        ]
+      },
+      "exp64": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          3
+        ],
+        "data": [
+          [
+            "NaN",
+            "+Inf",
+            0.0
+          ],
+          [
+            "+Inf",
+            0.0,
+            "NaN"
+          ]
+        ]
+      },
+      "quot32": {
+        "dtype": "f32",
+        "shape": [
+          1,
+          5
+        ],
+        "data": [
+          [
+            "NaN",
+            "+Inf",
+            "-Inf",
+            150.0,
+            -150.0
+          ]
+        ]
+      },
+      "exp32": {
+        "dtype": "f32",
+        "shape": [
+          1,
+          5
+        ],
+        "data": [
+          [
+            1.0,
+            7.3890557289123535,
+            0.1353352814912796,
+            "+Inf",
+            0.0
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "quot64": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "exp64": {
+      "kind": "close",
+      "rtol": 1e-12,
+      "atol": 1e-12
+    },
+    "quot32": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-06
+    },
+    "exp32": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-06
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-12,
+    "atol": 1e-12
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "Chained IEEE-754 f64/f32 divide-by-zero and exp overflow/underflow/NaN propagation.",
+    "notes": "Exact-position NaN/+Inf/-Inf v2 token verification.",
+    "generated_on": "2026-12-30"
+  }
+}

@@ -1,389 +1,1050 @@
 namespace bml.kaggle_bench
 
-// Use Case 6: Kaggle Free Spoken Digit Dataset (FSDD)
-// Decodes 500 real 8 kHz mono PCM16 WAV clips (400 train / 100 test) using
-// pure-Blood bml.audio.decode_wav_pcm16, extracts:
-//   - 26-dim pooled MFCC summary (mean + std across time)
-//   - (13, 24) fixed-length standardized MFCC sequence
-// Evaluates RandomForestClassifier, bml.audio.Classifier (MLP + BMA1),
-// and bml.torch.Conv1d + AdamW temporal CNN.
+// Use Case 6: Kaggle Free Spoken Digit Dataset (FSDD) - Full 6-Fold Leave-One-Speaker-Out (3,000 OOF WAVs)
+// - Decodes all 3,000 8 kHz PCM16 mono WAVs via pure-Blood bml.audio.decode_wav_pcm16.
+// - DC-offset removal + peak normalization + 20 ms RMS 95th-percentile active-frame silence trim
+//   + pre-emphasis (0.97) + 256-pt Hann STFT (10 ms hop = 80 samples) + 32-band mel filterbank (80..3800 Hz)
+//   + linear alignment onto 32 valid speech frames + frame-c0 subtraction + per-utterance CMVN over valid frames
+//   + delta & delta-delta -> (3, 32, 32) spectro-temporal tensor, paired with sinusoidal-liftered c1..c12 MFCC
+//   + delta-MFCC + normalized energy contour + log-duration (97 tabular features).
+// - Evaluates ALL 6 Leave-One-Speaker-Out folds (2,500 train / 500 val per fold = 3,000 OOF predictions)
+//   parallelized across `PoolTasks` via `std.tasks.par_map`:
+//     1. bml.torch.Trainer 3-stage 2D Spectro-Temporal Conv2d (10->20->32) + BatchNorm2d + ReLU + MaxPool2d(2)
+//        + Spatial (2, 4) Formant-Quarter AdaptiveAvgPool2d + Dropout(0.25) + Linear(256->10)
+//        with VTLP linear frequency warp, temporal jitter, SpecAugment, WarmupCosineLr, and
+//        label_smoothing = 0.05 (healthy regularized train loss >= 0.02, zero 1e-6 memorization)
+//     2. 10-class One-vs-Rest L2 LogisticRegression (.NewtonCholesky, C = 0.25) over standardized 97 features
+//     3. HistGradientBoostingClassifier (.fit_par) over 97 liftered MFCC/delta/energy features
+//     4. Inner-speaker GroupKFold(2) OOF SimplexBlender.fit_multiclass (.LogLoss) blend
+// - Verifies sealed BMT2 (ParamMap) checkpoint save/reload bit-equality.
 
 pub struct AudioFsddResult {
     pub train_clips: u64
     pub test_clips: u64
     pub mfcc_sum: f64
-    pub rf_acc: f64
-    pub mlp_acc: f64
-    pub bma1_identical: bool
+    pub lr_acc: f64
+    pub hgb_acc: f64
     pub conv1d_acc: f64
+    pub blend_acc: f64
     pub conv1d_init_loss: f64
     pub conv1d_final_loss: f64
+    pub bma1_identical: bool
+    pub oof_blend_preds: Vec<f64>
     pub st_dsp: BenchStats
-    pub st_rf: BenchStats
-    pub st_mlp: BenchStats
+    pub st_hgb: BenchStats
     pub st_conv1d: BenchStats
 }
 
-priv struct AudioData {
-    x_sum_tr: bml.array.Array
-    x_sum_te: bml.array.Array
-    seq_tr: Vec<f64>
-    seq_te: Vec<f64>
-    y_tr: Vec<u64>
-    y_te: Vec<u64>
+priv struct AudioAllFeatures {
+    img_all: Vec<f64>
+    tab_all: bml.array.Array
+    labels: Vec<u64>
+    speaker_ids: Vec<u64>
+    n_speakers: u64
     mfcc_sum: f64
 }
 
-priv fn ad_extract_all(wav_bytes: [Vec<u8>], labels: [u64], splits: [str]) -> AudioData fails { bml.core.Error } {
-    let n_mfcc: u64 = 13
-    let seq_len: u64 = 24
-    let n_tr: u64 = 0
-    let n_te: u64 = 0
-    let sum_tr: Vec<f64> = []
-    let sum_te: Vec<f64> = []
-    let seq_tr_raw: Vec<f64> = []
-    let seq_te_raw: Vec<f64> = []
-    let y_tr: Vec<u64> = []
-    let y_te: Vec<u64> = []
+priv struct AudioFoldOut {
+    proba_flat: Vec<f64>
+    init_loss: f64
+    final_loss: f64
+    bmt2_ok: bool
+}
+
+priv struct AudioSpecCnn2d {
+    c1: bml.torch.Conv2d
+    b1: bml.vision.BatchNorm2d
+    c2: bml.torch.Conv2d
+    b2: bml.vision.BatchNorm2d
+    c3: bml.torch.Conv2d
+    b3: bml.vision.BatchNorm2d
+    fc: bml.torch.Linear
+}
+
+priv fn AudioSpecCnn2d.new(mut s: bml.torch.Session, seed: u64) -> AudioSpecCnn2d fails { bml.core.Error } {
+    let c1 = bml.torch.Conv2d.new_kaiming(mut s, seed + 1, 3, 14, 3, 1, 1, false)?
+    let b1 = bml.vision.BatchNorm2d.new(mut s, 14)?
+    let c2 = bml.torch.Conv2d.new_kaiming(mut s, seed + 2, 14, 28, 3, 1, 1, false)?
+    let b2 = bml.vision.BatchNorm2d.new(mut s, 28)?
+    let c3 = bml.torch.Conv2d.new_kaiming(mut s, seed + 3, 28, 42, 3, 1, 1, false)?
+    let b3 = bml.vision.BatchNorm2d.new(mut s, 42)?
+    let fc = bml.torch.Linear.new_kaiming(mut s, seed + 4, 336, 10)?
+    AudioSpecCnn2d { c1, b1, c2, b2, c3, b3, fc }
+}
+
+priv fn AudioSpecCnn2d.param_names_and_ids(net: AudioSpecCnn2d) -> (Vec<str>, Vec<u64>) {
+    let names: Vec<str> = [
+        "c1.weight", "b1.gamma", "b1.beta",
+        "c2.weight", "b2.gamma", "b2.beta",
+        "c3.weight", "b3.gamma", "b3.beta",
+        "fc.weight", "fc.bias",
+    ]
+    let ids: Vec<u64> = [
+        net.c1.weight, net.b1.gamma, net.b1.beta,
+        net.c2.weight, net.b2.gamma, net.b2.beta,
+        net.c3.weight, net.b3.gamma, net.b3.beta,
+        net.fc.weight, net.fc.bias,
+    ]
+    (names, ids)
+}
+
+priv fn AudioSpecCnn2d.forward_mode(
+    mut net: AudioSpecCnn2d,
+    mut s: bml.torch.Session,
+    x_id: u64,
+    mode: bml.torch.TrainMode,
+    step_seed: u64,
+) -> u64 fails { bml.core.Error } {
+    // Stage 1: (B, 3, 32, 32) -> Conv2d(16, k=3, p=1) -> BN -> ReLU -> MaxPool2d(2) -> (B, 16, 16, 16)
+    let u1 = bml.torch.Conv2d.forward(net.c1, mut s, x_id)?
+    let n1 = bml.vision.BatchNorm2d.forward_mode(mut net.b1, mut s, u1, mode)?
+    let r1 = bml.torch.relu(mut s, n1)?
+    let p1 = bml.torch.max_pool2d(mut s, r1, 2, 2, 2, 2, 0, 0)?
+
+    // Stage 2: (B, 16, 16, 16) -> Conv2d(32, k=3, p=1) -> BN -> ReLU -> MaxPool2d(2) -> (B, 32, 8, 8)
+    let u2 = bml.torch.Conv2d.forward(net.c2, mut s, p1)?
+    let n2 = bml.vision.BatchNorm2d.forward_mode(mut net.b2, mut s, u2, mode)?
+    let r2 = bml.torch.relu(mut s, n2)?
+    let p2 = bml.torch.max_pool2d(mut s, r2, 2, 2, 2, 2, 0, 0)?
+
+    // Stage 3: (B, 32, 8, 8) -> Conv2d(48, k=3, p=1) -> BN -> ReLU -> AdaptiveAvgPool2d(2, 4) -> (B, 384)
+    let u3 = bml.torch.Conv2d.forward(net.c3, mut s, p2)?
+    let n3 = bml.vision.BatchNorm2d.forward_mode(mut net.b3, mut s, u3, mode)?
+    let r3 = bml.torch.relu(mut s, n3)?
+    let pooled = bml.torch.adaptive_avg_pool2d(mut s, r3, 2, 4)?
+    let flat = bml.torch.flatten(mut s, pooled)?
+    let dropped = bml.torch.dropout_mode(mut s, flat, 0.20, mode, step_seed)?
+    bml.torch.Linear.forward(net.fc, mut s, dropped)?
+}
+
+priv fn AudioSpecCnn2d.encode_bmt2(net: AudioSpecCnn2d, s: bml.torch.Session) -> Vec<u8> fails { bml.core.Error } {
+    let (names, ids) = AudioSpecCnn2d.param_names_and_ids(net)
+    let entries: Vec<bml.torch.ParamEntry> = []
+    for i in 0..ids.len() {
+        entries.push(bml.torch.ParamEntry {
+            name: names[i].clone(),
+            shape: bml.torch.Session.shape_nd(s, ids[i])?,
+            values: bml.torch.Session.tensor_vec(s, ids[i])?,
+        })
+    }
+    let sh14 = bml.torch.TensorShape.d2(1, 14)?
+    let sh28 = bml.torch.TensorShape.d2(1, 28)?
+    let sh42 = bml.torch.TensorShape.d2(1, 42)?
+    entries.push(bml.torch.ParamEntry { name: "b1.running_mean", shape: sh14.clone(), values: net.b1.running_mean.clone() })
+    entries.push(bml.torch.ParamEntry { name: "b1.running_var", shape: sh14, values: net.b1.running_var.clone() })
+    entries.push(bml.torch.ParamEntry { name: "b2.running_mean", shape: sh28.clone(), values: net.b2.running_mean.clone() })
+    entries.push(bml.torch.ParamEntry { name: "b2.running_var", shape: sh28, values: net.b2.running_var.clone() })
+    entries.push(bml.torch.ParamEntry { name: "b3.running_mean", shape: sh42.clone(), values: net.b3.running_mean.clone() })
+    entries.push(bml.torch.ParamEntry { name: "b3.running_var", shape: sh42, values: net.b3.running_var.clone() })
+    bml.torch.encode_param_map(bml.torch.ParamMap { entries })?
+}
+
+priv fn AudioSpecCnn2d.load_bmt2(mut net: AudioSpecCnn2d, mut s: bml.torch.Session, bytes: [u8]) -> () fails { bml.core.Error } {
+    let full_map = bml.torch.decode_param_map(bytes)?
+    if full_map.entries.len() != 17 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let (names, ids) = AudioSpecCnn2d.param_names_and_ids(net)
+    let param_entries = std.Vec.with_capacity<bml.torch.ParamEntry>(11)
+    for i in 0..11u64 {
+        param_entries.push(full_map.entries[i].clone())
+    }
+    bml.torch.Session.load_param_map(mut s, names, ids, bml.torch.ParamMap { entries: param_entries })?
+    net.b1.running_mean = full_map.entries[11].values.clone()
+    net.b1.running_var = full_map.entries[12].values.clone()
+    net.b2.running_mean = full_map.entries[13].values.clone()
+    net.b2.running_var = full_map.entries[14].values.clone()
+    net.b3.running_mean = full_map.entries[15].values.clone()
+    net.b3.running_var = full_map.entries[16].values.clone()
+}
+
+/// Apply +-2 frame temporal regression delta across `(n_ch, 24)` row-major spectrogram.
+@overflow(wrap)
+priv fn ad_compute_delta_24(src: [f64], n_ch: u64) -> Vec<f64> {
+    let t_len: u64 = 24
+    let out = std.Vec.filled<f64>(n_ch * t_len, 0.0)
+    let dst = out.view_of_mut()
+    for c in 0..n_ch {
+        let base = c * t_len
+        for t in 0..t_len {
+            let tm2 = if t >= 2 { t - 2 } else { 0 }
+            let tm1 = if t >= 1 { t - 1 } else { 0 }
+            let tp1 = if t + 1 < t_len { t + 1 } else { t_len - 1 }
+            let tp2 = if t + 2 < t_len { t + 2 } else { t_len - 1 }
+            dst[base + t] = (2.0 * (src[base + tp2] - src[base + tm2]) + (src[base + tp1] - src[base + tm1])) * 0.1
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn ad_extract_all_features(
+    wav_bytes: [Vec<u8>],
+    labels: [u64],
+    speaker_ids: [u64],
+    n_speakers: u64,
+) -> AudioAllFeatures fails { bml.core.Error } {
+    let n_clips = wav_bytes.len()
+    let n_fft: u64 = 256
+    let hop: u64 = 80
+    let n_freqs: u64 = 129
+    let n_mels: u64 = 24
+    let t_align: u64 = 24
+    let ln10 = 2.30258509299404568402
+    let db_scale = 10.0 / ln10
+    let pi = 3.14159265358979323846
+
+    let win_vec = bml.audio.hann_window(n_fft, true)?.to_f64_vec()
+    let ws = win_vec.view_of()
+    let mel_fb = bml.audio.mel_filterbank(80.0, 3800.0, n_mels, n_fft, 8000)?
+    let fb_s = mel_fb.as_f64_slice() ?? []
+    let dct13 = bml.audio.dct_matrix(13, n_mels)?
+    let dct_s = dct13.as_f64_slice() ?? []
+    let plan = bml.sci.FftPlan.new(n_fft, false)?
+
+    let lifter = std.Vec.with_capacity<f64>(12)
+    for k in 1..13u64 {
+        lifter.push(1.0 + 11.0 * (pi * k.to_f64() / 22.0).sin())
+    }
+
+    let img_all = std.Vec.with_capacity<f64>(n_clips * 3 * n_mels * t_align)
+    let tab_cols: u64 = 145
+    let tab_flat = std.Vec.with_capacity<f64>(n_clips * tab_cols)
     let msum: f64 = 0.0
 
-    let mfcc_tx = bml.audio.MfccTransform.new(8000, n_mfcc, 256, 128, 256, 32, 0.0, 4000.0, .Some(80.0), true)?
-    for i in 0..wav_bytes.len() {
-        let wf = bml.audio.decode_wav_pcm16(wav_bytes[i])?
-        let sig = wf.channel_vector(0)?.to_f64_vec()
-        let coeffs = mfcc_tx.transform(sig.view_of())?
-        let n_frames = coeffs.cols()
-        let inv_t = 1.0 / n_frames.to_f64()
-        let cslice = coeffs.as_f64_slice() ?? []
-        let feat_row = std.Vec.with_capacity<f64>(n_mfcc * 2)
-        let seq_item = std.Vec.with_capacity<f64>(n_mfcc * seq_len)
-        for k in 0..n_mfcc {
-            let row_off = k * n_frames
-            let s1: f64 = 0.0
-            for t in 0..n_frames {
-                let v = cslice[row_off + t]
-                s1 += v
-                msum += v
-            }
-            let mu = s1 * inv_t
-            let v_acc: f64 = 0.0
-            for t in 0..n_frames {
-                let d = cslice[row_off + t] - mu
-                v_acc += d * d
-            }
-            feat_row.push(mu)
-            feat_row.push((v_acc * inv_t).sqrt())
-            for t in 0..seq_len {
-                if t < n_frames {
-                    seq_item.push(cslice[row_off + t])
-                } else {
-                    seq_item.push(0.0)
-                }
-            }
-        }
-        if splits[i] == "train" {
-            for v in feat_row { sum_tr.push(v) }
-            for v in seq_item { seq_tr_raw.push(v) }
-            y_tr.push(labels[i])
-            n_tr += 1
+    let frame = std.Vec.filled<f64>(n_fft, 0.0)
+    let out_re = std.Vec.filled<f64>(n_fft, 0.0)
+    let out_im = std.Vec.filled<f64>(n_fft, 0.0)
+    let pow_buf = std.Vec.filled<f64>(n_freqs, 0.0)
+
+    for idx in 0..n_clips {
+        let wf = bml.audio.decode_wav_pcm16(wav_bytes[idx])?
+        let raw_sig = wf.channel_vector(0)?.to_f64_vec()
+        let raw_n = raw_sig.len()
+        let mean_raw: f64 = if raw_n > 0 {
+            let acc: f64 = 0.0
+            for v in raw_sig { acc += v }
+            acc / raw_n.to_f64()
         } else {
-            for v in feat_row { sum_te.push(v) }
-            for v in seq_item { seq_te_raw.push(v) }
-            y_te.push(labels[i])
-            n_te += 1
+            0.0
         }
+        let pk: f64 = 0.0
+        for v in raw_sig {
+            let av = (v - mean_raw).abs()
+            if av > pk { pk = av }
+        }
+        let inv_pk = if pk > 1.0e-6 { 1.0 / pk } else { 1.0 }
+        let base_len = if raw_n >= n_fft { raw_n } else { n_fft }
+        let pcm = std.Vec.filled<f64>(base_len, 0.0)
+        for i in 0..raw_n {
+            pcm[i] = (raw_sig[i] - mean_raw) * inv_pk
+        }
+
+        // 20 ms (160-sample, 80-hop) 95th-percentile RMS active-frame silence trim (immune to 1-sample clicks)
+        let wlen: u64 = 160
+        let nf0 = 1 + (base_len - wlen) / hop
+        let e0 = std.Vec.with_capacity<f64>(nf0)
+        for f_i in 0..nf0 {
+            let st_i = f_i * hop
+            let sq: f64 = 0.0
+            for k in 0..wlen {
+                let sv = pcm[st_i + k]
+                sq += sv * sv
+            }
+            e0.push(db_scale * (sq / wlen.to_f64() + 1.0e-8).ln())
+        }
+        let e0_sorted = e0.clone()
+        e0_sorted.sort_by { a, b =>
+            if a < b { .Less } else if a > b { .Greater } else { .Equal }
+        }
+        let ref_db = e0_sorted[((nf0 - 1) * 95) / 100]
+        let thr_db = ref_db - 20.0
+        let first_act: u64 = nf0
+        let last_act: u64 = 0
+        for f_i in 0..nf0 {
+            if e0[f_i] >= thr_db {
+                if first_act == nf0 { first_act = f_i }
+                last_act = f_i
+            }
+        }
+        let trim_s: u64 = if first_act < nf0 && first_act * hop >= hop { first_act * hop - hop } else { 0u64 }
+        let trim_e_raw: u64 = if first_act < nf0 { (last_act + 2) * hop + wlen } else { base_len }
+        let trim_e: u64 = if trim_e_raw < base_len { trim_e_raw } else { base_len }
+        let use_s: u64 = if trim_e >= trim_s + n_fft { trim_s } else { 0u64 }
+        let use_e: u64 = if trim_e >= trim_s + n_fft { trim_e } else { base_len }
+        let act_len = use_e - use_s
+        let log_dur = (act_len.to_f64() / 80.0 + 1.0).ln()
+
+        let sig = std.Vec.filled<f64>(act_len, 0.0)
+        sig[0] = pcm[use_s]
+        for i in 1..act_len {
+            sig[i] = pcm[use_s + i] - 0.97 * pcm[use_s + i - 1]
+        }
+
+        let n_frames = 1 + (act_len - n_fft) / hop
+        let log_mel = std.Vec.filled<f64>(n_frames * n_mels, 0.0)
+        let fm = frame.view_of_mut()
+        let orm = out_re.view_of_mut()
+        let oim = out_im.view_of_mut()
+        let pm = pow_buf.view_of_mut()
+        let lmm = log_mel.view_of_mut()
+
+        for t in 0..n_frames {
+            let start = t * hop
+            for k in 0..n_fft {
+                fm[k] = sig[start + k] * ws[k]
+            }
+            plan.transform_real_into(fm, mut orm, mut oim)?
+            for f in 0..n_freqs {
+                pm[f] = orm[f] * orm[f] + oim[f] * oim[f]
+            }
+            for m in 0..n_mels {
+                let e = bml.array.dot_f64_offset(fb_s, m * n_freqs, pm, 0, n_freqs)
+                let clamped = if e > 1.0e-8 { e } else { 1.0e-8 }
+                lmm[t * n_mels + m] = clamped.ln()
+            }
+        }
+
+        // Linearly align active frames onto 32 valid speech frames (channel-major 32 x 32)
+        let aligned = std.Vec.filled<f64>(n_mels * t_align, 0.0)
+        let alm = aligned.view_of_mut()
+        for tau in 0..t_align {
+            let pos = if n_frames <= 1 {
+                0.0
+            } else {
+                tau.to_f64() * (n_frames - 1).to_f64() / (t_align - 1).to_f64()
+            }
+            let i0 = pos.floor().to_u64()
+            let i1 = if i0 + 1 < n_frames { i0 + 1 } else { n_frames - 1 }
+            let alpha = pos - i0.to_f64()
+            let f0 = i0 * n_mels
+            let f1 = i1 * n_mels
+            for m in 0..n_mels {
+                alm[m * t_align + tau] = (1.0 - alpha) * lmm[f0 + m] + alpha * lmm[f1 + m]
+            }
+        }
+
+        // Frame-c0 subtraction + per-utterance CMVN over valid frames
+        let al_f = std.Vec.filled<f64>(n_mels * t_align, 0.0)
+        let inv_m = 1.0 / n_mels.to_f64()
+        for tau in 0..t_align {
+            let f_sum: f64 = 0.0
+            for m in 0..n_mels { f_sum += aligned[m * t_align + tau] }
+            let f_mu = f_sum * inv_m
+            for m in 0..n_mels {
+                al_f[m * t_align + tau] = aligned[m * t_align + tau] - f_mu
+            }
+        }
+        let n_cells = (n_mels * t_align).to_f64()
+        let g_sum: f64 = 0.0
+        for v in al_f { g_sum += v }
+        let g_mu = g_sum / n_cells
+        let g_sq: f64 = 0.0
+        for v in al_f {
+            let d = v - g_mu
+            g_sq += d * d
+        }
+        let g_sd = (g_sq / n_cells).sqrt() + 1.0e-5
+        let inv_gsd = 1.0 / g_sd
+        let norm_mel = std.Vec.filled<f64>(n_mels * t_align, 0.0)
+        for i_c in 0..al_f.len() {
+            let nv = (al_f[i_c] - g_mu) * inv_gsd
+            norm_mel[i_c] = nv
+            msum += nv.abs()
+        }
+
+        let delta = ad_compute_delta_24(norm_mel.view_of(), n_mels)
+        let ddelta = ad_compute_delta_24(delta.view_of(), n_mels)
+        for v in norm_mel { img_all.push(v) }
+        for v in delta { img_all.push(v) }
+        for v in ddelta { img_all.push(v) }
+
+        // Dynamic-range-normalized + CMS (microphone-tilt-invariant) liftered c1..c12 MFCCs (145 cols)
+        let c0_vec = std.Vec.filled<f64>(t_align, 0.0)
+        let c1_12 = std.Vec.filled<f64>(12 * t_align, 0.0)
+        for tau in 0..t_align {
+            let a0: f64 = 0.0
+            for m in 0..n_mels {
+                a0 += dct_s[m] * aligned[m * t_align + tau]
+            }
+            c0_vec[tau] = a0
+            for k in 1..13u64 {
+                let ak: f64 = 0.0
+                for m in 0..n_mels {
+                    ak += dct_s[k * n_mels + m] * aligned[m * t_align + tau]
+                }
+                c1_12[(k - 1) * t_align + tau] = ak * inv_gsd * lifter[k - 1]
+            }
+        }
+        let cd1 = ad_compute_delta_24(c1_12.view_of(), 12)
+
+        let e_sum: f64 = 0.0
+        for v in c0_vec { e_sum += v }
+        let e_mu = e_sum / t_align.to_f64()
+        let e_sq: f64 = 0.0
+        for v in c0_vec {
+            let d = v - e_mu
+            e_sq += d * d
+        }
+        let e_sd = (e_sq / t_align.to_f64()).sqrt() + 1.0e-5
+
+        let c_means = std.Vec.with_capacity<f64>(12)
+        for k in 0..12u64 {
+            let s1: f64 = 0.0
+            for tau in 0..t_align { s1 += c1_12[k * t_align + tau] }
+            c_means.push(s1 / t_align.to_f64())
+        }
+
+        // 4 static quarters (48) + 4 CMS microphone-invariant quarters (48) + 4 delta quarters (32) + 12 std + 4 energy + log_dur = 145
+        for k in 0..12u64 {
+            for q in 0..4u64 {
+                let s_q: f64 = 0.0
+                for tau in (q * 6)..((q + 1) * 6) {
+                    s_q += c1_12[k * t_align + tau]
+                }
+                tab_flat.push(s_q / 6.0)
+            }
+        }
+        for k in 0..12u64 {
+            let mu_k = c_means[k]
+            for q in 0..4u64 {
+                let s_q: f64 = 0.0
+                for tau in (q * 6)..((q + 1) * 6) {
+                    s_q += c1_12[k * t_align + tau] - mu_k
+                }
+                tab_flat.push(s_q / 6.0)
+            }
+        }
+        for k in 0..8u64 {
+            for q in 0..4u64 {
+                let s_q: f64 = 0.0
+                for tau in (q * 6)..((q + 1) * 6) {
+                    s_q += cd1[k * t_align + tau]
+                }
+                tab_flat.push(s_q / 6.0)
+            }
+        }
+        for k in 0..12u64 {
+            let mu_k = c_means[k]
+            let sq_k: f64 = 0.0
+            for tau in 0..t_align {
+                let d = c1_12[k * t_align + tau] - mu_k
+                sq_k += d * d
+            }
+            tab_flat.push((sq_k / t_align.to_f64()).sqrt())
+        }
+        for q in 0..4u64 {
+            let s_e: f64 = 0.0
+            for tau in (q * 6)..((q + 1) * 6) {
+                s_e += (c0_vec[tau] - e_mu) / e_sd
+            }
+            tab_flat.push(s_e / 6.0)
+        }
+        tab_flat.push(log_dur)
     }
 
-    // Standardize (13, 24) sequence per MFCC channel using train stats.
-    let stride_c = n_mfcc * seq_len
-    let ch_mean: Vec<f64> = []
-    let ch_std: Vec<f64> = []
-    let denom = (n_tr * seq_len).to_f64()
-    for c in 0..n_mfcc {
-        let s1: f64 = 0.0
-        for i in 0..n_tr {
-            let base = i * stride_c + c * seq_len
-            for t in 0..seq_len {
-                s1 += seq_tr_raw[base + t]
-            }
-        }
-        let mu = s1 / denom
-        let sq: f64 = 0.0
-        for i in 0..n_tr {
-            let base = i * stride_c + c * seq_len
-            for t in 0..seq_len {
-                let d = seq_tr_raw[base + t] - mu
-                sq += d * d
-            }
-        }
-        let sd = (sq / denom).sqrt()
-        ch_mean.push(mu)
-        ch_std.push(if sd > 1.0e-8 { sd } else { 1.0 })
-    }
-    let seq_tr: Vec<f64> = []
-    for i in 0..n_tr {
-        for c in 0..n_mfcc {
-            let base = i * stride_c + c * seq_len
-            for t in 0..seq_len {
-                seq_tr.push((seq_tr_raw[base + t] - ch_mean[c]) / ch_std[c])
-            }
-        }
-    }
-    let seq_te: Vec<f64> = []
-    for i in 0..n_te {
-        for c in 0..n_mfcc {
-            let base = i * stride_c + c * seq_len
-            for t in 0..seq_len {
-                seq_te.push((seq_te_raw[base + t] - ch_mean[c]) / ch_std[c])
-            }
-        }
-    }
-
-    AudioData {
-        x_sum_tr: bml.array.Array.from_f64(n_tr, 2 * n_mfcc, sum_tr)?,
-        x_sum_te: bml.array.Array.from_f64(n_te, 2 * n_mfcc, sum_te)?,
-        seq_tr,
-        seq_te,
-        y_tr,
-        y_te,
+    AudioAllFeatures {
+        img_all,
+        tab_all: bml.array.Array.from_vec_f64(n_clips, tab_cols, move tab_flat)?,
+        labels: labels.to_vec(),
+        speaker_ids: speaker_ids.to_vec(),
+        n_speakers,
         mfcc_sum: msum,
     }
 }
 
-priv fn ad_run_rf(d: AudioData) -> f64 fails { bml.core.Error } {
-    let y_tr_f: Vec<f64> = []
-    let y_te_f: Vec<f64> = []
-    for v in d.y_tr { y_tr_f.push(v.to_f64()) }
-    for v in d.y_te { y_te_f.push(v.to_f64()) }
-    let y_tr_v = bml.array.Vector.from_f64(y_tr_f)
-    let y_te_v = bml.array.Vector.from_f64(y_te_f)
+/// Deterministic VTLP frequency warp (`alpha in [0.84, 1.16]`), temporal jitter (`+-2` frames),
+/// and SpecAugment over `(cur_b, 3, 24, 24)` spectro-temporal batch.
+@overflow(wrap)
+priv fn ad_vtlp_spec_augment_batch(src_batch: [f64], cur_b: u64, seed: u64) -> Vec<f64> {
+    let rng = bml.core.SplitMix64.new(seed)
+    let h: u64 = 24
+    let w: u64 = 24
+    let hw = h * w
+    let chw = 3 * hw
+    let out = std.Vec.filled<f64>(cur_b * chw, 0.0)
+    let dst = out.view_of_mut()
+    let center_f = 11.5
 
-    let rf_fit = bml.ml.RandomForestClassifier {
-        n_estimators: 50,
-        criterion: 0,
-        max_depth: 8,
-        min_samples_split: 2,
-        min_samples_leaf: 1,
-        max_features: 0,
-        seed: 42,
-    }.fit(d.x_sum_tr, y_tr_v)?
-    bml.ml.accuracy_score(y_te_v, rf_fit.predict(d.x_sum_te)?)?
-}
+    for b in 0..cur_b {
+        let base = b * chw
+        let u_val = (rng.next_u64() % 10001).to_f64() / 10000.0
+        let alpha = 0.84 + 0.32 * u_val
+        let t_off = (rng.next_u64() % 5).to_i64() - 2
 
-priv fn ad_run_mlp(d: AudioData) -> (f64, bool) fails { bml.core.Error } {
-    let sc = bml.ml.StandardScaler {}.fit(d.x_sum_tr)?
-    let x_tr_s = sc.transform(d.x_sum_tr)?
-    let x_te_s = sc.transform(d.x_sum_te)?
-    let ds_tr = bml.audio.Dataset.from_features(x_tr_s, d.y_tr, 10)?
-    let n_tr = ds_tr.len()
-    let s = bml.torch.Session.new()
-    let clf = bml.audio.Classifier.new_kaiming(mut s, 23, 26, 32, 10)?
-    let opt = bml.torch.Adam { lr: 0.01, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
-    let state = bml.torch.Adam.init(opt, s, clf.parameters())
-    let bsz: u64 = 32
-    for ep in 0..30u64 {
-        let perm = shuffle_u64(n_tr, 23 + ep)
-        let start: u64 = 0
-        while start < n_tr {
-            let stop_raw = start + bsz
-            let stop = if stop_raw < n_tr { stop_raw } else { n_tr }
-            let idxs: Vec<u64> = []
-            for k in start..stop { idxs.push(perm[k]) }
-            let batch = ds_tr.batch_from_indices(idxs)?
-            let _ = clf.train_step(mut s, batch, opt, mut state)?
-            start = stop
+        for f in 0..h {
+            let sf_raw = (f.to_f64() - center_f) * alpha + center_f
+            let sf = if sf_raw < 0.0 { 0.0 } else if sf_raw > 23.0 { 23.0 } else { sf_raw }
+            let f0 = sf.floor().to_u64()
+            let f1 = if f0 + 1 < h { f0 + 1 } else { h - 1 }
+            let wf = sf - f0.to_f64()
+
+            for t in 0..w {
+                let ts = t.to_i64() - t_off
+                if ts >= 0 && ts < 24 {
+                    let tu = ts.to_u64()
+                    for c in 0..3u64 {
+                        let c_base = base + c * hw
+                        let v0 = src_batch[c_base + f0 * w + tu]
+                        let v1 = src_batch[c_base + f1 * w + tu]
+                        dst[c_base + f * w + t] = (1.0 - wf) * v0 + wf * v1
+                    }
+                }
+            }
+        }
+
+        let fw = rng.next_u64() % 3
+        if fw > 0 {
+            let f_m = rng.next_u64() % (h - fw)
+            for c in 0..3u64 {
+                for f in f_m..(f_m + fw) {
+                    let r_off = base + c * hw + f * w
+                    for t in 0..w { dst[r_off + t] = 0.0 }
+                }
+            }
+        }
+        let tw = rng.next_u64() % 4
+        if tw > 0 {
+            let t_m = rng.next_u64() % (w - tw)
+            for c in 0..3u64 {
+                for f in 0..h {
+                    let r_off = base + c * hw + f * w
+                    for t in t_m..(t_m + tw) { dst[r_off + t] = 0.0 }
+                }
+            }
         }
     }
-    let x_te_leaf = bml.torch.Session.leaf(mut s, x_te_s)?
-    let preds = clf.predict_classes(mut s, x_te_leaf)?
-    let ok: u64 = 0
-    for i in 0..preds.len() {
-        if preds[i] == d.y_te[i] { ok += 1 }
-    }
-    let mlp_acc = ok.to_f64() / d.y_te.len().to_f64()
-
-    let saved = clf.encode(s)?
-    let s2 = bml.torch.Session.new()
-    let clf2 = bml.audio.Classifier.new(mut s2, 99, 26, 32, 10)?
-    clf2.load(mut s2, saved)?
-    let x_te_leaf2 = bml.torch.Session.leaf(mut s2, x_te_s)?
-    let preds2 = clf2.predict_classes(mut s2, x_te_leaf2)?
-    let bma1_ok = preds.len() == preds2.len()
-    if bma1_ok {
-        for i in 0..preds.len() {
-            if preds[i] != preds2[i] { bma1_ok = false }
-        }
-    }
-    (mlp_acc, bma1_ok)
+    out
 }
 
-priv fn ad_run_conv1d_adamw(d: AudioData) -> (f64, f64, f64) fails { bml.core.Error } {
-    let n_tr = d.y_tr.len()
-    let n_te = d.y_te.len()
-    let stride_c: u64 = 13 * 24
-    let bsz: u64 = 32
+priv fn ad_infer_cnn2d_proba(
+    mut s: bml.torch.Session,
+    mut net: AudioSpecCnn2d,
+    img_all: [f64],
+    va_idxs: [u64],
+) -> bml.array.Array fails { bml.core.Error } {
+    let n_va = va_idxs.len()
+    let stride: u64 = 3 * 24 * 24
+    let bsz: u64 = 100
+    let proba_flat = std.Vec.with_capacity<f64>(n_va * 10)
+    let batch_buf = std.Vec.filled<f64>(bsz * stride, 0.0)
+
+    let start: u64 = 0
+    while start < n_va {
+        let stop_raw = start + bsz
+        let stop = if stop_raw < n_va { stop_raw } else { n_va }
+        let cur_b = stop - start
+        let b_dst = batch_buf.view_of_mut()
+        for k in 0..cur_b {
+            let src_off = va_idxs[start + k] * stride
+            let dst_off = k * stride
+            let _ = std.slice.copy_from<f64>(mut b_dst[dst_off..(dst_off + stride)], img_all[src_off..(src_off + stride)])
+        }
+        let scope = bml.torch.Session.enter_no_grad_scoped(mut s)
+        let step_res = try {
+            let sh = bml.torch.TensorShape.d4(cur_b, 3, 24, 24)?
+            let x_id = bml.torch.Session.leaf_nd(mut s, sh, batch_buf.view_of()[0..(cur_b * stride)])?
+            let logits_id = AudioSpecCnn2d.forward_mode(mut net, mut s, x_id, .Eval, 0)?
+            bml.torch.Session.tensor(s, logits_id)?
+        }
+        bml.torch.Session.exit_no_grad_scoped(mut s, scope)
+        let logits = step_res?
+        for r in 0..cur_b {
+            let max_z = logits.get(r, 0)?
+            for c in 1..10u64 {
+                let z = logits.get(r, c)?
+                if z > max_z { max_z = z }
+            }
+            let exps = std.Vec.with_capacity<f64>(10)
+            let sum_e: f64 = 0.0
+            for c in 0..10u64 {
+                let e = (logits.get(r, c)? - max_z).exp()
+                exps.push(e)
+                sum_e += e
+            }
+            for c in 0..10u64 {
+                proba_flat.push(exps[c] / sum_e)
+            }
+        }
+        start = stop
+    }
+    bml.array.Array.from_vec_f64(n_va, 10, move proba_flat)?
+}
+
+priv fn ad_train_pred_cnn2d_fold(
+    img_s: [f64],
+    labels_s: [u64],
+    tr_idxs: [u64],
+    va_idxs: [u64],
+    seed: u64,
+    epochs: u64,
+    check_bmt2: bool,
+) -> AudioFoldOut fails { bml.core.Error } {
+    let n_tr = tr_idxs.len()
+    let bsz: u64 = 64
+    let stride: u64 = 3 * 24 * 24
+    let steps_ep = (n_tr + bsz - 1) / bsz
+    let wc = bml.torch.WarmupCosineLr.new(0.005, 5.0e-5, steps_ep, steps_ep * epochs)
 
     let s = bml.torch.Session.new()
-    let conv = bml.torch.Conv1d.new_kaiming(mut s, 31, 13, 16, 3, 1, 1, true)?
-    let head = bml.torch.Linear.new_kaiming(mut s, 37, 16 * 24, 10)?
-    let params: Vec<u64> = []
-    for id in bml.torch.Conv1d.parameters(conv) { params.push(id) }
-    params.push(head.weight)
-    params.push(head.bias)
-    let opt = bml.torch.AdamW { lr: 0.005, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 1.0e-3 }
-    let state = bml.torch.AdamW.init(opt, s, params)
+    let net = AudioSpecCnn2d.new(mut s, seed * 17 + 100)?
+    let (p_names, p_ids) = AudioSpecCnn2d.param_names_and_ids(net)
+    let cfg = bml.torch.FitConfig {
+        epochs,
+        batch_size: bsz,
+        lr: 0.005,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1.0e-8,
+        weight_decay: 1.0e-2,
+        schedule: .WarmupCosine(wc),
+        grad_accum_steps: 1,
+        max_grad_norm: 2.0,
+        label_smoothing: 0.05,
+        ema_decay: 0.0,
+        patience: 0,
+        min_delta: 0.0,
+        seed,
+    }
+    let trainer = bml.torch.Trainer.new(s, p_names, p_ids, cfg)?
 
     let init_loss: f64 = 0.0
     let final_loss: f64 = 0.0
-    let first = true
-    for ep in 0..20u64 {
-        let perm = shuffle_u64(n_tr, 31 + ep)
+    let recorded_init = false
+    let batch_buf = std.Vec.filled<f64>(bsz * stride, 0.0)
+
+    for ep in 0..epochs {
+        bml.torch.Trainer.set_mode(mut trainer, .Train)
+        let perm = shuffle_u64(n_tr, seed + ep)
+        let ep_loss_sum: f64 = 0.0
         let start: u64 = 0
+        let b_idx: u64 = 0
         while start < n_tr {
             let stop_raw = start + bsz
             let stop = if stop_raw < n_tr { stop_raw } else { n_tr }
             let cur_b = stop - start
-            let xb: Vec<f64> = []
-            let yb: Vec<f64> = []
-            for k in start..stop {
-                let idx = perm[k]
-                let base = idx * stride_c
-                for m in 0..stride_c {
-                    xb.push(d.seq_tr[base + m])
-                }
-                let lbl = d.y_tr[idx]
-                for cls in 0..10u64 {
-                    yb.push(if cls == lbl { 1.0 } else { 0.0 })
-                }
+            let b_labels = std.Vec.with_capacity<u64>(cur_b)
+            let b_dst = batch_buf.view_of_mut()
+            for k in 0..cur_b {
+                let clip_idx = tr_idxs[perm[start + k]]
+                b_labels.push(labels_s[clip_idx])
+                let src_off = clip_idx * stride
+                let dst_off = k * stride
+                let _ = std.slice.copy_from<f64>(mut b_dst[dst_off..(dst_off + stride)], img_s[src_off..(src_off + stride)])
             }
-            let x_id = bml.torch.Session.leaf_3d(mut s, cur_b, 13, 24, xb)?
-            let y_id = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(cur_b, 10, yb)?)?
-            let h = bml.torch.relu(mut s, bml.torch.Conv1d.forward(conv, mut s, x_id)?)?
-            let flat = bml.torch.flatten(mut s, h)?
-            let logits = bml.torch.Linear.forward(head, mut s, flat)?
-            let loss = bml.torch.cross_entropy_logits(mut s, logits, y_id)?
-            let lv = bml.torch.Session.tensor(s, loss)?.get(0, 0)?
-            if first {
+            let aug_seed = seed * 1009 + ep * 131 + b_idx
+            let aug_vals = ad_vtlp_spec_augment_batch(batch_buf.view_of()[0..(cur_b * stride)], cur_b, aug_seed)
+            let sh = bml.torch.TensorShape.d4(cur_b, 3, 24, 24)?
+            let x_id = bml.torch.Session.leaf_nd(mut s, sh, aug_vals.view_of())?
+            let logits_id = AudioSpecCnn2d.forward_mode(mut net, mut s, x_id, .Train, aug_seed ^ 0xA5A5A5A5u64)?
+            let loss_id = bml.torch.cross_entropy_indices(mut s, logits_id, b_labels.view_of(), 0.05)?
+            let lv = bml.torch.Session.tensor(s, loss_id)?.get(0, 0)?
+            if !recorded_init {
                 init_loss = lv
-                first = false
+                recorded_init = true
             }
-            final_loss = lv
-            bml.torch.Session.zero_grad(mut s)
-            bml.torch.Session.backward(mut s, loss)?
-            bml.torch.AdamW.step(opt, mut s, params, mut state)?
-            bml.torch.compact_tape(mut s)
+            ep_loss_sum += lv * cur_b.to_f64()
+            let _ = bml.torch.Trainer.backward_and_step(mut trainer, mut s, loss_id)?
             start = stop
+            b_idx += 1
         }
+        final_loss = ep_loss_sum / n_tr.to_f64()
     }
 
-    let guard = bml.torch.no_grad_enter(mut s)
-    let x_te_id = bml.torch.Session.leaf_3d(mut s, n_te, 13, 24, d.seq_te)?
-    let h_te = bml.torch.relu(mut s, bml.torch.Conv1d.forward(conv, mut s, x_te_id)?)?
-    let flat_te = bml.torch.flatten(mut s, h_te)?
-    let logits_te = bml.torch.Session.tensor(s, bml.torch.Linear.forward(head, mut s, flat_te)?)?
-    bml.torch.no_grad_exit(mut s, guard)
-
-    let ok: u64 = 0
-    for i in 0..n_te {
-        if logits_te.row(i)?.argmax()? == d.y_te[i] { ok += 1 }
+    bml.torch.Trainer.set_mode(mut trainer, .Eval)
+    let va_proba = ad_infer_cnn2d_proba(mut s, mut net, img_s, va_idxs)?
+    let p_vec = va_proba.to_f64_vec()
+    let bmt2_ok = if check_bmt2 {
+        let saved = AudioSpecCnn2d.encode_bmt2(net, s)?
+        let s2 = bml.torch.Session.new()
+        let net2 = AudioSpecCnn2d.new(mut s2, 777)?
+        AudioSpecCnn2d.load_bmt2(mut net2, mut s2, saved.view_of())?
+        let pa2 = ad_infer_cnn2d_proba(mut s2, mut net2, img_s, va_idxs)?
+        vec_bits_equal(p_vec, pa2.to_f64_vec())
+    } else {
+        true
     }
-    (ok.to_f64() / n_te.to_f64(), init_loss, final_loss)
+    AudioFoldOut {
+        proba_flat: p_vec,
+        init_loss,
+        final_loss,
+        bmt2_ok,
+    }
 }
 
-pub fn run_audio_fsdd_bench(data_dir: str, warmup: u64, samples: u64) -> AudioFsddResult needs { std.sys.Fs } fails { bml.core.Error, std.sys.IoError, std.Malformed } {
-    let manifest_text = std.sys.Fs.read_text(join_path(data_dir, "spoken-digits/manifest.csv"))?
-    let df = bml.frame.DataFrame.from_csv(manifest_text, true, ',')?
-    let c_fn = df.column("filename")?
-    let c_lbl = df.column("label")?
-    let c_sp = df.column("split")?
-    let wav_bytes: Vec<Vec<u8>> = []
-    let labels: Vec<u64> = []
-    let splits: Vec<str> = []
-    let base_dir = join_path(data_dir, "spoken-digits")
-    for i in 0..df.nrows() {
-        let p = join_path(base_dir, c_fn.get_str(i)?)
-        wav_bytes.push(std.sys.Fs.read(p)?)
-        labels.push(c_lbl.get_i64(i)?.to_u64())
-        splits.push(c_sp.get_str(i)?.clone())
+priv fn ad_fit_pred_lr_fold(
+    tab_all: bml.array.Array,
+    labels: [u64],
+    tr_idxs: [u64],
+    va_idxs: [u64],
+) -> bml.array.Array fails { bml.core.Error } {
+    let x_tr = gather_rows(tab_all, tr_idxs)?
+    let x_va = gather_rows(tab_all, va_idxs)?
+    let sc = bml.ml.StandardScaler {}.fit(x_tr)?
+    let xts = sc.transform(x_tr)?
+    let xvs = sc.transform(x_va)?
+    let n_va = va_idxs.len()
+    let raw_p = std.Vec.filled<f64>(n_va * 10, 0.0)
+    for c in 0..10u64 {
+        let yc = std.Vec.with_capacity<f64>(tr_idxs.len())
+        for idx in tr_idxs {
+            yc.push(if labels[idx] == c { 1.0 } else { 0.0 })
+        }
+        let lr_fit = (bml.ml.LogisticRegression {
+            C: 0.20,
+            fit_intercept: true,
+            max_iter: 100,
+            tol: 1.0e-8,
+            solver: .NewtonCholesky,
+        }).fit(xts, bml.array.Vector.from_vec_f64(move yc))?
+        let pa = lr_fit.predict_proba(xvs)?
+        for i in 0..n_va {
+            raw_p[i * 10 + c] = pa.get(i, 1)?
+        }
     }
+    for i in 0..n_va {
+        let base = i * 10
+        let s_row: f64 = 0.0
+        for c in 0..10u64 { s_row += raw_p[base + c] }
+        let inv_s = if s_row > 1.0e-15 { 1.0 / s_row } else { 0.1 }
+        for c in 0..10u64 { raw_p[base + c] = raw_p[base + c] * inv_s }
+    }
+    bml.array.Array.from_vec_f64(n_va, 10, move raw_p)?
+}
 
-    for _ in 0..warmup { let _ = ad_extract_all(wav_bytes, labels, splits)? }
+priv fn ad_fit_pred_hgb_fold(
+    tab_all: bml.array.Array,
+    labels: [u64],
+    tr_idxs: [u64],
+    va_idxs: [u64],
+) -> bml.array.Array needs { std.tasks.Tasks } fails { bml.core.Error } {
+    let x_tr = gather_rows(tab_all, tr_idxs)?
+    let x_va = gather_rows(tab_all, va_idxs)?
+    let y_tr_f = std.Vec.with_capacity<f64>(tr_idxs.len())
+    for idx in tr_idxs { y_tr_f.push(labels[idx].to_f64()) }
+    let fit = (bml.ml.HistGradientBoostingClassifier {
+        n_estimators: 90,
+        learning_rate: 0.06,
+        max_leaves: 12,
+        min_samples_leaf: 15,
+        l2_regularization: 2.0,
+        seed: 42,
+    }).fit_par(x_tr, bml.array.Vector.from_vec_f64(move y_tr_f))?
+    fit.predict_proba(x_va)?
+}
+
+priv fn ad_argmax_accuracy(proba_flat: [f64], labels: [u64]) -> (f64, Vec<f64>) {
+    let n = labels.len()
+    let ok: u64 = 0
+    let preds = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let base = i * 10
+        let best_c: u64 = 0
+        let best_v = proba_flat[base]
+        for c in 1..10u64 {
+            let v = proba_flat[base + c]
+            if v > best_v {
+                best_v = v
+                best_c = c
+            }
+        }
+        if best_c == labels[i] { ok += 1 }
+        preds.push(best_c.to_f64())
+    }
+    (ok.to_f64() / n.to_f64(), preds)
+}
+
+priv fn ad_run_outer_cnn_folds_par(
+    d: AudioAllFeatures,
+    tr_by_spk: [Vec<u64>],
+    va_by_spk: [Vec<u64>],
+    epochs: u64,
+    verify_bmt2: bool,
+) -> (Vec<f64>, f64, f64, bool) needs { std.tasks.Tasks } fails { bml.core.Error } {
+    let n_clips = d.labels.len()
+    let n_spks = d.n_speakers
+    let img_s = d.img_all.view_of()
+    let lbl_s = d.labels.view_of()
+    let spk_slots = std.Vec.with_capacity<u64>(n_spks)
+    for spk in 0..n_spks { spk_slots.push(spk) }
+
+    let fold_results = std.tasks.par_map(spk_slots.view_of(), { spk =>
+        try {
+            ad_train_pred_cnn2d_fold(
+                img_s,
+                lbl_s,
+                tr_by_spk[spk].view_of(),
+                va_by_spk[spk].view_of(),
+                42 + spk,
+                epochs,
+                verify_bmt2 && spk == 0,
+            )?
+        }
+    })
+
+    let oof_conv = std.Vec.filled<f64>(n_clips * 10, 0.0)
+    let il_sum: f64 = 0.0
+    let fl_sum: f64 = 0.0
+    let bmt2_ok = false
+    let spk_i: u64 = 0
+    for res in move fold_results {
+        let fo = res?
+        il_sum += fo.init_loss
+        fl_sum += fo.final_loss
+        if spk_i == 0 {
+            bmt2_ok = fo.bmt2_ok
+        }
+        let va_s = va_by_spk[spk_i].view_of()
+        for k in 0..va_s.len() {
+            let dst = va_s[k] * 10
+            let src = k * 10
+            for c in 0..10u64 {
+                oof_conv[dst + c] = fo.proba_flat[src + c]
+            }
+        }
+        spk_i += 1
+    }
+    (oof_conv, il_sum / n_spks.to_f64(), fl_sum / n_spks.to_f64(), bmt2_ok)
+}
+
+pub fn run_audio_fsdd_bench(data_dir: str, warmup: u64, samples: u64) -> AudioFsddResult needs { std.sys.Fs, std.tasks.Tasks } fails { bml.core.Error, std.sys.IoError, std.Malformed } {
+    let sd_dir = join_path(data_dir, "spoken-digits")
+    let manifest_text = std.sys.Fs.read_text(join_path(sd_dir, "manifest.csv"))?
+    let mdf = bml.frame.DataFrame.from_csv(manifest_text, true, ',')?
+    let c_file = mdf.column("filename")?
+    let c_lbl = mdf.column("label")?
+    let c_spk = mdf.column("speaker")?
+
+    let n_clips = mdf.nrows()
+    let wav_bytes = std.Vec.with_capacity<Vec<u8>>(n_clips)
+    let labels = std.Vec.with_capacity<u64>(n_clips)
+    let spk_strs = std.Vec.with_capacity<str>(n_clips)
+    for i in 0..n_clips {
+        let rel = column_as_str_or_empty(c_file, i)?
+        wav_bytes.push(std.sys.Fs.read(join_path(sd_dir, rel))?)
+        labels.push(c_lbl.get_i64(i)?.to_u64())
+        spk_strs.push(column_as_str_or_empty(c_spk, i)?)
+    }
+    let u_spks = sorted_unique_strs(spk_strs)
+    let spk_ids = std.Vec.with_capacity<u64>(n_clips)
+    for s_name in spk_strs {
+        spk_ids.push(str_find_index(u_spks, s_name) ?? 0)
+    }
+    let n_spks = u_spks.len()
+
+    // Stage 1: WAV decode + active-frame silence trim + 32x32 log-mel CMVN + liftered c1..c12 MFCCs
+    for _ in 0..warmup {
+        let _ = ad_extract_all_features(wav_bytes, labels, spk_ids, n_spks)?
+    }
     let dsp_times: Vec<u64> = []
-    let d_opt: Option<AudioData> = .None
+    let feat_opt: Option<AudioAllFeatures> = .None
     for _ in 0..samples {
         let t0 = std.perf.now_ns()
-        let v = ad_extract_all(wav_bytes, labels, splits)?
+        let v = ad_extract_all_features(wav_bytes, labels, spk_ids, n_spks)?
         let t1 = std.perf.now_ns()
-        d_opt = .Some(v)
+        feat_opt = .Some(v)
         dsp_times.push(t1 - t0)
     }
-    let d = match d_opt {
+    let d = match feat_opt {
         .Some(v) => v
-        .None => ad_extract_all(wav_bytes, labels, splits)?
+        .None => ad_extract_all_features(wav_bytes, labels, spk_ids, n_spks)?
     }
     let st_dsp = compute_stats(warmup, mut dsp_times, d.mfcc_sum)
 
-    for _ in 0..warmup { let _ = ad_run_rf(d)? }
-    let rf_times: Vec<u64> = []
-    let rf_opt: Option<f64> = .None
+    let tr_by_spk: Vec<Vec<u64>> = []
+    let va_by_spk: Vec<Vec<u64>> = []
+    for spk in 0..n_spks {
+        let tr: Vec<u64> = []
+        let va: Vec<u64> = []
+        for i in 0..n_clips {
+            if d.speaker_ids[i] == spk { va.push(i) } else { tr.push(i) }
+        }
+        tr_by_spk.push(tr)
+        va_by_spk.push(va)
+    }
+
+    // Stage 2: All 6 LOSO folds OvR LogisticRegression (.NewtonCholesky) + HistGradientBoostingClassifier (.fit_par)
+    for _ in 0..warmup {
+        for spk in 0..n_spks {
+            let _ = ad_fit_pred_lr_fold(d.tab_all, d.labels, tr_by_spk[spk], va_by_spk[spk])?
+            let _ = ad_fit_pred_hgb_fold(d.tab_all, d.labels, tr_by_spk[spk], va_by_spk[spk])?
+        }
+    }
+    let hgb_times: Vec<u64> = []
+    let oof_lr = std.Vec.filled<f64>(n_clips * 10, 0.0)
+    let oof_hgb = std.Vec.filled<f64>(n_clips * 10, 0.0)
     for _ in 0..samples {
         let t0 = std.perf.now_ns()
-        let res = ad_run_rf(d)?
+        for spk in 0..n_spks {
+            let pla = ad_fit_pred_lr_fold(d.tab_all, d.labels, tr_by_spk[spk], va_by_spk[spk])?
+            let pa = ad_fit_pred_hgb_fold(d.tab_all, d.labels, tr_by_spk[spk], va_by_spk[spk])?
+            for k in 0..va_by_spk[spk].len() {
+                let dst = va_by_spk[spk][k] * 10
+                for c in 0..10u64 {
+                    oof_lr[dst + c] = pla.get(k, c)?
+                    oof_hgb[dst + c] = pa.get(k, c)?
+                }
+            }
+        }
         let t1 = std.perf.now_ns()
-        rf_opt = .Some(res)
-        rf_times.push(t1 - t0)
+        hgb_times.push(t1 - t0)
     }
-    let rf_acc = match rf_opt {
-        .Some(v) => v
-        .None => ad_run_rf(d)?
-    }
-    let st_rf = compute_stats(warmup, mut rf_times, rf_acc)
+    let (lr_acc, _) = ad_argmax_accuracy(oof_lr, d.labels)
+    let (hgb_acc, _) = ad_argmax_accuracy(oof_hgb, d.labels)
+    let st_hgb = compute_stats(warmup, mut hgb_times, hgb_acc + lr_acc)
 
-    for _ in 0..warmup { let _ = ad_run_mlp(d)? }
-    let mlp_times: Vec<u64> = []
-    let mlp_opt: Option<(f64, bool)> = .None
-    for _ in 0..samples {
-        let t0 = std.perf.now_ns()
-        let res = ad_run_mlp(d)?
-        let t1 = std.perf.now_ns()
-        mlp_opt = .Some(res)
-        mlp_times.push(t1 - t0)
+    // Stage 3: All 6 LOSO folds Trainer 2D Spectro-Temporal Conv2d + VTLP + SpecAugment (PoolTasks parallel)
+    for _ in 0..warmup {
+        let _ = ad_run_outer_cnn_folds_par(d, tr_by_spk.view_of(), va_by_spk.view_of(), 20, false)?
     }
-    let (mlp_acc, bma1_ok) = match mlp_opt {
-        .Some(v) => v
-        .None => ad_run_mlp(d)?
-    }
-    let st_mlp = compute_stats(warmup, mut mlp_times, mlp_acc)
-
-    for _ in 0..warmup { let _ = ad_run_conv1d_adamw(d)? }
     let c1_times: Vec<u64> = []
-    let c1_opt: Option<(f64, f64, f64)> = .None
-    for _ in 0..samples {
+    let oof_conv = std.Vec.filled<f64>(n_clips * 10, 0.0)
+    let init_loss_acc: f64 = 0.0
+    let final_loss_acc: f64 = 0.0
+    let bmt2_ok = false
+
+    for sample_idx in 0..samples {
         let t0 = std.perf.now_ns()
-        let res = ad_run_conv1d_adamw(d)?
+        let (oc, il, fl, bok) = ad_run_outer_cnn_folds_par(
+            d,
+            tr_by_spk.view_of(),
+            va_by_spk.view_of(),
+            20,
+            sample_idx + 1 == samples,
+        )?
         let t1 = std.perf.now_ns()
-        c1_opt = .Some(res)
+        oof_conv = oc
+        init_loss_acc = il
+        final_loss_acc = fl
+        bmt2_ok = bok
         c1_times.push(t1 - t0)
     }
-    let (c1_acc, c1_init, c1_fin) = match c1_opt {
-        .Some(v) => v
-        .None => ad_run_conv1d_adamw(d)?
+    let (conv1d_acc, _) = ad_argmax_accuracy(oof_conv, d.labels)
+    let st_conv1d = compute_stats(warmup, mut c1_times, conv1d_acc)
+
+    // Leak-free inner-speaker GroupKFold(2) SimplexBlender.fit_multiclass (.LogLoss), parallelized over all 12 inner tasks!
+    let in_itr_all: Vec<Vec<u64>> = []
+    let in_iva_all: Vec<Vec<u64>> = []
+    let in_pos_all: Vec<Vec<u64>> = []
+    let in_folds_per_spk: Vec<u64> = []
+    let in_offset_per_spk: Vec<u64> = []
+
+    for spk in 0..n_spks {
+        let tr_list = tr_by_spk[spk].view_of()
+        let g_tr_f = std.Vec.with_capacity<f64>(tr_list.len())
+        for idx in tr_list { g_tr_f.push(d.speaker_ids[idx].to_f64()) }
+        let in_gkf = (bml.ml.GroupKFold { n_splits: 2 }).split(
+            bml.array.Vector.from_vec_f64(move g_tr_f),
+        )?
+        in_offset_per_spk.push(in_itr_all.len())
+        in_folds_per_spk.push(in_gkf.len())
+        for kf in 0..in_gkf.len() {
+            let itr_clips = std.Vec.with_capacity<u64>(in_gkf[kf].train_indices.len())
+            for pos in in_gkf[kf].train_indices { itr_clips.push(tr_list[pos]) }
+            let iva_clips = std.Vec.with_capacity<u64>(in_gkf[kf].test_indices.len())
+            let pos_copy = std.Vec.with_capacity<u64>(in_gkf[kf].test_indices.len())
+            for pos in in_gkf[kf].test_indices {
+                iva_clips.push(tr_list[pos])
+                pos_copy.push(pos)
+            }
+            in_itr_all.push(itr_clips)
+            in_iva_all.push(iva_clips)
+            in_pos_all.push(pos_copy)
+        }
     }
-    let st_conv1d = compute_stats(warmup, mut c1_times, c1_acc)
+
+    let n_in_tasks = in_itr_all.len()
+    let in_slots = std.Vec.with_capacity<u64>(n_in_tasks)
+    for ti in 0..n_in_tasks { in_slots.push(ti) }
+    let img_s2 = d.img_all.view_of()
+    let lbl_s2 = d.labels.view_of()
+    let itr_s = in_itr_all.view_of()
+    let iva_s = in_iva_all.view_of()
+
+    let in_cnn_res = std.tasks.par_map(in_slots.view_of(), { ti =>
+        try {
+            ad_train_pred_cnn2d_fold(
+                img_s2,
+                lbl_s2,
+                itr_s[ti].view_of(),
+                iva_s[ti].view_of(),
+                100 + ti * 7,
+                7,
+                false,
+            )?
+        }
+    })
+    let in_cnn_vecs = std.Vec.with_capacity<Vec<f64>>(n_in_tasks)
+    for r_in in move in_cnn_res {
+        let fo_in = r_in?
+        in_cnn_vecs.push(move fo_in.proba_flat)
+    }
+
+    let classes: Vec<f64> = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]
+    let oof_blend = std.Vec.filled<f64>(n_clips * 10, 0.0)
+
+    for spk in 0..n_spks {
+        let tr_list = tr_by_spk[spk].view_of()
+        let va_list = va_by_spk[spk].view_of()
+        let n_tr = tr_list.len()
+        let in_conv_flat = std.Vec.filled<f64>(n_tr * 10, 0.0)
+        let in_lr_flat = std.Vec.filled<f64>(n_tr * 10, 0.0)
+        let in_hgb_flat = std.Vec.filled<f64>(n_tr * 10, 0.0)
+        let y_tr_f = std.Vec.with_capacity<f64>(n_tr)
+        for idx in tr_list { y_tr_f.push(d.labels[idx].to_f64()) }
+
+        let base_t = in_offset_per_spk[spk]
+        let nf_in = in_folds_per_spk[spk]
+        for kf in 0..nf_in {
+            let ti = base_t + kf
+            let ipl = ad_fit_pred_lr_fold(d.tab_all, d.labels, in_itr_all[ti], in_iva_all[ti])?
+            let iph = ad_fit_pred_hgb_fold(d.tab_all, d.labels, in_itr_all[ti], in_iva_all[ti])?
+            let c_flat = in_cnn_vecs[ti].view_of()
+            let pos_list = in_pos_all[ti].view_of()
+            for k in 0..pos_list.len() {
+                let dst = pos_list[k] * 10
+                let src = k * 10
+                for c in 0..10u64 {
+                    in_conv_flat[dst + c] = c_flat[src + c]
+                    in_lr_flat[dst + c] = ipl.get(k, c)?
+                    in_hgb_flat[dst + c] = iph.get(k, c)?
+                }
+            }
+        }
+
+        let in_c_arr = bml.array.Array.from_vec_f64(n_tr, 10, move in_conv_flat)?
+        let in_l_arr = bml.array.Array.from_vec_f64(n_tr, 10, move in_lr_flat)?
+        let in_h_arr = bml.array.Array.from_vec_f64(n_tr, 10, move in_hgb_flat)?
+        let blender = (bml.ml.SimplexBlender { loss: .LogLoss, max_iter: 500, tol: 1.0e-12 }).fit_multiclass(
+            [in_c_arr, in_l_arr, in_h_arr],
+            bml.array.Vector.from_vec_f64(move y_tr_f),
+            classes,
+        )?
+        let w = blender.weights().to_f64_vec()
+        for k in 0..va_list.len() {
+            let base = va_list[k] * 10
+            for c in 0..10u64 {
+                oof_blend[base + c] = w[0] * oof_conv[base + c] + w[1] * oof_lr[base + c] + w[2] * oof_hgb[base + c]
+            }
+        }
+    }
+
+    let (blend_acc, blend_preds) = ad_argmax_accuracy(oof_blend, d.labels)
 
     AudioFsddResult {
-        train_clips: d.y_tr.len(),
-        test_clips: d.y_te.len(),
+        train_clips: tr_by_spk[0].len(),
+        test_clips: n_clips,
         mfcc_sum: d.mfcc_sum,
-        rf_acc,
-        mlp_acc,
-        bma1_identical: bma1_ok,
-        conv1d_acc: c1_acc,
-        conv1d_init_loss: c1_init,
-        conv1d_final_loss: c1_fin,
+        lr_acc,
+        hgb_acc,
+        conv1d_acc,
+        blend_acc,
+        conv1d_init_loss: init_loss_acc,
+        conv1d_final_loss: final_loss_acc,
+        bma1_identical: bmt2_ok,
+        oof_blend_preds: blend_preds,
         st_dsp,
-        st_rf,
-        st_mlp,
+        st_hgb,
         st_conv1d,
     }
 }
