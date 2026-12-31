@@ -25,6 +25,7 @@ pub struct TcGemmConfig {
     pub tile_m: u32
     pub tile_n: u32
     pub tile_k: u32
+    pub a_transposed: bool = false
     pub b_transposed: bool
     pub has_alpha: bool
     pub has_bias: bool
@@ -47,7 +48,7 @@ priv fn make_vec_regs(mut kb: KernelBuilder, cls: RegClass, count: u64) -> Vec<V
 
 priv fn emit_add_u32_imm(mut kb: KernelBuilder, dst: VReg, a: VReg, imm: u32) {
     let c = kb.mov_u32(imm)
-    kb.bin(.Add, .None, .U32, dst, a, c)
+    kb.bin(.Add, .Implicit, .U32, dst, a, c)
 }
 
 priv fn emit_mad_u32_imm(mut kb: KernelBuilder, dst: VReg, a: VReg, imm: u32, addend: VReg) {
@@ -57,22 +58,22 @@ priv fn emit_mad_u32_imm(mut kb: KernelBuilder, dst: VReg, a: VReg, imm: u32, ad
 
 priv fn emit_shl_u32_imm(mut kb: KernelBuilder, dst: VReg, a: VReg, imm: u32) {
     let c = kb.mov_u32(imm)
-    kb.bin(.Shl, .None, .B32, dst, a, c)
+    kb.bin(.Shl, .Implicit, .B32, dst, a, c)
 }
 
 priv fn emit_shr_u32_imm(mut kb: KernelBuilder, dst: VReg, a: VReg, imm: u32) {
     let c = kb.mov_u32(imm)
-    kb.bin(.Shr, .None, .U32, dst, a, c)
+    kb.bin(.Shr, .Implicit, .U32, dst, a, c)
 }
 
 priv fn emit_and_u32_imm(mut kb: KernelBuilder, dst: VReg, a: VReg, imm: u32) {
     let c = kb.mov_u32(imm)
-    kb.bin(.And, .None, .B32, dst, a, c)
+    kb.bin(.And, .Implicit, .B32, dst, a, c)
 }
 
 priv fn emit_xor_u32_imm(mut kb: KernelBuilder, dst: VReg, a: VReg, imm: u32) {
     let c = kb.mov_u32(imm)
-    kb.bin(.Xor, .None, .B32, dst, a, c)
+    kb.bin(.Xor, .Implicit, .B32, dst, a, c)
 }
 
 priv fn emit_add_u64_imm(mut kb: KernelBuilder, dst: VReg, a: VReg, imm: u64) {
@@ -100,7 +101,7 @@ priv fn emit_grid_1d_setup(mut kb: KernelBuilder) -> (VReg, VReg) {
     kb.mad_lo(.U32, g32, ctaid, ntid, tid)
     let gid = kb.cvt_u64_u32(g32)
     let stride = kb.reg(.B64)
-    kb.bin(.MulWide, .None, .U32, stride, ncta, ntid)
+    kb.bin(.MulWide, .Implicit, .U32, stride, ncta, ntid)
     (gid, stride)
 }
 
@@ -142,7 +143,7 @@ priv fn emit_sm70_f32_64x64(mut mb: ModuleBuilder, name: str, has_bias_relu: boo
     let ty = kb.mov_sr(.TidY)
     let tid = kb.reg(.B32)
     emit_shl_u32_imm(mut kb, tid, ty, 4u32)
-    kb.bin(.Add, .None, .U32, tid, tid, tx)
+    kb.bin(.Add, .Implicit, .U32, tid, tid, tx)
 
     let bx = kb.mov_sr(.CtaidX)
     let by = kb.mov_sr(.CtaidY)
@@ -174,27 +175,27 @@ priv fn emit_sm70_f32_64x64(mut mb: ModuleBuilder, name: str, has_bias_relu: boo
     emit_shr_u32_imm(mut kb, k_b0, tid, 6u32)
     let n_b64 = kb.cvt_u64_u32(n_b)
     let col_b = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, col_b, n_base, n_b64)
+    kb.bin(.Add, .Implicit, .U64, col_b, n_base, n_b64)
     let p_col_b = kb.reg(.Pred)
     kb.setp(.Lt, .U64, p_col_b, col_b, n)
 
     let sa_st_base = kb.reg(.B32)
     emit_mad_u32_imm(mut kb, sa_st_base, k_a, 68u32, m_a0)
     emit_shl_u32_imm(mut kb, sa_st_base, sa_st_base, 2u32)
-    kb.bin(.Add, .None, .U32, sa_st_base, s_a, sa_st_base)
+    kb.bin(.Add, .Implicit, .U32, sa_st_base, s_a, sa_st_base)
 
     let sb_st_base = kb.reg(.B32)
     emit_mad_u32_imm(mut kb, sb_st_base, k_b0, 68u32, n_b)
     emit_shl_u32_imm(mut kb, sb_st_base, sb_st_base, 2u32)
-    kb.bin(.Add, .None, .U32, sb_st_base, s_b, sb_st_base)
+    kb.bin(.Add, .Implicit, .U32, sb_st_base, s_b, sb_st_base)
 
     let sa_ld_base = kb.reg(.B32)
     emit_shl_u32_imm(mut kb, sa_ld_base, r_local, 2u32)
-    kb.bin(.Add, .None, .U32, sa_ld_base, s_a, sa_ld_base)
+    kb.bin(.Add, .Implicit, .U32, sa_ld_base, s_a, sa_ld_base)
 
     let sb_ld_base = kb.reg(.B32)
     emit_shl_u32_imm(mut kb, sb_ld_base, c_local, 2u32)
-    kb.bin(.Add, .None, .U32, sb_ld_base, s_b, sb_ld_base)
+    kb.bin(.Add, .Implicit, .U32, sb_ld_base, s_b, sb_ld_base)
 
     let acc = make_vec_regs(mut kb, .F32, 16u64)
     for i in 0..16 {
@@ -228,17 +229,17 @@ priv fn emit_sm70_f32_64x64(mut mb: ModuleBuilder, name: str, has_bias_relu: boo
     kb.setp(.Ge, .U64, tmp_p0, kt, k)
     kb.bra_if(tmp_p0, lbl_store)
 
-    kb.bin(.Add, .None, .U64, gk_a, kt, k_a64)
+    kb.bin(.Add, .Implicit, .U64, gk_a, kt, k_a64)
     kb.setp(.Lt, .U64, tmp_p0, gk_a, k)
     for i in 0..4 {
         emit_add_u32_imm(mut kb, row_i32, m_a0, (i * 16).to_u32())
         let row_i64 = kb.cvt_u64_u32(row_i32)
-        kb.bin(.Add, .None, .U64, gm, m_base, row_i64)
+        kb.bin(.Add, .Implicit, .U64, gm, m_base, row_i64)
         kb.setp(.Lt, .U64, tmp_p1, gm, m)
         kb.push(Inst.AndPred { dst: tmp_p1, a: tmp_p1, b: tmp_p0 })
         kb.mad_lo(.U64, tmp_idx, gm, k, gk_a)
         emit_shl_u64_imm(mut kb, tmp_u64, tmp_idx, 2u64)
-        kb.bin(.Add, .None, .U64, tmp_addr, g_a, tmp_u64)
+        kb.bin(.Add, .Implicit, .U64, tmp_addr, g_a, tmp_u64)
         kb.push(Inst.MovReg { dst: a_regs[i], ty: .F32, src: zero_f })
         kb.push(Inst.Ld { pred: .Some(tmp_p1), space: .Global, ty: .F32, dst: a_regs[i], addr: tmp_addr, offset: 0i32 })
         kb.push(Inst.St { pred: .None, space: .Shared, ty: .F32, addr: sa_st_base, offset: (i * 16 * 4).to_i32(), src: a_regs[i] })
@@ -247,12 +248,12 @@ priv fn emit_sm70_f32_64x64(mut mb: ModuleBuilder, name: str, has_bias_relu: boo
     for i in 0..4 {
         emit_add_u32_imm(mut kb, bk_i32, k_b0, (i * 4).to_u32())
         let bk_i64 = kb.cvt_u64_u32(bk_i32)
-        kb.bin(.Add, .None, .U64, gk_b, kt, bk_i64)
+        kb.bin(.Add, .Implicit, .U64, gk_b, kt, bk_i64)
         kb.setp(.Lt, .U64, tmp_p1, gk_b, k)
         kb.push(Inst.AndPred { dst: tmp_p1, a: tmp_p1, b: p_col_b })
         kb.mad_lo(.U64, tmp_idx, gk_b, n, col_b)
         emit_shl_u64_imm(mut kb, tmp_u64, tmp_idx, 2u64)
-        kb.bin(.Add, .None, .U64, tmp_addr, g_b, tmp_u64)
+        kb.bin(.Add, .Implicit, .U64, tmp_addr, g_b, tmp_u64)
         kb.push(Inst.MovReg { dst: b_regs[i], ty: .F32, src: zero_f })
         kb.push(Inst.Ld { pred: .Some(tmp_p1), space: .Global, ty: .F32, dst: b_regs[i], addr: tmp_addr, offset: 0i32 })
         kb.push(Inst.St { pred: .None, space: .Shared, ty: .F32, addr: sb_st_base, offset: (i * 4 * 68 * 4).to_i32(), src: b_regs[i] })
@@ -288,8 +289,8 @@ priv fn emit_sm70_f32_64x64(mut mb: ModuleBuilder, name: str, has_bias_relu: boo
     let r_local64 = kb.cvt_u64_u32(r_local)
     let col_base_t = kb.reg(.B64)
     let row_base_t = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, col_base_t, n_base, c_local64)
-    kb.bin(.Add, .None, .U64, row_base_t, m_base, r_local64)
+    kb.bin(.Add, .Implicit, .U64, col_base_t, n_base, c_local64)
+    kb.bin(.Add, .Implicit, .U64, row_base_t, m_base, r_local64)
 
     let col_preds = make_vec_regs(mut kb, .Pred, 4u64)
     let bias_vals = make_vec_regs(mut kb, .F32, 4u64)
@@ -299,7 +300,7 @@ priv fn emit_sm70_f32_64x64(mut mb: ModuleBuilder, name: str, has_bias_relu: boo
         kb.setp(.Lt, .U64, col_preds[ci], col_i, n)
         if has_bias_relu {
             emit_shl_u64_imm(mut kb, tmp_u64, col_i, 2u64)
-            kb.bin(.Add, .None, .U64, tmp_addr, g_bias, tmp_u64)
+            kb.bin(.Add, .Implicit, .U64, tmp_addr, g_bias, tmp_u64)
             kb.push(Inst.MovReg { dst: bias_vals[ci], ty: .F32, src: zero_f })
             kb.push(Inst.Ld { pred: .Some(col_preds[ci]), space: .Global, ty: .F32, dst: bias_vals[ci], addr: tmp_addr, offset: 0i32 })
         }
@@ -313,7 +314,7 @@ priv fn emit_sm70_f32_64x64(mut mb: ModuleBuilder, name: str, has_bias_relu: boo
         kb.bra_if_not(tmp_p0, lbl_skip)
         kb.mad_lo(.U64, tmp_idx, row_i, n, col_base_t)
         emit_shl_u64_imm(mut kb, tmp_u64, tmp_idx, 2u64)
-        kb.bin(.Add, .None, .U64, tmp_addr, g_out, tmp_u64)
+        kb.bin(.Add, .Implicit, .U64, tmp_addr, g_out, tmp_u64)
         for ci in 0..4 {
             let v = acc[ri * 4 + ci]
             if has_bias_relu {
@@ -351,7 +352,7 @@ priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
     let align_o = kb.reg(.B64)
     emit_and_u64_imm(mut kb, align_x, g_x, 7u64)
     emit_and_u64_imm(mut kb, align_o, g_out, 3u64)
-    kb.bin(.Or, .None, .B64, align_x, align_x, align_o)
+    kb.bin(.Or, .Implicit, .B64, align_x, align_x, align_o)
     kb.setp_imm_u64(.Ne, .U64, p0, align_x, 0u64)
     let lbl_scalar = kb.fresh_label("L_c16_scalar")
     let lbl_loop = kb.fresh_label("L_c16_vec")
@@ -378,25 +379,25 @@ priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
     kb.bra_if(p0, lbl_tail)
     emit_shl_u64_imm(mut kb, off8, idx, 3u64)
     emit_shl_u64_imm(mut kb, off4, idx, 2u64)
-    kb.bin(.Add, .None, .U64, ax, g_x, off8)
-    kb.bin(.Add, .None, .U64, ao, g_out, off4)
+    kb.bin(.Add, .Implicit, .U64, ax, g_x, off8)
+    kb.bin(.Add, .Implicit, .U64, ao, g_out, off4)
     kb.push(Inst.LdV2 { pred: .None, space: .Global, ty: .F32, d0: f0, d1: f1, addr: ax, offset: 0i32 })
     // CvtPack2: FIRST source -> upper lane (2*i+1 = f1), SECOND -> lower lane (2*i = f0).
     kb.push(Inst.CvtPack2 { satfinite: false, dst_ty: pack_ty, dst: r_pack, hi_src: f1, lo_src: f0 })
     kb.push(Inst.St { pred: .None, space: .Global, ty: .B32, addr: ao, offset: 0i32, src: r_pack })
-    kb.bin(.Add, .None, .U64, idx, idx, stride)
+    kb.bin(.Add, .Implicit, .U64, idx, idx, stride)
     kb.bra(lbl_loop)
 
     kb.label(lbl_tail)
     let rem_base = kb.reg(.B64)
     emit_shl_u64_imm(mut kb, rem_base, n2, 1u64)
-    kb.bin(.Add, .None, .U64, idx, rem_base, gid)
+    kb.bin(.Add, .Implicit, .U64, idx, rem_base, gid)
     kb.setp(.Ge, .U64, p0, idx, n)
     kb.bra_if(p0, lbl_done)
     emit_shl_u64_imm(mut kb, off8, idx, 2u64)
     emit_shl_u64_imm(mut kb, off4, idx, 1u64)
-    kb.bin(.Add, .None, .U64, ax, g_x, off8)
-    kb.bin(.Add, .None, .U64, ao, g_out, off4)
+    kb.bin(.Add, .Implicit, .U64, ax, g_x, off8)
+    kb.bin(.Add, .Implicit, .U64, ao, g_out, off4)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .F32, dst: f0, addr: ax, offset: 0i32 })
     kb.push(Inst.Cvt { rm: .Rn, satfinite: false, dst_ty, src_ty: .F32, dst: h0, src: f0 })
     kb.push(Inst.St { pred: .None, space: .Global, ty: .B16, addr: ao, offset: 0i32, src: h0 })
@@ -409,12 +410,12 @@ priv fn emit_cast_f32_to_16(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
     kb.bra_if(p0, lbl_done)
     emit_shl_u64_imm(mut kb, off8, idx, 2u64)
     emit_shl_u64_imm(mut kb, off4, idx, 1u64)
-    kb.bin(.Add, .None, .U64, ax, g_x, off8)
-    kb.bin(.Add, .None, .U64, ao, g_out, off4)
+    kb.bin(.Add, .Implicit, .U64, ax, g_x, off8)
+    kb.bin(.Add, .Implicit, .U64, ao, g_out, off4)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .F32, dst: f0, addr: ax, offset: 0i32 })
     kb.push(Inst.Cvt { rm: .Rn, satfinite: false, dst_ty, src_ty: .F32, dst: h0, src: f0 })
     kb.push(Inst.St { pred: .None, space: .Global, ty: .B16, addr: ao, offset: 0i32, src: h0 })
-    kb.bin(.Add, .None, .U64, idx, idx, stride)
+    kb.bin(.Add, .Implicit, .U64, idx, idx, stride)
     kb.bra(lbl_sloop)
 
     kb.label(lbl_done)
@@ -439,7 +440,7 @@ priv fn emit_cast_16_to_f32(mut mb: ModuleBuilder, name: str, src_ty: Type) {
     let align_o = kb.reg(.B64)
     emit_and_u64_imm(mut kb, align_x, g_x, 3u64)
     emit_and_u64_imm(mut kb, align_o, g_out, 7u64)
-    kb.bin(.Or, .None, .B64, align_x, align_x, align_o)
+    kb.bin(.Or, .Implicit, .B64, align_x, align_x, align_o)
     kb.setp_imm_u64(.Ne, .U64, p0, align_x, 0u64)
     let lbl_scalar = kb.fresh_label("L_u16_scalar")
     let lbl_loop = kb.fresh_label("L_u16_vec")
@@ -467,28 +468,28 @@ priv fn emit_cast_16_to_f32(mut mb: ModuleBuilder, name: str, src_ty: Type) {
     kb.bra_if(p0, lbl_tail)
     emit_shl_u64_imm(mut kb, off4, idx, 2u64)
     emit_shl_u64_imm(mut kb, off8, idx, 3u64)
-    kb.bin(.Add, .None, .U64, ax, g_x, off4)
-    kb.bin(.Add, .None, .U64, ao, g_out, off8)
+    kb.bin(.Add, .Implicit, .U64, ax, g_x, off4)
+    kb.bin(.Add, .Implicit, .U64, ao, g_out, off8)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B32, dst: r_pack, addr: ax, offset: 0i32 })
     kb.push(Inst.UnpackB32ToB16 { lo: h_lo, hi: h_hi, src: r_pack })
-    kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty, dst: f0, src: h_lo })
-    kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty, dst: f1, src: h_hi })
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty, dst: f0, src: h_lo })
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty, dst: f1, src: h_hi })
     kb.push(Inst.StV2 { pred: .None, space: .Global, ty: .F32, addr: ao, offset: 0i32, s0: f0, s1: f1 })
-    kb.bin(.Add, .None, .U64, idx, idx, stride)
+    kb.bin(.Add, .Implicit, .U64, idx, idx, stride)
     kb.bra(lbl_loop)
 
     kb.label(lbl_tail)
     let rem_base = kb.reg(.B64)
     emit_shl_u64_imm(mut kb, rem_base, n2, 1u64)
-    kb.bin(.Add, .None, .U64, idx, rem_base, gid)
+    kb.bin(.Add, .Implicit, .U64, idx, rem_base, gid)
     kb.setp(.Ge, .U64, p0, idx, n)
     kb.bra_if(p0, lbl_done)
     emit_shl_u64_imm(mut kb, off4, idx, 1u64)
     emit_shl_u64_imm(mut kb, off8, idx, 2u64)
-    kb.bin(.Add, .None, .U64, ax, g_x, off4)
-    kb.bin(.Add, .None, .U64, ao, g_out, off8)
+    kb.bin(.Add, .Implicit, .U64, ax, g_x, off4)
+    kb.bin(.Add, .Implicit, .U64, ao, g_out, off8)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B16, dst: h_lo, addr: ax, offset: 0i32 })
-    kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty, dst: f0, src: h_lo })
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty, dst: f0, src: h_lo })
     kb.push(Inst.St { pred: .None, space: .Global, ty: .F32, addr: ao, offset: 0i32, src: f0 })
     kb.ret()
 
@@ -499,12 +500,12 @@ priv fn emit_cast_16_to_f32(mut mb: ModuleBuilder, name: str, src_ty: Type) {
     kb.bra_if(p0, lbl_done)
     emit_shl_u64_imm(mut kb, off4, idx, 1u64)
     emit_shl_u64_imm(mut kb, off8, idx, 2u64)
-    kb.bin(.Add, .None, .U64, ax, g_x, off4)
-    kb.bin(.Add, .None, .U64, ao, g_out, off8)
+    kb.bin(.Add, .Implicit, .U64, ax, g_x, off4)
+    kb.bin(.Add, .Implicit, .U64, ao, g_out, off8)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B16, dst: h_lo, addr: ax, offset: 0i32 })
-    kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty, dst: f0, src: h_lo })
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty, dst: f0, src: h_lo })
     kb.push(Inst.St { pred: .None, space: .Global, ty: .F32, addr: ao, offset: 0i32, src: f0 })
-    kb.bin(.Add, .None, .U64, idx, idx, stride)
+    kb.bin(.Add, .Implicit, .U64, idx, idx, stride)
     kb.bra(lbl_sloop)
 
     kb.label(lbl_done)
@@ -531,7 +532,7 @@ priv fn emit_quant_f32_to_fp8(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
     let align_o = kb.reg(.B64)
     emit_and_u64_imm(mut kb, align_x, g_x, 7u64)
     emit_and_u64_imm(mut kb, align_o, g_out, 1u64)
-    kb.bin(.Or, .None, .B64, align_x, align_x, align_o)
+    kb.bin(.Or, .Implicit, .B64, align_x, align_x, align_o)
     kb.setp_imm_u64(.Ne, .U64, p0, align_x, 0u64)
     let lbl_scalar = kb.fresh_label("L_q8_scalar")
     let lbl_loop = kb.fresh_label("L_q8_vec")
@@ -557,26 +558,26 @@ priv fn emit_quant_f32_to_fp8(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
     kb.bra_if(p0, lbl_tail)
     emit_shl_u64_imm(mut kb, off8, idx, 3u64)
     emit_shl_u64_imm(mut kb, off2, idx, 1u64)
-    kb.bin(.Add, .None, .U64, ax, g_x, off8)
-    kb.bin(.Add, .None, .U64, ao, g_out, off2)
+    kb.bin(.Add, .Implicit, .U64, ax, g_x, off8)
+    kb.bin(.Add, .Implicit, .U64, ao, g_out, off2)
     kb.push(Inst.LdV2 { pred: .None, space: .Global, ty: .F32, d0: f0, d1: f1, addr: ax, offset: 0i32 })
     kb.bin(.Mul, .Rn, .F32, f0, f0, inv_s)
     kb.bin(.Mul, .Rn, .F32, f1, f1, inv_s)
     // CvtPack2: FIRST source (f1) -> upper byte d[15:8] (index 2*i+1), SECOND (f0) -> lower byte d[7:0] (index 2*i).
     kb.push(Inst.CvtPack2 { satfinite: true, dst_ty, dst: h0, hi_src: f1, lo_src: f0 })
     kb.push(Inst.St { pred: .None, space: .Global, ty: .B16, addr: ao, offset: 0i32, src: h0 })
-    kb.bin(.Add, .None, .U64, idx, idx, stride)
+    kb.bin(.Add, .Implicit, .U64, idx, idx, stride)
     kb.bra(lbl_loop)
 
     kb.label(lbl_tail)
     let rem_base = kb.reg(.B64)
     emit_shl_u64_imm(mut kb, rem_base, n2, 1u64)
-    kb.bin(.Add, .None, .U64, idx, rem_base, gid)
+    kb.bin(.Add, .Implicit, .U64, idx, rem_base, gid)
     kb.setp(.Ge, .U64, p0, idx, n)
     kb.bra_if(p0, lbl_done)
     emit_shl_u64_imm(mut kb, off8, idx, 2u64)
-    kb.bin(.Add, .None, .U64, ax, g_x, off8)
-    kb.bin(.Add, .None, .U64, ao, g_out, idx)
+    kb.bin(.Add, .Implicit, .U64, ax, g_x, off8)
+    kb.bin(.Add, .Implicit, .U64, ao, g_out, idx)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .F32, dst: f0, addr: ax, offset: 0i32 })
     kb.bin(.Mul, .Rn, .F32, f0, f0, inv_s)
     kb.push(Inst.CvtPack2 { satfinite: true, dst_ty, dst: h0, hi_src: f0, lo_src: f0 })
@@ -589,13 +590,13 @@ priv fn emit_quant_f32_to_fp8(mut mb: ModuleBuilder, name: str, dst_ty: Type) {
     kb.setp(.Ge, .U64, p0, idx, n)
     kb.bra_if(p0, lbl_done)
     emit_shl_u64_imm(mut kb, off8, idx, 2u64)
-    kb.bin(.Add, .None, .U64, ax, g_x, off8)
-    kb.bin(.Add, .None, .U64, ao, g_out, idx)
+    kb.bin(.Add, .Implicit, .U64, ax, g_x, off8)
+    kb.bin(.Add, .Implicit, .U64, ao, g_out, idx)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .F32, dst: f0, addr: ax, offset: 0i32 })
     kb.bin(.Mul, .Rn, .F32, f0, f0, inv_s)
     kb.push(Inst.CvtPack2 { satfinite: true, dst_ty, dst: h0, hi_src: f0, lo_src: f0 })
     kb.push(Inst.St { pred: .None, space: .Global, ty: .U8, addr: ao, offset: 0i32, src: h0 })
-    kb.bin(.Add, .None, .U64, idx, idx, stride)
+    kb.bin(.Add, .Implicit, .U64, idx, idx, stride)
     kb.bra(lbl_sloop)
 
     kb.label(lbl_done)
@@ -622,7 +623,7 @@ priv fn emit_dequant_fp8_to_f32(mut mb: ModuleBuilder, name: str, src_ty: MmaDTy
     let align_o = kb.reg(.B64)
     emit_and_u64_imm(mut kb, align_x, g_x, 1u64)
     emit_and_u64_imm(mut kb, align_o, g_out, 7u64)
-    kb.bin(.Or, .None, .B64, align_x, align_x, align_o)
+    kb.bin(.Or, .Implicit, .B64, align_x, align_x, align_o)
     kb.setp_imm_u64(.Ne, .U64, p0, align_x, 0u64)
     let lbl_scalar = kb.fresh_label("L_dq8_scalar")
     let lbl_loop = kb.fresh_label("L_dq8_vec")
@@ -651,32 +652,32 @@ priv fn emit_dequant_fp8_to_f32(mut mb: ModuleBuilder, name: str, src_ty: MmaDTy
     kb.bra_if(p0, lbl_tail)
     emit_shl_u64_imm(mut kb, off2, idx, 1u64)
     emit_shl_u64_imm(mut kb, off8, idx, 3u64)
-    kb.bin(.Add, .None, .U64, ax, g_x, off2)
-    kb.bin(.Add, .None, .U64, ao, g_out, off8)
+    kb.bin(.Add, .Implicit, .U64, ax, g_x, off2)
+    kb.bin(.Add, .Implicit, .U64, ao, g_out, off8)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B16, dst: h0, addr: ax, offset: 0i32 })
     kb.push(Inst.CvtUnpackF16x2 { src_ty, dst: r0, src: h0 })
     kb.push(Inst.UnpackB32ToB16 { lo: h_lo, hi: h_hi, src: r0 })
-    kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f0, src: h_lo })
-    kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f1, src: h_hi })
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f0, src: h_lo })
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f1, src: h_hi })
     kb.bin(.Mul, .Rn, .F32, f0, f0, sc)
     kb.bin(.Mul, .Rn, .F32, f1, f1, sc)
     kb.push(Inst.StV2 { pred: .None, space: .Global, ty: .F32, addr: ao, offset: 0i32, s0: f0, s1: f1 })
-    kb.bin(.Add, .None, .U64, idx, idx, stride)
+    kb.bin(.Add, .Implicit, .U64, idx, idx, stride)
     kb.bra(lbl_loop)
 
     kb.label(lbl_tail)
     let rem_base = kb.reg(.B64)
     emit_shl_u64_imm(mut kb, rem_base, n2, 1u64)
-    kb.bin(.Add, .None, .U64, idx, rem_base, gid)
+    kb.bin(.Add, .Implicit, .U64, idx, rem_base, gid)
     kb.setp(.Ge, .U64, p0, idx, n)
     kb.bra_if(p0, lbl_done)
     emit_shl_u64_imm(mut kb, off8, idx, 2u64)
-    kb.bin(.Add, .None, .U64, ax, g_x, idx)
-    kb.bin(.Add, .None, .U64, ao, g_out, off8)
+    kb.bin(.Add, .Implicit, .U64, ax, g_x, idx)
+    kb.bin(.Add, .Implicit, .U64, ao, g_out, off8)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .U8, dst: h0, addr: ax, offset: 0i32 })
     kb.push(Inst.CvtUnpackF16x2 { src_ty, dst: r0, src: h0 })
     kb.push(Inst.UnpackB32ToB16 { lo: h_lo, hi: h_hi, src: r0 })
-    kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f0, src: h_lo })
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f0, src: h_lo })
     kb.bin(.Mul, .Rn, .F32, f0, f0, sc)
     kb.push(Inst.St { pred: .None, space: .Global, ty: .F32, addr: ao, offset: 0i32, src: f0 })
     kb.ret()
@@ -687,15 +688,15 @@ priv fn emit_dequant_fp8_to_f32(mut mb: ModuleBuilder, name: str, src_ty: MmaDTy
     kb.setp(.Ge, .U64, p0, idx, n)
     kb.bra_if(p0, lbl_done)
     emit_shl_u64_imm(mut kb, off8, idx, 2u64)
-    kb.bin(.Add, .None, .U64, ax, g_x, idx)
-    kb.bin(.Add, .None, .U64, ao, g_out, off8)
+    kb.bin(.Add, .Implicit, .U64, ax, g_x, idx)
+    kb.bin(.Add, .Implicit, .U64, ao, g_out, off8)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .U8, dst: h0, addr: ax, offset: 0i32 })
     kb.push(Inst.CvtUnpackF16x2 { src_ty, dst: r0, src: h0 })
     kb.push(Inst.UnpackB32ToB16 { lo: h_lo, hi: h_hi, src: r0 })
-    kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f0, src: h_lo })
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f0, src: h_lo })
     kb.bin(.Mul, .Rn, .F32, f0, f0, sc)
     kb.push(Inst.St { pred: .None, space: .Global, ty: .F32, addr: ao, offset: 0i32, src: f0 })
-    kb.bin(.Add, .None, .U64, idx, idx, stride)
+    kb.bin(.Add, .Implicit, .U64, idx, idx, stride)
     kb.bra(lbl_sloop)
 
     kb.label(lbl_done)
@@ -750,9 +751,9 @@ priv fn emit_row_bias_16(mut mb: ModuleBuilder, name: str, elem_ty: Type) {
     kb.setp(.Ge, .U64, p0, col, cols)
     kb.bra_if(p0, lbl_done)
     emit_shl_u64_imm(mut kb, off, col, 1u64)
-    kb.bin(.Add, .None, .U64, addr_b, g_b, off)
+    kb.bin(.Add, .Implicit, .U64, addr_b, g_b, off)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B16, dst: h_b, addr: addr_b, offset: 0i32 })
-    kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty: elem_ty, dst: f_b, src: h_b })
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: elem_ty, dst: f_b, src: h_b })
 
     kb.push(Inst.MovReg { dst: row, ty: .U64, src: row0 })
     kb.label(lbl_row)
@@ -760,18 +761,18 @@ priv fn emit_row_bias_16(mut mb: ModuleBuilder, name: str, elem_ty: Type) {
     kb.bra_if(p0, lbl_next)
     kb.mad_lo(.U64, idx, row, cols, col)
     emit_shl_u64_imm(mut kb, off, idx, 1u64)
-    kb.bin(.Add, .None, .U64, addr_x, g_x, off)
-    kb.bin(.Add, .None, .U64, addr_o, g_o, off)
+    kb.bin(.Add, .Implicit, .U64, addr_x, g_x, off)
+    kb.bin(.Add, .Implicit, .U64, addr_o, g_o, off)
     kb.push(Inst.Ld { pred: .None, space: .Global, ty: .B16, dst: h_x, addr: addr_x, offset: 0i32 })
-    kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty: elem_ty, dst: f_x, src: h_x })
+    kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: elem_ty, dst: f_x, src: h_x })
     kb.bin(.Add, .Rn, .F32, f_o, f_x, f_b)
     kb.push(Inst.Cvt { rm: .Rn, satfinite: false, dst_ty: elem_ty, src_ty: .F32, dst: h_o, src: f_o })
     kb.push(Inst.St { pred: .None, space: .Global, ty: .B16, addr: addr_o, offset: 0i32, src: h_o })
-    kb.bin(.Add, .None, .U64, row, row, row_stride)
+    kb.bin(.Add, .Implicit, .U64, row, row, row_stride)
     kb.bra(lbl_row)
 
     kb.label(lbl_next)
-    kb.bin(.Add, .None, .U64, col, col, col_stride)
+    kb.bin(.Add, .Implicit, .U64, col, col, col_stride)
     kb.bra(lbl_col)
 
     kb.label(lbl_done)
@@ -803,10 +804,12 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
     let n_tiles: u64 = (wt_m * wt_n).to_u64()
 
     // Padded 16B-aligned row strides eliminate shared-memory bank conflicts.
-    let sa_stride_bytes: u32 = if is_fp8 { 80u32 } else { 80u32 }
-    let sb_stride_bytes: u32 = if is_fp8 { 80u32 } else { (cfg.tile_n + 8u32) * 2u32 }
-    let stage_a_bytes: u32 = cfg.tile_m * sa_stride_bytes
-    let stage_b_bytes: u32 = if is_fp8 { cfg.tile_n * sb_stride_bytes } else { cfg.tile_k * sb_stride_bytes }
+    let sa_is_km = !is_fp8 && cfg.a_transposed
+    let sb_is_nk = is_fp8 || cfg.b_transposed
+    let sa_stride_bytes: u32 = if sa_is_km { (cfg.tile_m + 8u32) * 2u32 } else { 80u32 }
+    let sb_stride_bytes: u32 = if sb_is_nk { 80u32 } else { (cfg.tile_n + 8u32) * 2u32 }
+    let stage_a_bytes: u32 = if sa_is_km { cfg.tile_k * sa_stride_bytes } else { cfg.tile_m * sa_stride_bytes }
+    let stage_b_bytes: u32 = if sb_is_nk { cfg.tile_n * sb_stride_bytes } else { cfg.tile_k * sb_stride_bytes }
     let total_sa_elems: u64 = (2u32 * stage_a_bytes).to_u64() / elem_bytes
     let total_sb_elems: u64 = (2u32 * stage_b_bytes).to_u64() / elem_bytes
     let shared_elem_ty = if is_fp8 { Type.B8 } else { Type.B16 }
@@ -913,16 +916,18 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
     // Precompute global-alignment and CTA M/N full-tile predicates.
     let k_align_mask: u64 = if is_fp8 { 15u64 } else { 7u64 }
     let n_align_mask: u64 = if is_fp8 { 15u64 } else { 7u64 }
+    let m_align_mask: u64 = if is_fp8 { 15u64 } else { 7u64 }
 
     emit_and_u64_imm(mut kb, t64_0, g_a, 15u64)
-    emit_and_u64_imm(mut kb, t64_1, k_dim, k_align_mask)
-    kb.bin(.Or, .None, .B64, t64_0, t64_0, t64_1)
+    let a_stride_mask = if sa_is_km { m_align_mask } else { k_align_mask }
+    emit_and_u64_imm(mut kb, t64_1, if sa_is_km { m_dim } else { k_dim }, a_stride_mask)
+    kb.bin(.Or, .Implicit, .B64, t64_0, t64_0, t64_1)
     kb.setp_imm_u64(.Eq, .U64, p_a_align, t64_0, 0u64)
 
     emit_and_u64_imm(mut kb, t64_0, g_b, 15u64)
     let b_stride_mask = if cfg.b_transposed { k_align_mask } else { n_align_mask }
     emit_and_u64_imm(mut kb, t64_1, if cfg.b_transposed { k_dim } else { n_dim }, b_stride_mask)
-    kb.bin(.Or, .None, .B64, t64_0, t64_0, t64_1)
+    kb.bin(.Or, .Implicit, .B64, t64_0, t64_0, t64_1)
     kb.setp_imm_u64(.Eq, .U64, p_b_align, t64_0, 0u64)
 
     emit_add_u64_imm(mut kb, t64_0, m_base, cfg.tile_m.to_u64())
@@ -931,31 +936,36 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
     kb.setp(.Le, .U64, p_n_full, t64_0, n_dim)
 
     // Constant base registers for tile A/B load addresses across chunks (2 chunks of 16B per thread).
-    // A: row = chunk_id >> 2, col_bytes = (chunk_id & 3) * 16
     let a_row_off = make_vec_regs(mut kb, .B32, 2u64)
     let a_col_bytes = make_vec_regs(mut kb, .B32, 2u64)
     let a_smem_off = make_vec_regs(mut kb, .B32, 2u64)
     let a_gmem_off_row = make_vec_regs(mut kb, .B64, 2u64)
+    let a_chunks_per_row_shift: u32 = if sa_is_km { m_shift - 3u32 } else { 2u32 }
+    let a_chunks_per_row_mask: u32 = (1u32 << a_chunks_per_row_shift) - 1u32
     for ci in 0..2 {
         let chunk = kb.reg(.B32)
         emit_add_u32_imm(mut kb, chunk, tid, ci.to_u32() * n_threads)
-        emit_shr_u32_imm(mut kb, a_row_off[ci], chunk, 2u32)
-        emit_and_u32_imm(mut kb, a_col_bytes[ci], chunk, 3u32)
+        emit_shr_u32_imm(mut kb, a_row_off[ci], chunk, a_chunks_per_row_shift)
+        emit_and_u32_imm(mut kb, a_col_bytes[ci], chunk, a_chunks_per_row_mask)
         emit_shl_u32_imm(mut kb, a_col_bytes[ci], a_col_bytes[ci], 4u32)
         emit_mad_u32_imm(mut kb, a_smem_off[ci], a_row_off[ci], sa_stride_bytes, a_col_bytes[ci])
-        kb.bin(.Add, .None, .U32, a_smem_off[ci], sa_base, a_smem_off[ci])
+        kb.bin(.Add, .Implicit, .U32, a_smem_off[ci], sa_base, a_smem_off[ci])
         let r64 = kb.cvt_u64_u32(a_row_off[ci])
-        kb.bin(.Add, .None, .U64, a_gmem_off_row[ci], m_base, r64)
+        if sa_is_km {
+            kb.push(Inst.MovReg { dst: a_gmem_off_row[ci], ty: .U64, src: r64 })
+        } else {
+            kb.bin(.Add, .Implicit, .U64, a_gmem_off_row[ci], m_base, r64)
+        }
     }
 
-    // B: for F16/Bf16 (K x N): chunk_id = tid + ci * n_threads; row = chunk_id >> (n_shift-3), col_bytes = (chunk_id & mask)*16
-    //    for E4m3 NT (N x K): chunk_id = tid + ci * n_threads; row_n = chunk_id >> 2, col_k_bytes = (chunk_id & 3)*16 (exact same as A!)
+    // B: for F16/Bf16 NN (K x N): chunk_id = tid + ci * n_threads; row = chunk_id >> (n_shift-3), col_bytes = (chunk_id & mask)*16
+    //    for NT (N x K, F16/Bf16/E4m3): row_n = chunk_id >> 2, col_k_bytes = (chunk_id & 3)*16
     //    for E4m3 NN (K x N): handled via scalar transposed byte stores in load helper.
     let b_row_off = make_vec_regs(mut kb, .B32, 2u64)
     let b_col_bytes = make_vec_regs(mut kb, .B32, 2u64)
     let b_smem_off = make_vec_regs(mut kb, .B32, 2u64)
     let b_gmem_off_row = make_vec_regs(mut kb, .B64, 2u64)
-    let b_chunks_per_row_shift: u32 = if is_fp8 { 2u32 } else { n_shift - 3u32 }
+    let b_chunks_per_row_shift: u32 = if sb_is_nk { 2u32 } else { n_shift - 3u32 }
     let b_chunks_per_row_mask: u32 = (1u32 << b_chunks_per_row_shift) - 1u32
     for ci in 0..2 {
         let chunk = kb.reg(.B32)
@@ -964,37 +974,59 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
         emit_and_u32_imm(mut kb, b_col_bytes[ci], chunk, b_chunks_per_row_mask)
         emit_shl_u32_imm(mut kb, b_col_bytes[ci], b_col_bytes[ci], 4u32)
         emit_mad_u32_imm(mut kb, b_smem_off[ci], b_row_off[ci], sb_stride_bytes, b_col_bytes[ci])
-        kb.bin(.Add, .None, .U32, b_smem_off[ci], sb_base, b_smem_off[ci])
+        kb.bin(.Add, .Implicit, .U32, b_smem_off[ci], sb_base, b_smem_off[ci])
         let r64 = kb.cvt_u64_u32(b_row_off[ci])
         if cfg.b_transposed {
-            kb.bin(.Add, .None, .U64, b_gmem_off_row[ci], n_base, r64)
+            kb.bin(.Add, .Implicit, .U64, b_gmem_off_row[ci], n_base, r64)
         } else {
             kb.push(Inst.MovReg { dst: b_gmem_off_row[ci], ty: .U64, src: r64 })
         }
     }
 
     // Precompute ldmatrix base lane offsets inside sA and sB.
-    let lane_m_a = kb.reg(.B32)
-    emit_and_u32_imm(mut kb, lane_m_a, lane, 15u32)
-    let lane_k_a_bytes = kb.reg(.B32)
-    emit_shr_u32_imm(mut kb, t32_0, lane, 4u32)
-    emit_and_u32_imm(mut kb, t32_0, t32_0, 1u32)
-    emit_shl_u32_imm(mut kb, lane_k_a_bytes, t32_0, 4u32)
-
     let warp_m_base = kb.reg(.B32)
     let warp_n_base = kb.reg(.B32)
     let wm_const = kb.mov_u32(warp_m_elems)
     let wn_const = kb.mov_u32(warp_n_elems)
-    kb.bin(.MulLo, .None, .U32, warp_m_base, warp_m, wm_const)
-    kb.bin(.MulLo, .None, .U32, warp_n_base, warp_n, wn_const)
+    kb.bin(.MulLo, .Implicit, .U32, warp_m_base, warp_m, wm_const)
+    kb.bin(.MulLo, .Implicit, .U32, warp_n_base, warp_n, wn_const)
 
     let ld_a_base = kb.reg(.B32)
-    kb.bin(.Add, .None, .U32, t32_0, warp_m_base, lane_m_a)
-    emit_mad_u32_imm(mut kb, ld_a_base, t32_0, sa_stride_bytes, lane_k_a_bytes)
-    kb.bin(.Add, .None, .U32, ld_a_base, sa_base, ld_a_base)
+    if sa_is_km {
+        // sA is (k, m): ldmatrix.m8n8.x4.trans transposes four 8x8 blocks:
+        // lane_k = ((lane >> 4) & 1) * 8 + (lane & 7), lane_m_bytes = warp_m_base * 2 + ((lane >> 3) & 1) * 16.
+        let lane_k_lo = kb.reg(.B32)
+        let lane_k_hi = kb.reg(.B32)
+        let lane_k_a = kb.reg(.B32)
+        emit_and_u32_imm(mut kb, lane_k_lo, lane, 7u32)
+        emit_shr_u32_imm(mut kb, lane_k_hi, lane, 4u32)
+        emit_and_u32_imm(mut kb, lane_k_hi, lane_k_hi, 1u32)
+        emit_shl_u32_imm(mut kb, lane_k_hi, lane_k_hi, 3u32)
+        kb.bin(.Add, .Implicit, .U32, lane_k_a, lane_k_lo, lane_k_hi)
+
+        let lane_m_off = kb.reg(.B32)
+        emit_shr_u32_imm(mut kb, t32_0, lane, 3u32)
+        emit_and_u32_imm(mut kb, t32_0, t32_0, 1u32)
+        emit_shl_u32_imm(mut kb, lane_m_off, t32_0, 4u32)
+        let wm_bytes = kb.reg(.B32)
+        emit_shl_u32_imm(mut kb, wm_bytes, warp_m_base, 1u32)
+        kb.bin(.Add, .Implicit, .U32, wm_bytes, wm_bytes, lane_m_off)
+        emit_mad_u32_imm(mut kb, ld_a_base, lane_k_a, sa_stride_bytes, wm_bytes)
+        kb.bin(.Add, .Implicit, .U32, ld_a_base, sa_base, ld_a_base)
+    } else {
+        let lane_m_a = kb.reg(.B32)
+        emit_and_u32_imm(mut kb, lane_m_a, lane, 15u32)
+        let lane_k_a_bytes = kb.reg(.B32)
+        emit_shr_u32_imm(mut kb, t32_0, lane, 4u32)
+        emit_and_u32_imm(mut kb, t32_0, t32_0, 1u32)
+        emit_shl_u32_imm(mut kb, lane_k_a_bytes, t32_0, 4u32)
+        kb.bin(.Add, .Implicit, .U32, t32_0, warp_m_base, lane_m_a)
+        emit_mad_u32_imm(mut kb, ld_a_base, t32_0, sa_stride_bytes, lane_k_a_bytes)
+        kb.bin(.Add, .Implicit, .U32, ld_a_base, sa_base, ld_a_base)
+    }
 
     let ld_b_base = kb.reg(.B32)
-    if is_fp8 {
+    if sb_is_nk {
         // sB is (n, k): lane 0..7 -> n_sub=lane&7, k_off=0; 8..15 -> n_sub=lane&7, k_off=16.
         let lane_n_b = kb.reg(.B32)
         emit_and_u32_imm(mut kb, lane_n_b, lane, 7u32)
@@ -1002,9 +1034,9 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
         emit_shr_u32_imm(mut kb, t32_0, lane, 3u32)
         emit_and_u32_imm(mut kb, t32_0, t32_0, 1u32)
         emit_shl_u32_imm(mut kb, lane_k_b_bytes, t32_0, 4u32)
-        kb.bin(.Add, .None, .U32, t32_0, warp_n_base, lane_n_b)
+        kb.bin(.Add, .Implicit, .U32, t32_0, warp_n_base, lane_n_b)
         emit_mad_u32_imm(mut kb, ld_b_base, t32_0, sb_stride_bytes, lane_k_b_bytes)
-        kb.bin(.Add, .None, .U32, ld_b_base, sb_base, ld_b_base)
+        kb.bin(.Add, .Implicit, .U32, ld_b_base, sb_base, ld_b_base)
     } else {
         // sB is (k, n): lanes 0..15 -> k_sub=lane&15, n_base=warp_n_base; ldmatrix.trans transposes 8x8.
         let lane_k_b = kb.reg(.B32)
@@ -1012,7 +1044,7 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
         let wn_bytes = kb.reg(.B32)
         emit_shl_u32_imm(mut kb, wn_bytes, warp_n_base, 1u32)
         emit_mad_u32_imm(mut kb, ld_b_base, lane_k_b, sb_stride_bytes, wn_bytes)
-        kb.bin(.Add, .None, .U32, ld_b_base, sb_base, ld_b_base)
+        kb.bin(.Add, .Implicit, .U32, ld_b_base, sb_base, ld_b_base)
     }
 
     // Fragment registers
@@ -1061,15 +1093,21 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
         let lbl_a_done = kb.fresh_label("L_tc_a_done")
         kb.bra_if_not(p_full_a, lbl_a_edge)
         for ci in 0..2 {
-            kb.mad_lo(.U64, t64_1, a_gmem_off_row[ci], k_dim, load_kt)
-            if elem_shift > 0u64 {
+            if sa_is_km {
+                kb.bin(.Add, .Implicit, .U64, t64_0, load_kt, a_gmem_off_row[ci])
+                kb.mad_lo(.U64, t64_1, t64_0, m_dim, m_base)
                 emit_shl_u64_imm(mut kb, t64_1, t64_1, elem_shift)
+            } else {
+                kb.mad_lo(.U64, t64_1, a_gmem_off_row[ci], k_dim, load_kt)
+                if elem_shift > 0u64 {
+                    emit_shl_u64_imm(mut kb, t64_1, t64_1, elem_shift)
+                }
             }
             let c64 = kb.cvt_u64_u32(a_col_bytes[ci])
-            kb.bin(.Add, .None, .U64, t64_1, t64_1, c64)
-            kb.bin(.Add, .None, .U64, t64_2, g_a, t64_1)
+            kb.bin(.Add, .Implicit, .U64, t64_1, t64_1, c64)
+            kb.bin(.Add, .Implicit, .U64, t64_2, g_a, t64_1)
             kb.push(Inst.LdV4 { pred: .None, space: .Global, ty: .U32, d0: v0, d1: v1, d2: v2, d3: v3, addr: t64_2, offset: 0i32 })
-            kb.bin(.Add, .None, .U32, s_addr, a_smem_off[ci], load_sa_off)
+            kb.bin(.Add, .Implicit, .U32, s_addr, a_smem_off[ci], load_sa_off)
             kb.push(Inst.StV4 { pred: .None, space: .Shared, ty: .U32, addr: s_addr, offset: 0i32, s0: v0, s1: v1, s2: v2, s3: v3 })
         }
         kb.bra(lbl_a_done)
@@ -1077,26 +1115,44 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
         kb.label(lbl_a_edge)
         let n_elems_chunk: u64 = 16u64 / elem_bytes
         for ci in 0..2 {
-            kb.setp(.Lt, .U64, p1, a_gmem_off_row[ci], m_dim)
-            let base_k_e = kb.cvt_u64_u32(a_col_bytes[ci])
-            if elem_shift > 0u64 {
-                emit_shr_u64_imm(mut kb, base_k_e, base_k_e, elem_shift)
-            }
-            kb.bin(.Add, .None, .U64, t64_3, load_kt, base_k_e)
-            kb.mad_lo(.U64, t64_1, a_gmem_off_row[ci], k_dim, t64_3)
-            if elem_shift > 0u64 {
-                emit_shl_u64_imm(mut kb, t64_1, t64_1, elem_shift)
-            }
-            kb.bin(.Add, .None, .U64, t64_2, g_a, t64_1)
-            kb.bin(.Add, .None, .U32, s_addr, a_smem_off[ci], load_sa_off)
             let ld_ty = if is_fp8 { Type.U8 } else { Type.U16 }
-            for e in 0..n_elems_chunk {
-                emit_add_u64_imm(mut kb, t64_0, t64_3, e)
-                kb.setp(.Lt, .U64, p2, t64_0, k_dim)
-                kb.push(Inst.AndPred { dst: p2, a: p2, b: p1 })
-                kb.push(Inst.MovImmU32 { dst: v0, ty: .U32, val: 0u32 })
-                kb.push(Inst.Ld { pred: .Some(p2), space: .Global, ty: ld_ty, dst: v0, addr: t64_2, offset: (e * elem_bytes).to_i32() })
-                kb.push(Inst.St { pred: .None, space: .Shared, ty: ld_ty, addr: s_addr, offset: (e * elem_bytes).to_i32(), src: v0 })
+            let base_c_e = kb.cvt_u64_u32(a_col_bytes[ci])
+            if elem_shift > 0u64 {
+                emit_shr_u64_imm(mut kb, base_c_e, base_c_e, elem_shift)
+            }
+            if sa_is_km {
+                kb.bin(.Add, .Implicit, .U64, t64_0, load_kt, a_gmem_off_row[ci])
+                kb.setp(.Lt, .U64, p1, t64_0, k_dim)
+                kb.bin(.Add, .Implicit, .U64, t64_3, m_base, base_c_e)
+                kb.mad_lo(.U64, t64_1, t64_0, m_dim, t64_3)
+                emit_shl_u64_imm(mut kb, t64_1, t64_1, elem_shift)
+                kb.bin(.Add, .Implicit, .U64, t64_2, g_a, t64_1)
+                kb.bin(.Add, .Implicit, .U32, s_addr, a_smem_off[ci], load_sa_off)
+                for e in 0..n_elems_chunk {
+                    emit_add_u64_imm(mut kb, t64_0, t64_3, e)
+                    kb.setp(.Lt, .U64, p2, t64_0, m_dim)
+                    kb.push(Inst.AndPred { dst: p2, a: p2, b: p1 })
+                    kb.push(Inst.MovImmU32 { dst: v0, ty: .U32, val: 0u32 })
+                    kb.push(Inst.Ld { pred: .Some(p2), space: .Global, ty: ld_ty, dst: v0, addr: t64_2, offset: (e * elem_bytes).to_i32() })
+                    kb.push(Inst.St { pred: .None, space: .Shared, ty: ld_ty, addr: s_addr, offset: (e * elem_bytes).to_i32(), src: v0 })
+                }
+            } else {
+                kb.setp(.Lt, .U64, p1, a_gmem_off_row[ci], m_dim)
+                kb.bin(.Add, .Implicit, .U64, t64_3, load_kt, base_c_e)
+                kb.mad_lo(.U64, t64_1, a_gmem_off_row[ci], k_dim, t64_3)
+                if elem_shift > 0u64 {
+                    emit_shl_u64_imm(mut kb, t64_1, t64_1, elem_shift)
+                }
+                kb.bin(.Add, .Implicit, .U64, t64_2, g_a, t64_1)
+                kb.bin(.Add, .Implicit, .U32, s_addr, a_smem_off[ci], load_sa_off)
+                for e in 0..n_elems_chunk {
+                    emit_add_u64_imm(mut kb, t64_0, t64_3, e)
+                    kb.setp(.Lt, .U64, p2, t64_0, k_dim)
+                    kb.push(Inst.AndPred { dst: p2, a: p2, b: p1 })
+                    kb.push(Inst.MovImmU32 { dst: v0, ty: .U32, val: 0u32 })
+                    kb.push(Inst.Ld { pred: .Some(p2), space: .Global, ty: ld_ty, dst: v0, addr: t64_2, offset: (e * elem_bytes).to_i32() })
+                    kb.push(Inst.St { pred: .None, space: .Shared, ty: ld_ty, addr: s_addr, offset: (e * elem_bytes).to_i32(), src: v0 })
+                }
             }
         }
         kb.label(lbl_a_done)
@@ -1114,50 +1170,57 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
             for ci in 0..2 {
                 if cfg.b_transposed {
                     kb.mad_lo(.U64, t64_1, b_gmem_off_row[ci], k_dim, load_kt)
+                    if elem_shift > 0u64 {
+                        emit_shl_u64_imm(mut kb, t64_1, t64_1, elem_shift)
+                    }
                     let c64 = kb.cvt_u64_u32(b_col_bytes[ci])
-                    kb.bin(.Add, .None, .U64, t64_1, t64_1, c64)
+                    kb.bin(.Add, .Implicit, .U64, t64_1, t64_1, c64)
                 } else {
-                    kb.bin(.Add, .None, .U64, t64_0, load_kt, b_gmem_off_row[ci])
+                    kb.bin(.Add, .Implicit, .U64, t64_0, load_kt, b_gmem_off_row[ci])
                     kb.mad_lo(.U64, t64_1, t64_0, n_dim, n_base)
                     emit_shl_u64_imm(mut kb, t64_1, t64_1, elem_shift)
                     let c64 = kb.cvt_u64_u32(b_col_bytes[ci])
-                    kb.bin(.Add, .None, .U64, t64_1, t64_1, c64)
+                    kb.bin(.Add, .Implicit, .U64, t64_1, t64_1, c64)
                 }
-                kb.bin(.Add, .None, .U64, t64_2, g_b, t64_1)
+                kb.bin(.Add, .Implicit, .U64, t64_2, g_b, t64_1)
                 kb.push(Inst.LdV4 { pred: .None, space: .Global, ty: .U32, d0: v0, d1: v1, d2: v2, d3: v3, addr: t64_2, offset: 0i32 })
-                kb.bin(.Add, .None, .U32, s_addr, b_smem_off[ci], load_sb_off)
+                kb.bin(.Add, .Implicit, .U32, s_addr, b_smem_off[ci], load_sb_off)
                 kb.push(Inst.StV4 { pred: .None, space: .Shared, ty: .U32, addr: s_addr, offset: 0i32, s0: v0, s1: v1, s2: v2, s3: v3 })
             }
             kb.bra(lbl_b_done)
 
             kb.label(lbl_b_edge)
             for ci in 0..2 {
+                let ld_ty = if is_fp8 { Type.U8 } else { Type.U16 }
                 let c_e = kb.cvt_u64_u32(b_col_bytes[ci])
                 if elem_shift > 0u64 {
                     emit_shr_u64_imm(mut kb, c_e, c_e, elem_shift)
                 }
                 if cfg.b_transposed {
                     kb.setp(.Lt, .U64, p1, b_gmem_off_row[ci], n_dim)
-                    kb.bin(.Add, .None, .U64, t64_3, load_kt, c_e)
+                    kb.bin(.Add, .Implicit, .U64, t64_3, load_kt, c_e)
                     kb.mad_lo(.U64, t64_1, b_gmem_off_row[ci], k_dim, t64_3)
-                    kb.bin(.Add, .None, .U64, t64_2, g_b, t64_1)
-                    kb.bin(.Add, .None, .U32, s_addr, b_smem_off[ci], load_sb_off)
+                    if elem_shift > 0u64 {
+                        emit_shl_u64_imm(mut kb, t64_1, t64_1, elem_shift)
+                    }
+                    kb.bin(.Add, .Implicit, .U64, t64_2, g_b, t64_1)
+                    kb.bin(.Add, .Implicit, .U32, s_addr, b_smem_off[ci], load_sb_off)
                     for e in 0..n_elems_chunk {
                         emit_add_u64_imm(mut kb, t64_0, t64_3, e)
                         kb.setp(.Lt, .U64, p2, t64_0, k_dim)
                         kb.push(Inst.AndPred { dst: p2, a: p2, b: p1 })
                         kb.push(Inst.MovImmU32 { dst: v0, ty: .U32, val: 0u32 })
-                        kb.push(Inst.Ld { pred: .Some(p2), space: .Global, ty: .U8, dst: v0, addr: t64_2, offset: e.to_i32() })
-                        kb.push(Inst.St { pred: .None, space: .Shared, ty: .U8, addr: s_addr, offset: e.to_i32(), src: v0 })
+                        kb.push(Inst.Ld { pred: .Some(p2), space: .Global, ty: ld_ty, dst: v0, addr: t64_2, offset: (e * elem_bytes).to_i32() })
+                        kb.push(Inst.St { pred: .None, space: .Shared, ty: ld_ty, addr: s_addr, offset: (e * elem_bytes).to_i32(), src: v0 })
                     }
                 } else {
-                    kb.bin(.Add, .None, .U64, t64_0, load_kt, b_gmem_off_row[ci])
+                    kb.bin(.Add, .Implicit, .U64, t64_0, load_kt, b_gmem_off_row[ci])
                     kb.setp(.Lt, .U64, p1, t64_0, k_dim)
-                    kb.bin(.Add, .None, .U64, t64_3, n_base, c_e)
+                    kb.bin(.Add, .Implicit, .U64, t64_3, n_base, c_e)
                     kb.mad_lo(.U64, t64_1, t64_0, n_dim, t64_3)
                     emit_shl_u64_imm(mut kb, t64_1, t64_1, elem_shift)
-                    kb.bin(.Add, .None, .U64, t64_2, g_b, t64_1)
-                    kb.bin(.Add, .None, .U32, s_addr, b_smem_off[ci], load_sb_off)
+                    kb.bin(.Add, .Implicit, .U64, t64_2, g_b, t64_1)
+                    kb.bin(.Add, .Implicit, .U32, s_addr, b_smem_off[ci], load_sb_off)
                     for e in 0..n_elems_chunk {
                         emit_add_u64_imm(mut kb, t64_0, t64_3, e)
                         kb.setp(.Lt, .U64, p2, t64_0, n_dim)
@@ -1181,14 +1244,14 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
                 emit_shl_u32_imm(mut kb, t32_1, t32_1, 4u32)
                 let k_local64 = kb.cvt_u64_u32(t32_0)
                 let n_local64 = kb.cvt_u64_u32(t32_1)
-                kb.bin(.Add, .None, .U64, t64_0, load_kt, k_local64)
+                kb.bin(.Add, .Implicit, .U64, t64_0, load_kt, k_local64)
                 kb.setp(.Lt, .U64, p1, t64_0, k_dim)
-                kb.bin(.Add, .None, .U64, t64_3, n_base, n_local64)
+                kb.bin(.Add, .Implicit, .U64, t64_3, n_base, n_local64)
                 kb.mad_lo(.U64, t64_1, t64_0, n_dim, t64_3)
-                kb.bin(.Add, .None, .U64, t64_2, g_b, t64_1)
+                kb.bin(.Add, .Implicit, .U64, t64_2, g_b, t64_1)
                 emit_mad_u32_imm(mut kb, t32_2, t32_1, sb_stride_bytes, t32_0)
-                kb.bin(.Add, .None, .U32, s_addr, sb_base, t32_2)
-                kb.bin(.Add, .None, .U32, s_addr, s_addr, load_sb_off)
+                kb.bin(.Add, .Implicit, .U32, s_addr, sb_base, t32_2)
+                kb.bin(.Add, .Implicit, .U32, s_addr, s_addr, load_sb_off)
                 for e in 0..16u64 {
                     emit_add_u64_imm(mut kb, t64_0, t64_3, e)
                     kb.setp(.Lt, .U64, p2, t64_0, n_dim)
@@ -1209,27 +1272,32 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
 
     // Inner unrolled Tensor Core MMA loop over active stage.
     let mma_shape = if is_fp8 { MmaShape.M16n8k32 } else { MmaShape.M16n8k16 }
-    let b_ldm_trans = !is_fp8
+    let a_ldm_trans = sa_is_km
+    let b_ldm_trans = !sb_is_nk
     let k_step_bytes: u32 = mma_k * elem_bytes.to_u32()
 
     for ks in 0u32..k_steps {
         let sa_k_off = ks * k_step_bytes
         for wm in 0u32..wt_m {
-            let sa_off = sa_k_off + wm * 16u32 * sa_stride_bytes
+            let sa_off = if sa_is_km {
+                ks * mma_k * sa_stride_bytes + wm * 16u32 * 2u32
+            } else {
+                sa_k_off + wm * 16u32 * sa_stride_bytes
+            }
             emit_add_u32_imm(mut kb, s_addr, ld_a_base, sa_off)
-            kb.bin(.Add, .None, .U32, s_addr, s_addr, stage_a_off)
+            kb.bin(.Add, .Implicit, .U32, s_addr, s_addr, stage_a_off)
             let af_base = wm.to_u64() * 4u64
             let a_dst: Vec<VReg> = [a_frags[af_base], a_frags[af_base + 1u64], a_frags[af_base + 2u64], a_frags[af_base + 3u64]]
-            kb.push(Inst.LdMatrix { trans: false, dst: a_dst, shared_addr: s_addr })
+            kb.push(Inst.LdMatrix { trans: a_ldm_trans, dst: a_dst, shared_addr: s_addr })
         }
         for wn in 0u32..wt_n {
-            let sb_off = if is_fp8 {
+            let sb_off = if sb_is_nk {
                 wn * 8u32 * sb_stride_bytes + ks * k_step_bytes
             } else {
                 ks * mma_k * sb_stride_bytes + wn * 8u32 * 2u32
             }
             emit_add_u32_imm(mut kb, s_addr, ld_b_base, sb_off)
-            kb.bin(.Add, .None, .U32, s_addr, s_addr, stage_b_off)
+            kb.bin(.Add, .Implicit, .U32, s_addr, s_addr, stage_b_off)
             let b_dst: Vec<VReg> = [b_frags[0], b_frags[1]]
             kb.push(Inst.LdMatrix { trans: b_ldm_trans, dst: b_dst, shared_addr: s_addr })
             for wm in 0u32..wt_m {
@@ -1285,9 +1353,9 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
     emit_and_u32_imm(mut kb, tig, lane, 3u32)
     let col_pair_off = kb.reg(.B32)
     emit_shl_u32_imm(mut kb, col_pair_off, tig, 1u32)
-    kb.bin(.Add, .None, .U32, col_pair_off, warp_n_base, col_pair_off)
+    kb.bin(.Add, .Implicit, .U32, col_pair_off, warp_n_base, col_pair_off)
     let row_gid_off = kb.reg(.B32)
-    kb.bin(.Add, .None, .U32, row_gid_off, warp_m_base, gid)
+    kb.bin(.Add, .Implicit, .U32, row_gid_off, warp_m_base, gid)
 
     let f0 = kb.reg(.F32)
     let f1 = kb.reg(.F32)
@@ -1317,7 +1385,7 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
         let col_local = kb.reg(.B32)
         emit_add_u32_imm(mut kb, col_local, col_pair_off, wn * 8u32)
         let col0 = kb.cvt_u64_u32(col_local)
-        kb.bin(.Add, .None, .U64, col0, n_base, col0)
+        kb.bin(.Add, .Implicit, .U64, col0, n_base, col0)
         let col1 = kb.reg(.B64)
         emit_add_u64_imm(mut kb, col1, col0, 1u64)
         let pc0 = kb.reg(.Pred)
@@ -1330,18 +1398,18 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
             kb.push(Inst.MovReg { dst: b1, ty: .F32, src: zero_f })
             if cfg.bias_f32 {
                 emit_shl_u64_imm(mut kb, t64_0, col0, 2u64)
-                kb.bin(.Add, .None, .U64, t64_1, g_bias, t64_0)
+                kb.bin(.Add, .Implicit, .U64, t64_1, g_bias, t64_0)
                 kb.push(Inst.Ld { pred: .Some(pc0), space: .Global, ty: .F32, dst: b0, addr: t64_1, offset: 0i32 })
                 kb.push(Inst.Ld { pred: .Some(pc1), space: .Global, ty: .F32, dst: b1, addr: t64_1, offset: 4i32 })
             } else {
                 emit_shl_u64_imm(mut kb, t64_0, col0, 1u64)
-                kb.bin(.Add, .None, .U64, t64_1, g_bias, t64_0)
+                kb.bin(.Add, .Implicit, .U64, t64_1, g_bias, t64_0)
                 kb.push(Inst.MovImmU32 { dst: h_lo, ty: .B16, val: 0u32 })
                 kb.push(Inst.MovImmU32 { dst: h_hi, ty: .B16, val: 0u32 })
                 kb.push(Inst.Ld { pred: .Some(pc0), space: .Global, ty: .B16, dst: h_lo, addr: t64_1, offset: 0i32 })
                 kb.push(Inst.Ld { pred: .Some(pc1), space: .Global, ty: .B16, dst: h_hi, addr: t64_1, offset: 2i32 })
-                kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty: bias_src_ty, dst: b0, src: h_lo })
-                kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty: bias_src_ty, dst: b1, src: h_hi })
+                kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: bias_src_ty, dst: b0, src: h_lo })
+                kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: bias_src_ty, dst: b1, src: h_hi })
             }
         }
 
@@ -1354,11 +1422,11 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
                 kb.push(Inst.MovReg { dst: f3, ty: .F32, src: acc[t_idx + 3u64] })
             } else {
                 kb.push(Inst.UnpackB32ToB16 { lo: h_lo, hi: h_hi, src: acc[t_idx] })
-                kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f0, src: h_lo })
-                kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f1, src: h_hi })
+                kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f0, src: h_lo })
+                kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f1, src: h_hi })
                 kb.push(Inst.UnpackB32ToB16 { lo: h_lo, hi: h_hi, src: acc[t_idx + 1u64] })
-                kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f2, src: h_lo })
-                kb.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f3, src: h_hi })
+                kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f2, src: h_lo })
+                kb.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .F32, src_ty: .F16, dst: f3, src: h_hi })
             }
 
             if cfg.has_alpha {
@@ -1391,7 +1459,7 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
                 let row_l = kb.reg(.B32)
                 emit_add_u32_imm(mut kb, row_l, row_gid_off, wm * 16u32 + r_half * 8u32)
                 let row_g = kb.cvt_u64_u32(row_l)
-                kb.bin(.Add, .None, .U64, row_g, m_base, row_g)
+                kb.bin(.Add, .Implicit, .U64, row_g, m_base, row_g)
                 kb.setp(.Lt, .U64, p0, row_g, m_dim)
                 let lbl_skip_r = kb.fresh_label("L_tc_skipr")
                 kb.bra_if_not(p0, lbl_skip_r)
@@ -1400,7 +1468,7 @@ priv fn emit_tc_gemm(mut mb: ModuleBuilder, cfg: TcGemmConfig) {
                 if out_elem_shift > 0u64 {
                     emit_shl_u64_imm(mut kb, t64_1, t64_1, out_elem_shift)
                 }
-                kb.bin(.Add, .None, .U64, t64_2, g_out, t64_1)
+                kb.bin(.Add, .Implicit, .U64, t64_2, g_out, t64_1)
                 let val_l = if r_half == 0u32 { f0 } else { f2 }
                 let val_r = if r_half == 0u32 { f1 } else { f3 }
 
@@ -1534,6 +1602,32 @@ pub fn build_sm89_tensor_module() -> str fails { Error } {
             a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .Bf16,
             tile_m: ts, tile_n: ts, tile_k: 32u32,
             b_transposed: false, has_alpha: false, has_bias: true, bias_f32: false, has_relu: true, has_out_scale: false,
+        })
+
+        // F16 & BF16 NT/TN Tensor Core backward GEMMs (dX = dY @ W^T, dW = X^T @ dY)
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_nt_f16_f32acc_${tag}",
+            a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: false, b_transposed: true, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        })
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_tn_f16_f32acc_${tag}",
+            a_ty: .F16, b_ty: .F16, acc_ty: .F32, out_ty: .F16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: true, b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        })
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_nt_bf16_f32acc_${tag}",
+            a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .Bf16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: false, b_transposed: true, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
+        })
+        emit_tc_gemm(mut mb, TcGemmConfig {
+            name: "matmul_tn_bf16_f32acc_${tag}",
+            a_ty: .Bf16, b_ty: .Bf16, acc_ty: .F32, out_ty: .Bf16,
+            tile_m: ts, tile_n: ts, tile_k: 32u32,
+            a_transposed: true, b_transposed: false, has_alpha: false, has_bias: false, bias_f32: false, has_relu: false, has_out_scale: false,
         })
 
         // FP8 E4M3 Tensor Core GEMMs (64x64x64 and 128x128x64)

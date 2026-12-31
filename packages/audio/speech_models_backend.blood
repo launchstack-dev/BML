@@ -1,0 +1,591 @@
+namespace bml.audio
+
+// Unified `bml.torch.TensorBackend` adapters for `bml.audio.Classifier` and
+// `bml.audio.ConformerEncoder` (+ `ConformerClassifier` temporal-pooling head),
+// enabling identical zero-PCIe training on `CpuTensorBackend` and live CUDA
+// `bml.gpu.GpuTensorBackend` (`caps: []`, zero GPU dependency, zero FFI).
+
+/// Upload a `bml.audio.Batch` onto the active `bml.torch.TensorBackend` as
+/// `(features_2d_id, one_hot_targets_2d_id)`.
+pub fn Batch.to_backend_leaves(
+    batch: Batch,
+) -> (u64, u64) needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let x_sh = bml.torch.TensorShape.d2(batch.batch_size, batch.feature_dim)?
+    let x_vals = batch.features.to_f64_vec()
+    let x_id = bml.torch.TensorBackend.input_nd(x_sh, x_vals.view_of())?
+    let y_sh = bml.torch.TensorShape.d2(batch.batch_size, batch.num_classes)?
+    let y_vals = batch.one_hot_targets.to_f64_vec()
+    let y_id = bml.torch.TensorBackend.input_nd(y_sh, y_vals.view_of())?
+    (x_id, y_id)
+}
+
+// ============================================================================
+// 1. `bml.audio.Classifier` over `bml.torch.TensorBackend`
+// ============================================================================
+
+/// Construct a `bml.audio.Classifier` on the active `bml.torch.TensorBackend`
+/// using PyTorch-parity Kaiming uniform initialization from `SplitMix64(seed)`.
+pub fn Classifier.new_backend(
+    seed: u64,
+    in_features: u64,
+    hidden_dim: u64,
+    num_classes: u64,
+) -> Classifier needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if in_features == 0 || hidden_dim == 0 || num_classes == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_SPEECH_CONFIG }
+    }
+    let bmlp = bml.torch.BackendMlp.new_kaiming(seed, in_features, hidden_dim, num_classes)?
+    let fc1 = bml.torch.Linear {
+        weight: bmlp.fc1.weight,
+        bias: bmlp.fc1.bias,
+        in_features,
+        out_features: hidden_dim,
+    }
+    let fc2 = bml.torch.Linear {
+        weight: bmlp.fc2.weight,
+        bias: bmlp.fc2.bias,
+        in_features: hidden_dim,
+        out_features: num_classes,
+    }
+    let mlp = bml.torch.Mlp { layers: [fc1, fc2] }
+    Classifier { mlp, in_features, hidden_dim, num_classes }
+}
+
+/// Mode-aware `bml.audio.Classifier` forward pass over `bml.torch.TensorBackend` (`0` PCIe on GPU).
+pub fn Classifier.forward_backend(
+    clf: Classifier,
+    x_id: u64,
+    mode: bml.torch.TrainMode,
+    seed: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if clf.mlp.layers.len() != 2 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_SPEECH_CONFIG }
+    }
+    let l1 = clf.mlp.layers[0]
+    let l2 = clf.mlp.layers[1]
+    let h0 = bml.torch.TensorBackend.linear(x_id, l1.weight, l1.bias)?
+    let h1 = bml.torch.TensorBackend.relu(h0)?
+    let h2 = if clf.drop_prob > 0.0 && mode.is_train() {
+        bml.torch.TensorBackend.dropout(h1, clf.drop_prob, mode, seed)?
+    } else {
+        h1
+    }
+    bml.torch.TensorBackend.linear(h2, l2.weight, l2.bias)?
+}
+
+// ============================================================================
+// 2. `ConformerConvModule`, `ConformerBlock`, `ConformerEncoder`, and
+//    `ConformerClassifier` over `bml.torch.TensorBackend`
+// ============================================================================
+
+priv fn make_backend_norm_params(dim: u64) -> (u64, u64) needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if dim == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_SPEECH_CONFIG }
+    }
+    let sh = bml.torch.TensorShape.d2(1, dim)?
+    let gamma = bml.torch.TensorBackend.param_nd(sh, std.Vec.filled<f64>(dim, 1.0))?
+    let beta = bml.torch.TensorBackend.param_nd(sh, std.Vec.filled<f64>(dim, 0.0))?
+    (gamma, beta)
+}
+
+priv fn glu_backend(x_2d_id: u64, rows: u64, d_in: u64) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if d_in == 0 || d_in % 2 != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_SPEECH_CONFIG }
+    }
+    let _ = rows
+    let half_d = d_in / 2
+    let a = bml.torch.TensorBackend.slice_cols(x_2d_id, 0, half_d)?
+    let gate_pre = bml.torch.TensorBackend.slice_cols(x_2d_id, half_d, d_in)?
+    let gate = bml.torch.TensorBackend.sigmoid(gate_pre)?
+    bml.torch.TensorBackend.mul(a, gate)?
+}
+
+priv fn transpose_btc_to_bct_backend(
+    x_3d_id: u64,
+    b: u64,
+    seq_len: u64,
+    d_model: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let split = bml.torch.TensorBackend.split_heads(x_3d_id, d_model)?
+    bml.torch.TensorBackend.reshape_nd(split, bml.torch.TensorShape.d3(b, d_model, seq_len)?)?
+}
+
+priv fn transpose_bct_to_btc_backend(
+    x_3d_id: u64,
+    b: u64,
+    d_model: u64,
+    seq_len: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let as_4d = bml.torch.TensorBackend.reshape_nd(
+        x_3d_id,
+        bml.torch.TensorShape.d4(b, d_model, seq_len, 1)?,
+    )?
+    bml.torch.TensorBackend.merge_heads(as_4d)?
+}
+
+priv fn b_linear_to_torch(bl: bml.torch.BackendLinear) -> bml.torch.Linear {
+    bml.torch.Linear {
+        weight: bl.weight,
+        bias: bl.bias,
+        in_features: bl.in_features,
+        out_features: bl.out_features,
+    }
+}
+
+priv fn torch_mha_to_backend(mha: bml.torch.MultiHeadAttention) -> bml.torch.BackendMultiHeadAttention {
+    bml.torch.BackendMultiHeadAttention {
+        q_proj: bml.torch.BackendLinear {
+            weight: mha.q_proj.weight,
+            bias: mha.q_proj.bias,
+            in_features: mha.embed_dim,
+            out_features: mha.embed_dim,
+        },
+        k_proj: bml.torch.BackendLinear {
+            weight: mha.k_proj.weight,
+            bias: mha.k_proj.bias,
+            in_features: mha.embed_dim,
+            out_features: mha.embed_dim,
+        },
+        v_proj: bml.torch.BackendLinear {
+            weight: mha.v_proj.weight,
+            bias: mha.v_proj.bias,
+            in_features: mha.embed_dim,
+            out_features: mha.embed_dim,
+        },
+        out_proj: bml.torch.BackendLinear {
+            weight: mha.out_proj.weight,
+            bias: mha.out_proj.bias,
+            in_features: mha.embed_dim,
+            out_features: mha.embed_dim,
+        },
+        embed_dim: mha.embed_dim,
+        num_heads: mha.num_heads,
+        head_dim: mha.head_dim,
+    }
+}
+
+pub fn ConformerConvModule.new_backend(
+    seed: u64,
+    d_model: u64,
+    kernel_size: u64,
+) -> ConformerConvModule needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if d_model == 0 || kernel_size == 0 || kernel_size % 2 == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_SPEECH_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let s_pw1 = rng.next_u64()
+    let s_dw = rng.next_u64()
+    let s_pw2 = rng.next_u64()
+
+    let pre_norm = make_backend_norm_params(d_model)?
+    let pw_conv1 = b_linear_to_torch(bml.torch.BackendLinear.new(s_pw1, d_model, 2 * d_model)?)
+
+    let dw_rng = bml.core.SplitMix64.new(s_dw)
+    let dw_bound = 1.0 / kernel_size.to_f64().sqrt()
+    let dw_count = d_model * kernel_size
+    let dw_vals = std.Vec.with_capacity<f64>(dw_count)
+    for _ in 0..dw_count {
+        dw_vals.push((2.0 * dw_rng.next_f64() - 1.0) * dw_bound)
+    }
+    let dw_weight = bml.torch.TensorBackend.param_nd(
+        bml.torch.TensorShape.d3(d_model, 1, kernel_size)?,
+        dw_vals,
+    )?
+    let dw_bias = bml.torch.TensorBackend.param_nd(
+        bml.torch.TensorShape.d2(1, d_model)?,
+        std.Vec.filled<f64>(d_model, 0.0),
+    )?
+
+    let conv_norm = make_backend_norm_params(d_model)?
+    let pw_conv2 = b_linear_to_torch(bml.torch.BackendLinear.new(s_pw2, d_model, d_model)?)
+
+    ConformerConvModule {
+        pre_norm_gamma: pre_norm.0,
+        pre_norm_beta: pre_norm.1,
+        pw_conv1,
+        dw_weight,
+        dw_bias,
+        conv_norm_gamma: conv_norm.0,
+        conv_norm_beta: conv_norm.1,
+        pw_conv2,
+        d_model,
+        kernel_size,
+        eps: 1.0e-5,
+    }
+}
+
+pub fn ConformerConvModule.forward_backend(
+    m: ConformerConvModule,
+    x_id: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let btd = bml.torch.TensorBackend.shape_nd(x_id)?.as_btd()?
+    let b = btd.0
+    let seq_len = btd.1
+    let d_in = btd.2
+    if d_in != m.d_model {
+        fail bml.core.Error.DimensionMismatch { lhs: d_in, rhs: m.d_model }
+    }
+    let pad = (m.kernel_size - 1) / 2
+    let sh_2d = bml.torch.TensorShape.d2(b * seq_len, m.d_model)?
+    let x_2d = bml.torch.TensorBackend.reshape_nd(x_id, sh_2d)?
+    let pre = bml.torch.TensorBackend.layer_norm_affine(x_2d, m.pre_norm_gamma, m.pre_norm_beta, m.eps)?
+    let pw1 = bml.torch.TensorBackend.linear(pre, m.pw_conv1.weight, m.pw_conv1.bias)?
+    let gated = glu_backend(pw1, b * seq_len, 2 * m.d_model)?
+    let gated_3d = bml.torch.TensorBackend.reshape_nd(
+        gated,
+        bml.torch.TensorShape.d3(b, seq_len, m.d_model)?,
+    )?
+    let x_bct = transpose_btc_to_bct_backend(gated_3d, b, seq_len, m.d_model)?
+    let dw_bct = bml.torch.TensorBackend.conv1d(
+        x_bct,
+        m.dw_weight,
+        .Some(m.dw_bias),
+        1,
+        pad,
+        1,
+        m.d_model,
+    )?
+    let dw_btc = transpose_bct_to_btc_backend(dw_bct, b, m.d_model, seq_len)?
+    let dw_2d = bml.torch.TensorBackend.reshape_nd(dw_btc, sh_2d)?
+    let normed = bml.torch.TensorBackend.layer_norm_affine(dw_2d, m.conv_norm_gamma, m.conv_norm_beta, m.eps)?
+    let act = bml.torch.TensorBackend.silu(normed)?
+    let out_2d = bml.torch.TensorBackend.linear(act, m.pw_conv2.weight, m.pw_conv2.bias)?
+    bml.torch.TensorBackend.reshape_nd(out_2d, bml.torch.TensorShape.d3(b, seq_len, m.d_model)?)?
+}
+
+pub fn ConformerBlock.new_backend(
+    seed: u64,
+    d_model: u64,
+    num_heads: u64,
+    ffn_dim: u64,
+    conv_kernel_size: u64,
+) -> ConformerBlock needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if d_model == 0 || num_heads == 0 || ffn_dim == 0
+        || d_model % num_heads != 0
+        || conv_kernel_size == 0 || conv_kernel_size % 2 == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_SPEECH_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let s_ffn1_1 = rng.next_u64()
+    let s_ffn1_2 = rng.next_u64()
+    let s_attn = rng.next_u64()
+    let s_conv = rng.next_u64()
+    let s_ffn2_1 = rng.next_u64()
+    let s_ffn2_2 = rng.next_u64()
+
+    let ffn1_norm = make_backend_norm_params(d_model)?
+    let ffn1_w1 = b_linear_to_torch(bml.torch.BackendLinear.new(s_ffn1_1, d_model, ffn_dim)?)
+    let ffn1_w2 = b_linear_to_torch(bml.torch.BackendLinear.new(s_ffn1_2, ffn_dim, d_model)?)
+
+    let mhsa_norm = make_backend_norm_params(d_model)?
+    let bmha = bml.torch.BackendMultiHeadAttention.new(s_attn, d_model, num_heads)?
+    let self_attn = bml.torch.MultiHeadAttention {
+        q_proj: b_linear_to_torch(bmha.q_proj),
+        k_proj: b_linear_to_torch(bmha.k_proj),
+        v_proj: b_linear_to_torch(bmha.v_proj),
+        out_proj: b_linear_to_torch(bmha.out_proj),
+        embed_dim: d_model,
+        num_heads,
+        head_dim: d_model / num_heads,
+    }
+
+    let conv_module = ConformerConvModule.new_backend(s_conv, d_model, conv_kernel_size)?
+
+    let ffn2_norm = make_backend_norm_params(d_model)?
+    let ffn2_w1 = b_linear_to_torch(bml.torch.BackendLinear.new(s_ffn2_1, d_model, ffn_dim)?)
+    let ffn2_w2 = b_linear_to_torch(bml.torch.BackendLinear.new(s_ffn2_2, ffn_dim, d_model)?)
+
+    let final_norm = make_backend_norm_params(d_model)?
+
+    ConformerBlock {
+        ffn1_norm_gamma: ffn1_norm.0,
+        ffn1_norm_beta: ffn1_norm.1,
+        ffn1_w1,
+        ffn1_w2,
+        mhsa_norm_gamma: mhsa_norm.0,
+        mhsa_norm_beta: mhsa_norm.1,
+        self_attn,
+        conv_module,
+        ffn2_norm_gamma: ffn2_norm.0,
+        ffn2_norm_beta: ffn2_norm.1,
+        ffn2_w1,
+        ffn2_w2,
+        final_norm_gamma: final_norm.0,
+        final_norm_beta: final_norm.1,
+        d_model,
+        num_heads,
+        ffn_dim,
+        conv_kernel_size,
+        eps: 1.0e-5,
+    }
+}
+
+priv fn macaron_ffn_half_step_backend(
+    x_3d_id: u64,
+    b: u64,
+    seq_len: u64,
+    d_model: u64,
+    norm_gamma: u64,
+    norm_beta: u64,
+    w1: bml.torch.Linear,
+    w2: bml.torch.Linear,
+    eps: f64,
+    drop_prob: f64,
+    mode: bml.torch.TrainMode,
+    seed: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let x_2d = bml.torch.TensorBackend.reshape_nd(
+        x_3d_id,
+        bml.torch.TensorShape.d2(b * seq_len, d_model)?,
+    )?
+    let ln = bml.torch.TensorBackend.layer_norm_affine(x_2d, norm_gamma, norm_beta, eps)?
+    let h1 = bml.torch.TensorBackend.linear(ln, w1.weight, w1.bias)?
+    let act = bml.torch.TensorBackend.silu(h1)?
+    let h2_raw = bml.torch.TensorBackend.linear(act, w2.weight, w2.bias)?
+    let h2 = if drop_prob > 0.0 && mode.is_train() {
+        bml.torch.TensorBackend.dropout(h2_raw, drop_prob, mode, seed)?
+    } else {
+        h2_raw
+    }
+    let scaled_2d = bml.torch.TensorBackend.scale_const(h2, 0.5)?
+    let scaled_3d = bml.torch.TensorBackend.reshape_nd(
+        scaled_2d,
+        bml.torch.TensorShape.d3(b, seq_len, d_model)?,
+    )?
+    bml.torch.TensorBackend.add(x_3d_id, scaled_3d)?
+}
+
+@overflow(wrap)
+pub fn ConformerBlock.forward_backend(
+    block: ConformerBlock,
+    x_id: u64,
+    causal: bool,
+    mode: bml.torch.TrainMode,
+    seed: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let sh = bml.torch.TensorBackend.shape_nd(x_id)?
+    let rank = sh.ndim()
+    if rank != 2 && rank != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_SPEECH_CONFIG }
+    }
+    let b: u64 = if rank == 3 { sh.dims[0] } else { 1 }
+    let seq_len: u64 = if rank == 3 { sh.dims[1] } else { sh.dims[0] }
+    let d_in: u64 = if rank == 3 { sh.dims[2] } else { sh.dims[1] }
+    if d_in != block.d_model {
+        fail bml.core.Error.DimensionMismatch { lhs: d_in, rhs: block.d_model }
+    }
+    let sh_3d = bml.torch.TensorShape.d3(b, seq_len, block.d_model)?
+    let sh_2d = bml.torch.TensorShape.d2(b * seq_len, block.d_model)?
+    let x_3d = if rank == 3 {
+        x_id
+    } else {
+        bml.torch.TensorBackend.reshape_nd(x_id, sh_3d)?
+    }
+
+    let x1 = macaron_ffn_half_step_backend(
+        x_3d, b, seq_len, block.d_model,
+        block.ffn1_norm_gamma, block.ffn1_norm_beta,
+        block.ffn1_w1, block.ffn1_w2,
+        block.eps, block.drop_prob, mode,
+        seed ^ 0x9E3779B97F4A7C15u64,
+    )?
+
+    let x1_2d = bml.torch.TensorBackend.reshape_nd(x1, sh_2d)?
+    let mhsa_ln_2d = bml.torch.TensorBackend.layer_norm_affine(
+        x1_2d, block.mhsa_norm_gamma, block.mhsa_norm_beta, block.eps,
+    )?
+    let mhsa_ln_3d = bml.torch.TensorBackend.reshape_nd(mhsa_ln_2d, sh_3d)?
+    let attn_raw = bml.torch.BackendMultiHeadAttention.forward_self(
+        torch_mha_to_backend(block.self_attn),
+        mhsa_ln_3d,
+        causal,
+    )?
+    let attn_out = if block.drop_prob > 0.0 && mode.is_train() {
+        bml.torch.TensorBackend.dropout(attn_raw, block.drop_prob, mode, seed ^ 0xBF58476D1CE4E5B9u64)?
+    } else {
+        attn_raw
+    }
+    let x2 = bml.torch.TensorBackend.add(x1, attn_out)?
+
+    let conv_raw = ConformerConvModule.forward_backend(block.conv_module, x2)?
+    let conv_out = if block.drop_prob > 0.0 && mode.is_train() {
+        bml.torch.TensorBackend.dropout(conv_raw, block.drop_prob, mode, seed ^ 0x94D049BB133111EBu64)?
+    } else {
+        conv_raw
+    }
+    let x3 = bml.torch.TensorBackend.add(x2, conv_out)?
+
+    let x4 = macaron_ffn_half_step_backend(
+        x3, b, seq_len, block.d_model,
+        block.ffn2_norm_gamma, block.ffn2_norm_beta,
+        block.ffn2_w1, block.ffn2_w2,
+        block.eps, block.drop_prob, mode,
+        seed ^ 0xD6E8FEB86659FD93u64,
+    )?
+
+    let x4_2d = bml.torch.TensorBackend.reshape_nd(x4, sh_2d)?
+    let out_2d = bml.torch.TensorBackend.layer_norm_affine(
+        x4_2d, block.final_norm_gamma, block.final_norm_beta, block.eps,
+    )?
+    if rank == 3 {
+        bml.torch.TensorBackend.reshape_nd(out_2d, sh_3d)?
+    } else {
+        out_2d
+    }
+}
+
+/// Construct a `ConformerEncoder` on the active `bml.torch.TensorBackend`.
+pub fn ConformerEncoder.new_backend(
+    seed: u64,
+    input_dim: u64,
+    d_model: u64,
+    num_heads: u64,
+    ffn_dim: u64,
+    conv_kernel_size: u64,
+    num_layers: u64,
+) -> ConformerEncoder needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if input_dim == 0 || d_model == 0 || num_heads == 0 || ffn_dim == 0
+        || d_model % num_heads != 0
+        || conv_kernel_size == 0 || conv_kernel_size % 2 == 0
+        || num_layers == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_SPEECH_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let s_in = rng.next_u64()
+    let input_proj = b_linear_to_torch(bml.torch.BackendLinear.new(s_in, input_dim, d_model)?)
+    let blocks: Vec<ConformerBlock> = []
+    for _ in 0..num_layers {
+        let s_blk = rng.next_u64()
+        blocks.push(ConformerBlock.new_backend(s_blk, d_model, num_heads, ffn_dim, conv_kernel_size)?)
+    }
+    let final_norm = make_backend_norm_params(d_model)?
+    ConformerEncoder {
+        input_proj,
+        blocks,
+        final_norm_gamma: final_norm.0,
+        final_norm_beta: final_norm.1,
+        input_dim,
+        d_model,
+        num_heads,
+        ffn_dim,
+        conv_kernel_size,
+        num_layers,
+        eps: 1.0e-5,
+    }
+}
+
+/// Mode-aware `ConformerEncoder` forward pass over `bml.torch.TensorBackend` (`0` PCIe on GPU).
+@overflow(wrap)
+pub fn ConformerEncoder.forward_backend(
+    enc: ConformerEncoder,
+    x_id: u64,
+    causal: bool,
+    mode: bml.torch.TrainMode,
+    seed: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let sh = bml.torch.TensorBackend.shape_nd(x_id)?
+    let rank = sh.ndim()
+    if rank != 2 && rank != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_SPEECH_CONFIG }
+    }
+    let b: u64 = if rank == 3 { sh.dims[0] } else { 1 }
+    let seq_len: u64 = if rank == 3 { sh.dims[1] } else { sh.dims[0] }
+    let d_in: u64 = if rank == 3 { sh.dims[2] } else { sh.dims[1] }
+    if d_in != enc.input_dim {
+        fail bml.core.Error.DimensionMismatch { lhs: d_in, rhs: enc.input_dim }
+    }
+    let x_2d = if rank == 3 {
+        bml.torch.TensorBackend.reshape_nd(x_id, bml.torch.TensorShape.d2(b * seq_len, enc.input_dim)?)?
+    } else {
+        x_id
+    }
+    let proj_raw = bml.torch.TensorBackend.linear(x_2d, enc.input_proj.weight, enc.input_proj.bias)?
+    let proj_2d = if enc.drop_prob > 0.0 && mode.is_train() {
+        bml.torch.TensorBackend.dropout(proj_raw, enc.drop_prob, mode, seed)?
+    } else {
+        proj_raw
+    }
+    let sh_3d = bml.torch.TensorShape.d3(b, seq_len, enc.d_model)?
+    let cur = bml.torch.TensorBackend.reshape_nd(proj_2d, sh_3d)?
+    for i in 0..enc.blocks.len() {
+        let blk_seed = seed ^ ((i + 1) * 0x9E3779B97F4A7C15u64)
+        cur = ConformerBlock.forward_backend(enc.blocks[i], cur, causal, mode, blk_seed)?
+    }
+    let cur_2d = bml.torch.TensorBackend.reshape_nd(cur, bml.torch.TensorShape.d2(b * seq_len, enc.d_model)?)?
+    let out_2d = bml.torch.TensorBackend.layer_norm_affine(
+        cur_2d, enc.final_norm_gamma, enc.final_norm_beta, enc.eps,
+    )?
+    if rank == 3 {
+        bml.torch.TensorBackend.reshape_nd(out_2d, sh_3d)?
+    } else {
+        out_2d
+    }
+}
+
+/// Sequence classifier wrapping `ConformerEncoder` + temporal average pooling + `BackendLinear` head
+/// for unified `bml.torch.Trainer` end-to-end training over `TensorBackend`.
+pub struct ConformerClassifier {
+    pub encoder: ConformerEncoder
+    pub head: bml.torch.BackendLinear
+    pub num_classes: u64
+}
+
+pub fn ConformerClassifier.new_backend(
+    seed: u64,
+    input_dim: u64,
+    d_model: u64,
+    num_heads: u64,
+    ffn_dim: u64,
+    conv_kernel_size: u64,
+    num_layers: u64,
+    num_classes: u64,
+) -> ConformerClassifier needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if num_classes == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_SPEECH_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let enc_seed = rng.next_u64()
+    let head_seed = rng.next_u64()
+    let encoder = ConformerEncoder.new_backend(
+        enc_seed, input_dim, d_model, num_heads, ffn_dim, conv_kernel_size, num_layers,
+    )?
+    let head = bml.torch.BackendLinear.new_kaiming(head_seed, d_model, num_classes)?
+    ConformerClassifier { encoder, head, num_classes }
+}
+
+pub fn ConformerClassifier.parameters(model: ConformerClassifier) -> Vec<u64> {
+    let ids = ConformerEncoder.parameters(model.encoder)
+    ids.push(model.head.weight)
+    ids.push(model.head.bias)
+    ids
+}
+
+pub fn ConformerClassifier.param_names(model: ConformerClassifier) -> Vec<str> {
+    let names = ConformerEncoder.param_names(model.encoder)
+    names.push("head.weight")
+    names.push("head.bias")
+    names
+}
+
+pub fn ConformerClassifier.forward_backend(
+    model: ConformerClassifier,
+    x_3d_id: u64,
+    mode: bml.torch.TrainMode,
+    seed: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let btd = bml.torch.TensorBackend.shape_nd(x_3d_id)?.as_btd()?
+    let b = btd.0
+    let seq_len = btd.1
+    let enc_3d = ConformerEncoder.forward_backend(model.encoder, x_3d_id, false, mode, seed)?
+    let enc_bdt = transpose_btc_to_bct_backend(enc_3d, b, seq_len, model.encoder.d_model)?
+    let flat_bt = bml.torch.TensorBackend.reshape_nd(
+        enc_bdt,
+        bml.torch.TensorShape.d2(b * model.encoder.d_model, seq_len)?,
+    )?
+    let pooled_col = bml.torch.TensorBackend.mean_cols(flat_bt)?
+    let pooled_2d = bml.torch.TensorBackend.reshape_nd(
+        pooled_col,
+        bml.torch.TensorShape.d2(b, model.encoder.d_model)?,
+    )?
+    bml.torch.BackendLinear.forward(model.head, pooled_2d)?
+}

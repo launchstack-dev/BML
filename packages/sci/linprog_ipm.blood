@@ -1,0 +1,1260 @@
+namespace bml.sci
+
+/// Linear programming solver algorithm selection for `linprog_with_method`.
+@derive(Copy, Eq, Show)
+pub enum LinprogMethod {
+    /// Two-phase primal Simplex with Bland's anti-cycling rule.
+    PrimalSimplex
+    /// Revised Dual Simplex with LU basis factorization and symbolic dual-feasibility initialization.
+    DualSimplex
+    /// Primal-dual Mehrotra predictor-corrector interior-point solver.
+    InteriorPoint
+}
+
+priv struct LpLuBasis {
+    lu: Vec<f64>
+    piv: Vec<u64>
+    row_inv_scale: Vec<f64>
+    m: u64
+    valid: bool
+}
+
+priv fn lp_lu_factor(b_mat: [f64], m: u64) -> LpLuBasis {
+    let lu = std.Vec.filled<f64>(m * m, 0.0)
+    let row_inv_scale = std.Vec.filled<f64>(m, 1.0)
+    let piv = std.Vec.with_capacity<u64>(m)
+    for i in 0..m {
+        piv.push(i)
+        let rmax: f64 = 0.0
+        let off = i * m
+        for j in 0..m {
+            let a = b_mat[off + j].abs()
+            if a > rmax { rmax = a }
+        }
+        if !std.f64.is_finite(rmax) || rmax <= 0.0 {
+            return LpLuBasis { lu, piv, row_inv_scale, m, valid: false }
+        }
+        let inv_s = 1.0 / rmax
+        row_inv_scale[i] = inv_s
+        for j in 0..m {
+            lu[off + j] = b_mat[off + j] * inv_s
+        }
+    }
+    for k in 0..m {
+        let best_r = k
+        let best_v = lu[k * m + k].abs()
+        for i in (k + 1)..m {
+            let cand = lu[i * m + k].abs()
+            if cand > best_v {
+                best_v = cand
+                best_r = i
+            }
+        }
+        if !std.f64.is_finite(best_v) || best_v <= 1.0e-12 {
+            return LpLuBasis { lu, piv, row_inv_scale, m, valid: false }
+        }
+        if best_r != k {
+            let tp = piv[k]
+            piv[k] = piv[best_r]
+            piv[best_r] = tp
+            for j in 0..m {
+                let tv = lu[k * m + j]
+                lu[k * m + j] = lu[best_r * m + j]
+                lu[best_r * m + j] = tv
+            }
+        }
+        let inv_p = 1.0 / lu[k * m + k]
+        for i in (k + 1)..m {
+            let mult = lu[i * m + k] * inv_p
+            lu[i * m + k] = mult
+            if mult != 0.0 {
+                for j in (k + 1)..m {
+                    lu[i * m + j] = lu[i * m + j] - mult * lu[k * m + j]
+                }
+            }
+        }
+    }
+    LpLuBasis { lu, piv, row_inv_scale, m, valid: true }
+}
+
+/// Solve `B x = rhs` given LU factorization `P * S * B = L * U`.
+priv fn lp_lu_solve(fact: LpLuBasis, rhs: [f64]) -> (bool, Vec<f64>) {
+    let m = fact.m
+    if !fact.valid {
+        return (false, [])
+    }
+    let x = std.Vec.filled<f64>(m, 0.0)
+    for i in 0..m {
+        let orig = fact.piv[i]
+        let acc = rhs[orig] * fact.row_inv_scale[orig]
+        let off = i * m
+        for j in 0..i {
+            acc -= fact.lu[off + j] * x[j]
+        }
+        x[i] = acc
+    }
+    for step in 0..m {
+        let i = m - 1 - step
+        let off = i * m
+        let acc = x[i]
+        for j in (i + 1)..m {
+            acc -= fact.lu[off + j] * x[j]
+        }
+        let val = acc / fact.lu[off + i]
+        if !std.f64.is_finite(val) {
+            return (false, [])
+        }
+        x[i] = val
+    }
+    (true, x)
+}
+
+/// Solve `B^T y = rhs`: since `P S B = L U`, `B^T = U^T L^T S P`, so solve `U^T w = rhs`,
+/// `L^T z = w`, and set `y[piv[i]] = row_inv_scale[piv[i]] * z[i]`.
+priv fn lp_lu_solve_t(fact: LpLuBasis, rhs: [f64]) -> (bool, Vec<f64>) {
+    let m = fact.m
+    if !fact.valid {
+        return (false, [])
+    }
+    let w = std.Vec.filled<f64>(m, 0.0)
+    for i in 0..m {
+        let acc = rhs[i]
+        for j in 0..i {
+            acc -= fact.lu[j * m + i] * w[j]
+        }
+        let val = acc / fact.lu[i * m + i]
+        if !std.f64.is_finite(val) {
+            return (false, [])
+        }
+        w[i] = val
+    }
+    let z = std.Vec.filled<f64>(m, 0.0)
+    for step in 0..m {
+        let i = m - 1 - step
+        let acc = w[i]
+        for j in (i + 1)..m {
+            acc -= fact.lu[j * m + i] * z[j]
+        }
+        z[i] = acc
+    }
+    let y = std.Vec.filled<f64>(m, 0.0)
+    for i in 0..m {
+        let orig = fact.piv[i]
+        y[orig] = fact.row_inv_scale[orig] * z[i]
+    }
+    (true, y)
+}
+
+/// Flat SPD Cholesky `M = L L^T` (`m x m`).
+priv fn lp_chol_factor(mat: [f64], m: u64) -> (bool, Vec<f64>) {
+    let l = std.Vec.filled<f64>(m * m, 0.0)
+    for i in 0..m {
+        for j in 0..=i {
+            let acc = mat[i * m + j]
+            for k in 0..j {
+                acc -= l[i * m + k] * l[j * m + k]
+            }
+            if i == j {
+                if !std.f64.is_finite(acc) || acc <= 1.0e-22 {
+                    return (false, l)
+                }
+                l[i * m + i] = acc.sqrt()
+            } else {
+                l[i * m + j] = acc / l[j * m + j]
+            }
+        }
+    }
+    (true, l)
+}
+
+priv fn lp_chol_solve(l: [f64], rhs: [f64], m: u64) -> Vec<f64> {
+    let y = std.Vec.filled<f64>(m, 0.0)
+    for i in 0..m {
+        let acc = rhs[i]
+        let off = i * m
+        for j in 0..i {
+            acc -= l[off + j] * y[j]
+        }
+        y[i] = acc / l[off + i]
+    }
+    let x = std.Vec.filled<f64>(m, 0.0)
+    for step in 0..m {
+        let i = m - 1 - step
+        let acc = y[i]
+        for j in (i + 1)..m {
+            acc -= l[j * m + i] * x[j]
+        }
+        x[i] = acc / l[i * m + i]
+    }
+    x
+}
+
+// ---------------------------------------------------------------------------
+// 1. Revised Dual Simplex (`linprog_dual_simplex`)
+
+/// Reduce equality rows `(eq_a, eq_b)` by partial-pivoting Gauss-Jordan elimination to strip
+/// redundant equalities and detect inconsistent equalities upfront, returning `(ok, clean_eq_a, clean_eq_b, eq_basis_cols)`.
+priv fn lp_reduce_equalities(
+    eq_a: [f64],
+    eq_b: [f64],
+    m_eq: u64,
+    n_cols: u64,
+) -> (bool, Vec<f64>, Vec<f64>, Vec<u64>) {
+    if m_eq == 0 {
+        return (true, [], [], [])
+    }
+    let stride = n_cols + 1
+    let aug = std.Vec.filled<f64>(m_eq * stride, 0.0)
+    for i in 0..m_eq {
+        for j in 0..n_cols {
+            aug[i * stride + j] = eq_a[i * n_cols + j]
+        }
+        aug[i * stride + n_cols] = eq_b[i]
+    }
+
+    let piv_cols: Vec<u64> = []
+    let rank: u64 = 0
+    for col in 0..n_cols {
+        if rank >= m_eq {
+            break
+        }
+        let best_r = rank
+        let best_v = aug[rank * stride + col].abs()
+        for r in (rank + 1)..m_eq {
+            let cand = aug[r * stride + col].abs()
+            if cand > best_v {
+                best_v = cand
+                best_r = r
+            }
+        }
+        if best_v <= 1.0e-11 {
+            continue
+        }
+        if best_r != rank {
+            for j in col..stride {
+                let tv = aug[rank * stride + j]
+                aug[rank * stride + j] = aug[best_r * stride + j]
+                aug[best_r * stride + j] = tv
+            }
+        }
+        let inv_p = 1.0 / aug[rank * stride + col]
+        for j in col..stride {
+            aug[rank * stride + j] = aug[rank * stride + j] * inv_p
+        }
+        aug[rank * stride + col] = 1.0
+        for r in 0..m_eq {
+            if r != rank {
+                let fac = aug[r * stride + col]
+                if fac != 0.0 {
+                    for j in col..stride {
+                        aug[r * stride + j] = aug[r * stride + j] - fac * aug[rank * stride + j]
+                    }
+                    aug[r * stride + col] = 0.0
+                }
+            }
+        }
+        piv_cols.push(col)
+        rank += 1
+    }
+
+    for r in rank..m_eq {
+        if aug[r * stride + n_cols].abs() > 1.0e-8 {
+            return (false, [], [], [])
+        }
+    }
+
+    let out_a = std.Vec.with_capacity<f64>(rank * n_cols)
+    let out_b = std.Vec.with_capacity<f64>(rank)
+    for r in 0..rank {
+        for j in 0..n_cols {
+            out_a.push(aug[r * stride + j])
+        }
+        out_b.push(aug[r * stride + n_cols])
+    }
+    (true, out_a, out_b, piv_cols)
+}
+
+priv fn lp_dual_simplex_raw(
+    cv: [f64],
+    ub_a: [f64],
+    ub_b: [f64],
+    m_ub: u64,
+    eq_a: [f64],
+    eq_b: [f64],
+    m_eq: u64,
+    lb: [f64],
+    ub: [f64],
+    max_iter: u64,
+) -> LinprogResult {
+    let n = cv.len()
+    for j in 0..n {
+        if lb[j] > ub[j] + 1.0e-12 {
+            return lp_priv_empty_result(.Infeasible, 0)
+        }
+    }
+
+    // Standard-form variable map z >= 0
+    let maps: Vec<LpVarMap> = []
+    let c_z: Vec<f64> = []
+    let ub_bound_cols: Vec<u64> = []
+    let ub_bound_rhs: Vec<f64> = []
+    let const_obj: f64 = 0.0
+
+    let rhs_ub = std.Vec.filled<f64>(m_ub, 0.0)
+    for i in 0..m_ub { rhs_ub[i] = ub_b[i] }
+    let rhs_eq = std.Vec.filled<f64>(m_eq, 0.0)
+    for i in 0..m_eq { rhs_eq[i] = eq_b[i] }
+
+    let n_z: u64 = 0
+    for j in 0..n {
+        let l = lb[j]
+        let u = ub[j]
+        let l_fin = std.f64.is_finite(l)
+        let u_fin = std.f64.is_finite(u)
+        if l_fin && u_fin && (u - l).abs() <= 1.0e-12 {
+            let v = 0.5 * (l + u)
+            maps.push(.Fixed { val: v })
+            const_obj += cv[j] * v
+            for i in 0..m_ub { rhs_ub[i] = rhs_ub[i] - ub_a[i * n + j] * v }
+            for i in 0..m_eq { rhs_eq[i] = rhs_eq[i] - eq_a[i * n + j] * v }
+        } else if l_fin {
+            let col = n_z
+            n_z += 1
+            maps.push(.Shifted { col, lb: l })
+            c_z.push(cv[j])
+            const_obj += cv[j] * l
+            for i in 0..m_ub { rhs_ub[i] = rhs_ub[i] - ub_a[i * n + j] * l }
+            for i in 0..m_eq { rhs_eq[i] = rhs_eq[i] - eq_a[i * n + j] * l }
+            if u_fin {
+                ub_bound_cols.push(col)
+                ub_bound_rhs.push(u - l)
+            }
+        } else if u_fin {
+            let col = n_z
+            n_z += 1
+            maps.push(.Reflected { col, ub: u })
+            c_z.push(-cv[j])
+            const_obj += cv[j] * u
+            for i in 0..m_ub { rhs_ub[i] = rhs_ub[i] - ub_a[i * n + j] * u }
+            for i in 0..m_eq { rhs_eq[i] = rhs_eq[i] - eq_a[i * n + j] * u }
+        } else {
+            let pos_col = n_z
+            let neg_col = n_z + 1
+            n_z += 2
+            maps.push(.Split { pos_col, neg_col })
+            c_z.push(cv[j])
+            c_z.push(-cv[j])
+        }
+    }
+
+    if n_z == 0 {
+        for i in 0..m_ub {
+            if rhs_ub[i] < -1.0e-8 { return lp_priv_empty_result(.Infeasible, 0) }
+        }
+        for i in 0..m_eq {
+            if rhs_eq[i].abs() > 1.0e-8 { return lp_priv_empty_result(.Infeasible, 0) }
+        }
+        let x_out: Vec<f64> = []
+        for j in 0..n {
+            match maps[j] {
+                .Fixed { val } => { x_out.push(val) }
+                _ => { x_out.push(0.0) }
+            }
+        }
+        return LinprogResult {
+            x: bml.array.Vector.from_vec_f64(move x_out),
+            fun: const_obj,
+            status: .Optimal,
+            success: true,
+            nit: 0,
+        }
+    }
+
+    // Build equality rows in z-space and reduce to full row rank.
+    let eq_z = std.Vec.filled<f64>(m_eq * n_z, 0.0)
+    for i in 0..m_eq {
+        let r_off = i * n_z
+        for j in 0..n {
+            let coef = eq_a[i * n + j]
+            if coef == 0.0 { continue }
+            match maps[j] {
+                .Fixed { val: _ } => {}
+                .Shifted { col, lb: _ } => { eq_z[r_off + col] = eq_z[r_off + col] + coef }
+                .Reflected { col, ub: _ } => { eq_z[r_off + col] = eq_z[r_off + col] - coef }
+                .Split { pos_col, neg_col } => {
+                    eq_z[r_off + pos_col] = eq_z[r_off + pos_col] + coef
+                    eq_z[r_off + neg_col] = eq_z[r_off + neg_col] - coef
+                }
+            }
+        }
+    }
+    let (eq_ok, red_eq_a, red_eq_b, eq_basis) = lp_reduce_equalities(eq_z, rhs_eq, m_eq, n_z)
+    if !eq_ok {
+        return lp_priv_empty_result(.Infeasible, 0)
+    }
+    let m_eq_r = eq_basis.len()
+    let n_ub_bounds = ub_bound_cols.len()
+    let m_ub_all = m_ub + n_ub_bounds
+    let m_base = m_ub_all + m_eq_r
+
+    if m_base == 0 {
+        for k in 0..n_z {
+            if c_z[k] < -1.0e-9 { return lp_priv_empty_result(.Unbounded, 0) }
+        }
+        let x_out: Vec<f64> = []
+        for j in 0..n {
+            match maps[j] {
+                .Fixed { val } => { x_out.push(val) }
+                .Shifted { col: _, lb: l } => { x_out.push(l) }
+                .Reflected { col: _, ub: u } => { x_out.push(u) }
+                .Split { pos_col: _, neg_col: _ } => { x_out.push(0.0) }
+            }
+        }
+        return LinprogResult {
+            x: bml.array.Vector.from_vec_f64(move x_out),
+            fun: const_obj,
+            status: .Optimal,
+            success: true,
+            nit: 0,
+        }
+    }
+
+    // Notice: in Dual Simplex we do NOT flip inequality rows with negative RHS;
+    // keeping +1 slack keeps c_slack == 0 dual-feasible while x_slack = rhs < 0 is driven primal-feasible!
+    let n_real = n_z + m_ub_all
+    let a_base = std.Vec.filled<f64>(m_base * n_real, 0.0)
+    let b0_base = std.Vec.filled<f64>(m_base, 0.0)
+    let basis0 = std.Vec.filled<u64>(m_base, 0)
+
+    for i in 0..m_ub {
+        let r_off = i * n_real
+        for j in 0..n {
+            let coef = ub_a[i * n + j]
+            if coef == 0.0 { continue }
+            match maps[j] {
+                .Fixed { val: _ } => {}
+                .Shifted { col, lb: _ } => { a_base[r_off + col] = a_base[r_off + col] + coef }
+                .Reflected { col, ub: _ } => { a_base[r_off + col] = a_base[r_off + col] - coef }
+                .Split { pos_col, neg_col } => {
+                    a_base[r_off + pos_col] = a_base[r_off + pos_col] + coef
+                    a_base[r_off + neg_col] = a_base[r_off + neg_col] - coef
+                }
+            }
+        }
+        a_base[r_off + n_z + i] = 1.0
+        b0_base[i] = rhs_ub[i]
+        basis0[i] = n_z + i
+    }
+    for k in 0..n_ub_bounds {
+        let r = m_ub + k
+        let r_off = r * n_real
+        a_base[r_off + ub_bound_cols[k]] = 1.0
+        a_base[r_off + n_z + r] = 1.0
+        b0_base[r] = ub_bound_rhs[k]
+        basis0[r] = n_z + r
+    }
+    for i in 0..m_eq_r {
+        let r = m_ub_all + i
+        let r_off = r * n_real
+        for j in 0..n_z {
+            a_base[r_off + j] = red_eq_a[i * n_z + j]
+        }
+        b0_base[r] = red_eq_b[i]
+        basis0[r] = eq_basis[i]
+    }
+
+    let c_real = std.Vec.filled<f64>(n_real, 0.0)
+    for j in 0..n_z { c_real[j] = c_z[j] }
+
+    // Factorize initial basis B0 and check reduced costs d = c - A^T y.
+    let b_mat0 = std.Vec.filled<f64>(m_base * m_base, 0.0)
+    let cb0 = std.Vec.filled<f64>(m_base, 0.0)
+    let in_basis0 = std.Vec.filled<bool>(n_real, false)
+    for r in 0..m_base {
+        let col = basis0[r]
+        in_basis0[col] = true
+        cb0[r] = c_real[col]
+        for i in 0..m_base {
+            b_mat0[i * m_base + r] = a_base[i * n_real + col]
+        }
+    }
+    let lu0 = lp_lu_factor(b_mat0, m_base)
+    if !lu0.valid {
+        return lp_priv_solve_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter)
+    }
+    let (ok_y0, y0) = lp_lu_solve_t(lu0, cb0)
+    if !ok_y0 {
+        return lp_priv_solve_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter)
+    }
+
+    // Identify nonbasic columns with negative reduced cost d_j < -1e-9.
+    let neg_cols: Vec<u64> = []
+    let min_d: f64 = 0.0
+    let min_col: u64 = 0
+    for j in 0..n_real {
+        if !in_basis0[j] {
+            let aty: f64 = 0.0
+            for i in 0..m_base {
+                aty += a_base[i * n_real + j] * y0[i]
+            }
+            let dj = c_real[j] - aty
+            if dj < -1.0e-9 {
+                neg_cols.push(j)
+                if dj < min_d {
+                    min_d = dj
+                    min_col = j
+                }
+            }
+        }
+    }
+
+    // If needed, append ONE symbolic bounding row `sum_{j in neg_cols} z_j + z_art = M`
+    // and pivot `min_col` into the basis for `z_art` so every reduced cost is >= 0 immediately!
+    let has_bound_row = !neg_cols.is_empty()
+    let m = if has_bound_row { m_base + 1 } else { m_base }
+    let n_tot = if has_bound_row { n_real + 1 } else { n_real }
+    let a_mat = std.Vec.filled<f64>(m * n_tot, 0.0)
+    let b_0 = std.Vec.filled<f64>(m, 0.0)
+    let b_m = std.Vec.filled<f64>(m, 0.0)
+    let c_tot = std.Vec.filled<f64>(n_tot, 0.0)
+    let basis = std.Vec.filled<u64>(m, 0)
+
+    for i in 0..m_base {
+        for j in 0..n_real {
+            a_mat[i * n_tot + j] = a_base[i * n_real + j]
+        }
+        b_0[i] = b0_base[i]
+        basis[i] = basis0[i]
+    }
+    for j in 0..n_real {
+        c_tot[j] = c_real[j]
+    }
+    if has_bound_row {
+        let br = m_base
+        for j in neg_cols {
+            a_mat[br * n_tot + j] = 1.0
+        }
+        a_mat[br * n_tot + n_real] = 1.0
+        b_0[br] = 0.0
+        b_m[br] = 1.0
+        basis[br] = min_col
+    }
+
+    let feas_tol: f64 = 1.0e-9
+    let piv_tol: f64 = 1.0e-10
+    let ratio_tol: f64 = 1.0e-12
+    let nit: u64 = 0
+
+    while nit < max_iter {
+        // Factorize current m x m basis B
+        let b_mat = std.Vec.filled<f64>(m * m, 0.0)
+        let cb = std.Vec.filled<f64>(m, 0.0)
+        let in_basis = std.Vec.filled<bool>(n_tot, false)
+        for r in 0..m {
+            let col = basis[r]
+            in_basis[col] = true
+            cb[r] = c_tot[col]
+            for i in 0..m {
+                b_mat[i * m + r] = a_mat[i * n_tot + col]
+            }
+        }
+        let lu = lp_lu_factor(b_mat, m)
+        if !lu.valid {
+            return lp_priv_solve_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter)
+        }
+        let (ok_x0, xb_0) = lp_lu_solve(lu, b_0)
+        let (ok_xm, xb_m) = if has_bound_row { lp_lu_solve(lu, b_m) } else { (true, std.Vec.filled<f64>(m, 0.0)) }
+        let (ok_y, y) = lp_lu_solve_t(lu, cb)
+        if !ok_x0 || !ok_xm || !ok_y {
+            return lp_priv_solve_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter)
+        }
+
+        // Select leaving row: lexicographically most negative (xb_m[r], xb_0[r])
+        // with smallest basis[r] tie-break (Bland's anti-cycling rule).
+        let leave_opt: Option<u64> = .None
+        let best_xm: f64 = 0.0
+        let best_x0: f64 = 0.0
+        let best_bvar: u64 = 0
+
+        for r in 0..m {
+            let xm_r = if xb_m[r].abs() <= feas_tol { 0.0 } else { xb_m[r] }
+            let x0_r = xb_0[r]
+            let is_neg = xm_r < -feas_tol || (xm_r == 0.0 && x0_r < -feas_tol)
+            if is_neg {
+                let take = match leave_opt {
+                    .None => true,
+                    .Some(_) => {
+                        if xm_r < best_xm - feas_tol {
+                            true
+                        } else if (xm_r - best_xm).abs() <= feas_tol {
+                            if x0_r < best_x0 - feas_tol {
+                                true
+                            } else if (x0_r - best_x0).abs() <= feas_tol && basis[r] < best_bvar {
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    }
+                }
+                if take {
+                    leave_opt = .Some(r)
+                    best_xm = xm_r
+                    best_x0 = x0_r
+                    best_bvar = basis[r]
+                }
+            }
+        }
+
+        let leave_r = match leave_opt {
+            .Some(r) => r,
+            .None => {
+                // Primal feasible while dual feasible -> check whether any real variable depends on M!
+                if has_bound_row {
+                    for r in 0..m {
+                        if basis[r] < n_z && xb_m[r] > 1.0e-8 {
+                            return lp_priv_empty_result(.Unbounded, nit)
+                        }
+                    }
+                }
+                let z_vals = std.Vec.filled<f64>(n_z, 0.0)
+                for r in 0..m {
+                    let bcol = basis[r]
+                    if bcol < n_z {
+                        z_vals[bcol] = if xb_0[r] < 0.0 { 0.0 } else { xb_0[r] }
+                    }
+                }
+                let x_out: Vec<f64> = []
+                let fun_val: f64 = 0.0
+                for j in 0..n {
+                    let xj = match maps[j] {
+                        .Fixed { val } => val,
+                        .Shifted { col, lb: l } => l + z_vals[col],
+                        .Reflected { col, ub: u } => u - z_vals[col],
+                        .Split { pos_col, neg_col } => z_vals[pos_col] - z_vals[neg_col],
+                    }
+                    let clean_x = if xj.abs() < 1.0e-14 { 0.0 } else { xj }
+                    x_out.push(clean_x)
+                    fun_val += cv[j] * clean_x
+                }
+                return LinprogResult {
+                    x: bml.array.Vector.from_vec_f64(move x_out),
+                    fun: fun_val,
+                    status: .Optimal,
+                    success: true,
+                    nit,
+                }
+            }
+        }
+
+        // Compute BTRAN row rho = B^{-T} e_{leave_r} and pivot row alpha_j = rho^T A_j for nonbasic j.
+        let e_r = std.Vec.filled<f64>(m, 0.0)
+        e_r[leave_r] = 1.0
+        let (ok_rho, rho) = lp_lu_solve_t(lu, e_r)
+        if !ok_rho {
+            return lp_priv_solve_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter)
+        }
+
+        let enter_opt: Option<u64> = .None
+        let best_ratio: f64 = std.f64.INFINITY
+        let best_col: u64 = 0
+        for j in 0..n_tot {
+            if in_basis[j] {
+                continue
+            }
+            let alpha_j: f64 = 0.0
+            let aty_j: f64 = 0.0
+            for i in 0..m {
+                let a_ij = a_mat[i * n_tot + j]
+                alpha_j += rho[i] * a_ij
+                aty_j += y[i] * a_ij
+            }
+            if alpha_j < -piv_tol {
+                let dj = c_tot[j] - aty_j
+                let safe_d = if dj < 0.0 { 0.0 } else { dj }
+                let ratio = safe_d / (-alpha_j)
+                let take = match enter_opt {
+                    .None => true,
+                    .Some(_) => {
+                        if ratio < best_ratio - ratio_tol {
+                            true
+                        } else if (ratio - best_ratio).abs() <= ratio_tol && j < best_col {
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                }
+                if take {
+                    enter_opt = .Some(j)
+                    best_ratio = ratio
+                    best_col = j
+                }
+            }
+        }
+
+        match enter_opt {
+            .None => { return lp_priv_empty_result(.Infeasible, nit) }
+            .Some(enter_j) => {
+                basis[leave_r] = enter_j
+                nit += 1
+            }
+        }
+    }
+
+    lp_priv_empty_result(.IterationLimit, nit)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Primal-Dual Mehrotra Predictor-Corrector Interior-Point Solver (`linprog_ipm`)
+
+priv fn lp_ipm_raw(
+    cv: [f64],
+    ub_a: [f64],
+    ub_b: [f64],
+    m_ub: u64,
+    eq_a: [f64],
+    eq_b: [f64],
+    m_eq: u64,
+    lb: [f64],
+    ub: [f64],
+    max_iter: u64,
+    tol: f64,
+) -> LinprogResult {
+    let n = cv.len()
+    for j in 0..n {
+        if lb[j] > ub[j] + 1.0e-12 {
+            return lp_priv_empty_result(.Infeasible, 0)
+        }
+    }
+
+    let maps: Vec<LpVarMap> = []
+    let c_z: Vec<f64> = []
+    let z_has_ub: Vec<bool> = []
+    let z_ub: Vec<f64> = []
+    let const_obj: f64 = 0.0
+
+    let rhs_ub = std.Vec.filled<f64>(m_ub, 0.0)
+    for i in 0..m_ub { rhs_ub[i] = ub_b[i] }
+    let rhs_eq = std.Vec.filled<f64>(m_eq, 0.0)
+    for i in 0..m_eq { rhs_eq[i] = eq_b[i] }
+
+    let n_z: u64 = 0
+    for j in 0..n {
+        let l = lb[j]
+        let u = ub[j]
+        let l_fin = std.f64.is_finite(l)
+        let u_fin = std.f64.is_finite(u)
+        if l_fin && u_fin && (u - l).abs() <= 1.0e-12 {
+            let v = 0.5 * (l + u)
+            maps.push(.Fixed { val: v })
+            const_obj += cv[j] * v
+            for i in 0..m_ub { rhs_ub[i] = rhs_ub[i] - ub_a[i * n + j] * v }
+            for i in 0..m_eq { rhs_eq[i] = rhs_eq[i] - eq_a[i * n + j] * v }
+        } else if l_fin {
+            let col = n_z
+            n_z += 1
+            maps.push(.Shifted { col, lb: l })
+            c_z.push(cv[j])
+            const_obj += cv[j] * l
+            for i in 0..m_ub { rhs_ub[i] = rhs_ub[i] - ub_a[i * n + j] * l }
+            for i in 0..m_eq { rhs_eq[i] = rhs_eq[i] - eq_a[i * n + j] * l }
+            if u_fin {
+                z_has_ub.push(true)
+                z_ub.push(u - l)
+            } else {
+                z_has_ub.push(false)
+                z_ub.push(0.0)
+            }
+        } else if u_fin {
+            let col = n_z
+            n_z += 1
+            maps.push(.Reflected { col, ub: u })
+            c_z.push(-cv[j])
+            const_obj += cv[j] * u
+            for i in 0..m_ub { rhs_ub[i] = rhs_ub[i] + ub_a[i * n + j] * 0.0 - ub_a[i * n + j] * u }
+            for i in 0..m_eq { rhs_eq[i] = rhs_eq[i] - eq_a[i * n + j] * u }
+            z_has_ub.push(false)
+            z_ub.push(0.0)
+        } else {
+            let pos_col = n_z
+            let neg_col = n_z + 1
+            n_z += 2
+            maps.push(.Split { pos_col, neg_col })
+            c_z.push(cv[j])
+            c_z.push(-cv[j])
+            z_has_ub.push(false)
+            z_has_ub.push(false)
+            z_ub.push(0.0)
+            z_ub.push(0.0)
+        }
+    }
+
+    let m = m_ub + m_eq
+    if n_z == 0 || m == 0 {
+        return lp_dual_simplex_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter + 200)
+    }
+
+    // Standard equality system A x_v = b (m x n_v) with x_v >= 0 and optional upper bounds x_v[j] + w[j] = u_v[j]
+    let n_v = n_z + m_ub
+    let a_mat = std.Vec.filled<f64>(m * n_v, 0.0)
+    let b_vec = std.Vec.filled<f64>(m, 0.0)
+    let c_vec = std.Vec.filled<f64>(n_v, 0.0)
+    let has_u = std.Vec.filled<bool>(n_v, false)
+    let u_vec = std.Vec.filled<f64>(n_v, 0.0)
+
+    for j in 0..n_z {
+        c_vec[j] = c_z[j]
+        has_u[j] = z_has_ub[j]
+        u_vec[j] = z_ub[j]
+    }
+    for i in 0..m_ub {
+        let r_off = i * n_v
+        for j in 0..n {
+            let coef = ub_a[i * n + j]
+            if coef == 0.0 { continue }
+            match maps[j] {
+                .Fixed { val: _ } => {}
+                .Shifted { col, lb: _ } => { a_mat[r_off + col] = a_mat[r_off + col] + coef }
+                .Reflected { col, ub: _ } => { a_mat[r_off + col] = a_mat[r_off + col] - coef }
+                .Split { pos_col, neg_col } => {
+                    a_mat[r_off + pos_col] = a_mat[r_off + pos_col] + coef
+                    a_mat[r_off + neg_col] = a_mat[r_off + neg_col] - coef
+                }
+            }
+        }
+        a_mat[r_off + n_z + i] = 1.0
+        b_vec[i] = rhs_ub[i]
+    }
+    for i in 0..m_eq {
+        let r = m_ub + i
+        let r_off = r * n_v
+        for j in 0..n {
+            let coef = eq_a[i * n + j]
+            if coef == 0.0 { continue }
+            match maps[j] {
+                .Fixed { val: _ } => {}
+                .Shifted { col, lb: _ } => { a_mat[r_off + col] = a_mat[r_off + col] + coef }
+                .Reflected { col, ub: _ } => { a_mat[r_off + col] = a_mat[r_off + col] - coef }
+                .Split { pos_col, neg_col } => {
+                    a_mat[r_off + pos_col] = a_mat[r_off + pos_col] + coef
+                    a_mat[r_off + neg_col] = a_mat[r_off + neg_col] - coef
+                }
+            }
+        }
+        b_vec[r] = rhs_eq[i]
+    }
+
+    let b_inf: f64 = 0.0
+    for i in 0..m {
+        if b_vec[i].abs() > b_inf { b_inf = b_vec[i].abs() }
+    }
+    let c_inf: f64 = 0.0
+    let n_bounded: u64 = 0
+    for j in 0..n_v {
+        if c_vec[j].abs() > c_inf { c_inf = c_vec[j].abs() }
+        if has_u[j] { n_bounded += 1 }
+    }
+    let n_comp = (n_v + n_bounded).to_f64()
+
+    // Well-centered Mehrotra starting point
+    let init_scale = if b_inf > 1.0 { (1.0 + b_inf).sqrt() } else { 1.0 }
+    let dual_scale = if c_inf > 1.0 { (1.0 + c_inf).sqrt() } else { 1.0 }
+    let xv = std.Vec.filled<f64>(n_v, 0.0)
+    let wv = std.Vec.filled<f64>(n_v, 0.0)
+    let sv = std.Vec.filled<f64>(n_v, 0.0)
+    let tv = std.Vec.filled<f64>(n_v, 0.0)
+    let yv = std.Vec.filled<f64>(m, 0.0)
+
+    for j in 0..n_v {
+        if has_u[j] {
+            xv[j] = 0.5 * u_vec[j]
+            wv[j] = 0.5 * u_vec[j]
+            if xv[j] < 1.0e-6 {
+                xv[j] = 0.5 * u_vec[j]
+                wv[j] = u_vec[j] - xv[j]
+            }
+            sv[j] = if c_vec[j] > 0.0 { c_vec[j] + dual_scale } else { dual_scale }
+            tv[j] = if c_vec[j] < 0.0 { -c_vec[j] + dual_scale } else { dual_scale }
+        } else {
+            xv[j] = init_scale
+            sv[j] = if c_vec[j] > 0.0 { c_vec[j] + dual_scale } else { dual_scale }
+        }
+    }
+
+    let mu0: f64 = 0.0
+    for j in 0..n_v {
+        mu0 += xv[j] * sv[j]
+        if has_u[j] { mu0 += wv[j] * tv[j] }
+    }
+    mu0 /= n_comp
+
+    let nit: u64 = 0
+    while nit < max_iter {
+        // Primal residual r_p = b - A x, upper residual r_u = u - x - w,
+        // Dual residual r_d = c - A^T y - s + t
+        let rp = std.Vec.filled<f64>(m, 0.0)
+        let rp_inf: f64 = 0.0
+        for i in 0..m {
+            let ax_i: f64 = 0.0
+            let r_off = i * n_v
+            for j in 0..n_v {
+                ax_i += a_mat[r_off + j] * xv[j]
+            }
+            let rpi = b_vec[i] - ax_i
+            rp[i] = rpi
+            if rpi.abs() > rp_inf { rp_inf = rpi.abs() }
+        }
+
+        let ru = std.Vec.filled<f64>(n_v, 0.0)
+        let rd = std.Vec.filled<f64>(n_v, 0.0)
+        let rd_inf: f64 = 0.0
+        let mu_sum: f64 = 0.0
+        let p_obj: f64 = 0.0
+        for j in 0..n_v {
+            let aty_j: f64 = 0.0
+            for i in 0..m {
+                aty_j += a_mat[i * n_v + j] * yv[i]
+            }
+            let tj = if has_u[j] { tv[j] } else { 0.0 }
+            let rdj = c_vec[j] - aty_j - sv[j] + tj
+            rd[j] = rdj
+            if rdj.abs() > rd_inf { rd_inf = rdj.abs() }
+            mu_sum += xv[j] * sv[j]
+            if has_u[j] {
+                let ruj = u_vec[j] - xv[j] - wv[j]
+                ru[j] = ruj
+                if ruj.abs() > rp_inf { rp_inf = ruj.abs() }
+                mu_sum += wv[j] * tv[j]
+            }
+            p_obj += c_vec[j] * xv[j]
+        }
+        let d_obj: f64 = 0.0
+        for i in 0..m { d_obj += b_vec[i] * yv[i] }
+        for j in 0..n_v {
+            if has_u[j] { d_obj -= u_vec[j] * tv[j] }
+        }
+
+        let mu = mu_sum / n_comp
+        let rel_p = rp_inf / (1.0 + b_inf)
+        let rel_d = rd_inf / (1.0 + c_inf)
+        let rel_gap = (p_obj - d_obj).abs() / (1.0 + p_obj.abs() + d_obj.abs())
+
+        if rel_p <= tol && rel_d <= tol && (rel_gap <= tol || mu <= tol * 0.1) {
+            let x_out: Vec<f64> = []
+            let fun_val: f64 = 0.0
+            for j in 0..n {
+                let xj = match maps[j] {
+                    .Fixed { val } => val,
+                    .Shifted { col, lb: l } => l + xv[col],
+                    .Reflected { col, ub: u } => u - xv[col],
+                    .Split { pos_col, neg_col } => xv[pos_col] - xv[neg_col],
+                }
+                let clean_x = if xj.abs() < 1.0e-13 { 0.0 } else { xj }
+                x_out.push(clean_x)
+                fun_val += cv[j] * clean_x
+            }
+            return LinprogResult {
+                x: bml.array.Vector.from_vec_f64(move x_out),
+                fun: fun_val,
+                status: .Optimal,
+                success: true,
+                nit,
+            }
+        }
+
+        // Divergence / infeasibility suspicion -> certify exact status via Revised Dual Simplex
+        let x_max: f64 = 0.0
+        for j in 0..n_v {
+            if xv[j] > x_max { x_max = xv[j] }
+        }
+        if !std.f64.is_finite(mu) || x_max > 1.0e13 * (1.0 + b_inf) || mu > 1.0e6 * (1.0 + mu0) {
+            return lp_dual_simplex_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter * 10 + 500)
+        }
+
+        // Diagonal scaling d_j = 1 / (s_j / x_j + t_j / w_j)
+        let diag_d = std.Vec.filled<f64>(n_v, 0.0)
+        for j in 0..n_v {
+            let inv_dj = sv[j] / xv[j] + (if has_u[j] { tv[j] / wv[j] } else { 0.0 })
+            let d_raw = 1.0 / (if inv_dj > 1.0e-20 { inv_dj } else { 1.0e-20 })
+            diag_d[j] = if d_raw > 1.0e16 { 1.0e16 } else { d_raw }
+        }
+
+        // Assemble normal matrix M = A * D * A^T + reg * I_m and factorize via Cholesky ONCE.
+        let ada = std.Vec.filled<f64>(m * m, 0.0)
+        for i in 0..m {
+            let i_off = i * n_v
+            for k in 0..=i {
+                let k_off = k * n_v
+                let acc: f64 = 0.0
+                for j in 0..n_v {
+                    let aij = a_mat[i_off + j]
+                    if aij != 0.0 {
+                        acc += aij * diag_d[j] * a_mat[k_off + j]
+                    }
+                }
+                ada[i * m + k] = acc
+                ada[k * m + i] = acc
+            }
+        }
+
+        let reg: f64 = 1.0e-12
+        let chol_ok = false
+        let chol_l: Vec<f64> = []
+        for _ in 0..6 {
+            let m_reg = ada.clone()
+            for i in 0..m {
+                m_reg[i * m + i] = m_reg[i * m + i] + reg
+            }
+            let (ok_c, l_fac) = lp_chol_factor(m_reg, m)
+            if ok_c {
+                chol_ok = true
+                chol_l = l_fac
+                break
+            }
+            reg *= 100.0
+        }
+        if !chol_ok {
+            return lp_dual_simplex_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter * 10 + 500)
+        }
+
+        // --- Step 1: Affine-scaling predictor ---
+        // (1/d_j) dx_j - (A^T dy)_j = -rd_j + r_{xs,j}/x_j - r_{wt,j}/w_j + (t_j/w_j)*ru_j
+        // with r_{xs,j} = -x_j s_j, r_{wt,j} = -w_j t_j -> gamma_aff_j = -rd_j - s_j + t_j + (t_j/w_j)*ru_j,
+        // dx = D * (A^T dy + gamma_aff), and (A D A^T) dy = rp - A D gamma_aff.
+        let gamma_aff = std.Vec.filled<f64>(n_v, 0.0)
+        for j in 0..n_v {
+            let g_j = -rd[j] - sv[j]
+            if has_u[j] {
+                g_j += tv[j] + (tv[j] / wv[j]) * ru[j]
+            }
+            gamma_aff[j] = g_j
+        }
+        let rhs_aff = std.Vec.filled<f64>(m, 0.0)
+        for i in 0..m {
+            let acc = rp[i]
+            let r_off = i * n_v
+            for j in 0..n_v {
+                acc -= a_mat[r_off + j] * diag_d[j] * gamma_aff[j]
+            }
+            rhs_aff[i] = acc
+        }
+        let dy_aff = lp_chol_solve(chol_l, rhs_aff, m)
+        let dx_aff = std.Vec.filled<f64>(n_v, 0.0)
+        let dw_aff = std.Vec.filled<f64>(n_v, 0.0)
+        let ds_aff = std.Vec.filled<f64>(n_v, 0.0)
+        let dt_aff = std.Vec.filled<f64>(n_v, 0.0)
+
+        let alpha_p_aff: f64 = 1.0
+        let alpha_d_aff: f64 = 1.0
+        for j in 0..n_v {
+            let atdy: f64 = 0.0
+            for i in 0..m {
+                atdy += a_mat[i * n_v + j] * dy_aff[i]
+            }
+            let dxj = diag_d[j] * (atdy + gamma_aff[j])
+            dx_aff[j] = dxj
+            let dsj = (-xv[j] * sv[j] - sv[j] * dxj) / xv[j]
+            ds_aff[j] = dsj
+            if dxj < 0.0 {
+                let a = -xv[j] / dxj
+                if a < alpha_p_aff { alpha_p_aff = a }
+            }
+            if dsj < 0.0 {
+                let a = -sv[j] / dsj
+                if a < alpha_d_aff { alpha_d_aff = a }
+            }
+            if has_u[j] {
+                let dwj = ru[j] - dxj
+                let dtj = (-wv[j] * tv[j] - tv[j] * dwj) / wv[j]
+                dw_aff[j] = dwj
+                dt_aff[j] = dtj
+                if dwj < 0.0 {
+                    let a = -wv[j] / dwj
+                    if a < alpha_p_aff { alpha_p_aff = a }
+                }
+                if dtj < 0.0 {
+                    let a = -tv[j] / dtj
+                    if a < alpha_d_aff { alpha_d_aff = a }
+                }
+            }
+        }
+
+        let mu_aff_sum: f64 = 0.0
+        for j in 0..n_v {
+            mu_aff_sum += (xv[j] + alpha_p_aff * dx_aff[j]) * (sv[j] + alpha_d_aff * ds_aff[j])
+            if has_u[j] {
+                mu_aff_sum += (wv[j] + alpha_p_aff * dw_aff[j]) * (tv[j] + alpha_d_aff * dt_aff[j])
+            }
+        }
+        let mu_aff = mu_aff_sum / n_comp
+        let ratio_mu = if mu > 0.0 { mu_aff / mu } else { 0.1 }
+        let sigma_raw = ratio_mu * ratio_mu * ratio_mu
+        let sigma = if sigma_raw < 1.0e-6 { 1.0e-6 } else if sigma_raw > 0.99 { 0.99 } else { sigma_raw }
+        let target = sigma * mu
+
+        // --- Step 2: Mehrotra second-order + centering corrector (reusing Cholesky factor!) ---
+        let gamma_cor = std.Vec.filled<f64>(n_v, 0.0)
+        let rxs_cor = std.Vec.filled<f64>(n_v, 0.0)
+        let rwt_cor = std.Vec.filled<f64>(n_v, 0.0)
+        for j in 0..n_v {
+            let rxs = target - xv[j] * sv[j] - dx_aff[j] * ds_aff[j]
+            rxs_cor[j] = rxs
+            let gj = -rd[j] + rxs / xv[j]
+            if has_u[j] {
+                let rwt = target - wv[j] * tv[j] - dw_aff[j] * dt_aff[j]
+                rwt_cor[j] = rwt
+                gj += -rwt / wv[j] + (tv[j] / wv[j]) * ru[j]
+            }
+            gamma_cor[j] = gj
+        }
+
+        let rhs_cor = std.Vec.filled<f64>(m, 0.0)
+        for i in 0..m {
+            let acc = rp[i]
+            let r_off = i * n_v
+            for j in 0..n_v {
+                acc -= a_mat[r_off + j] * diag_d[j] * gamma_cor[j]
+            }
+            rhs_cor[i] = acc
+        }
+        let dy = lp_chol_solve(chol_l, rhs_cor, m)
+
+        let dx = std.Vec.filled<f64>(n_v, 0.0)
+        let dw = std.Vec.filled<f64>(n_v, 0.0)
+        let ds = std.Vec.filled<f64>(n_v, 0.0)
+        let dt = std.Vec.filled<f64>(n_v, 0.0)
+        let max_ap: f64 = 1.0
+        let max_ad: f64 = 1.0
+
+        for j in 0..n_v {
+            let atdy: f64 = 0.0
+            for i in 0..m {
+                atdy += a_mat[i * n_v + j] * dy[i]
+            }
+            let dxj = diag_d[j] * (atdy + gamma_cor[j])
+            let dsj = (rxs_cor[j] - sv[j] * dxj) / xv[j]
+            dx[j] = dxj
+            ds[j] = dsj
+            if dxj < 0.0 {
+                let a = -xv[j] / dxj
+                if a < max_ap { max_ap = a }
+            }
+            if dsj < 0.0 {
+                let a = -sv[j] / dsj
+                if a < max_ad { max_ad = a }
+            }
+            if has_u[j] {
+                let dwj = ru[j] - dxj
+                let dtj = (rwt_cor[j] - tv[j] * dwj) / wv[j]
+                dw[j] = dwj
+                dt[j] = dtj
+                if dwj < 0.0 {
+                    let a = -wv[j] / dwj
+                    if a < max_ap { max_ap = a }
+                }
+                if dtj < 0.0 {
+                    let a = -tv[j] / dtj
+                    if a < max_ad { max_ad = a }
+                }
+            }
+        }
+
+        let tau = if 1.0 - mu > 0.9995 { 0.9995 } else if 1.0 - mu < 0.99 { 0.99 } else { 1.0 - mu }
+        let ap = if tau * max_ap < 1.0 { tau * max_ap } else { 1.0 }
+        let ad = if tau * max_ad < 1.0 { tau * max_ad } else { 1.0 }
+
+        if ap <= 1.0e-14 && ad <= 1.0e-14 {
+            return lp_dual_simplex_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter * 10 + 500)
+        }
+
+        for i in 0..m {
+            yv[i] = yv[i] + ad * dy[i]
+        }
+        for j in 0..n_v {
+            xv[j] = xv[j] + ap * dx[j]
+            if xv[j] < 1.0e-20 { xv[j] = 1.0e-20 }
+            sv[j] = sv[j] + ad * ds[j]
+            if sv[j] < 1.0e-20 { sv[j] = 1.0e-20 }
+            if has_u[j] {
+                wv[j] = wv[j] + ap * dw[j]
+                if wv[j] < 1.0e-20 { wv[j] = 1.0e-20 }
+                tv[j] = tv[j] + ad * dt[j]
+                if tv[j] < 1.0e-20 { tv[j] = 1.0e-20 }
+            }
+        }
+        nit += 1
+    }
+
+    // If IPM hit iteration limit without meeting tight KKT tolerance, attempt Revised Dual Simplex certificate
+    // when max_iter >= 40 so infeasible/unbounded LPs never silently report IterationLimit.
+    if max_iter >= 40 {
+        let cert = lp_dual_simplex_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter * 10)
+        if cert.status == .Infeasible || cert.status == .Unbounded {
+            return lp_priv_empty_result(cert.status, nit)
+        }
+    }
+    lp_priv_empty_result(.IterationLimit, nit)
+}
+
+/// Solve a linear program via Revised Dual Simplex (`LU` basis factorization + symbolic dual-feasibility
+/// initialization): minimize `c^T x` subject to `A_ub x <= b_ub`, `A_eq x == b_eq`, `lower <= x <= upper`.
+pub fn linprog_dual_simplex(
+    c: bml.array.Vector,
+    a_ub: Option<bml.array.Array>,
+    b_ub: Option<bml.array.Vector>,
+    a_eq: Option<bml.array.Array>,
+    b_eq: Option<bml.array.Vector>,
+    lower: Option<bml.array.Vector>,
+    upper: Option<bml.array.Vector>,
+    max_iter: u64 = 1000,
+) -> LinprogResult fails { bml.core.Error } {
+    let (cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub) = lp_priv_validate_inputs(
+        c, a_ub, b_ub, a_eq, b_eq, lower, upper, max_iter,
+    )?
+    lp_dual_simplex_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter)
+}
+
+/// Solve a linear program via primal-dual Mehrotra predictor-corrector Interior-Point Method:
+/// minimize `c^T x` subject to `A_ub x <= b_ub`, `A_eq x == b_eq`, `lower <= x <= upper`.
+/// Scales cleanly to `60+` variable/constraint LPs using native box-bound elimination and Cholesky reuse.
+pub fn linprog_ipm(
+    c: bml.array.Vector,
+    a_ub: Option<bml.array.Array>,
+    b_ub: Option<bml.array.Vector>,
+    a_eq: Option<bml.array.Array>,
+    b_eq: Option<bml.array.Vector>,
+    lower: Option<bml.array.Vector> = .None,
+    upper: Option<bml.array.Vector> = .None,
+    max_iter: u64 = 200,
+    tol: f64 = 1.0e-9,
+) -> LinprogResult fails { bml.core.Error } {
+    if !std.f64.is_finite(tol) || tol <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 946 }
+    }
+    let (cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub) = lp_priv_validate_inputs(
+        c, a_ub, b_ub, a_eq, b_eq, lower, upper, max_iter,
+    )?
+    lp_ipm_raw(cv, ub_a, ub_b, m_ub, eq_a, eq_b, m_eq, lb, ub, max_iter, tol)
+}
+
+/// Solve a linear program using an explicit `LinprogMethod` (`PrimalSimplex`, `DualSimplex`, or `InteriorPoint`).
+pub fn linprog_with_method(
+    c: bml.array.Vector,
+    a_ub: Option<bml.array.Array>,
+    b_ub: Option<bml.array.Vector>,
+    a_eq: Option<bml.array.Array>,
+    b_eq: Option<bml.array.Vector>,
+    lower: Option<bml.array.Vector>,
+    upper: Option<bml.array.Vector>,
+    method: LinprogMethod,
+    max_iter: u64 = 1000,
+) -> LinprogResult fails { bml.core.Error } {
+    match method {
+        .PrimalSimplex => linprog(c, a_ub, b_ub, a_eq, b_eq, lower, upper, max_iter)?
+        .DualSimplex => linprog_dual_simplex(c, a_ub, b_ub, a_eq, b_eq, lower, upper, max_iter)?
+        .InteriorPoint => linprog_ipm(c, a_ub, b_ub, a_eq, b_eq, lower, upper, max_iter, 1.0e-9)?
+    }
+}

@@ -1,0 +1,101 @@
+namespace bml.frame
+
+// Official `bitmap` (`pkg/bitmap` Roaring64) integration for sparse null masks,
+// validity set algebra, and boolean row filtering in `bml.frame`.
+
+/// Build a run-optimized `bitmap.Roaring64` containing all null row indices (`0..c.len()`) of `c`.
+pub fn Column.null_bitmap(c: Column) -> bitmap.Roaring64 {
+    let null_rows: Vec<u64> = []
+    for i in 0..c.len {
+        if !c.valid[i] {
+            null_rows.push(i)
+        }
+    }
+    let bm = bitmap.Roaring64.from_sorted(null_rows)
+    let _ = bm.run_optimize()
+    bm
+}
+
+/// Build a run-optimized `bitmap.Roaring64` containing all valid (non-null) row indices (`0..c.len()`) of `c`.
+pub fn Column.valid_bitmap(c: Column) -> bitmap.Roaring64 {
+    let valid_rows: Vec<u64> = []
+    for i in 0..c.len {
+        if c.valid[i] {
+            valid_rows.push(i)
+        }
+    }
+    let bm = bitmap.Roaring64.from_sorted(valid_rows)
+    let _ = bm.run_optimize()
+    bm
+}
+
+/// For a `DType.Bool` column, build a run-optimized `bitmap.Roaring64` of row indices where the cell
+/// is non-null and `true`. Fails `InvalidConfig { code: ERR_DTYPE }` on non-`Bool` columns.
+pub fn Column.true_bitmap(c: Column) -> bitmap.Roaring64 fails { bml.core.Error } {
+    match c.data {
+        .Bool(xs) => {
+            let rows: Vec<u64> = []
+            for i in 0..c.len {
+                if c.valid[i] && xs[i] {
+                    rows.push(i)
+                }
+            }
+            let bm = bitmap.Roaring64.from_sorted(rows)
+            let _ = bm.run_optimize()
+            bm
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+/// Union of null row indices across `names` as a `bitmap.Roaring64`.
+/// Fails `InvalidConfig { code: ERR_COLUMN_NOT_FOUND }` if any column name is absent.
+pub fn DataFrame.any_null_bitmap(df: DataFrame, names: [str]) -> bitmap.Roaring64 fails { bml.core.Error } {
+    let acc = bitmap.Roaring64.new()
+    for name in names {
+        match df_find_col(df, name) {
+            .Some(idx) => {
+                let col_nulls = df.cols[idx].null_bitmap()
+                if !col_nulls.is_empty() {
+                    acc = bitmap.Roaring64.union(acc, col_nulls)
+                }
+            }
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+        }
+    }
+    let _ = acc.run_optimize()
+    acc
+}
+
+/// Row indices `[0..df.nrows())` that have zero nulls across all `names`, computed via `bitmap.Roaring64`
+/// set difference against `df.any_null_bitmap(names)`.
+pub fn DataFrame.complete_rows_bitmap(df: DataFrame, names: [str]) -> bitmap.Roaring64 fails { bml.core.Error } {
+    let nulls = df.any_null_bitmap(names)?
+    let all_rows = std.Vec.with_capacity<u64>(df.nrows)
+    for i in 0..df.nrows {
+        all_rows.push(i)
+    }
+    let full = bitmap.Roaring64.from_sorted(all_rows)
+    let valid = if nulls.is_empty() {
+        full
+    } else {
+        bitmap.Roaring64.difference(full, nulls)
+    }
+    let _ = valid.run_optimize()
+    valid
+}
+
+/// Gather rows present in `keep` in ascending row order.
+/// Fails `IndexOutOfBounds` if `keep` contains any index `>= df.nrows()`.
+pub fn DataFrame.filter_bitmap(df: DataFrame, keep: bitmap.Roaring64) -> DataFrame fails { bml.core.Error } {
+    match keep.max() {
+        .Some(mx) => {
+            if mx >= df.nrows {
+                fail bml.core.Error.IndexOutOfBounds { index: mx, len: df.nrows }
+            }
+        }
+        .None => {}
+    }
+    let indices = keep.to_vec()
+    DataFrame.take(df, indices)?
+}

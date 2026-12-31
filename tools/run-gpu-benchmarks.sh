@@ -38,7 +38,7 @@ Workspace {
 EOF
 
 cp "$root/package.lock" "$ws/package.lock"
-cp -r "$root/packages/core" "$root/packages/array" "$root/packages/linalg" "$root/packages/sci" "$root/packages/torch" "$root/packages/ptx" "$root/packages/gpu" "$ws/packages/"
+cp -r "$root/packages/core" "$root/packages/array" "$root/packages/linalg" "$root/packages/sci" "$root/packages/torch" "$root/packages/vision" "$root/packages/audio" "$root/packages/ptx" "$root/packages/gpu" "$ws/packages/"
 
 cat > "$ws/packages/gpubench/package.blood" <<'EOF'
 Package {
@@ -49,6 +49,7 @@ Package {
     deps: [
         Dep { name: "bml.core", source: .Path { path: "../core" } }
         Dep { name: "bml.array", source: .Path { path: "../array" } }
+        Dep { name: "bml.torch", source: .Path { path: "../torch" } }
         Dep { name: "bml.ptx", source: .Path { path: "../ptx" } }
         Dep { name: "bml.gpu", source: .Path { path: "../gpu" }, allow_ffi: true }
     ]
@@ -1241,13 +1242,283 @@ priv fn bench_blood_nvptx_suite(
     }
 }
 
+priv fn gen_f32_vec_scaled(seed: u64, n: u64, scale: f32) -> Vec<f32> {
+    let rng = bml.core.SplitMix64.new(seed)
+    let out = std.Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        out.push(((2.0 * rng.next_f64() - 1.0) * scale.to_f64()).to_f32())
+    }
+    out
+}
+
+priv fn f32_vec_to_f64(xs: [f32]) -> Vec<f64> {
+    let out = std.Vec.with_capacity<f64>(xs.len())
+    for v in xs { out.push(v.to_f64()) }
+    out
+}
+
+priv fn bench_gpu_autograd_zero_pcie(
+    mut json: str,
+    first_ref: bool,
+) -> (bool, u64, u64, u64, u64) needs { bml.gpu.CudaDriver } fails { bml.core.Error } {
+    let first = first_ref
+
+    // 1. Live GPU CNN training step (Conv2d->BN->ReLU->MaxPool->Conv2d->BN->ReLU->MaxPool->Flatten->Linear->CE->backward->AdamW)
+    let cnn_h2d: u64 = 0
+    let cnn_d2h: u64 = 0
+    {
+        let n_batch: u64 = 8
+        let shape = "8x2x8x8->conv4->conv6->4"
+        let x_v = gen_f32_vec_scaled(14001, n_batch * 2 * 8 * 8, 0.8f32)
+        let w1_v = gen_f32_vec_scaled(14002, 4 * 2 * 3 * 3, 0.35f32)
+        let b1_v = std.Vec.filled<f32>(4, 0.0f32)
+        let g1_v = std.Vec.filled<f32>(4, 1.0f32)
+        let bt1_v = std.Vec.filled<f32>(4, 0.0f32)
+        let w2_v = gen_f32_vec_scaled(14003, 6 * 4 * 3 * 3, 0.35f32)
+        let b2_v = std.Vec.filled<f32>(6, 0.0f32)
+        let g2_v = std.Vec.filled<f32>(6, 1.0f32)
+        let bt2_v = std.Vec.filled<f32>(6, 0.0f32)
+        let fc_w = gen_f32_mat(14004, 24, 4, 0.3)?
+        let fc_b = bml.array.Array.zeros(.F32, 1, 4)?
+        let t_vals = std.Vec.filled<f32>(n_batch * 4, 0.0f32)
+        for r in 0..n_batch { t_vals[r * 4 + (r % 4)] = 1.0f32 }
+        let targets = bml.array.Array.from_vec_f32(n_batch, 4, move t_vals)?
+
+        let ag = bml.gpu.Autograd.new()?
+        defer bml.gpu.Autograd.close(move ag)
+        let w1 = ag.param_4d(4, 2, 3, 3, w1_v)?
+        let b1 = ag.param(bml.array.Array.from_f32(1, 4, b1_v)?)?
+        let g1 = ag.param(bml.array.Array.from_f32(1, 4, g1_v)?)?
+        let bt1 = ag.param(bml.array.Array.from_f32(1, 4, bt1_v)?)?
+        let rm1 = ag.input(bml.array.Array.zeros(.F32, 1, 4)?)?
+        let rv1 = ag.input(bml.array.Array.filled(.F32, 1, 4, 1.0)?)?
+        let w2 = ag.param_4d(6, 4, 3, 3, w2_v)?
+        let b2 = ag.param(bml.array.Array.from_f32(1, 6, b2_v)?)?
+        let g2 = ag.param(bml.array.Array.from_f32(1, 6, g2_v)?)?
+        let bt2 = ag.param(bml.array.Array.from_f32(1, 6, bt2_v)?)?
+        let rm2 = ag.input(bml.array.Array.zeros(.F32, 1, 6)?)?
+        let rv2 = ag.input(bml.array.Array.filled(.F32, 1, 6, 1.0)?)?
+        let fw = ag.param(fc_w)?
+        let fb = ag.param(fc_b)?
+        let params: Vec<u64> = [w1, b1, g1, bt1, w2, b2, g2, bt2, fw, fb]
+        let x_id = ag.input_4d(n_batch, 2, 8, 8, x_v)?
+        let t_id = ag.input(targets)?
+        let mark = ag.mark_tape()
+
+        for _ in 0..2u64 {
+            ag.truncate_tape(mark)
+            ag.zero_grad()
+            let c1 = ag.conv2d(x_id, w1, .Some(b1), 1, 1, 1, 1, 1, 1, 1)?
+            let n1 = ag.batch_norm2d_train_running(c1, g1, bt1, rm1, rv1, 1.0e-5f32, 0.1f32)?
+            let a1 = ag.relu(n1)?
+            let p1 = ag.max_pool2d(a1, 2, 2, 2, 2, 0, 0)?
+            let c2 = ag.conv2d(p1, w2, .Some(b2), 1, 1, 1, 1, 1, 1, 1)?
+            let n2 = ag.batch_norm2d_train_running(c2, g2, bt2, rm2, rv2, 1.0e-5f32, 0.1f32)?
+            let a2 = ag.relu(n2)?
+            let p2 = ag.max_pool2d(a2, 2, 2, 2, 2, 0, 0)?
+            let fl = ag.flatten(p2)?
+            let logits = ag.linear(fl, fw, fb)?
+            let loss_id = ag.cross_entropy_logits(logits, t_id)?
+            ag.backward(loss_id)?
+            ag.adamw_step(params, 0.02f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.0f32)?
+        }
+
+        ag.reset_pci_counters()
+        let gpu_ts: Vec<u64> = []
+        let last_loss_id: u64 = 0
+        for _ in 0..10u64 {
+            ag.truncate_tape(mark)
+            let t0 = std.perf.now_ns()
+            ag.zero_grad()
+            let c1 = ag.conv2d(x_id, w1, .Some(b1), 1, 1, 1, 1, 1, 1, 1)?
+            let n1 = ag.batch_norm2d_train_running(c1, g1, bt1, rm1, rv1, 1.0e-5f32, 0.1f32)?
+            let a1 = ag.relu(n1)?
+            let p1 = ag.max_pool2d(a1, 2, 2, 2, 2, 0, 0)?
+            let c2 = ag.conv2d(p1, w2, .Some(b2), 1, 1, 1, 1, 1, 1, 1)?
+            let n2 = ag.batch_norm2d_train_running(c2, g2, bt2, rm2, rv2, 1.0e-5f32, 0.1f32)?
+            let a2 = ag.relu(n2)?
+            let p2 = ag.max_pool2d(a2, 2, 2, 2, 2, 0, 0)?
+            let fl = ag.flatten(p2)?
+            let logits = ag.linear(fl, fw, fb)?
+            let loss_id = ag.cross_entropy_logits(logits, t_id)?
+            ag.backward(loss_id)?
+            ag.adamw_step(params, 0.02f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.0f32)?
+            gpu_ts.push(std.perf.now_ns() - t0)
+            last_loss_id = loss_id
+        }
+        cnn_h2d = ag.h2d_count()
+        cnn_d2h = ag.d2h_count()
+        let gpu_loss = ag.value(last_loss_id)?.get(0, 0)?
+        if !gpu_loss.is_finite() { fail bml.core.Error.NonFinite { index: 0 } }
+        push_row(mut json, first, "gpu_autograd_zero_pcie", "gpu_resident_compute", shape, "cnn_f32", compute_stats(2, mut gpu_ts, 0.0, 0.0, 0.0))
+        first = false
+
+        // Matching CPU bml.torch.Session CNN reference timing
+        let ts = bml.torch.Session.new()
+        let tw1 = bml.torch.Session.param_4d(mut ts, 4, 2, 3, 3, f32_vec_to_f64(w1_v))?
+        let tb1 = bml.torch.Session.param(mut ts, bml.array.Array.from_f64(1, 4, f32_vec_to_f64(b1_v))?)?
+        let tg1 = bml.torch.Session.param(mut ts, bml.array.Array.from_f64(1, 4, f32_vec_to_f64(g1_v))?)?
+        let tbt1 = bml.torch.Session.param(mut ts, bml.array.Array.from_f64(1, 4, f32_vec_to_f64(bt1_v))?)?
+        let tw2 = bml.torch.Session.param_4d(mut ts, 6, 4, 3, 3, f32_vec_to_f64(w2_v))?
+        let tb2 = bml.torch.Session.param(mut ts, bml.array.Array.from_f64(1, 6, f32_vec_to_f64(b2_v))?)?
+        let tg2 = bml.torch.Session.param(mut ts, bml.array.Array.from_f64(1, 6, f32_vec_to_f64(g2_v))?)?
+        let tbt2 = bml.torch.Session.param(mut ts, bml.array.Array.from_f64(1, 6, f32_vec_to_f64(bt2_v))?)?
+        let tfw = bml.torch.Session.param(mut ts, fc_w)?
+        let tfb = bml.torch.Session.param(mut ts, fc_b)?
+        let tparams: Vec<u64> = [tw1, tb1, tg1, tbt1, tw2, tb2, tg2, tbt2, tfw, tfb]
+        let t_opt = bml.torch.AdamW { lr: 0.02, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+        let t_state = t_opt.init(ts, tparams)
+        let x64 = f32_vec_to_f64(x_v)
+        let cpu_ts: Vec<u64> = []
+        for step in 0..7u64 {
+            let t0 = std.perf.now_ns()
+            bml.torch.Session.zero_grad(mut ts)
+            let tx = bml.torch.Session.leaf_4d(mut ts, n_batch, 2, 8, 8, x64)?
+            let tt = bml.torch.Session.leaf(mut ts, targets)?
+            let tc1 = bml.torch.conv2d_ex(mut ts, tx, tw1, .Some(tb1), 1, 1, 1, 1, 1, 1, 1)?
+            let tn1 = bml.torch.batch_norm2d_train(mut ts, tc1, tg1, tbt1, 1.0e-5)?
+            let ta1 = bml.torch.relu(mut ts, tn1)?
+            let tp1 = bml.torch.max_pool2d(mut ts, ta1, 2, 2, 2, 2, 0, 0)?
+            let tc2 = bml.torch.conv2d_ex(mut ts, tp1, tw2, .Some(tb2), 1, 1, 1, 1, 1, 1, 1)?
+            let tn2 = bml.torch.batch_norm2d_train(mut ts, tc2, tg2, tbt2, 1.0e-5)?
+            let ta2 = bml.torch.relu(mut ts, tn2)?
+            let tp2 = bml.torch.max_pool2d(mut ts, ta2, 2, 2, 2, 2, 0, 0)?
+            let tfl = bml.torch.reshape_nd(mut ts, tp2, bml.torch.TensorShape.d2(n_batch, 24)?)?
+            let tlog = bml.torch.add(mut ts, bml.torch.matmul(mut ts, tfl, tfw)?, tfb)?
+            let tloss = bml.torch.cross_entropy_logits(mut ts, tlog, tt)?
+            bml.torch.Session.backward(mut ts, tloss)?
+            bml.torch.AdamW.step(t_opt, mut ts, tparams, mut t_state)?
+            let dt = std.perf.now_ns() - t0
+            if step >= 2u64 { cpu_ts.push(dt) }
+        }
+        push_row(mut json, false, "gpu_autograd_zero_pcie", "cpu_pure", shape, "cnn_f32", compute_stats(2, mut cpu_ts, 0.0, 0.0, 0.0))
+    }
+
+    // 2. Live GPU Causal SDPA attention block training step (Embedding->QKV->Causal SDPA->Linear->CE->backward->AdamW)
+    let sdpa_h2d: u64 = 0
+    let sdpa_d2h: u64 = 0
+    {
+        let batch: u64 = 4
+        let seq_len: u64 = 16
+        let d_model: u64 = 32
+        let vocab: u64 = 32
+        let n_classes: u64 = 8
+        let bt = batch * seq_len
+        let shape = "4x16xd32_causal_sdpa"
+
+        let tok_ids = std.Vec.with_capacity<u64>(bt)
+        for i in 0..bt { tok_ids.push((i * 7 + 3) % vocab) }
+        let emb_init = gen_f32_mat(15001, vocab, d_model, 0.4)?
+        let wq_init = gen_f32_mat(15002, d_model, d_model, 0.3)?
+        let wk_init = gen_f32_mat(15003, d_model, d_model, 0.3)?
+        let wv_init = gen_f32_mat(15004, d_model, d_model, 0.3)?
+        let wo_init = gen_f32_mat(15005, d_model, n_classes, 0.3)?
+        let bo_init = bml.array.Array.zeros(.F32, 1, n_classes)?
+        let t_vals = std.Vec.filled<f32>(bt * n_classes, 0.0f32)
+        for r in 0..bt { t_vals[r * n_classes + ((tok_ids[r] + r) % n_classes)] = 1.0f32 }
+        let targets = bml.array.Array.from_vec_f32(bt, n_classes, move t_vals)?
+
+        let ag = bml.gpu.Autograd.new()?
+        defer bml.gpu.Autograd.close(move ag)
+        let ew = ag.param(emb_init)?
+        let wq = ag.param(wq_init)?
+        let wk = ag.param(wk_init)?
+        let wv = ag.param(wv_init)?
+        let wo = ag.param(wo_init)?
+        let bo = ag.param(bo_init)?
+        let params: Vec<u64> = [ew, wq, wk, wv, wo, bo]
+        let ids_node = ag.indices_2d(batch, seq_len, tok_ids)?
+        let t_node = ag.input(targets)?
+        let mark = ag.mark_tape()
+
+        for _ in 0..2u64 {
+            ag.truncate_tape(mark)
+            ag.zero_grad()
+            let x3 = ag.embedding(ew, ids_node)?
+            let x2 = ag.reshape(x3, bml.torch.TensorShape.d2(bt, d_model)?)?
+            let q3 = ag.reshape(ag.matmul(x2, wq)?, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let k3 = ag.reshape(ag.matmul(x2, wk)?, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let v3 = ag.reshape(ag.matmul(x2, wv)?, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let attn = ag.sdpa(q3, k3, v3, true)?
+            let attn2 = ag.reshape(attn, bml.torch.TensorShape.d2(bt, d_model)?)?
+            let logits = ag.linear(attn2, wo, bo)?
+            let loss_id = ag.cross_entropy_logits(logits, t_node)?
+            ag.backward(loss_id)?
+            ag.adamw_step(params, 0.02f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.0f32)?
+        }
+
+        ag.reset_pci_counters()
+        let gpu_ts: Vec<u64> = []
+        let last_loss_id: u64 = 0
+        for _ in 0..10u64 {
+            ag.truncate_tape(mark)
+            let t0 = std.perf.now_ns()
+            ag.zero_grad()
+            let x3 = ag.embedding(ew, ids_node)?
+            let x2 = ag.reshape(x3, bml.torch.TensorShape.d2(bt, d_model)?)?
+            let q3 = ag.reshape(ag.matmul(x2, wq)?, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let k3 = ag.reshape(ag.matmul(x2, wk)?, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let v3 = ag.reshape(ag.matmul(x2, wv)?, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let attn = ag.sdpa(q3, k3, v3, true)?
+            let attn2 = ag.reshape(attn, bml.torch.TensorShape.d2(bt, d_model)?)?
+            let logits = ag.linear(attn2, wo, bo)?
+            let loss_id = ag.cross_entropy_logits(logits, t_node)?
+            ag.backward(loss_id)?
+            ag.adamw_step(params, 0.02f32, 0.9f32, 0.999f32, 1.0e-8f32, 0.0f32)?
+            gpu_ts.push(std.perf.now_ns() - t0)
+            last_loss_id = loss_id
+        }
+        sdpa_h2d = ag.h2d_count()
+        sdpa_d2h = ag.d2h_count()
+        let gpu_loss = ag.value(last_loss_id)?.get(0, 0)?
+        if !gpu_loss.is_finite() { fail bml.core.Error.NonFinite { index: 0 } }
+        push_row(mut json, false, "gpu_autograd_zero_pcie", "gpu_resident_compute", shape, "sdpa_causal_f32", compute_stats(2, mut gpu_ts, 0.0, 0.0, 0.0))
+
+        let ts = bml.torch.Session.new()
+        let tew = bml.torch.Session.param(mut ts, emb_init)?
+        let twq = bml.torch.Session.param(mut ts, wq_init)?
+        let twk = bml.torch.Session.param(mut ts, wk_init)?
+        let twv = bml.torch.Session.param(mut ts, wv_init)?
+        let two = bml.torch.Session.param(mut ts, wo_init)?
+        let tbo = bml.torch.Session.param(mut ts, bo_init)?
+        let tparams: Vec<u64> = [tew, twq, twk, twv, two, tbo]
+        let t_opt = bml.torch.AdamW { lr: 0.02, beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+        let t_state = t_opt.init(ts, tparams)
+        let cpu_ts: Vec<u64> = []
+        for step in 0..7u64 {
+            let t0 = std.perf.now_ns()
+            bml.torch.Session.zero_grad(mut ts)
+            let tt = bml.torch.Session.leaf(mut ts, targets)?
+            let tx3 = bml.torch.embedding_batch(mut ts, tew, batch, seq_len, tok_ids)?
+            let tx2 = bml.torch.reshape_nd(mut ts, tx3, bml.torch.TensorShape.d2(bt, d_model)?)?
+            let tq3 = bml.torch.reshape_nd(mut ts, bml.torch.matmul(mut ts, tx2, twq)?, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let tk3 = bml.torch.reshape_nd(mut ts, bml.torch.matmul(mut ts, tx2, twk)?, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let tv3 = bml.torch.reshape_nd(mut ts, bml.torch.matmul(mut ts, tx2, twv)?, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let tattn = bml.torch.scaled_dot_product_attention(mut ts, tq3, tk3, tv3, .Causal)?
+            let tattn2 = bml.torch.reshape_nd(mut ts, tattn, bml.torch.TensorShape.d2(bt, d_model)?)?
+            let tlog = bml.torch.add(mut ts, bml.torch.matmul(mut ts, tattn2, two)?, tbo)?
+            let tloss = bml.torch.cross_entropy_logits(mut ts, tlog, tt)?
+            bml.torch.Session.backward(mut ts, tloss)?
+            bml.torch.AdamW.step(t_opt, mut ts, tparams, mut t_state)?
+            let dt = std.perf.now_ns() - t0
+            if step >= 2u64 { cpu_ts.push(dt) }
+        }
+        push_row(mut json, false, "gpu_autograd_zero_pcie", "cpu_pure", shape, "sdpa_causal_f32", compute_stats(2, mut cpu_ts, 0.0, 0.0, 0.0))
+    }
+
+    (first, cnn_h2d, cnn_d2h, sdpa_h2d, sdpa_d2h)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, bml.gpu.LiveCuda } {
         let rc = try {
             let args = std.os.args()
             let out_path = "artifacts/gpu-benchmarks-raw.json"
+            let fast_mode = false
             for idx in 0..args.len() {
-                if args[idx].ends_with(".json") {
+                if args[idx] == "--fast" {
+                    fast_mode = true
+                } else if args[idx].ends_with(".json") {
                     out_path = args[idx].clone()
                 }
             }
@@ -1260,6 +1531,41 @@ pub fn main() -> u8 {
             let s = bml.gpu.Session.new()?
             defer bml.gpu.Session.close(move s)
 
+            let rows_json = ""
+            let first = true
+            first = bench_gemm_size(mut s, mut rows_json, first, 256, "f32", true, false, 3, 15, 3, 15, 5, 30)?
+            first = bench_gemm_size(mut s, mut rows_json, first, 256, "f32_exact", true, true, 3, 15, 3, 15, 5, 30)?
+            first = bench_gemm_size(mut s, mut rows_json, first, 256, "f64", false, false, 3, 15, 3, 15, 5, 30)?
+
+            first = bench_gemm_size(mut s, mut rows_json, first, 512, "f32", true, false, 2, 10, 2, 15, 5, 30)?
+            first = bench_gemm_size(mut s, mut rows_json, first, 512, "f32_exact", true, true, 2, 10, 2, 15, 5, 30)?
+            first = bench_gemm_size(mut s, mut rows_json, first, 512, "f64", false, false, 2, 10, 2, 15, 5, 30)?
+
+            if !fast_mode {
+                first = bench_gemm_size(mut s, mut rows_json, first, 1024, "f32", true, false, 1, 5, 2, 10, 5, 30)?
+                first = bench_gemm_size(mut s, mut rows_json, first, 1024, "f32_exact", true, true, 1, 5, 2, 10, 5, 30)?
+                first = bench_gemm_size(mut s, mut rows_json, first, 1024, "f64", false, false, 1, 5, 2, 10, 5, 30)?
+
+                first = bench_gemm_size(mut s, mut rows_json, first, 2048, "f32", true, false, 1, 5, 2, 5, 5, 30)?
+                first = bench_gemm_size(mut s, mut rows_json, first, 2048, "f32_exact", true, true, 1, 5, 2, 5, 5, 30)?
+                first = bench_gemm_size(mut s, mut rows_json, first, 2048, "f64", false, false, 1, 5, 2, 5, 5, 30)?
+
+                bench_gemm_tc_size(mut s, mut rows_json, 512, has_sm89)?
+                bench_gemm_tc_size(mut s, mut rows_json, 1024, has_sm89)?
+                bench_gemm_tc_size(mut s, mut rows_json, 2048, has_sm89)?
+                bench_gemm_tc_size(mut s, mut rows_json, 4096, has_sm89)?
+
+                bench_mlp_suite(mut s, mut rows_json, "mlp_infer", 256, 512, 512, 256, 10, 0.05, 9100, 2, 10, true, has_sm89)?
+                bench_mlp_suite(mut s, mut rows_json, "mlp_large", 2048, 2048, 2048, 2048, 64, 0.03, 9500, 1, 5, false, has_sm89)?
+                bench_blood_nvptx_suite(mut s, mut rows_json, has_sm89)?
+            } else {
+                bench_mlp_suite(mut s, mut rows_json, "mlp_infer", 256, 512, 512, 256, 10, 0.05, 9100, 1, 3, true, has_sm89)?
+            }
+
+            let (_, cnn_h2d, cnn_d2h, sdpa_h2d, sdpa_d2h) = bench_gpu_autograd_zero_pcie(mut rows_json, first)?
+            let pci_total = cnn_h2d + cnn_d2h + sdpa_h2d + sdpa_d2h
+            let zpcie_pass = pci_total == 0u64
+
             let json = "{\n"
             json.push("  \"schema\": \"bml.gpu_benchmarks.v2\",\n")
             json.push("  \"cuda_device\": \"${info.device_name}\",\n")
@@ -1267,37 +1573,17 @@ pub fn main() -> u8 {
             json.push("  \"cuda_compute_cap\": \"${info.compute_major}.${info.compute_minor}\",\n")
             json.push("  \"cuda_sm_count\": ${info.sm_count},\n")
             json.push("  \"cuda_total_mem_bytes\": ${info.total_mem_bytes},\n")
+            json.push("  \"pci_step_transfers\": ${pci_total},\n")
+            json.push("  \"zero_pcie_steps\": {\"pass\": ${zpcie_pass}, \"cnn_h2d\": ${cnn_h2d}, \"cnn_d2h\": ${cnn_d2h}, \"sdpa_h2d\": ${sdpa_h2d}, \"sdpa_d2h\": ${sdpa_d2h}},\n")
             json.push("  \"results\": [\n")
-
-            let first = true
-            first = bench_gemm_size(mut s, mut json, first, 256, "f32", true, false, 3, 15, 3, 15, 5, 30)?
-            first = bench_gemm_size(mut s, mut json, first, 256, "f32_exact", true, true, 3, 15, 3, 15, 5, 30)?
-            first = bench_gemm_size(mut s, mut json, first, 256, "f64", false, false, 3, 15, 3, 15, 5, 30)?
-
-            first = bench_gemm_size(mut s, mut json, first, 512, "f32", true, false, 2, 10, 2, 15, 5, 30)?
-            first = bench_gemm_size(mut s, mut json, first, 512, "f32_exact", true, true, 2, 10, 2, 15, 5, 30)?
-            first = bench_gemm_size(mut s, mut json, first, 512, "f64", false, false, 2, 10, 2, 15, 5, 30)?
-
-            first = bench_gemm_size(mut s, mut json, first, 1024, "f32", true, false, 1, 5, 2, 10, 5, 30)?
-            first = bench_gemm_size(mut s, mut json, first, 1024, "f32_exact", true, true, 1, 5, 2, 10, 5, 30)?
-            first = bench_gemm_size(mut s, mut json, first, 1024, "f64", false, false, 1, 5, 2, 10, 5, 30)?
-
-            first = bench_gemm_size(mut s, mut json, first, 2048, "f32", true, false, 1, 5, 2, 5, 5, 30)?
-            first = bench_gemm_size(mut s, mut json, first, 2048, "f32_exact", true, true, 1, 5, 2, 5, 5, 30)?
-            first = bench_gemm_size(mut s, mut json, first, 2048, "f64", false, false, 1, 5, 2, 5, 5, 30)?
-
-            bench_gemm_tc_size(mut s, mut json, 512, has_sm89)?
-            bench_gemm_tc_size(mut s, mut json, 1024, has_sm89)?
-            bench_gemm_tc_size(mut s, mut json, 2048, has_sm89)?
-            bench_gemm_tc_size(mut s, mut json, 4096, has_sm89)?
-
-            bench_mlp_suite(mut s, mut json, "mlp_infer", 256, 512, 512, 256, 10, 0.05, 9100, 2, 10, true, has_sm89)?
-            bench_mlp_suite(mut s, mut json, "mlp_large", 2048, 2048, 2048, 2048, 64, 0.03, 9500, 1, 5, false, has_sm89)?
-            bench_blood_nvptx_suite(mut s, mut json, has_sm89)?
-
+            json.push(rows_json)
             json.push("\n  ]\n}\n")
             std.sys.Fs.write(out_path, std.bytes.of_str(json))?
-            std.sys.Stdio.write_out(std.bytes.of_str(json))?
+            if !zpcie_pass {
+                std.sys.Stdio.write_out(std.bytes.of_str("FAIL: GPU training step performed ${pci_total} PCIe transfers (expected 0)\n"))?
+                return 1u8
+            }
+            std.sys.Stdio.write_out(std.bytes.of_str("wrote GPU benchmark receipt to ${out_path} (pci_step_transfers=${pci_total})\n"))?
             0u8
         } catch {
             std.sys.IoError { .. } => {
@@ -1335,7 +1621,11 @@ echo "[1/2] Fetch dependencies and build release GPU benchmark binary (--release
 )
 
 echo "[2/2] Run GPU scaling & Tensor Core benchmarks -> artifacts/gpu-benchmarks-raw.json"
-BLOOD_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 "$ws/bml-gpubench" "$root/artifacts/gpu-benchmarks-raw.json"
+fast_arg=()
+if [ "${GPU_BENCH_FAST:-0}" = "1" ]; then
+  fast_arg=(--fast)
+fi
+BLOOD_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 "$ws/bml-gpubench" "${fast_arg[@]}" "$root/artifacts/gpu-benchmarks-raw.json"
 python3 - "$root/artifacts/gpu-benchmarks-raw.json" "$("$blood" --version)" <<'PY'
 import datetime, json, os, pathlib, platform, subprocess, sys
 p = pathlib.Path(sys.argv[1])

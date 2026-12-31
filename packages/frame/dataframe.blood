@@ -306,7 +306,7 @@ pub fn DataFrame.filter(df: DataFrame, mask: bml.array.Vector) -> DataFrame fail
 }
 
 /// Keep rows whose Bool column mask is true. A null mask entry counts as false.
-/// The mask must be a Bool column with the same row count as `df`.
+/// Uses `bitmap.Roaring64` (`Column.true_bitmap` + `DataFrame.filter_bitmap`).
 pub fn DataFrame.filter_column(df: DataFrame, mask: Column) -> DataFrame fails { bml.core.Error } {
     if mask.dtype() != .Bool {
         fail bml.core.Error.InvalidConfig { code: ERR_DTYPE }
@@ -314,13 +314,8 @@ pub fn DataFrame.filter_column(df: DataFrame, mask: Column) -> DataFrame fails {
     if mask.len() != df.nrows {
         fail bml.core.Error.DimensionMismatch { lhs: df.nrows, rhs: mask.len() }
     }
-    let keep: Vec<u64> = []
-    for i in 0..df.nrows {
-        if !mask.is_null(i)? {
-            if mask.get_bool(i)? { keep.push(i) }
-        }
-    }
-    DataFrame.take(df, keep)?
+    let keep = mask.true_bitmap()?
+    df.filter_bitmap(keep)?
 }
 
 /// Build an f64 array (nrows x names.len()) from numeric columns in the given
@@ -363,6 +358,55 @@ pub fn DataFrame.to_array(df: DataFrame, names: [str]) -> bml.array.Array fails 
         }
     }
     bml.array.Array.from_vec_f64(df.nrows, k, move values)?
+}
+
+/// Build an `f64` array (`nrows x names.len()`) from numeric columns in the given
+/// order, emitting `NaN` for missing cells (`is_null`) so downstream `NaN`-tolerant
+/// estimators (`HistGradientBoosting`, tree splitters) consume `DataFrame`s directly.
+/// Non-numeric columns fail `ERR_NON_NUMERIC`, duplicate names `ERR_DUPLICATE_COLUMN`,
+/// absent names `ERR_COLUMN_NOT_FOUND`, and `+-Inf` values `NonFinite { index }`.
+pub fn DataFrame.to_array_allow_missing(df: DataFrame, names: [str]) -> bml.array.Array fails { bml.core.Error } {
+    for i in 0..names.len() {
+        for j in 0..i {
+            if names[i] == names[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+        }
+    }
+    let col_idxs = std.Vec.with_capacity<u64>(names.len())
+    for name in names {
+        match df_find_col(df, name) {
+            .Some(idx) => {
+                if !df.cols[idx].is_numeric() {
+                    fail bml.core.Error.InvalidConfig { code: ERR_NON_NUMERIC }
+                }
+                col_idxs.push(idx)
+            }
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+        }
+    }
+    let k = names.len()
+    let values = std.Vec.with_capacity<f64>(df.nrows * k)
+    for i in 0..df.nrows {
+        for j in 0..k {
+            let cidx = col_idxs[j]
+            if df.cols[cidx].is_null(i)? {
+                values.push(std.f64.NAN)
+            } else {
+                let x = df.cols[cidx].get_number(i)?
+                if x == std.f64.INFINITY || x == std.f64.NEG_INFINITY {
+                    fail bml.core.Error.NonFinite { index: i * k + j }
+                }
+                values.push(x)
+            }
+        }
+    }
+    bml.array.Array.from_vec_f64(df.nrows, k, move values)?
+}
+
+/// Free-function alias of `DataFrame.to_array_allow_missing`.
+pub fn to_array_allow_missing(df: DataFrame, names: [str]) -> bml.array.Array fails { bml.core.Error } {
+    df.to_array_allow_missing(names)?
 }
 
 /// Deterministic debug summary: `DataFrame(rows=N, cols=K)[name: DType, ...]`.

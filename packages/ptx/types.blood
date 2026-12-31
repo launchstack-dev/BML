@@ -197,14 +197,14 @@ pub fn CmpOp.ptx_name(op: CmpOp) -> str {
 
 @derive(Copy, Eq, Show)
 pub enum RoundMode {
-    None
+    Implicit
     Rn
     Rz
 }
 
 pub fn RoundMode.ptx_suffix(rm: RoundMode) -> str {
     match rm {
-        .None => "",
+        .Implicit => "",
         .Rn => ".rn",
         .Rz => ".rz",
     }
@@ -215,9 +215,11 @@ pub enum BinKind {
     Add
     Sub
     MulLo
+    MulHi
     MulWide
     Mul
     Div
+    Rem
     And
     Or
     Xor
@@ -232,9 +234,11 @@ pub fn BinKind.ptx_name(k: BinKind) -> str {
         .Add => "add",
         .Sub => "sub",
         .MulLo => "mul.lo",
+        .MulHi => "mul.hi",
         .MulWide => "mul.wide",
         .Mul => "mul",
         .Div => "div",
+        .Rem => "rem",
         .And => "and",
         .Or => "or",
         .Xor => "xor",

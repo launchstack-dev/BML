@@ -28,11 +28,59 @@ pub fn quantile(v: bml.array.Vector, q: f64) -> f64 fails { bml.core.Error } {
     if !std.f64.is_finite(q) || q < 0.0 || q > 1.0 {
         fail bml.core.Error.InvalidConfig { code: 301 }
     }
-    let xs = sorted_f64(v)
     let pos = q * (n - 1).to_f64()
     let lo = pos.floor().to_u64()
     let hi = pos.ceil().to_u64()
+    let xs = v.to_f64_vec()
+    // Keep the original sort order for unordered comparisons and signed-zero ties.
+    let budget = 8 * n
+    for i in 0..n {
+        if !std.f64.is_finite(xs[i]) || (xs[i] == 0.0 && xs[i].to_bits() != 0) {
+            budget = 0
+            break
+        }
+    }
+
+    // Three-way partition around a sample value. Only the interval containing
+    // lo needs more work. Bound total scans even for adversarial pivot choices.
+    let left = 0u64
+    let right = n
+    while right - left > 1 {
+        let width = right - left
+        if width > budget {
+            xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            if lo == hi { return xs[lo] }
+            return xs[lo] + (pos - lo.to_f64()) * (xs[hi] - xs[lo])
+        }
+        budget -= width
+        let pivot = xs[left + width / 2]
+        let lt = left
+        let i = left
+        let gt = right
+        while i < gt {
+            let x = xs[i]
+            if x < pivot {
+                xs[i] = xs[lt]
+                xs[lt] = x
+                lt += 1
+                i += 1
+            } else if x > pivot {
+                gt -= 1
+                xs[i] = xs[gt]
+                xs[gt] = x
+            } else {
+                i += 1
+            }
+        }
+        if lo < lt { right = lt }
+        else if lo >= gt { left = gt }
+        else { break }
+    }
     if lo == hi { return xs[lo] }
+    // The adjacent upper rank is the smallest value in the remaining suffix.
+    for i in hi + 1..n {
+        if xs[i] < xs[hi] { xs[hi] = xs[i] }
+    }
     let frac = pos - lo.to_f64()
     xs[lo] + frac * (xs[hi] - xs[lo])
 }
@@ -64,13 +112,23 @@ pub fn describe(v: bml.array.Vector, ddof: u64) -> Description fails { bml.core.
 pub fn covariance(x: bml.array.Vector, y: bml.array.Vector, ddof: u64) -> f64 fails { bml.core.Error } {
     if x.len() != y.len() { fail bml.core.Error.DimensionMismatch { lhs: x.len(), rhs: y.len() } }
     if x.len() <= ddof { fail bml.core.Error.EmptyInput }
+    let n = x.len()
     let mx = x.mean()?
     let my = y.mean()?
     let acc: f64 = 0.0
-    for i in 0..x.len() {
-        acc += ((x.get(i)?) - mx) * ((y.get(i)?) - my)
+    let rx: f64 = 0.0
+    let ry: f64 = 0.0
+    for i in 0..n {
+        let dx = (x.get(i)?) - mx
+        let dy = (y.get(i)?) - my
+        rx += dx
+        ry += dy
+        acc += dx * dy
     }
-    acc / (x.len() - ddof).to_f64()
+    if std.f64.is_finite(acc) {
+        acc -= (rx / n.to_f64()) * ry
+    }
+    acc / (n - ddof).to_f64()
 }
 
 /// Pearson correlation coefficient. Returns NaN when either input has zero variance.
@@ -80,7 +138,8 @@ pub fn correlation(x: bml.array.Vector, y: bml.array.Vector) -> f64 fails { bml.
     let cov = covariance(x, y, 0)?
     let denom = (vx * vy).sqrt()
     if denom == 0.0 { return std.f64.NAN }
-    cov / denom
+    let r = cov / denom
+    if r > 1.0 { 1.0 } else if r < -1.0 { -1.0 } else { r }
 }
 
 /// Column-wise z-score: (x - mean) / std with population std; zero-variance columns map to 0.
@@ -123,4 +182,7 @@ test "describe, covariance and correlation" {
     let flat = bml.array.Vector.from_f64([3.0, 3.0, 3.0])
     assert zscore(flat)?.sum() == 0.0
     assert std.f64.is_nan(correlation(flat, x)?)
+    let hi = bml.array.Vector.from_f64([1e16, 1e16 + 2.0])
+    assert covariance(hi, hi, 0)? == 1.0
+    assert correlation(hi, hi)? == 1.0
 }

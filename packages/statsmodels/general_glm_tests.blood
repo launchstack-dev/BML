@@ -77,3 +77,34 @@ test "negative binomial fixed alpha and moment alpha" {
     let bad_alpha = try { NegativeBinomial { add_intercept: true, max_iter: 10, tol: 1.0e-9, alpha: -1.0 }.fit(x, y)?; false } catch { bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA_NB } => true, err => fail err }
     assert bad_alpha
 }
+
+
+test "Armijo step-halving handles quasi-separated and complete-separated GLMs without NaN explosions" {
+    // Classic Albert & Anderson (1984) quasi-complete separation:
+    // tie at x = 0 (one y = 0, one y = 1), exact optimal deviance = 4 * ln(2) = 2.772588722239781, llf = -2 * ln(2).
+    let x_qs = bml.array.Array.from_f64(8, 1, [-3.0, -2.0, -1.0, 0.0, 0.0, 1.0, 2.0, 3.0])?
+    let y_qs = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0])
+    let r_qs = Logit { max_iter: 100, tol: 1.0e-9 }.fit(x_qs, y_qs)?
+    assert r_qs.converged()
+    assert std.f64.is_finite(r_qs.params().get(0)?) && r_qs.params().get(0)?.abs() < 1.0e-6
+    assert std.f64.is_finite(r_qs.params().get(1)?) && r_qs.params().get(1)? > 10.0
+    assert (r_qs.llf() - (-2.0 * (2.0f64).ln())).abs() < 1.0e-6
+    assert (r_qs.deviance() - (4.0 * (2.0f64).ln())).abs() < 1.0e-6
+    assert std.f64.is_finite(r_qs.bse().get(0)?) && (r_qs.bse().get(0)? - (2.0f64).sqrt()).abs() < 1.0e-4
+
+    // Complete separation (x < 0 -> y = 0, x > 0 -> y = 1): either converges cleanly in deviance -> 0
+    // or fails NoConvergence cleanly when max_iter is small, NEVER producing NaN parameters/llf!
+    let x_cs = bml.array.Array.from_f64(6, 1, [-3.0, -2.0, -1.0, 1.0, 2.0, 3.0])?
+    let y_cs = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+    let r_cs = Glm { family: .Binomial, link: .Logit, max_iter: 100, tol: 1.0e-9 }.fit(x_cs, y_cs)?
+    assert r_cs.converged()
+    assert std.f64.is_finite(r_cs.params().get(1)?) && r_cs.params().get(1)? > 12.0
+    assert std.f64.is_finite(r_cs.deviance()) && r_cs.deviance() < 1.0e-6
+
+    // Steep exponential Poisson dataset that overshoots exp(30) without Armijo step-halving:
+    let x_p = bml.array.Array.from_f64(7, 1, [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 10.0])?
+    let y_p = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0, 2.0, 5.0, 1200.0])
+    let r_p = Poisson { max_iter: 150, tol: 1.0e-9 }.fit(x_p, y_p)?
+    assert r_p.converged()
+    assert std.f64.is_finite(r_p.llf()) && std.f64.is_finite(r_p.deviance())
+}

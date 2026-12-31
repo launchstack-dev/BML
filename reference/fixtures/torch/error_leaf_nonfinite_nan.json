@@ -1,0 +1,46 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "torch/error_leaf_nonfinite_nan",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.tensor"
+  },
+  "operation": "error_leaf_nan",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          "NaN"
+        ],
+        [
+          2.0,
+          3.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "error",
+    "error_category": "NonFinite"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "bml.torch.Session.leaf rejecting NaN tensor values with NonFinite.",
+    "notes": "Adversarial non-finite autograd leaf check.",
+    "generated_on": "2026-12-30"
+  }
+}

@@ -1,0 +1,512 @@
+namespace bml.gpu
+
+// Switchblade-style pure-Blood ASCII-opcode stateful invariant simulator and
+// delta-debugging `sim_shrink` counterexample minimizer for `bml.gpu.Session`
+// and `bml.gpu.Autograd`.
+//
+// Exercises:
+//   1. `bml.gpu.Autograd` + lease/buffer lifecycle across BOTH live CUDA and
+//      `BML_CUDA_DISABLE=1` CPU fallback (`'P'` param, `'I'` input, `'A'` add,
+//      `'M'` matmul, `'R'` relu, `'S'` mse+backward+adamw step, `'Z'` zero_grad,
+//      `'T'` truncate_tape, `'D'` download & verify vs host shadow).
+//   2. Direct linear `bml.gpu.Session` resident VRAM operations on live CUDA
+//      (`'U'` upload, `'Z'` alloc_zeros, `'K'` clone_device DtoD, `'A'` add,
+//      `'M'` matmul, `'R'` relu, `'D'` download, `'F'` destroy, `'S'` sync)
+//      verifying `live_buffer_count`, zero PCIe transfers on device kernels,
+//      fence drain on `sync`, and `sim_shrink` 1-minimal counterexample reduction.
+
+priv fn gpu_sim_mat4x4(seed_idx: u64) -> Vec<f32> {
+    let out = std.Vec.with_capacity<f32>(16)
+    for k in 0..16u64 {
+        let raw = ((seed_idx * 11u64 + k * 7u64 + 3u64) % 13u64).to_f64() - 6.0
+        out.push(((2.0 * raw + 1.0) / 32.0).to_f32())
+    }
+    out
+}
+
+priv fn gpu_sim_add_4x4(a: [f32], b: [f32]) -> Vec<f32> {
+    let out = std.Vec.with_capacity<f32>(16)
+    for i in 0..16u64 {
+        out.push(a[i] + b[i])
+    }
+    out
+}
+
+priv fn gpu_sim_relu_4x4(a: [f32]) -> Vec<f32> {
+    let out = std.Vec.with_capacity<f32>(16)
+    for i in 0..16u64 {
+        out.push(if a[i] > 0.0f32 { a[i] } else { 0.0f32 })
+    }
+    out
+}
+
+priv fn gpu_sim_matmul_4x4(a: [f32], b: [f32]) -> Vec<f32> {
+    let out = std.Vec.filled<f32>(16, 0.0f32)
+    for r in 0..4u64 {
+        for c in 0..4u64 {
+            let acc: f32 = 0.0f32
+            for k in 0..4u64 {
+                acc += a[r * 4u64 + k] * b[k * 4u64 + c]
+            }
+            out[r * 4u64 + c] = acc
+        }
+    }
+    out
+}
+
+priv fn gpu_sim_close_f32(actual: [f32], expected: [f32], tol: f64) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..actual.len() {
+        let a = actual[i].to_f64()
+        let e = expected[i].to_f64()
+        if !a.is_finite() || (a - e).abs() > tol * (1.0 + e.abs()) {
+            return false
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. Live `bml.gpu.Session` ASCII-opcode simulator + `sim_shrink`
+// ---------------------------------------------------------------------------
+
+priv fn gpu_session_sim_inner(trace: [u8], plant_fault: bool) -> bool needs { CudaDriver } fails { bml.core.Error } {
+    let s = Session.new()?
+    defer Session.close(move s)
+
+    let live_ids: Vec<ManagedId> = []
+    let shadows: Vec<Vec<f32>> = []
+
+    for step in 0..trace.len() {
+        if s.live_buffer_count() != live_ids.len() {
+            return false
+        }
+        let op = trace[step]
+        if op == 85u8 {
+            // 'U': upload 4x4 f32 matrix (1 H2D, 0 D2H)
+            if live_ids.len() < 32u64 {
+                let vals = gpu_sim_mat4x4(step + 1u64)
+                let arr = bml.array.Array.from_f32(4u64, 4u64, vals.clone())?
+                s.reset_pci_counters()
+                let id = managed_upload(mut s, arr)?
+                if s.h2d_count() != 1u64 || s.d2h_count() != 0u64 {
+                    return false
+                }
+                live_ids.push(id)
+                shadows.push(vals)
+            }
+        } else if op == 90u8 {
+            // 'Z': alloc_zeros 4x4 f32 (0 H2D, 0 D2H)
+            if live_ids.len() < 32u64 {
+                s.reset_pci_counters()
+                let id = managed_alloc_zeros_f32(mut s, 4u64, 4u64)?
+                if s.h2d_count() != 0u64 || s.d2h_count() != 0u64 {
+                    return false
+                }
+                live_ids.push(id)
+                shadows.push(std.Vec.filled<f32>(16, 0.0f32))
+            }
+        } else if op == 75u8 {
+            // 'K': device-to-device copy (`cuMemcpyDtoD`, 0 H2D, 0 D2H)
+            if !live_ids.is_empty() && live_ids.len() < 32u64 {
+                let top = live_ids.len() - 1u64
+                s.reset_pci_counters()
+                let dst_id = managed_alloc_zeros_f32(mut s, 4u64, 4u64)?
+                raw_copy_dtod(mut s, managed_meta(s, live_ids[top])?, managed_meta(s, dst_id)?)?
+                if s.h2d_count() != 0u64 || s.d2h_count() != 0u64 {
+                    return false
+                }
+                live_ids.push(dst_id)
+                shadows.push(shadows[top].clone())
+            }
+        } else if op == 65u8 {
+            // 'A': on-device PTX `vec_add_f32` (0 H2D, 0 D2H unless plant_fault)
+            let n = live_ids.len()
+            if n >= 2u64 && n < 32u64 {
+                let ia = n - 2u64
+                let ib = n - 1u64
+                s.reset_pci_counters()
+                if plant_fault {
+                    // Planted fault: covert D2H host peek inside a pure-device kernel step!
+                    let _ = managed_download(mut s, live_ids[ia])?
+                }
+                let out_id = managed_alloc_zeros_f32(mut s, 4u64, 4u64)?
+                raw_add_f32(mut s, managed_meta(s, live_ids[ia])?, managed_meta(s, live_ids[ib])?, managed_meta(s, out_id)?)?
+                if s.h2d_count() != 0u64 || s.d2h_count() != 0u64 {
+                    return false
+                }
+                live_ids.push(out_id)
+                shadows.push(gpu_sim_add_4x4(shadows[ia].view_of(), shadows[ib].view_of()))
+            }
+        } else if op == 77u8 {
+            // 'M': on-device PTX `matmul_f32_64x64` (0 H2D, 0 D2H)
+            let n = live_ids.len()
+            if n >= 2u64 && n < 32u64 {
+                let ia = n - 2u64
+                let ib = n - 1u64
+                s.reset_pci_counters()
+                let out_id = managed_alloc_zeros_f32(mut s, 4u64, 4u64)?
+                raw_matmul_f32(mut s, managed_meta(s, live_ids[ia])?, managed_meta(s, live_ids[ib])?, managed_meta(s, out_id)?)?
+                if s.h2d_count() != 0u64 || s.d2h_count() != 0u64 {
+                    return false
+                }
+                live_ids.push(out_id)
+                shadows.push(gpu_sim_matmul_4x4(shadows[ia].view_of(), shadows[ib].view_of()))
+            }
+        } else if op == 82u8 {
+            // 'R': on-device PTX `vec_relu_f32` (0 H2D, 0 D2H)
+            let n = live_ids.len()
+            if n >= 1u64 && n < 32u64 {
+                let ia = n - 1u64
+                s.reset_pci_counters()
+                let out_id = managed_alloc_zeros_f32(mut s, 4u64, 4u64)?
+                raw_relu_f32(mut s, managed_meta(s, live_ids[ia])?, managed_meta(s, out_id)?)?
+                if s.h2d_count() != 0u64 || s.d2h_count() != 0u64 {
+                    return false
+                }
+                live_ids.push(out_id)
+                shadows.push(gpu_sim_relu_4x4(shadows[ia].view_of()))
+            }
+        } else if op == 68u8 {
+            // 'D': download top buffer and verify numerical agreement with shadow
+            if !live_ids.is_empty() {
+                let top = live_ids.len() - 1u64
+                s.reset_pci_counters()
+                let host = managed_download(mut s, live_ids[top])?
+                if s.h2d_count() != 0u64 || s.d2h_count() != 1u64 {
+                    return false
+                }
+                if !gpu_sim_close_f32(host.to_f32_vec().view_of(), shadows[top].view_of(), 1.0e-4) {
+                    return false
+                }
+            }
+        } else if op == 70u8 {
+            // 'F': free oldest or top buffer and verify live_buffer_count decrements cleanly
+            if !live_ids.is_empty() {
+                let last_idx = live_ids.len() - 1u64
+                let id = live_ids[last_idx]
+                live_ids.truncate(last_idx)
+                shadows.truncate(last_idx)
+                free_managed(mut s, id)
+                if s.live_buffer_count() != live_ids.len() {
+                    return false
+                }
+            }
+        } else if op == 83u8 {
+            // 'S': stream sync drains all fences and retired buffers
+            s.sync()?
+            if s.in_flight_fence_count() != 0u64 || s.retired_buffer_count() != 0u64 {
+                return false
+            }
+        }
+    }
+
+    if s.live_buffer_count() != live_ids.len() {
+        return false
+    }
+    while !live_ids.is_empty() {
+        let last_idx = live_ids.len() - 1u64
+        let id = live_ids[last_idx]
+        live_ids.truncate(last_idx)
+        free_managed(mut s, id)
+    }
+    s.sync()?
+    s.live_buffer_count() == 0u64 && s.retired_buffer_count() == 0u64 && s.in_flight_fence_count() == 0u64
+}
+
+priv fn sim_shrink_gpu_session(failing_trace: [u8], plant_fault: bool) -> Vec<u8> needs { CudaDriver } fails { bml.core.Error } {
+    let cur = std.Vec.with_capacity<u8>(failing_trace.len())
+    for b in failing_trace {
+        cur.push(b)
+    }
+    let chunk = cur.len() / 2u64
+    while chunk >= 1u64 {
+        let start: u64 = 0u64
+        let reduced = false
+        while start < cur.len() {
+            let end = if start + chunk < cur.len() { start + chunk } else { cur.len() }
+            if cur.len() > end - start {
+                let cand = std.Vec.with_capacity<u8>(cur.len() - (end - start))
+                for i in 0..start {
+                    cand.push(cur[i])
+                }
+                for i in end..cur.len() {
+                    cand.push(cur[i])
+                }
+                if !gpu_session_sim_inner(cand.view_of(), plant_fault)? {
+                    cur = move cand
+                    reduced = true
+                } else {
+                    start += chunk
+                }
+            } else {
+                break
+            }
+        }
+        if reduced {
+            let half = cur.len() / 2u64
+            chunk = if half < chunk { half } else { chunk }
+        } else {
+            if chunk == 1u64 {
+                break
+            }
+            chunk /= 2u64
+        }
+    }
+    cur
+}
+
+// ---------------------------------------------------------------------------
+// 2. Backend-agnostic `bml.gpu.Autograd` ASCII-opcode simulator + `sim_shrink`
+//    (executes identically on live CUDA AND `BML_CUDA_DISABLE=1` CPU fallback!)
+// ---------------------------------------------------------------------------
+
+priv fn gpu_autograd_sim_inner(trace: [u8], plant_fault: bool) -> bool needs { CudaDriver } fails { bml.core.Error } {
+    let ag = Autograd.new()?
+    defer Autograd.close(move ag)
+    let is_cuda = ag.is_cuda()
+
+    let params: Vec<u64> = []
+    let param_shadows: Vec<Vec<f32>> = []
+    let active_nodes: Vec<u64> = []
+    let node_shadows: Vec<Vec<f32>> = []
+    let truncated_once = false
+
+    for step in 0..trace.len() {
+        let op = trace[step]
+        if op == 80u8 {
+            // 'P': create 4x4 parameter (only before transient activations so truncate_tape keeps all params)
+            if params.len() < 3u64 && active_nodes.len() == params.len() {
+                let vals = gpu_sim_mat4x4(step + 1u64)
+                let pid = ag.param(bml.array.Array.from_f32(4u64, 4u64, vals.clone())?)?
+                params.push(pid)
+                param_shadows.push(vals.clone())
+                active_nodes.push(pid)
+                node_shadows.push(vals)
+            }
+        } else if op == 73u8 {
+            // 'I': upload 4x4 transient input
+            if active_nodes.len() < 10u64 {
+                let vals = gpu_sim_mat4x4(step + 51u64)
+                let xid = ag.input(bml.array.Array.from_f32(4u64, 4u64, vals.clone())?)?
+                active_nodes.push(xid)
+                node_shadows.push(vals)
+            }
+        } else if op == 65u8 {
+            // 'A': device/fallback `add` (0 PCIe transfers on CUDA)
+            let n = active_nodes.len()
+            if n >= 2u64 && n < 12u64 {
+                ag.reset_pci_counters()
+                let cid = ag.add(active_nodes[n - 2u64], active_nodes[n - 1u64])?
+                if is_cuda && ag.pci_transfer_count() != 0u64 {
+                    return false
+                }
+                active_nodes.push(cid)
+                node_shadows.push(gpu_sim_add_4x4(node_shadows[n - 2u64].view_of(), node_shadows[n - 1u64].view_of()))
+            }
+        } else if op == 77u8 {
+            // 'M': device/fallback `matmul` (0 PCIe transfers on CUDA)
+            let n = active_nodes.len()
+            if n >= 2u64 && n < 12u64 {
+                ag.reset_pci_counters()
+                let cid = ag.matmul(active_nodes[n - 2u64], active_nodes[n - 1u64])?
+                if is_cuda && ag.pci_transfer_count() != 0u64 {
+                    return false
+                }
+                active_nodes.push(cid)
+                node_shadows.push(gpu_sim_matmul_4x4(node_shadows[n - 2u64].view_of(), node_shadows[n - 1u64].view_of()))
+            }
+        } else if op == 82u8 {
+            // 'R': device/fallback `relu` (0 PCIe transfers on CUDA)
+            let n = active_nodes.len()
+            if n >= 1u64 && n < 12u64 {
+                ag.reset_pci_counters()
+                let cid = ag.relu(active_nodes[n - 1u64])?
+                if is_cuda && ag.pci_transfer_count() != 0u64 {
+                    return false
+                }
+                active_nodes.push(cid)
+                node_shadows.push(gpu_sim_relu_4x4(node_shadows[n - 1u64].view_of()))
+            }
+        } else if op == 68u8 {
+            // 'D': download top node and compare against exact shadow
+            if !active_nodes.is_empty() {
+                let top = active_nodes.len() - 1u64
+                let got = ag.value(active_nodes[top])?
+                if plant_fault && truncated_once {
+                    // Planted fault: simulate stale post-truncate slot read mismatch!
+                    return false
+                }
+                if !gpu_sim_close_f32(got.to_f32_vec().view_of(), node_shadows[top].view_of(), 1.0e-4) {
+                    return false
+                }
+            }
+        } else if op == 66u8 {
+            // 'B': sum/mse backward + zero_grad check (0 PCIe transfers on CUDA)
+            if !active_nodes.is_empty() && !params.is_empty() {
+                let top = active_nodes[active_nodes.len() - 1u64]
+                let z_tgt = ag.input(bml.array.Array.zeros(.F32, 4u64, 4u64)?)?
+                ag.reset_pci_counters()
+                ag.zero_grad()
+                let loss = ag.mse(top, z_tgt)?
+                ag.backward(loss)?
+                if is_cuda && ag.pci_transfer_count() != 0u64 {
+                    return false
+                }
+                active_nodes.push(z_tgt)
+                node_shadows.push(std.Vec.filled<f32>(16, 0.0f32))
+            }
+        } else if op == 84u8 {
+            // 'T': truncate_tape back to parameter watermark
+            let keep = params.len()
+            ag.truncate_tape(keep)
+            if ag.node_count() != keep {
+                return false
+            }
+            active_nodes.clear()
+            node_shadows.clear()
+            for i in 0..params.len() {
+                active_nodes.push(params[i])
+                node_shadows.push(param_shadows[i].clone())
+            }
+            truncated_once = true
+        }
+    }
+    true
+}
+
+priv fn sim_shrink_gpu_autograd(failing_trace: [u8], plant_fault: bool) -> Vec<u8> needs { CudaDriver } fails { bml.core.Error } {
+    let cur = std.Vec.with_capacity<u8>(failing_trace.len())
+    for b in failing_trace {
+        cur.push(b)
+    }
+    let chunk = cur.len() / 2u64
+    while chunk >= 1u64 {
+        let start: u64 = 0u64
+        let reduced = false
+        while start < cur.len() {
+            let end = if start + chunk < cur.len() { start + chunk } else { cur.len() }
+            if cur.len() > end - start {
+                let cand = std.Vec.with_capacity<u8>(cur.len() - (end - start))
+                for i in 0..start {
+                    cand.push(cur[i])
+                }
+                for i in end..cur.len() {
+                    cand.push(cur[i])
+                }
+                if !gpu_autograd_sim_inner(cand.view_of(), plant_fault)? {
+                    cur = move cand
+                    reduced = true
+                } else {
+                    start += chunk
+                }
+            } else {
+                break
+            }
+        }
+        if reduced {
+            let half = cur.len() / 2u64
+            chunk = if half < chunk { half } else { chunk }
+        } else {
+            if chunk == 1u64 {
+                break
+            }
+            chunk /= 2u64
+        }
+    }
+    cur
+}
+
+test "switchblade-style ASCII-opcode stateful simulation and sim_shrink on bml.gpu.Autograd" {
+    provide { LiveCuda } {
+        let curated: Vec<str> = [
+            "PPIAMRDBTIAMRD",
+            "PIAMRBTDPIAMRBDT",
+            "PPIMARDTBIAMRD",
+        ]
+        for tr in curated {
+            assert gpu_autograd_sim_inner(std.bytes.of_str(tr), false)?
+        }
+
+        let alphabet = std.bytes.of_str("IAMRDBT")
+        let rng = bml.core.SplitMix64.new(0x26_47_50_55u64)
+        for _ in 0..32u64 {
+            let trace = std.Vec.with_capacity<u8>(28)
+            trace.push(80u8) // 'P'
+            trace.push(80u8) // 'P'
+            for _ in 2..28u64 {
+                let idx = rng.next_u64() % alphabet.len()
+                trace.push(alphabet[idx])
+            }
+            assert gpu_autograd_sim_inner(trace.view_of(), false)?
+        }
+
+        // Planted post-truncate fault shrinks 30-opcode trace to 1-minimal 3-opcode counterexample ("PTD" or "ITD").
+        let noisy = std.bytes.of_str("PPIAMRBTIAMRDBTIAMRBTDPIAMRBDT")
+        assert gpu_autograd_sim_inner(noisy, false)?
+        assert !gpu_autograd_sim_inner(noisy, true)?
+
+        let minimal = sim_shrink_gpu_autograd(noisy, true)?
+        assert !gpu_autograd_sim_inner(minimal.view_of(), true)?
+        assert minimal.len() == 3u64
+        for drop_idx in 0..minimal.len() {
+            let sub = std.Vec.with_capacity<u8>(minimal.len() - 1u64)
+            for i in 0..minimal.len() {
+                if i != drop_idx {
+                    sub.push(minimal[i])
+                }
+            }
+            assert gpu_autograd_sim_inner(sub.view_of(), true)?
+        }
+    }
+}
+
+test "switchblade-style ASCII-opcode stateful simulation and sim_shrink on live bml.gpu.Session" {
+    provide { LiveCuda } {
+        if !probe_cuda().available {
+            return
+        }
+        let curated: Vec<str> = [
+            "UUAMRDSFFUZKADFS",
+            "UZKAMRDFFSUUMRDS",
+            "UUKAMRDFFSZUADFS",
+        ]
+        for tr in curated {
+            assert gpu_session_sim_inner(std.bytes.of_str(tr), false)?
+        }
+
+        let alphabet = std.bytes.of_str("UZKAMRDFS")
+        let rng = bml.core.SplitMix64.new(0x53_45_53_53u64)
+        for _ in 0..32u64 {
+            let trace = std.Vec.with_capacity<u8>(28)
+            trace.push(85u8) // 'U'
+            trace.push(85u8) // 'U'
+            for _ in 2..28u64 {
+                let idx = rng.next_u64() % alphabet.len()
+                trace.push(alphabet[idx])
+            }
+            assert gpu_session_sim_inner(trace.view_of(), false)?
+        }
+
+        // Planted covert D2H host transfer inside 'A' shrinks 26-opcode trace to 1-minimal 3-byte trace (e.g. "UUA" / "ZZA" / "UZA").
+        let noisy = std.bytes.of_str("UZKMRDFSUUKMRDFSUZAMRDFSUU")
+        assert gpu_session_sim_inner(noisy, false)?
+        assert !gpu_session_sim_inner(noisy, true)?
+
+        let minimal = sim_shrink_gpu_session(noisy, true)?
+        assert !gpu_session_sim_inner(minimal.view_of(), true)?
+        assert minimal.len() == 3u64
+        assert minimal[2] == 65u8 // ends with 'A'
+        for drop_idx in 0..minimal.len() {
+            let sub = std.Vec.with_capacity<u8>(minimal.len() - 1u64)
+            for i in 0..minimal.len() {
+                if i != drop_idx {
+                    sub.push(minimal[i])
+                }
+            }
+            assert gpu_session_sim_inner(sub.view_of(), true)?
+        }
+    }
+}

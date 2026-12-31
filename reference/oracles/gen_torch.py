@@ -1017,7 +1017,9 @@ def build() -> list[dict[str, Any]]:
 
 
 def main() -> int:
-    count = write_module_fixtures("torch", build())
+    import gen_p1_v2
+
+    count = write_module_fixtures("torch", build() + gen_p1_v2.torch_p1_fixtures())
     print(f"[torch] wrote {count} fixtures (torch {VERSION})")
     return 0
 

@@ -1,0 +1,238 @@
+namespace bml.openblas
+
+test "openblas_available and probe_openblas_path handle live SONAME and missing library cleanly" {
+    provide { Sys } {
+        // Missing library path always returns false without crashing or poisoning global state.
+        assert !probe_openblas_path(c"/nonexistent/bml_missing_libopenblas_999.so.0")
+        assert !probe_openblas_path(c"")
+
+        let avail = openblas_available()
+        if avail {
+            assert probe_openblas_path(c"libopenblas.so.0") || probe_openblas_path(c"libopenblas.so")
+        } else {
+            assert !probe_openblas_path(c"libopenblas.so.0")
+        }
+    }
+}
+
+test "OpenBlas dgemm and sgemm match SimdBlas on non-toy 65x73 x 73x59 across transpose modes" {
+    let m: u64 = 65
+    let k: u64 = 73
+    let n: u64 = 59
+    let rng = bml.core.SplitMix64.new(20260026)
+
+    let a64 = std.Vec.with_capacity<f64>(m * k)
+    let b64 = std.Vec.with_capacity<f64>(k * n)
+    let at64 = std.Vec.with_capacity<f64>(k * m)
+    let bt64 = std.Vec.with_capacity<f64>(n * k)
+    let a32 = std.Vec.with_capacity<f32>(m * k)
+    let b32 = std.Vec.with_capacity<f32>(k * n)
+    let at32 = std.Vec.with_capacity<f32>(k * m)
+    let bt32 = std.Vec.with_capacity<f32>(n * k)
+
+    for _ in 0..(m * k) {
+        let v = rng.next_f64() * 2.0 - 1.0
+        a64.push(v)
+        a32.push(v.to_f32())
+    }
+    for _ in 0..(k * n) {
+        let v = rng.next_f64() * 2.0 - 1.0
+        b64.push(v)
+        b32.push(v.to_f32())
+    }
+    for _ in 0..(k * m) {
+        let v = rng.next_f64() * 2.0 - 1.0
+        at64.push(v)
+        at32.push(v.to_f32())
+    }
+    for _ in 0..(n * k) {
+        let v = rng.next_f64() * 2.0 - 1.0
+        bt64.push(v)
+        bt32.push(v.to_f32())
+    }
+
+    // 1. Packed 65x73 x 73x59 with beta = 0.0 NaN-clearing check
+    let c64_ob = std.Vec.filled<f64>(m * n, std.f64.NAN)
+    let c64_simd = std.Vec.filled<f64>(m * n, std.f64.NAN)
+    let c32_ob = std.Vec.filled<f32>(m * n, std.f32.NAN)
+    let c32_simd = std.Vec.filled<f32>(m * n, std.f32.NAN)
+
+    provide { Sys, OpenBlas } {
+        blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, a64.view_of(), k, b64.view_of(), n, 0.0, mut c64_ob.view_of_mut(), n)?
+        blas.Blas.sgemm(.NoTrans, .NoTrans, m, n, k, 1.0f32, a32.view_of(), k, b32.view_of(), n, 0.0f32, mut c32_ob.view_of_mut(), n)?
+    }
+    provide { bml.array.SimdBlas } {
+        blas.Blas.dgemm(.NoTrans, .NoTrans, m, n, k, 1.0, a64.view_of(), k, b64.view_of(), n, 0.0, mut c64_simd.view_of_mut(), n)?
+        blas.Blas.sgemm(.NoTrans, .NoTrans, m, n, k, 1.0f32, a32.view_of(), k, b32.view_of(), n, 0.0f32, mut c32_simd.view_of_mut(), n)?
+    }
+
+    for i in 0..(m * n) {
+        assert (c64_ob[i] - c64_simd[i]).abs() <= 1e-12
+        assert (c32_ob[i] - c32_simd[i]).abs() <= 1e-5f32
+    }
+
+    // 2. Non-unit alpha & beta across (.NoTrans, .Trans), (.Trans, .NoTrans), (.Trans, .Trans)
+    let c64_acc_ob = c64_simd.clone()
+    let c64_acc_simd = c64_simd.clone()
+    let c32_acc_ob = c32_simd.clone()
+    let c32_acc_simd = c32_simd.clone()
+
+    provide { Sys, OpenBlas } {
+        blas.Blas.dgemm(.NoTrans, .Trans, m, n, k, -0.75, a64.view_of(), k, bt64.view_of(), k, 0.5, mut c64_acc_ob.view_of_mut(), n)?
+        blas.Blas.dgemm(.Trans, .NoTrans, m, n, k, 1.25, at64.view_of(), m, b64.view_of(), n, -0.25, mut c64_acc_ob.view_of_mut(), n)?
+        blas.Blas.dgemm(.Trans, .Trans, m, n, k, 0.6, at64.view_of(), m, bt64.view_of(), k, 1.1, mut c64_acc_ob.view_of_mut(), n)?
+
+        blas.Blas.sgemm(.NoTrans, .Trans, m, n, k, -0.75f32, a32.view_of(), k, bt32.view_of(), k, 0.5f32, mut c32_acc_ob.view_of_mut(), n)?
+        blas.Blas.sgemm(.Trans, .NoTrans, m, n, k, 1.25f32, at32.view_of(), m, b32.view_of(), n, -0.25f32, mut c32_acc_ob.view_of_mut(), n)?
+        blas.Blas.sgemm(.Trans, .Trans, m, n, k, 0.6f32, at32.view_of(), m, bt32.view_of(), k, 1.1f32, mut c32_acc_ob.view_of_mut(), n)?
+    }
+    provide { bml.array.SimdBlas } {
+        blas.Blas.dgemm(.NoTrans, .Trans, m, n, k, -0.75, a64.view_of(), k, bt64.view_of(), k, 0.5, mut c64_acc_simd.view_of_mut(), n)?
+        blas.Blas.dgemm(.Trans, .NoTrans, m, n, k, 1.25, at64.view_of(), m, b64.view_of(), n, -0.25, mut c64_acc_simd.view_of_mut(), n)?
+        blas.Blas.dgemm(.Trans, .Trans, m, n, k, 0.6, at64.view_of(), m, bt64.view_of(), k, 1.1, mut c64_acc_simd.view_of_mut(), n)?
+
+        blas.Blas.sgemm(.NoTrans, .Trans, m, n, k, -0.75f32, a32.view_of(), k, bt32.view_of(), k, 0.5f32, mut c32_acc_simd.view_of_mut(), n)?
+        blas.Blas.sgemm(.Trans, .NoTrans, m, n, k, 1.25f32, at32.view_of(), m, b32.view_of(), n, -0.25f32, mut c32_acc_simd.view_of_mut(), n)?
+        blas.Blas.sgemm(.Trans, .Trans, m, n, k, 0.6f32, at32.view_of(), m, bt32.view_of(), k, 1.1f32, mut c32_acc_simd.view_of_mut(), n)?
+    }
+
+    for i in 0..(m * n) {
+        assert (c64_acc_ob[i] - c64_acc_simd[i]).abs() <= 1e-12
+        assert (c32_acc_ob[i] - c32_acc_simd[i]).abs() <= 1e-5f32
+    }
+
+    // 3. Array.matmul_blas integration on 65x73 x 73x59 (F64 and F32)
+    let arr_a64 = bml.array.Array.from_f64(m, k, a64.view_of())?
+    let arr_b64 = bml.array.Array.from_f64(k, n, b64.view_of())?
+    let arr_a32 = bml.array.Array.from_f32(m, k, a32.view_of())?
+    let arr_b32 = bml.array.Array.from_f32(k, n, b32.view_of())?
+
+    let prod64_ob = provide { Sys, OpenBlas } { arr_a64.matmul_blas(arr_b64)? }
+    let prod64_simd = provide { bml.array.SimdBlas } { arr_a64.matmul_blas(arr_b64)? }
+    let prod32_ob = provide { Sys, OpenBlas } { arr_a32.matmul_blas(arr_b32)? }
+    let prod32_simd = provide { bml.array.SimdBlas } { arr_a32.matmul_blas(arr_b32)? }
+
+    assert prod64_ob.shape() == (m, n) && prod32_ob.shape() == (m, n)
+    for i in 0..(m * n) {
+        assert (prod64_ob.get_linear(i)? - prod64_simd.get_linear(i)?).abs() <= 1e-12
+        assert (prod32_ob.get_linear(i)? - prod32_simd.get_linear(i)?).abs() <= 1e-5
+    }
+}
+
+test "OpenBlas Level 1 and Level 2 operations match SimdBlas and blas.Ref including strided vectors" {
+    let m: u64 = 65
+    let n: u64 = 73
+    let lda: u64 = n + 5
+    let incx: u64 = 2
+    let incy: u64 = 3
+    let rng = bml.core.SplitMix64.new(987654321)
+
+    let a_len = (m - 1) * lda + n
+    let a64 = std.Vec.with_capacity<f64>(a_len)
+    let a32 = std.Vec.with_capacity<f32>(a_len)
+    for _ in 0..a_len {
+        let v = rng.next_f64() * 2.0 - 1.0
+        a64.push(v)
+        a32.push(v.to_f32())
+    }
+
+    let x_len = (n - 1) * incx + 1
+    let y_len = (m - 1) * incy + 1
+    let x64 = std.Vec.with_capacity<f64>(x_len)
+    let x64_b = std.Vec.with_capacity<f64>(x_len)
+    let x32 = std.Vec.with_capacity<f32>(x_len)
+    let x32_b = std.Vec.with_capacity<f32>(x_len)
+    for _ in 0..x_len {
+        let u = rng.next_f64() * 2.0 - 1.0
+        let v = rng.next_f64() * 2.0 - 1.0
+        x64.push(u)
+        x64_b.push(v)
+        x32.push(u.to_f32())
+        x32_b.push(v.to_f32())
+    }
+
+    let y64_init = std.Vec.with_capacity<f64>(y_len)
+    let y32_init = std.Vec.with_capacity<f32>(y_len)
+    for _ in 0..y_len {
+        let v = rng.next_f64() - 0.5
+        y64_init.push(v)
+        y32_init.push(v.to_f32())
+    }
+
+    let y64_ob = y64_init.clone()
+    let y64_simd = y64_init.clone()
+    let y32_ob = y32_init.clone()
+    let y32_simd = y32_init.clone()
+
+    let ax64_ob = x64_b.clone()
+    let ax64_simd = x64_b.clone()
+    let sc64_ob = x64.clone()
+    let sc64_simd = x64.clone()
+
+    let (ddot_ob, sdot_ob, dnrm_ob, snrm_ob) = provide { Sys, OpenBlas } {
+        let dd = blas.Blas.ddot(n, x64.view_of(), incx, x64_b.view_of(), incx)?
+        let sd = blas.Blas.sdot(n, x32.view_of(), incx, x32_b.view_of(), incx)?
+        let dn = blas.Blas.dnrm2(n, x64.view_of(), incx)?
+        let sn = blas.Blas.snrm2(n, x32.view_of(), incx)?
+        blas.Blas.daxpy(n, -1.35, x64.view_of(), incx, mut ax64_ob.view_of_mut(), incx)?
+        blas.Blas.dscal(n, 2.25, mut sc64_ob.view_of_mut(), incx)?
+        blas.Blas.dgemv(.NoTrans, m, n, 1.4, a64.view_of(), lda, x64.view_of(), incx, -0.6, mut y64_ob.view_of_mut(), incy)?
+        blas.Blas.sgemv(.NoTrans, m, n, 1.4f32, a32.view_of(), lda, x32.view_of(), incx, -0.6f32, mut y32_ob.view_of_mut(), incy)?
+        (dd, sd, dn, sn)
+    }
+
+    let (ddot_simd, sdot_simd, dnrm_simd, snrm_simd) = provide { bml.array.SimdBlas } {
+        let dd = blas.Blas.ddot(n, x64.view_of(), incx, x64_b.view_of(), incx)?
+        let sd = blas.Blas.sdot(n, x32.view_of(), incx, x32_b.view_of(), incx)?
+        let dn = blas.Blas.dnrm2(n, x64.view_of(), incx)?
+        let sn = blas.Blas.snrm2(n, x32.view_of(), incx)?
+        blas.Blas.daxpy(n, -1.35, x64.view_of(), incx, mut ax64_simd.view_of_mut(), incx)?
+        blas.Blas.dscal(n, 2.25, mut sc64_simd.view_of_mut(), incx)?
+        blas.Blas.dgemv(.NoTrans, m, n, 1.4, a64.view_of(), lda, x64.view_of(), incx, -0.6, mut y64_simd.view_of_mut(), incy)?
+        blas.Blas.sgemv(.NoTrans, m, n, 1.4f32, a32.view_of(), lda, x32.view_of(), incx, -0.6f32, mut y32_simd.view_of_mut(), incy)?
+        (dd, sd, dn, sn)
+    }
+
+    assert (ddot_ob - ddot_simd).abs() <= 1e-12
+    assert (sdot_ob - sdot_simd).abs() <= 1e-5f32
+    assert (dnrm_ob - dnrm_simd).abs() <= 1e-12
+    assert (snrm_ob - snrm_simd).abs() <= 1e-5f32
+
+    for i in 0..x_len {
+        assert (ax64_ob[i] - ax64_simd[i]).abs() <= 1e-12
+        assert (sc64_ob[i] - sc64_simd[i]).abs() <= 1e-12
+    }
+    for i in 0..y_len {
+        assert (y64_ob[i] - y64_simd[i]).abs() <= 1e-12
+        assert (y32_ob[i] - y32_simd[i]).abs() <= 1e-5f32
+    }
+
+    // NaN/Inf precedence and validation errors match blas.Ref
+    provide { Sys, OpenBlas } {
+        let inf_nan: Vec<f64> = [std.f64.INFINITY, std.f64.NAN]
+        assert blas.Blas.dnrm2(2, inf_nan.view_of(), 1)?.is_nan()
+        let only_inf: Vec<f64> = [3.0f64, -std.f64.INFINITY]
+        assert blas.Blas.dnrm2(2, only_inf.view_of(), 1)?.is_infinite()
+
+        let v12: Vec<f64> = [1.0f64, 2.0f64]
+        let bad_stride = try {
+            let _ = blas.Blas.ddot(2, v12.view_of(), 0, v12.view_of(), 1)?
+            false
+        } catch {
+            blas.Error.InvalidStride { inc: 0 } => true,
+            err => fail err,
+        }
+        assert bad_stride
+
+        let eye2: Vec<f64> = [1.0f64, 0.0f64, 0.0f64, 1.0f64]
+        let bad_ld = try {
+            let c_small = std.Vec.filled<f64>(4, 0.0)
+            blas.Blas.dgemm(.NoTrans, .NoTrans, 2, 2, 2, 1.0, eye2.view_of(), 1, eye2.view_of(), 2, 0.0, mut c_small.view_of_mut(), 2)?
+            false
+        } catch {
+            blas.Error.InvalidLeadingDim { .. } => true,
+            err => fail err,
+        }
+        assert bad_ld
+    }
+}

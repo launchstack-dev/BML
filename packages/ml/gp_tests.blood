@@ -1,7 +1,6 @@
 namespace bml.ml
 
 test "GaussianProcessRegressor exact interpolation, smooth uncertainty growth and prior reversion" {
-    // Smooth sin(x) training points on [-2, 2]
     let x_train = bml.array.Array.from_f64(5, 1, [-2.0, -1.0, 0.0, 1.0, 2.0])?
     let y_train = bml.array.Vector.from_f64([
         (-2.0f64).sin(),
@@ -14,16 +13,15 @@ test "GaussianProcessRegressor exact interpolation, smooth uncertainty growth an
     let gp = (GaussianProcessRegressor { length_scale: 1.2, alpha: 1e-10, normalize_y: false }).fit(x_train, y_train)?
     assert gp.log_marginal_likelihood().is_finite()
     assert gp.score(x_train, y_train)? > 0.999999
+    assert gp.signal_variance() == 1.0 && gp.sigma_f() == 1.0
+    assert gp.y_mean() == 0.0 && gp.y_std() == 1.0
 
-    // At training points: mean matches y_train to high precision and std is near 0
     let (train_mean, train_std) = gp.predict(x_train)?
     for i in 0..5 {
         assert (train_mean.get(i)? - y_train.get(i)?).abs() < 1e-6
         assert train_std.get(i)? >= 0.0 && train_std.get(i)? < 1e-4
     }
 
-    // Between training points vs far out of distribution:
-    // query[0] = 0.5 (interpolated), query[1] = 2.5 (near edge), query[2] = 25.0 (far away -> prior N(0, 1))
     let query = bml.array.Array.from_f64(3, 1, [0.5, 2.5, 25.0])?
     let (q_mean, q_std) = gp.predict(query)?
     assert (q_mean.get(0)? - 0.5f64.sin()).abs() < 0.05
@@ -34,8 +32,51 @@ test "GaussianProcessRegressor exact interpolation, smooth uncertainty growth an
     assert (q_std.get(2)? - 1.0).abs() < 1e-6
 }
 
-test "GaussianProcessRegressor normalize_y, noisy observations and error paths" {
-    // Shifted offset function around y ~ 100.0: far away reverts to training mean when normalize_y = true
+test "GaussianProcessRegressor signal_variance and full (y - y_mean)/y_std parity with scikit-learn 1.10.0" {
+    // 1. Exact parity against scikit-learn 1.10.0 ConstantKernel(4.0) * RBF(1.2), alpha=0.05
+    let x_gp = bml.array.Array.from_f64(6, 1, [0.0, 0.8, 1.6, 2.4, 3.2, 4.0])?
+    let y_vals: Vec<f64> = []
+    for i in 0..6 {
+        let xv = x_gp.get(i, 0)?
+        y_vals.push(50.0 * (xv.sin() + 0.25 * (2.0 * xv).cos()) + 100.0)
+    }
+    let y_gp = bml.array.Vector.from_f64(y_vals)
+    let xe_gp = bml.array.Array.from_f64(3, 1, [0.4, 2.0, 25.0])?
+
+    let gp_unnorm = (GaussianProcessRegressor {
+        length_scale: 1.2
+        signal_variance: 4.0
+        alpha: 0.05
+        normalize_y: false
+    }).fit(x_gp, y_gp)?
+    let (m_un, s_un) = gp_unnorm.predict(xe_gp)?
+    assert (gp_unnorm.log_marginal_likelihood() - (-3534.4359288440864)).abs() < 1e-6
+    assert (m_un.get(0)? - 126.428949).abs() < 1e-4
+    assert (m_un.get(1)? - 137.297372).abs() < 1e-4
+    assert m_un.get(2)?.abs() < 1e-12
+    assert (s_un.get(0)? - 0.20193863).abs() < 1e-6
+    assert (s_un.get(1)? - 0.19063590).abs() < 1e-6
+    assert (s_un.get(2)? - 2.0).abs() < 1e-9
+
+    let gp_norm = (GaussianProcessRegressor {
+        length_scale: 1.2
+        signal_variance: 4.0
+        alpha: 0.05
+        normalize_y: true
+    }).fit(x_gp, y_gp)?
+    let (m_nm, s_nm) = gp_norm.predict(xe_gp)?
+    assert (gp_norm.y_mean() - 115.03448856941596).abs() < 1e-9
+    assert (gp_norm.y_std() - 26.91169811226944).abs() < 1e-9
+    assert (gp_norm.log_marginal_likelihood() - (-7.716811207593615)).abs() < 1e-8
+    assert (m_nm.get(0)? - 125.08707872).abs() < 1e-5
+    assert (m_nm.get(1)? - 138.22335684).abs() < 1e-5
+    assert (m_nm.get(2)? - 115.03448857).abs() < 1e-6
+    // Posterior std scales by y_std * sigma_f = 26.91169811 * 2.0 = 53.82339622 (no std <= 1.0 cap!)
+    assert (s_nm.get(0)? - 5.43451132).abs() < 1e-5
+    assert (s_nm.get(1)? - 5.13033573).abs() < 1e-5
+    assert (s_nm.get(2)? - 53.82339622).abs() < 1e-5
+
+    // 2. Shifted offset function around y ~ 102.0 with population std = sqrt(2.0)
     let x = bml.array.Array.from_f64(4, 2, [
         0.0, 0.0,
         0.0, 1.0,
@@ -47,9 +88,15 @@ test "GaussianProcessRegressor normalize_y, noisy observations and error paths" 
     let far = bml.array.Array.from_f64(1, 2, [50.0, 50.0])?
     let (far_mean, far_std) = gp.predict(far)?
     assert (far_mean.get(0)? - 102.0).abs() < 1e-5
-    assert (far_std.get(0)? - 1.0).abs() < 1e-5
+    assert (far_std.get(0)? - 2.0f64.sqrt()).abs() < 1e-5
 
-    // Duplicate x with alpha == 0.0 triggers Singular
+    // Constant target vector with normalize_y = true falls back to y_std = 1.0 cleanly
+    let y_const = bml.array.Vector.from_f64([42.0, 42.0, 42.0, 42.0])
+    let gp_const = (GaussianProcessRegressor { length_scale: 1.0, alpha: 1e-4, normalize_y: true }).fit(x, y_const)?
+    assert gp_const.y_std() == 1.0
+    assert (gp_const.predict_mean(far)?.get(0)? - 42.0).abs() < 1e-9
+
+    // Error paths
     let dup_x = bml.array.Array.from_f64(2, 1, [1.0, 1.0])?
     let dup_y = bml.array.Vector.from_f64([2.0, 2.0])
     let sing = try {
@@ -65,7 +112,7 @@ test "GaussianProcessRegressor normalize_y, noisy observations and error paths" 
         let _ = (GaussianProcessRegressor { length_scale: 0.0 }).fit(x, y)?
         false
     } catch {
-        bml.core.Error.InvalidConfig { code: _ } => true,
+        bml.core.Error.InvalidConfig { code: 51 } => true,
         err => fail err,
     }
     assert bad_ls
@@ -74,8 +121,108 @@ test "GaussianProcessRegressor normalize_y, noisy observations and error paths" 
         let _ = (GaussianProcessRegressor { alpha: -1e-5 }).fit(x, y)?
         false
     } catch {
-        bml.core.Error.InvalidConfig { code: _ } => true,
+        bml.core.Error.InvalidConfig { code: 52 } => true,
         err => fail err,
     }
     assert bad_alpha
+
+    let bad_sf = try {
+        let _ = (GaussianProcessRegressor { signal_variance: 0.0 }).fit(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 53 } => true,
+        err => fail err,
+    }
+    assert bad_sf
+}
+
+test "GaussianProcessRegressor analytical LML gradient and L-BFGS-B hyperparameter optimization" {
+    let n: u64 = 12
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for i in 0..n {
+        let xv = -3.0 + 6.0 * (i.to_f64() / (n - 1).to_f64())
+        xs.push(xv)
+        ys.push(25.0 * (1.3 * xv).sin() + 10.0)
+    }
+    let x_tr = bml.array.Array.from_f64(n, 1, xs.clone())?
+    let y_tr = bml.array.Vector.from_f64(ys.clone())
+
+    // 1. Finite-difference verification of exact analytical NLL gradient wrt (ln l, ln sigma_f, ln noise)
+    let d2 = gp_pairwise_sq_dists(xs.view_of(), n, 1)
+    let theta: Vec<f64> = [0.25, 1.1, -2.5]
+    let k_rbf = std.Vec.filled<f64>(n * n, 0.0)
+    let k_tot = std.Vec.filled<f64>(n * n, 0.0)
+    let chol_buf = std.Vec.filled<f64>(n * n, 0.0)
+    let linv_buf = std.Vec.filled<f64>(n * n, 0.0)
+    let grad = std.Vec.filled<f64>(3, 0.0)
+    let grad_tmp = std.Vec.filled<f64>(3, 0.0)
+    let _ = gp_eval_nll_and_grad(
+        d2.view_of(), ys.view_of(), n, theta.view_of(),
+        mut k_rbf.view_of_mut(), mut k_tot.view_of_mut(),
+        mut chol_buf.view_of_mut(), mut linv_buf.view_of_mut(), mut grad.view_of_mut(),
+    )
+    let eps = 1e-6
+    for m in 0..3 {
+        let tp = theta.clone()
+        let tm = theta.clone()
+        tp[m] += eps
+        tm[m] -= eps
+        let fp = gp_eval_nll_and_grad(
+            d2.view_of(), ys.view_of(), n, tp.view_of(),
+            mut k_rbf.view_of_mut(), mut k_tot.view_of_mut(),
+            mut chol_buf.view_of_mut(), mut linv_buf.view_of_mut(), mut grad_tmp.view_of_mut(),
+        )
+        let fm = gp_eval_nll_and_grad(
+            d2.view_of(), ys.view_of(), n, tm.view_of(),
+            mut k_rbf.view_of_mut(), mut k_tot.view_of_mut(),
+            mut chol_buf.view_of_mut(), mut linv_buf.view_of_mut(), mut grad_tmp.view_of_mut(),
+        )
+        let fd = (fp - fm) / (2.0 * eps)
+        assert (grad[m] - fd).abs() < 1e-5 * (1.0 + fd.abs())
+    }
+
+    // 2. Deliberately mis-specified initial hyperparameters: L-BFGS-B optimization dramatically improves LML & held-out R2
+    let gp_bad = (GaussianProcessRegressor {
+        length_scale: 0.08
+        signal_variance: 0.1
+        alpha: 0.5
+        normalize_y: true
+        optimize_hyperparams: false
+    }).fit(x_tr, y_tr)?
+    let gp_opt = (GaussianProcessRegressor {
+        length_scale: 0.08
+        signal_variance: 0.1
+        alpha: 0.5
+        normalize_y: true
+        optimize_hyperparams: true
+        n_restarts_optimizer: 2
+        seed: 42
+    }).fit(x_tr, y_tr)?
+
+    assert gp_opt.log_marginal_likelihood() > gp_bad.log_marginal_likelihood() + 5.0
+    assert gp_opt.length_scale() > 0.4 && gp_opt.length_scale() < 4.0
+    assert gp_opt.alpha() < 1e-3
+
+    let xe_vals: Vec<f64> = [-2.2, -1.1, 0.0, 1.1, 2.2]
+    let ye_vals: Vec<f64> = []
+    for i in 0..5 {
+        ye_vals.push(25.0 * (1.3 * xe_vals[i]).sin() + 10.0)
+    }
+    let xe = bml.array.Array.from_f64(5, 1, xe_vals)?
+    let ye = bml.array.Vector.from_f64(ye_vals)
+    assert gp_opt.score(xe, ye)? > 0.99
+    assert gp_opt.score(xe, ye)? > gp_bad.score(xe, ye)?
+
+    // Reload round-trip preserves optimized hyperparameters and posterior predictions bit-identically
+    let gp_reload = FittedGaussianProcessRegressor.from_bytes(gp_opt.to_bytes())?
+    assert std.f64.to_bits(gp_reload.length_scale()) == std.f64.to_bits(gp_opt.length_scale())
+    assert std.f64.to_bits(gp_reload.signal_variance()) == std.f64.to_bits(gp_opt.signal_variance())
+    assert std.f64.to_bits(gp_reload.y_std()) == std.f64.to_bits(gp_opt.y_std())
+    let (mo1, so1) = gp_opt.predict(xe)?
+    let (mo2, so2) = gp_reload.predict(xe)?
+    for i in 0..5 {
+        assert std.f64.to_bits(mo1.get(i)?) == std.f64.to_bits(mo2.get(i)?)
+        assert std.f64.to_bits(so1.get(i)?) == std.f64.to_bits(so2.get(i)?)
+    }
 }

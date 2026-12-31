@@ -1,0 +1,337 @@
+namespace bml.audio
+
+priv fn ext_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn make_raw_wav_header(sr: u32, ch: u16, bits: u16, audio_fmt: u16, data_len: u32) -> Vec<u8> {
+    let block_align = (ch.to_u32() * (bits.to_u32() / 8u32))
+    let byte_rate = sr * block_align
+    let out: Vec<u8> = []
+    out.push('R'); out.push('I'); out.push('F'); out.push('F')
+    bml.core.push_u32_le(mut out, 36u32 + data_len)
+    out.push('W'); out.push('A'); out.push('V'); out.push('E')
+    out.push('f'); out.push('m'); out.push('t'); out.push(' ')
+    bml.core.push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, audio_fmt.to_u32())
+    push_u16_le(mut out, ch.to_u32())
+    bml.core.push_u32_le(mut out, sr)
+    bml.core.push_u32_le(mut out, byte_rate)
+    push_u16_le(mut out, block_align)
+    push_u16_le(mut out, bits.to_u32())
+    out.push('d'); out.push('a'); out.push('t'); out.push('a')
+    bml.core.push_u32_le(mut out, data_len)
+    out
+}
+
+test "decode_wav_any and encode_wav_f32/pcm24 round-trips across 8/16/24/32-bit PCM and f32 WAV" {
+    // 1) IEEE 32-bit float WAV mono and stereo round-trip.
+    let mono_samples: Vec<f64> = [-0.75, -0.25, 0.0, 0.375, 0.875]
+    let mono_wf = Waveform.new(22050, 1, mono_samples)?
+    let wav_f32_m = encode_wav_f32(mono_wf)?
+    let dec_f32_m = decode_wav_any(wav_f32_m)?
+    assert dec_f32_m.sample_rate == 22050 && dec_f32_m.channels == 1 && dec_f32_m.num_frames() == 5
+    for i in 0..5u64 {
+        assert ext_approx_eq(dec_f32_m.samples[i], mono_samples[i], 1e-6)
+    }
+
+    let stereo_samples: Vec<f64> = [
+        -0.5, 0.25, 0.75, -0.125,
+        0.5, -0.75, 0.125, 0.0,
+    ]
+    let stereo_wf = Waveform.new(44100, 2, stereo_samples)?
+    let wav_f32_s = encode_wav_f32(stereo_wf)?
+    let dec_f32_s = decode_wav_any(wav_f32_s)?
+    assert dec_f32_s.sample_rate == 44100 && dec_f32_s.channels == 2 && dec_f32_s.num_frames() == 4
+    for i in 0..8u64 {
+        assert ext_approx_eq(dec_f32_s.samples[i], stereo_samples[i], 1e-6)
+    }
+
+    // 2) 16-bit PCM WAV round-trip via decode_wav_any.
+    let wav_i16 = encode_wav_pcm16(stereo_wf)?
+    let dec_i16 = decode_wav_any(wav_i16)?
+    assert dec_i16.sample_rate == 44100 && dec_i16.channels == 2 && dec_i16.num_frames() == 4
+    for i in 0..8u64 {
+        assert ext_approx_eq(dec_i16.samples[i], stereo_samples[i], 1e-4)
+    }
+
+    // 3) 24-bit PCM WAV round-trip via encode_wav_pcm24 + decode_wav_any.
+    let wav_i24 = encode_wav_pcm24(stereo_wf)?
+    let dec_i24 = decode_wav_any(wav_i24)?
+    assert dec_i24.sample_rate == 44100 && dec_i24.channels == 2 && dec_i24.num_frames() == 4
+    for i in 0..8u64 {
+        assert ext_approx_eq(dec_i24.samples[i], stereo_samples[i], 1e-4)
+    }
+
+    // 4) 8-bit unsigned PCM WAV decode (0 -> -1.0, 128 -> 0.0, 192 -> +0.5, 64 -> -0.5).
+    let wav_u8 = make_raw_wav_header(8000u32, 1u16, 8u16, 1u16, 4u32)
+    wav_u8.push(0u8)
+    wav_u8.push(128u8)
+    wav_u8.push(192u8)
+    wav_u8.push(64u8)
+    let dec_u8 = decode_wav_any(wav_u8)?
+    assert dec_u8.sample_rate == 8000 && dec_u8.channels == 1 && dec_u8.num_frames() == 4
+    assert ext_approx_eq(dec_u8.get(0, 0)?, -1.0, 1e-6)
+    assert ext_approx_eq(dec_u8.get(0, 1)?, 0.0, 1e-6)
+    assert ext_approx_eq(dec_u8.get(0, 2)?, 0.5, 1e-6)
+    assert ext_approx_eq(dec_u8.get(0, 3)?, -0.5, 1e-6)
+
+    // 5) 32-bit signed PCM WAV decode (0 -> 0.0, +0.5 = 0x40000000, -0.5 = 0xC0000000).
+    let wav_i32 = make_raw_wav_header(16000u32, 1u16, 32u16, 1u16, 12u32)
+    bml.core.push_u32_le(mut wav_i32, 0x00000000u32)
+    bml.core.push_u32_le(mut wav_i32, 0x40000000u32)
+    bml.core.push_u32_le(mut wav_i32, 0xC0000000u32)
+    let dec_i32 = decode_wav_any(wav_i32)?
+    assert dec_i32.sample_rate == 16000 && dec_i32.channels == 1 && dec_i32.num_frames() == 3
+    assert ext_approx_eq(dec_i32.get(0, 0)?, 0.0, 1e-6)
+    assert ext_approx_eq(dec_i32.get(0, 1)?, 0.5, 1e-6)
+    assert ext_approx_eq(dec_i32.get(0, 2)?, -0.5, 1e-6)
+
+    // 6) Corruption rejection.
+    let bad = try {
+        let _ = decode_wav_any(std.bytes.of_str("NOT_A_WAV_FILE"))?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert bad
+}
+
+test "resample_polyphase upsample/downsample round-trip for mono and stereo" {
+    let orig_sr: u64 = 8000
+    let n: u64 = 256
+    let samples: Vec<f64> = []
+    for c in 0..2u64 {
+        let freq = if c == 0 { 220.0 } else { 330.0 }
+        for t in 0..n {
+            let phase = 6.28318530717958647692 * freq * t.to_f64() / orig_sr.to_f64()
+            samples.push(0.6 * phase.sin())
+        }
+    }
+    let wf = Waveform.new(orig_sr, 2, samples)?
+    let up = resample_polyphase(wf, 16000)?
+    assert up.sample_rate == 16000 && up.channels == 2 && up.num_frames() == 512
+
+    let back = resample_polyphase(up, 8000)?
+    assert back.sample_rate == 8000 && back.channels == 2 && back.num_frames() == 256
+    for c in 0..2u64 {
+        for t in 48..208u64 {
+            assert ext_approx_eq(back.get(c, t)?, wf.get(c, t)?, 0.02)
+        }
+    }
+
+    let same = resample_polyphase(wf, 8000)?
+    assert same.samples == wf.samples
+}
+
+priv fn dominant_freq_bin(samples: [f64], n_fft: u64) -> u64 fails { bml.core.Error } {
+    let st = stft(samples, n_fft, n_fft / 2, n_fft, false)?
+    let mag = spectrogram_from_stft(st.0, st.1, 1.0)?
+    let best_bin: u64 = 1
+    let best_val: f64 = -1.0
+    for f in 1..mag.rows() {
+        let acc: f64 = 0.0
+        for t in 0..mag.cols() {
+            acc += mag.get(f, t)?
+        }
+        if acc > best_val {
+            best_val = acc
+            best_bin = f
+        }
+    }
+    best_bin
+}
+
+test "phase-vocoder time_stretch, pitch_shift, and VAD helpers" {
+    let sr: u64 = 16000
+    let n: u64 = 4096
+    let tone: Vec<f64> = []
+    for t in 0..n {
+        let phase = 6.28318530717958647692 * 440.0 * t.to_f64() / sr.to_f64()
+        tone.push(0.5 * phase.sin())
+    }
+    let wf = Waveform.new(sr, 1, tone)?
+
+    // Time-stretch: 1.5x lengthens duration, 0.5x halves duration.
+    let slow = time_stretch(wf, 1.5)?
+    assert slow.sample_rate == sr && slow.channels == 1
+    assert slow.num_frames() >= 6140 && slow.num_frames() <= 6148
+    let fast = time_stretch(wf, 0.5)?
+    assert fast.num_frames() >= 2044 && fast.num_frames() <= 2052
+
+    // Pitch-shift +12 semitones (1 octave) keeps exact duration and doubles dominant frequency bin.
+    let up_oct = pitch_shift(wf, 12.0)?
+    assert up_oct.num_frames() == n && up_oct.sample_rate == sr
+    let bin_orig = dominant_freq_bin(wf.samples.view_of(), 1024)?
+    let bin_up = dominant_freq_bin(up_oct.samples.view_of(), 1024)?
+    assert bin_up >= bin_orig * 2 - 2 && bin_up <= bin_orig * 2 + 2
+
+    // Invalid bounds rejected.
+    let bad_stretch = try {
+        let _ = time_stretch(wf, 10.0)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG } => true
+        err => fail err
+    }
+    assert bad_stretch
+
+    let bad_pitch = try {
+        let _ = pitch_shift(wf, 36.0)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG } => true
+        err => fail err
+    }
+    assert bad_pitch
+
+    // VAD probability-to-segments hysteresis check (512 samples/frame @ 16kHz = 32 ms/frame).
+    let probs: Vec<f64> = []
+    for _ in 0..10u64 { probs.push(0.05) }
+    for _ in 0..15u64 { probs.push(0.95) }
+    for _ in 0..10u64 { probs.push(0.05) }
+    let segs = vad_segments_from_probs(probs.view_of(), 35 * 512, 512, 0.5, 250, 100, 30)?
+    assert segs.len() == 1
+    assert segs[0].0 < 10 * 512 && segs[0].1 > 24 * 512
+
+    // trim_vad removes leading and trailing silence around an active speech-like burst.
+    let clip: Vec<f64> = []
+    for _ in 0..4800u64 { clip.push(0.0) }
+    for t in 0..6400u64 {
+        let phase = 6.28318530717958647692 * 300.0 * t.to_f64() / 16000.0
+        clip.push(0.5 * phase.sin())
+    }
+    for _ in 0..4800u64 { clip.push(0.0) }
+    let clip_wf = Waveform.new(16000, 1, clip)?
+    let trimmed_opt = trim_vad(clip_wf, -30.0, 32, 200, 100, 30)?
+    match trimmed_opt {
+        .Some(trimmed) => {
+            assert trimmed.num_frames() >= 6400
+            assert trimmed.num_frames() < 12000
+        }
+        .None => assert false
+    }
+
+    let silent_wf = Waveform.new(16000, 1, std.Vec.filled<f64>(8000, 0.0))?
+    let none_vad = trim_vad(silent_wf, -30.0, 32, 200, 100, 30)?
+    assert none_vad is .None
+}
+
+test "cmvn and cmvn_active zero-mean unit-variance and constant-row stability" {
+    // Row 0: [1, 2, 3, 4, 5] (mean 3, var 2), Row 1: constant [7, 7, 7, 7, 7].
+    let feats = bml.array.Array.from_f64(2, 5, [
+        1.0, 2.0, 3.0, 4.0, 5.0,
+        7.0, 7.0, 7.0, 7.0, 7.0,
+    ])?
+
+    let norm = cmvn(feats, true, 1e-12)?
+    assert norm.shape() == (2, 5)
+    let mean0: f64 = 0.0
+    let var0: f64 = 0.0
+    for t in 0..5u64 {
+        let v = norm.get(0, t)?
+        mean0 += v
+        var0 += v * v
+        // Constant row must be exact 0.0 and finite.
+        assert ext_approx_eq(norm.get(1, t)?, 0.0, 1e-12)
+    }
+    mean0 = mean0 / 5.0
+    var0 = var0 / 5.0
+    assert ext_approx_eq(mean0, 0.0, 1e-12)
+    assert ext_approx_eq(var0, 1.0, 1e-9)
+
+    // Mean-only CMVN (norm_vars = false) centers without rescaling.
+    let mean_only = cmvn(feats, false, 1e-12)?
+    assert ext_approx_eq(mean_only.get(0, 0)?, -2.0, 1e-12)
+    assert ext_approx_eq(mean_only.get(0, 4)?, 2.0, 1e-12)
+
+    // cmvn_active ignores inactive outlier frames when computing statistics.
+    let with_pad = bml.array.Array.from_f64(1, 6, [
+        1000.0, 2.0, 4.0, 6.0, 8.0, -1000.0,
+    ])?
+    let mask: [bool] = [false, true, true, true, true, false]
+    let act = cmvn_active(with_pad, mask, true, 1e-12)?
+    // Active frames [2, 4, 6, 8] have mean 5.0 and variance 5.0.
+    let inv_std: f64 = 1.0 / (5.0f64 + 1e-12).sqrt()
+    assert ext_approx_eq(act.get(0, 1)?, -3.0 * inv_std, 1e-11)
+    assert ext_approx_eq(act.get(0, 2)?, -1.0 * inv_std, 1e-11)
+    assert ext_approx_eq(act.get(0, 3)?, 1.0 * inv_std, 1e-11)
+    assert ext_approx_eq(act.get(0, 4)?, 3.0 * inv_std, 1e-11)
+}
+
+test "compute_deltas analytical torchaudio parity on constant, linear, and quadratic ramps" {
+    // 3 rows x 9 frames:
+    // Row 0: constant 5.0 -> delta = 0 everywhere
+    // Row 1: linear 3*t + 2 -> interior delta = 3.0 exactly
+    // Row 2: quadratic 2*t^2 - t + 4 -> interior delta = 4*t - 1, interior delta-delta = 4.0
+    let vals: Vec<f64> = []
+    for _ in 0..9u64 { vals.push(5.0) }
+    for t in 0..9u64 { vals.push(3.0 * t.to_f64() + 2.0) }
+    for t in 0..9u64 {
+        let tf = t.to_f64()
+        vals.push(2.0 * tf * tf - tf + 4.0)
+    }
+    let spec = bml.array.Array.from_f64(3, 9, vals)?
+
+    let d1 = compute_deltas(spec, 5)?
+    assert d1.shape() == (3, 9)
+    for t in 0..9u64 {
+        assert ext_approx_eq(d1.get(0, t)?, 0.0, 1e-12)
+    }
+    // Replicate edge check for linear ramp 3*t + 2 with win_length=5 (N=2, denom=10):
+    // t=0: (1*(x[1]-x[0]) + 2*(x[2]-x[0])) / 10 = (1*3 + 2*6)/10 = 1.5
+    // t=1: (1*(x[2]-x[0]) + 2*(x[3]-x[0])) / 10 = (1*6 + 2*9)/10 = 2.4
+    assert ext_approx_eq(d1.get(1, 0)?, 1.5, 1e-12)
+    assert ext_approx_eq(d1.get(1, 1)?, 2.4, 1e-12)
+    for t in 2..7u64 {
+        assert ext_approx_eq(d1.get(1, t)?, 3.0, 1e-12)
+        assert ext_approx_eq(d1.get(2, t)?, 4.0 * t.to_f64() - 1.0, 1e-12)
+    }
+    assert ext_approx_eq(d1.get(1, 7)?, 2.4, 1e-12)
+    assert ext_approx_eq(d1.get(1, 8)?, 1.5, 1e-12)
+
+    // Delta-delta (acceleration) on quadratic row equals exact second derivative 4.0 for interior t=4.
+    let d2 = compute_deltas(d1, 5)?
+    assert ext_approx_eq(d2.get(2, 4)?, 4.0, 1e-12)
+
+    // Even or < 3 win_length rejected.
+    let bad_win = try {
+        let _ = compute_deltas(spec, 4)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG } => true
+        err => fail err
+    }
+    assert bad_win
+}
+
+test "trim_silence strips leading/trailing silence and handles all-silence edge case" {
+    // Stereo waveform: 400 frames silence, 400 frames active tone, 400 frames low noise (-80 dB).
+    let samples: Vec<f64> = []
+    for c in 0..2u64 {
+        for _ in 0..400u64 { samples.push(0.0) }
+        for t in 0..400u64 {
+            let phase = 6.28318530717958647692 * 400.0 * t.to_f64() / 8000.0
+            let amp = if c == 0 { 0.5 } else { 0.4 }
+            samples.push(amp * phase.sin())
+        }
+        for _ in 0..400u64 { samples.push(1.0e-4) }
+    }
+    let wf = Waveform.new(8000, 2, samples)?
+    let trimmed_opt = trim_silence(wf, -35.0, 100, 50)?
+    match trimmed_opt {
+        .Some(trimmed) => {
+            assert trimmed.sample_rate == 8000 && trimmed.channels == 2
+            assert trimmed.num_frames() >= 400 && trimmed.num_frames() <= 550
+        }
+        .None => assert false
+    }
+
+    // Pure zeros and sub-threshold noise return .None.
+    let all_zero = Waveform.new(8000, 1, std.Vec.filled<f64>(512, 0.0))?
+    assert (trim_silence(all_zero, -40.0, 64, 32)?) is .None
+
+    let quiet = Waveform.new(8000, 1, std.Vec.filled<f64>(512, 1.0e-4))?
+    assert (trim_silence(quiet, -40.0, 64, 32)?) is .None
+}

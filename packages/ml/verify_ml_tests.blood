@@ -1,0 +1,1040 @@
+namespace bml.ml
+
+// Exhaustive `pkg/verify` finite-state model-checking and SUT conformance tests
+// proving algebraic, statistical, zero-leakage, parallel bit-determinism, and
+// codec persistence invariants across `FeaturePipeline`, `HistGradientBoosting*`,
+// and `LogisticRegression`.
+
+// ===========================================================================
+// 1. FeaturePipeline zero-leakage & lifecycle stateful conformance
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum FpVerMode {
+    Idle
+    TransformerOnly
+    SupervisedLogistic
+    SupervisedHistGbdt
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv struct FpVerState {
+    mode: FpVerMode
+    has_oof_ct: bool
+    verified_zero_leak: bool
+    invariants_ok: bool
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum FpVerAct {
+    BuildImputerScaler
+    BuildColumnTransformerOof
+    FitTransformer
+    FitSupervisedLogistic
+    FitSupervisedHistGbdt
+    VerifyHoldoutZeroLeakage
+}
+
+@derive(Copy)
+priv struct FpVerModel {}
+
+impl verify.Named<FpVerAct> for FpVerModel {
+    fn action_name(_m: Self, a: FpVerAct) -> str {
+        match a {
+            .BuildImputerScaler => "build_imputer_scaler",
+            .BuildColumnTransformerOof => "build_column_transformer_oof",
+            .FitTransformer => "fit_transformer",
+            .FitSupervisedLogistic => "fit_supervised_logistic",
+            .FitSupervisedHistGbdt => "fit_supervised_hist_gbdt",
+            .VerifyHoldoutZeroLeakage => "verify_holdout_zero_leakage",
+        }
+    }
+}
+
+impl verify.Model<FpVerState, FpVerAct> for FpVerModel {
+    fn init(_m: Self, mut out: Vec<FpVerState>) {
+        out.push(FpVerState {
+            mode: .Idle
+            has_oof_ct: false
+            verified_zero_leak: false
+            invariants_ok: true
+        })
+    }
+
+    fn actions(_m: Self, s: FpVerState, mut out: Vec<FpVerAct>) {
+        if !s.has_oof_ct {
+            out.push(.BuildColumnTransformerOof)
+        } else {
+            out.push(.BuildImputerScaler)
+        }
+        if !s.has_oof_ct && s.mode != .TransformerOnly {
+            out.push(.FitTransformer)
+        }
+        if s.mode != .SupervisedLogistic {
+            out.push(.FitSupervisedLogistic)
+        }
+        if s.mode != .SupervisedHistGbdt {
+            out.push(.FitSupervisedHistGbdt)
+        }
+        if s.mode != .Idle && !s.verified_zero_leak {
+            out.push(.VerifyHoldoutZeroLeakage)
+        }
+    }
+
+    fn step(_m: Self, s: FpVerState, a: FpVerAct) -> Option<FpVerState> {
+        match a {
+            .BuildImputerScaler => .Some(FpVerState {
+                mode: .Idle
+                has_oof_ct: false
+                verified_zero_leak: false
+                invariants_ok: s.invariants_ok
+            }),
+            .BuildColumnTransformerOof => .Some(FpVerState {
+                mode: .Idle
+                has_oof_ct: true
+                verified_zero_leak: false
+                invariants_ok: s.invariants_ok
+            }),
+            .FitTransformer => {
+                if s.has_oof_ct {
+                    return .None
+                }
+                .Some(FpVerState {
+                    mode: .TransformerOnly
+                    has_oof_ct: false
+                    verified_zero_leak: false
+                    invariants_ok: s.invariants_ok
+                })
+            }
+            .FitSupervisedLogistic => .Some(FpVerState {
+                mode: .SupervisedLogistic
+                has_oof_ct: s.has_oof_ct
+                verified_zero_leak: false
+                invariants_ok: s.invariants_ok
+            }),
+            .FitSupervisedHistGbdt => .Some(FpVerState {
+                mode: .SupervisedHistGbdt
+                has_oof_ct: s.has_oof_ct
+                verified_zero_leak: false
+                invariants_ok: s.invariants_ok
+            }),
+            .VerifyHoldoutZeroLeakage => {
+                if s.mode == .Idle {
+                    return .None
+                }
+                .Some(FpVerState {
+                    mode: s.mode
+                    has_oof_ct: s.has_oof_ct
+                    verified_zero_leak: true
+                    invariants_ok: s.invariants_ok
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: FpVerState, mut broken: Vec<verify.FailureId>) {
+        if !s.invariants_ok {
+            broken.push(verify.FailureId.invariant("feature_pipeline_invariants", .Custom("pipeline_or_leakage_violation")))
+        }
+    }
+}
+
+priv struct FpVerSut {
+    priv mode: FpVerMode
+    priv has_oof_ct: bool
+    priv verified_zero_leak: bool
+    priv invariants_ok: bool
+    priv stages: Vec<PipelineStage>
+    priv fitted: Option<FittedFeaturePipeline>
+    priv x_tr: bml.array.Array
+    priv y_tr: bml.array.Vector
+    priv x_va: bml.array.Array
+}
+
+priv fn fp_ver_make_stages(use_oof_ct: bool) -> Vec<PipelineStage> {
+    if !use_oof_ct {
+        [
+            .Step(.SimpleImputer(SimpleImputer { strategy: .Median })),
+            .Step(.StandardScaler(StandardScaler {})),
+        ]
+    } else {
+        let specs: Vec<ColumnSpec> = [
+            ColumnSpec.chain([0u64, 1u64], [
+                .SimpleImputer(SimpleImputer { strategy: .Median }),
+                .StandardScaler(StandardScaler {}),
+            ]),
+            ColumnSpec.single([2u64], .TargetEncoder(TargetEncoder { n_splits: 3, smooth: 2.0, seed: 7 })),
+        ]
+        [.ColumnTransformer(ColumnTransformer { specs, remainder: .Drop })]
+    }
+}
+
+priv fn fp_ver_check_proba_simplex(proba: bml.array.Array, pred: bml.array.Vector, classes: [f64]) -> bool fails { bml.core.Error } {
+    let rows = proba.rows()
+    let nc = proba.cols()
+    if nc != classes.len() || pred.len() != rows {
+        return false
+    }
+    for i in 0..rows {
+        let sum: f64 = 0.0
+        let best_c: u64 = 0
+        let best_p: f64 = -1.0
+        for c in 0..nc {
+            let p = proba.get(i, c)?
+            if !p.is_finite() || p < 0.0 || p > 1.0 {
+                return false
+            }
+            sum += p
+            if p > best_p {
+                best_p = p
+                best_c = c
+            }
+        }
+        if (sum - 1.0).abs() > 1e-12 || pred.get(i)? != classes[best_c] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fp_ver_exec(mut sut: FpVerSut, a: FpVerAct) -> bool fails { bml.core.Error } {
+    match a {
+        .BuildImputerScaler => {
+            sut.stages = fp_ver_make_stages(false)
+            sut.has_oof_ct = false
+            sut.mode = .Idle
+            sut.verified_zero_leak = false
+            sut.fitted = .None
+            true
+        }
+        .BuildColumnTransformerOof => {
+            sut.stages = fp_ver_make_stages(true)
+            sut.has_oof_ct = true
+            sut.mode = .Idle
+            sut.verified_zero_leak = false
+            sut.fitted = .None
+            true
+        }
+        .FitTransformer => {
+            if sut.has_oof_ct {
+                return false
+            }
+            let pipe = FeaturePipeline.transformer(sut.stages.clone())
+            let f = pipe.fit_unsupervised(sut.x_tr)?
+            let z = f.transform(sut.x_va)?
+            // Supervised predict on transformer-only pipeline must fail with InvalidConfig
+            let pred_rejected = try {
+                let _ = f.predict(sut.x_va)?
+                false
+            } catch {
+                bml.core.Error.InvalidConfig { code: 4 } => true,
+                err => fail err,
+            }
+            let finite_ok = for i in 0..z.rows() {
+                let row_ok = for j in 0..z.cols() {
+                    if !z.get(i, j)?.is_finite() { break false }
+                } else {
+                    true
+                }
+                if !row_ok { break false }
+            } else {
+                true
+            }
+            sut.invariants_ok = sut.invariants_ok && pred_rejected && finite_ok && z.rows() == sut.x_va.rows()
+            sut.fitted = .Some(f)
+            sut.mode = .TransformerOnly
+            sut.verified_zero_leak = false
+            true
+        }
+        .FitSupervisedLogistic => {
+            let pipe = FeaturePipeline.with_estimator(
+                sut.stages.clone(),
+                .Logistic(LogisticRegression { C: 1.5, max_iter: 200, tol: 1e-9 }),
+            )
+            let f = pipe.fit(sut.x_tr, sut.y_tr)?
+            // Supervised pipeline must reject `.transform` (`code: 5`) while `.predict_proba` is calibrated
+            let tr_rejected = try {
+                let _ = f.transform(sut.x_va)?
+                false
+            } catch {
+                bml.core.Error.InvalidConfig { code: 5 } => true,
+                err => fail err,
+            }
+            let proba = f.predict_proba(sut.x_va)?
+            let pred = f.predict(sut.x_va)?
+            let cls = f.classes()?.to_f64_vec()
+            let cal_ok = fp_ver_check_proba_simplex(proba, pred, cls.view_of())?
+            sut.invariants_ok = sut.invariants_ok && tr_rejected && cal_ok
+            sut.fitted = .Some(f)
+            sut.mode = .SupervisedLogistic
+            sut.verified_zero_leak = false
+            true
+        }
+        .FitSupervisedHistGbdt => {
+            let pipe = FeaturePipeline.with_estimator(
+                sut.stages.clone(),
+                .HistGradientBoostingClassifier(HistGradientBoostingClassifier {
+                    n_estimators: 12
+                    learning_rate: 0.15
+                    max_leaves: 4
+                    min_samples_leaf: 2
+                    seed: 19
+                }),
+            )
+            let f = pipe.fit(sut.x_tr, sut.y_tr)?
+            let proba = f.predict_proba(sut.x_va)?
+            let pred = f.predict(sut.x_va)?
+            let cls = f.classes()?.to_f64_vec()
+            let cal_ok = fp_ver_check_proba_simplex(proba, pred, cls.view_of())?
+            sut.invariants_ok = sut.invariants_ok && cal_ok
+            sut.fitted = .Some(f)
+            sut.mode = .SupervisedHistGbdt
+            sut.verified_zero_leak = false
+            true
+        }
+        .VerifyHoldoutZeroLeakage => {
+            let .Some(f) = sut.fitted else { return false }
+            // Perturb validation row 0 drastically; unperturbed rows 1..rows MUST have 0-bit IEEE-754 delta!
+            let x_va_pert_v = sut.x_va.to_f64_vec()
+            x_va_pert_v[0] = 99999.0
+            x_va_pert_v[1] = -88888.0
+            let x_va_pert = bml.array.Array.from_f64(sut.x_va.rows(), sut.x_va.cols(), x_va_pert_v)?
+            let zero_leak = match sut.mode {
+                .Idle => return false,
+                .TransformerOnly => {
+                    let z1 = f.transform(sut.x_va)?
+                    let z2 = f.transform(x_va_pert)?
+                    for r in 1..z1.rows() {
+                        let r_ok = for c in 0..z1.cols() {
+                            if std.f64.to_bits(z1.get(r, c)?) != std.f64.to_bits(z2.get(r, c)?) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if !r_ok { break false }
+                    } else {
+                        true
+                    }
+                }
+                .SupervisedLogistic | .SupervisedHistGbdt => {
+                    let p1 = f.predict_proba(sut.x_va)?
+                    let p2 = f.predict_proba(x_va_pert)?
+                    for r in 1..p1.rows() {
+                        let r_ok = for c in 0..p1.cols() {
+                            if std.f64.to_bits(p1.get(r, c)?) != std.f64.to_bits(p2.get(r, c)?) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if !r_ok { break false }
+                    } else {
+                        true
+                    }
+                }
+            }
+            sut.invariants_ok = sut.invariants_ok && zero_leak
+            sut.verified_zero_leak = true
+            true
+        }
+    }
+}
+
+impl verify.Sut<FpVerState, FpVerAct> for FpVerSut {
+    fn reset(mut sut: Self) {
+        sut.mode = .Idle
+        sut.has_oof_ct = false
+        sut.verified_zero_leak = false
+        sut.invariants_ok = true
+        sut.stages = fp_ver_make_stages(false)
+        sut.fitted = .None
+    }
+
+    fn apply(mut sut: Self, a: FpVerAct) fails { verify.Refused } {
+        let accepted = try {
+            fp_ver_exec(mut sut, a)?
+        } catch {
+            _ => fail verify.Refused {},
+        }
+        if !accepted {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(sut: Self) -> FpVerState {
+        FpVerState {
+            mode: sut.mode
+            has_oof_ct: sut.has_oof_ct
+            verified_zero_leak: sut.verified_zero_leak
+            invariants_ok: sut.invariants_ok
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves FeaturePipeline zero-leakage and mode invariants" {
+    let x_tr = bml.array.Array.from_f64(12, 3, [
+        -2.5, 1.0, 10.0,
+        std.f64.NAN, 0.5, 10.0,
+        -1.8, -0.5, 20.0,
+        -1.2, std.f64.NAN, 10.0,
+        -0.9, 0.2, 20.0,
+        -0.5, -1.0, 10.0,
+         0.6, 1.2, 30.0,
+         1.1, std.f64.NAN, 20.0,
+         1.5, 0.8, 30.0,
+        std.f64.NAN, 1.9, 30.0,
+         2.1, -0.2, 20.0,
+         2.6, 1.5, 30.0,
+    ])?
+    let y_tr = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    let x_va = bml.array.Array.from_f64(4, 3, [
+        -2.0, std.f64.NAN, 10.0,
+        -0.8, 0.4, 20.0,
+         1.3, 1.1, 30.0,
+        std.f64.NAN, 1.4, 99.0,
+    ])?
+
+    let model = FpVerModel {}
+    let sp = verify.spec<FpVerModel, FpVerState, FpVerAct>(model)
+    let found = sp.try_explore(.{ name: "ml_feature_pipeline_invariants" })
+    assert found.space.states_len() >= 10u64
+
+    let sut = FpVerSut {
+        mode: .Idle
+        has_oof_ct: false
+        verified_zero_leak: false
+        invariants_ok: true
+        stages: fp_ver_make_stages(false)
+        fitted: .None
+        x_tr
+        y_tr
+        x_va
+    }
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "ml_feature_pipeline_invariants" })
+    if proof is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states == found.space.states_len()
+        assert edges > states
+    } else {
+        assert false
+    }
+}
+
+// ===========================================================================
+// 2. HistGradientBoosting NaN-routing, parallel bit-exactness & BMW3 codec proof
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum HgbVerKind {
+    Unfitted
+    BinaryClf
+    MultiClf
+    HuberReg
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv struct HgbVerState {
+    kind: HgbVerKind
+    par_checked: bool
+    codec_checked: bool
+    invariants_ok: bool
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum HgbVerAct {
+    FitBinaryNan
+    FitMultiNan
+    FitHuberRegNan
+    CheckParBitExact
+    CheckCodecBitExact
+}
+
+@derive(Copy)
+priv struct HgbVerModel {}
+
+impl verify.Named<HgbVerAct> for HgbVerModel {
+    fn action_name(_m: Self, a: HgbVerAct) -> str {
+        match a {
+            .FitBinaryNan => "fit_binary_nan",
+            .FitMultiNan => "fit_multi_nan",
+            .FitHuberRegNan => "fit_huber_reg_nan",
+            .CheckParBitExact => "check_par_bit_exact",
+            .CheckCodecBitExact => "check_codec_bit_exact",
+        }
+    }
+}
+
+impl verify.Model<HgbVerState, HgbVerAct> for HgbVerModel {
+    fn init(_m: Self, mut out: Vec<HgbVerState>) {
+        out.push(HgbVerState {
+            kind: .Unfitted
+            par_checked: false
+            codec_checked: false
+            invariants_ok: true
+        })
+    }
+
+    fn actions(_m: Self, s: HgbVerState, mut out: Vec<HgbVerAct>) {
+        if s.kind != .BinaryClf { out.push(.FitBinaryNan) }
+        if s.kind != .MultiClf { out.push(.FitMultiNan) }
+        if s.kind != .HuberReg { out.push(.FitHuberRegNan) }
+        if s.kind != .Unfitted && !s.par_checked { out.push(.CheckParBitExact) }
+        if s.kind != .Unfitted && !s.codec_checked { out.push(.CheckCodecBitExact) }
+    }
+
+    fn step(_m: Self, s: HgbVerState, a: HgbVerAct) -> Option<HgbVerState> {
+        match a {
+            .FitBinaryNan => .Some(HgbVerState {
+                kind: .BinaryClf
+                par_checked: false
+                codec_checked: false
+                invariants_ok: s.invariants_ok
+            }),
+            .FitMultiNan => .Some(HgbVerState {
+                kind: .MultiClf
+                par_checked: false
+                codec_checked: false
+                invariants_ok: s.invariants_ok
+            }),
+            .FitHuberRegNan => .Some(HgbVerState {
+                kind: .HuberReg
+                par_checked: false
+                codec_checked: false
+                invariants_ok: s.invariants_ok
+            }),
+            .CheckParBitExact => {
+                if s.kind == .Unfitted { return .None }
+                .Some(HgbVerState {
+                    kind: s.kind
+                    par_checked: true
+                    codec_checked: s.codec_checked
+                    invariants_ok: s.invariants_ok
+                })
+            }
+            .CheckCodecBitExact => {
+                if s.kind == .Unfitted { return .None }
+                .Some(HgbVerState {
+                    kind: s.kind
+                    par_checked: s.par_checked
+                    codec_checked: true
+                    invariants_ok: s.invariants_ok
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: HgbVerState, mut broken: Vec<verify.FailureId>) {
+        if !s.invariants_ok {
+            broken.push(verify.FailureId.invariant("hist_gbdt_invariants", .Custom("nan_par_or_codec_mismatch")))
+        }
+    }
+}
+
+priv struct HgbVerSut {
+    priv kind: HgbVerKind
+    priv par_checked: bool
+    priv codec_checked: bool
+    priv invariants_ok: bool
+    priv clf_opt: Option<FittedHistGradientBoostingClassifier>
+    priv reg_opt: Option<FittedHistGradientBoostingRegressor>
+    priv x_nan: bml.array.Array
+    priv y_bin: bml.array.Vector
+    priv y_mul: bml.array.Vector
+    priv y_reg: bml.array.Vector
+}
+
+priv fn hgb_ver_clf_cfg() -> HistGradientBoostingClassifier {
+    HistGradientBoostingClassifier {
+        n_estimators: 10
+        learning_rate: 0.15
+        max_leaves: 5
+        max_depth: 3
+        l2_regularization: 0.25
+        min_samples_leaf: 2
+        seed: 31
+    }
+}
+
+priv fn hgb_ver_reg_cfg() -> HistGradientBoostingRegressor {
+    HistGradientBoostingRegressor {
+        loss: .Huber { delta: 1.35 }
+        n_estimators: 10
+        learning_rate: 0.15
+        max_leaves: 5
+        max_depth: 3
+        l2_regularization: 0.25
+        min_samples_leaf: 2
+        seed: 31
+    }
+}
+
+priv fn hgb_ver_exec(mut sut: HgbVerSut, a: HgbVerAct) -> bool fails { bml.core.Error } {
+    match a {
+        .FitBinaryNan => {
+            let f = hgb_ver_clf_cfg().fit(sut.x_nan, sut.y_bin)?
+            let proba = f.predict_proba(sut.x_nan)?
+            let pred = f.predict(sut.x_nan)?
+            let cls = f.classes().to_f64_vec()
+            let ok = proba.cols() == 2 && fp_ver_check_proba_simplex(proba, pred, cls.view_of())?
+            sut.invariants_ok = sut.invariants_ok && ok
+            sut.clf_opt = .Some(f)
+            sut.reg_opt = .None
+            sut.kind = .BinaryClf
+            sut.par_checked = false
+            sut.codec_checked = false
+            true
+        }
+        .FitMultiNan => {
+            let f = hgb_ver_clf_cfg().fit(sut.x_nan, sut.y_mul)?
+            let proba = f.predict_proba(sut.x_nan)?
+            let pred = f.predict(sut.x_nan)?
+            let cls = f.classes().to_f64_vec()
+            let ok = proba.cols() == 3 && fp_ver_check_proba_simplex(proba, pred, cls.view_of())?
+            sut.invariants_ok = sut.invariants_ok && ok
+            sut.clf_opt = .Some(f)
+            sut.reg_opt = .None
+            sut.kind = .MultiClf
+            sut.par_checked = false
+            sut.codec_checked = false
+            true
+        }
+        .FitHuberRegNan => {
+            let f = hgb_ver_reg_cfg().fit(sut.x_nan, sut.y_reg)?
+            let pred = f.predict(sut.x_nan)?
+            let ok = for i in 0..pred.len() {
+                if !pred.get(i)?.is_finite() { break false }
+            } else {
+                true
+            }
+            sut.invariants_ok = sut.invariants_ok && ok
+            sut.reg_opt = .Some(f)
+            sut.clf_opt = .None
+            sut.kind = .HuberReg
+            sut.par_checked = false
+            sut.codec_checked = false
+            true
+        }
+        .CheckParBitExact => {
+            match sut.kind {
+                .Unfitted => return false,
+                .BinaryClf | .MultiClf => {
+                    let .Some(f0) = sut.clf_opt else { return false }
+                    let y = if sut.kind == .BinaryClf { sut.y_bin.clone() } else { sut.y_mul.clone() }
+                    let fp = hgb_ver_clf_cfg().fit(sut.x_nan, y)?
+                    let p0 = f0.predict_proba(sut.x_nan)?
+                    let pp = fp.predict_proba(sut.x_nan)?
+                    let eq = for r in 0..p0.rows() {
+                        let rok = for c in 0..p0.cols() {
+                            if std.f64.to_bits(p0.get(r, c)?) != std.f64.to_bits(pp.get(r, c)?) { break false }
+                        } else {
+                            true
+                        }
+                        if !rok { break false }
+                    } else {
+                        true
+                    }
+                    sut.invariants_ok = sut.invariants_ok && eq
+                }
+                .HuberReg => {
+                    let .Some(f0) = sut.reg_opt else { return false }
+                    let fp = hgb_ver_reg_cfg().fit(sut.x_nan, sut.y_reg)?
+                    let v0 = f0.predict(sut.x_nan)?
+                    let vp = fp.predict(sut.x_nan)?
+                    let eq = for i in 0..v0.len() {
+                        if std.f64.to_bits(v0.get(i)?) != std.f64.to_bits(vp.get(i)?) { break false }
+                    } else {
+                        true
+                    }
+                    sut.invariants_ok = sut.invariants_ok && eq
+                }
+            }
+            sut.par_checked = true
+            true
+        }
+        .CheckCodecBitExact => {
+            match sut.kind {
+                .Unfitted => return false,
+                .BinaryClf | .MultiClf => {
+                    let .Some(f0) = sut.clf_opt else { return false }
+                    let fr = FittedHistGradientBoostingClassifier.from_bytes(f0.to_bytes())?
+                    let p0 = f0.predict_proba(sut.x_nan)?
+                    let pr = fr.predict_proba(sut.x_nan)?
+                    let eq = for r in 0..p0.rows() {
+                        let rok = for c in 0..p0.cols() {
+                            if std.f64.to_bits(p0.get(r, c)?) != std.f64.to_bits(pr.get(r, c)?) { break false }
+                        } else {
+                            true
+                        }
+                        if !rok { break false }
+                    } else {
+                        true
+                    }
+                    sut.invariants_ok = sut.invariants_ok && eq
+                }
+                .HuberReg => {
+                    let .Some(f0) = sut.reg_opt else { return false }
+                    let fr = FittedHistGradientBoostingRegressor.from_bytes(f0.to_bytes())?
+                    let v0 = f0.predict(sut.x_nan)?
+                    let vr = fr.predict(sut.x_nan)?
+                    let eq = for i in 0..v0.len() {
+                        if std.f64.to_bits(v0.get(i)?) != std.f64.to_bits(vr.get(i)?) { break false }
+                    } else {
+                        true
+                    }
+                    sut.invariants_ok = sut.invariants_ok && eq
+                }
+            }
+            sut.codec_checked = true
+            true
+        }
+    }
+}
+
+impl verify.Sut<HgbVerState, HgbVerAct> for HgbVerSut {
+    fn reset(mut sut: Self) {
+        sut.kind = .Unfitted
+        sut.par_checked = false
+        sut.codec_checked = false
+        sut.invariants_ok = true
+        sut.clf_opt = .None
+        sut.reg_opt = .None
+    }
+
+    fn apply(mut sut: Self, a: HgbVerAct) fails { verify.Refused } {
+        let accepted = try {
+            hgb_ver_exec(mut sut, a)?
+        } catch {
+            _ => fail verify.Refused {},
+        }
+        if !accepted {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(sut: Self) -> HgbVerState {
+        HgbVerState {
+            kind: sut.kind
+            par_checked: sut.par_checked
+            codec_checked: sut.codec_checked
+            invariants_ok: sut.invariants_ok
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves HistGradientBoosting NaN, parallel determinism, and BMW3 invariants" {
+    let x_nan = bml.array.Array.from_f64(12, 3, [
+        -2.5, 0.5, -1.0,
+        std.f64.NAN, 0.2, -0.8,
+        -1.5, std.f64.NAN, -0.5,
+        -0.8, -0.4, 0.1,
+        -0.2, 1.2, std.f64.NAN,
+         0.1, 1.5, 0.3,
+         0.5, std.f64.NAN, 0.7,
+         0.9, 1.8, 1.1,
+         1.4, -1.5, 1.5,
+        std.f64.NAN, -1.8, 2.0,
+         2.2, -1.2, std.f64.NAN,
+         2.8, -2.0, 2.6,
+    ])?
+    let y_bin = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    let y_mul = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0])
+    let y_reg = bml.array.Vector.from_f64([-4.0, -3.5, -2.2, -1.0, 0.5, 1.1, 1.8, 2.5, 50.0, 4.2, 4.8, 5.5])
+
+    let model = HgbVerModel {}
+    let sp = verify.spec<HgbVerModel, HgbVerState, HgbVerAct>(model)
+    let found = sp.try_explore(.{ name: "ml_hist_gbdt_invariants" })
+    assert found.space.states_len() >= 12u64
+
+    let sut = HgbVerSut {
+        kind: .Unfitted
+        par_checked: false
+        codec_checked: false
+        invariants_ok: true
+        clf_opt: .None
+        reg_opt: .None
+        x_nan
+        y_bin
+        y_mul
+        y_reg
+    }
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "ml_hist_gbdt_invariants" })
+    if proof is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states == found.space.states_len()
+        assert edges > states
+    } else {
+        assert false
+    }
+}
+
+// ===========================================================================
+// 3. LogisticRegression binary/multinomial softmax, honest convergence & codec proof
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum LrVerKind {
+    Unfitted
+    BinaryNewton
+    BinaryLbfgs
+    MultinomialLbfgs
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv struct LrVerState {
+    kind: LrVerKind
+    codec_checked: bool
+    noconv_checked: bool
+    invariants_ok: bool
+}
+
+@derive(Copy, Eq, Show, std.Hash)
+priv enum LrVerAct {
+    FitBinNewton
+    FitBinLbfgs
+    FitMultinomial
+    CheckNoConvHonest
+    CheckCodecRoundTrip
+}
+
+@derive(Copy)
+priv struct LrVerModel {}
+
+impl verify.Named<LrVerAct> for LrVerModel {
+    fn action_name(_m: Self, a: LrVerAct) -> str {
+        match a {
+            .FitBinNewton => "fit_bin_newton",
+            .FitBinLbfgs => "fit_bin_lbfgs",
+            .FitMultinomial => "fit_multinomial",
+            .CheckNoConvHonest => "check_noconv_honest",
+            .CheckCodecRoundTrip => "check_codec_round_trip",
+        }
+    }
+}
+
+impl verify.Model<LrVerState, LrVerAct> for LrVerModel {
+    fn init(_m: Self, mut out: Vec<LrVerState>) {
+        out.push(LrVerState {
+            kind: .Unfitted
+            codec_checked: false
+            noconv_checked: false
+            invariants_ok: true
+        })
+    }
+
+    fn actions(_m: Self, s: LrVerState, mut out: Vec<LrVerAct>) {
+        if s.kind != .BinaryNewton { out.push(.FitBinNewton) }
+        if s.kind != .BinaryLbfgs { out.push(.FitBinLbfgs) }
+        if s.kind != .MultinomialLbfgs { out.push(.FitMultinomial) }
+        if !s.noconv_checked { out.push(.CheckNoConvHonest) }
+        if s.kind != .Unfitted && !s.codec_checked { out.push(.CheckCodecRoundTrip) }
+    }
+
+    fn step(_m: Self, s: LrVerState, a: LrVerAct) -> Option<LrVerState> {
+        match a {
+            .FitBinNewton => .Some(LrVerState {
+                kind: .BinaryNewton
+                codec_checked: false
+                noconv_checked: s.noconv_checked
+                invariants_ok: s.invariants_ok
+            }),
+            .FitBinLbfgs => .Some(LrVerState {
+                kind: .BinaryLbfgs
+                codec_checked: false
+                noconv_checked: s.noconv_checked
+                invariants_ok: s.invariants_ok
+            }),
+            .FitMultinomial => .Some(LrVerState {
+                kind: .MultinomialLbfgs
+                codec_checked: false
+                noconv_checked: s.noconv_checked
+                invariants_ok: s.invariants_ok
+            }),
+            .CheckNoConvHonest => .Some(LrVerState {
+                kind: s.kind
+                codec_checked: s.codec_checked
+                noconv_checked: true
+                invariants_ok: s.invariants_ok
+            }),
+            .CheckCodecRoundTrip => {
+                if s.kind == .Unfitted { return .None }
+                .Some(LrVerState {
+                    kind: s.kind
+                    codec_checked: true
+                    noconv_checked: s.noconv_checked
+                    invariants_ok: s.invariants_ok
+                })
+            }
+        }
+    }
+
+    fn check(_m: Self, s: LrVerState, mut broken: Vec<verify.FailureId>) {
+        if !s.invariants_ok {
+            broken.push(verify.FailureId.invariant("logistic_regression_invariants", .Custom("softmax_noconv_or_codec_violation")))
+        }
+    }
+}
+
+priv struct LrVerSut {
+    priv kind: LrVerKind
+    priv codec_checked: bool
+    priv noconv_checked: bool
+    priv invariants_ok: bool
+    priv fitted_opt: Option<FittedLogistic>
+    priv x_data: bml.array.Array
+    priv y_bin: bml.array.Vector
+    priv y_mul: bml.array.Vector
+}
+
+priv fn lr_ver_exec(mut sut: LrVerSut, a: LrVerAct) -> bool fails { bml.core.Error } {
+    match a {
+        .FitBinNewton => {
+            let f = (LogisticRegression { C: 1.2, max_iter: 150, tol: 1e-10, solver: .NewtonCholesky }).fit(sut.x_data, sut.y_bin)?
+            let proba = f.predict_proba(sut.x_data)?
+            let pred = f.predict(sut.x_data)?
+            let cls = f.classes().to_f64_vec()
+            let ok = f.converged() && proba.cols() == 2 && fp_ver_check_proba_simplex(proba, pred, cls.view_of())?
+            sut.invariants_ok = sut.invariants_ok && ok
+            sut.fitted_opt = .Some(f)
+            sut.kind = .BinaryNewton
+            sut.codec_checked = false
+            true
+        }
+        .FitBinLbfgs => {
+            let f = (LogisticRegression { C: 1.2, max_iter: 150, tol: 1e-10, solver: .Lbfgs }).fit(sut.x_data, sut.y_bin)?
+            let fnw = (LogisticRegression { C: 1.2, max_iter: 150, tol: 1e-10, solver: .NewtonCholesky }).fit(sut.x_data, sut.y_bin)?
+            let proba = f.predict_proba(sut.x_data)?
+            let pred = f.predict(sut.x_data)?
+            let cls = f.classes().to_f64_vec()
+            let match_nw = (f.intercept() - fnw.intercept()).abs() < 1e-6 &&
+                (f.coefficients().get(0)? - fnw.coefficients().get(0)?).abs() < 1e-6
+            let ok = f.converged() && match_nw && fp_ver_check_proba_simplex(proba, pred, cls.view_of())?
+            sut.invariants_ok = sut.invariants_ok && ok
+            sut.fitted_opt = .Some(f)
+            sut.kind = .BinaryLbfgs
+            sut.codec_checked = false
+            true
+        }
+        .FitMultinomial => {
+            let f = (LogisticRegression { C: 1.5, max_iter: 300, tol: 1e-10, solver: .Auto }).fit(sut.x_data, sut.y_mul)?
+            let proba = f.predict_proba(sut.x_data)?
+            let pred = f.predict(sut.x_data)?
+            let cls = f.classes().to_f64_vec()
+            let cm = f.coef_matrix()?
+            let iv = f.intercept_vec()
+            // Zero-sum gauge across classes on both W columns and intercepts
+            let zero_sum_b = (iv.get(0)? + iv.get(1)? + iv.get(2)?).abs() < 1e-10
+            let zero_sum_w = (cm.get(0, 0)? + cm.get(1, 0)? + cm.get(2, 0)?).abs() < 1e-7 &&
+                (cm.get(0, 1)? + cm.get(1, 1)? + cm.get(2, 1)?).abs() < 1e-7
+            let ok = f.converged() && proba.cols() == 3 && zero_sum_b && zero_sum_w &&
+                fp_ver_check_proba_simplex(proba, pred, cls.view_of())?
+            sut.invariants_ok = sut.invariants_ok && ok
+            sut.fitted_opt = .Some(f)
+            sut.kind = .MultinomialLbfgs
+            sut.codec_checked = false
+            true
+        }
+        .CheckNoConvHonest => {
+            let bin_nc = try {
+                let _ = (LogisticRegression { C: 10.0, max_iter: 1, tol: 0.0, solver: .NewtonCholesky }).fit(sut.x_data, sut.y_bin)?
+                false
+            } catch {
+                bml.core.Error.NoConvergence { iterations: 1 } => true,
+                err => fail err,
+            }
+            let mul_nc = try {
+                let _ = (LogisticRegression { C: 10.0, max_iter: 1, tol: 0.0, solver: .Lbfgs }).fit(sut.x_data, sut.y_mul)?
+                false
+            } catch {
+                bml.core.Error.NoConvergence { iterations: _ } => true,
+                err => fail err,
+            }
+            sut.invariants_ok = sut.invariants_ok && bin_nc && mul_nc
+            sut.noconv_checked = true
+            true
+        }
+        .CheckCodecRoundTrip => {
+            let .Some(f0) = sut.fitted_opt else { return false }
+            let fr = FittedLogistic.from_bytes(f0.to_bytes())?
+            let p0 = f0.predict_proba(sut.x_data)?
+            let pr = fr.predict_proba(sut.x_data)?
+            let eq = for r in 0..p0.rows() {
+                let rok = for c in 0..p0.cols() {
+                    if std.f64.to_bits(p0.get(r, c)?) != std.f64.to_bits(pr.get(r, c)?) { break false }
+                } else {
+                    true
+                }
+                if !rok { break false }
+            } else {
+                true
+            }
+            sut.invariants_ok = sut.invariants_ok && eq
+            sut.codec_checked = true
+            true
+        }
+    }
+}
+
+impl verify.Sut<LrVerState, LrVerAct> for LrVerSut {
+    fn reset(mut sut: Self) {
+        sut.kind = .Unfitted
+        sut.codec_checked = false
+        sut.noconv_checked = false
+        sut.invariants_ok = true
+        sut.fitted_opt = .None
+    }
+
+    fn apply(mut sut: Self, a: LrVerAct) fails { verify.Refused } {
+        let accepted = try {
+            lr_ver_exec(mut sut, a)?
+        } catch {
+            _ => fail verify.Refused {},
+        }
+        if !accepted {
+            fail verify.Refused {}
+        }
+    }
+
+    fn observe(sut: Self) -> LrVerState {
+        LrVerState {
+            kind: sut.kind
+            codec_checked: sut.codec_checked
+            noconv_checked: sut.noconv_checked
+            invariants_ok: sut.invariants_ok
+        }
+    }
+}
+
+test "pkg/verify exhaustively proves LogisticRegression binary/multinomial softmax, honest convergence, and codec invariants" {
+    let x_data = bml.array.Array.from_f64(9, 2, [
+        -2.2, -1.5,
+        -1.6, -1.8,
+        -1.9, -0.8,
+         0.1,  2.1,
+        -0.3,  1.8,
+         0.4,  2.4,
+         2.0, -1.2,
+         2.3, -0.9,
+         1.7, -1.6,
+    ])?
+    let y_bin = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0])
+    let y_mul = bml.array.Vector.from_f64([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0])
+
+    let model = LrVerModel {}
+    let sp = verify.spec<LrVerModel, LrVerState, LrVerAct>(model)
+    let found = sp.try_explore(.{ name: "ml_logistic_regression_invariants" })
+    assert found.space.states_len() >= 12u64
+
+    let sut = LrVerSut {
+        kind: .Unfitted
+        codec_checked: false
+        noconv_checked: false
+        invariants_ok: true
+        fitted_opt: .None
+        x_data
+        y_bin
+        y_mul
+    }
+    let proof = sp.try_conform(found.space, mut sut, .{ name: "ml_logistic_regression_invariants" })
+    if proof is verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } {
+        assert states == found.space.states_len()
+        assert edges > states
+    } else {
+        assert false
+    }
+}

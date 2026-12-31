@@ -1,0 +1,43 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "sci/error_rk45_try_rhs_propagated",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.integrate.solve_ivp"
+  },
+  "operation": "error_rk45_try_rhs",
+  "inputs": {
+    "y0": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        1.0,
+        0.0
+      ]
+    }
+  },
+  "options": {
+    "t0": 0.0,
+    "t1": 2.0,
+    "fail_after_t": 0.25
+  },
+  "expected": {
+    "status": "error",
+    "error_category": "InvalidConfig"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p2_v2.py",
+    "recipe": "solve_ivp_rk45_try_rhs closure returning Err(InvalidConfig) when t > 0.25 propagates typed error directly.",
+    "notes": "Adversarial error-propagation check for Dormand-Prince RK45.",
+    "generated_on": "2026-12-30"
+  }
+}

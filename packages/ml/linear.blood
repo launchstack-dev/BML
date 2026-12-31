@@ -142,6 +142,69 @@ priv fn solve_centered_ols(xc: [f64], yc: [f64], n: u64, p: u64) -> Vec<f64> fai
     w
 }
 
+/// Dual / thin-SVD `O(n^2 p)` Ridge solver for wide `p > n` high-dimensional matrices:
+/// solves `(X_c X_c^T + alpha I_n) a = y_c` and recovers `w = X_c^T a`, falling back
+/// to thin SVD `V diag(sigma / (sigma^2 + alpha)) U^T y_c` if `alpha` is sub-machine-epsilon.
+@overflow(wrap)
+priv fn solve_ridge_dual_wide(xc: [f64], yc: [f64], n: u64, p: u64, alpha: f64) -> Vec<f64> fails { bml.core.Error } {
+    let kmat = std.Vec.filled<f64>(n * n, 0.0)
+    let km = kmat.view_of_mut()
+    bml.array.gemm_f64_nt_into(xc, xc, mut km, n, p, n, false)
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let sym = 0.5 * (km[i * n + j] + km[j * n + i])
+            km[i * n + j] = sym
+            km[j * n + i] = sym
+        }
+        km[i * n + i] += alpha
+    }
+
+    let dual_opt: Option<Vec<f64>> = try {
+        .Some(solve_cholesky(kmat.view_of(), yc, n, 0.0)?)
+    } catch {
+        bml.core.Error.Singular { pivot: _ } => .None,
+        err => fail err,
+    }
+
+    match dual_opt {
+        .Some(dual_a) => {
+            let w = std.Vec.filled<f64>(p, 0.0)
+            let wm = w.view_of_mut()
+            let ds = dual_a.view_of()
+            for i in 0..n {
+                let ai = ds[i]
+                if ai != 0.0 {
+                    bml.array.axpy_f64_offset(mut wm, 0, xc, i * p, ai, p)
+                }
+            }
+            w
+        }
+        .None => {
+            let xc_arr = bml.array.Array.from_f64(n, p, xc)?
+            let svd_res = bml.linalg.svd(xc_arr)?
+            let r = svd_res.s.len()
+            let us = svd_res.u.as_f64_slice() ?? []
+            let ss = svd_res.s.as_f64_slice() ?? []
+            let vts = svd_res.vt.as_f64_slice() ?? []
+            let w = std.Vec.filled<f64>(p, 0.0)
+            let wm = w.view_of_mut()
+            for k in 0..r {
+                let sk = ss[k]
+                let denom = sk * sk + alpha
+                if denom > 0.0 {
+                    let ut_y: f64 = 0.0
+                    for i in 0..n {
+                        ut_y += us[i * r + k] * yc[i]
+                    }
+                    let coeff = (sk / denom) * ut_y
+                    bml.array.axpy_f64_offset(mut wm, 0, vts, k * p, coeff, p)
+                }
+            }
+            w
+        }
+    }
+}
+
 @overflow(wrap)
 priv fn fit_linear_core(x: bml.array.Array, y: bml.array.Vector, fit_intercept: bool, alpha: f64) -> FittedLinear fails { bml.core.Error } {
     if !alpha.is_finite() || alpha < 0.0 {
@@ -195,6 +258,29 @@ priv fn fit_linear_core(x: bml.array.Array, y: bml.array.Vector, fit_intercept: 
             ycm[i] = if fit_intercept { yv[i] - ybar } else { yv[i] }
         }
         solve_centered_ols(xc.view_of(), yc.view_of(), n, p)?
+    } else if p > n {
+        let xc = std.Vec.filled<f64>(n * p, 0.0)
+        let yc = std.Vec.filled<f64>(n, 0.0)
+        let xcm = xc.view_of_mut()
+        let ycm = yc.view_of_mut()
+        for i in 0..n {
+            let off = i * p
+            let j: u64 = 0
+            while j + 4 <= p {
+                std.simd.f64x4.store_slice(
+                    std.simd.f64x4.sub(std.simd.f64x4.load_slice(xv, off + j), std.simd.f64x4.load_slice(xbs, j)),
+                    mut xcm,
+                    off + j,
+                )
+                j += 4
+            }
+            while j < p {
+                xcm[off + j] = xv[off + j] - xbs[j]
+                j += 1
+            }
+            ycm[i] = if fit_intercept { yv[i] - ybar } else { yv[i] }
+        }
+        solve_ridge_dual_wide(xc.view_of(), yc.view_of(), n, p, alpha)?
     } else {
         let gram = std.Vec.filled<f64>(p * p, 0.0)
         let rhs = std.Vec.filled<f64>(p, 0.0)

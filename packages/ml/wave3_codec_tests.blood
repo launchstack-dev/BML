@@ -201,7 +201,14 @@ test "wave3 codec: MultinomialNB, BernoulliNB and SVM (all kernels + regressor) 
         let sc2 = FittedSvmClassifier.from_bytes(sc_bytes)?
         assert sc2.n_support_vectors() == sc.n_support_vectors()
         w3c_assert_vec_bits_eq(sc.decision_function(x_svm)?, sc2.decision_function(x_svm)?)?
+        w3c_assert_arr_bits_eq(sc.predict_proba(x_svm)?, sc2.predict_proba(x_svm)?)?
         w3c_assert_vec_bits_eq(sc.predict(x_svm)?, sc2.predict(x_svm)?)?
+
+        let srk = (SvmRegressor { C: 3.0, epsilon: 0.1, kernel: kernels[k_idx], max_iter: 500 }).fit(x_svm, y_svm)?
+        let srk2 = FittedSvmRegressor.from_bytes(srk.to_bytes())?
+        assert srk2.n_iter() == srk.n_iter()
+        assert srk2.n_support_vectors() == srk.n_support_vectors()
+        w3c_assert_vec_bits_eq(srk.predict(x_svm)?, srk2.predict(x_svm)?)?
     }
 
     let sr = (SvmRegressor { C: 3.0, epsilon: 0.1, max_iter: 500 }).fit(x_svm, y_svm)?

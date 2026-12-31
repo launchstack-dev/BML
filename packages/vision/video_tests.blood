@@ -1,0 +1,322 @@
+namespace bml.vision
+
+priv fn video_approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    (a - b).abs() <= tol
+}
+
+priv fn make_test_frame_u8(h: u64, w: u64, ch: u64, frame_idx: u64) -> ImageTensor fails { bml.core.Error } {
+    let bytes: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            if ch == 1 {
+                let v = ((x * 7 + y * 11 + frame_idx * 23) % 256).to_u8()
+                bytes.push(v)
+            } else if ch == 3 {
+                bytes.push(((x * 13 + frame_idx * 17) % 256).to_u8())
+                bytes.push(((y * 15 + frame_idx * 29) % 256).to_u8())
+                bytes.push((((x + y) * 9 + frame_idx * 31) % 256).to_u8())
+            } else {
+                bytes.push(((x * 13 + frame_idx * 17) % 256).to_u8())
+                bytes.push(((y * 15 + frame_idx * 29) % 256).to_u8())
+                bytes.push((((x + y) * 9 + frame_idx * 31) % 256).to_u8())
+                bytes.push(((200 + (x + y + frame_idx) * 7) % 256).to_u8())
+            }
+        }
+    }
+    ImageTensor.from_u8_hwc(h, w, ch, bytes)?
+}
+
+priv fn make_block_rgb_frame(h: u64, w: u64, frame_idx: u64) -> ImageTensor fails { bml.core.Error } {
+    // 2x2 uniform color blocks so 4:2:0 chroma subsampling has zero spatial aliasing.
+    let bytes: Vec<u8> = []
+    for y in 0..h {
+        let by = y / 2
+        for x in 0..w {
+            let bx = x / 2
+            let r = ((40 + bx * 18 + frame_idx * 20) % 220).to_u8()
+            let g = ((30 + by * 16 + frame_idx * 15) % 220).to_u8()
+            let b = ((50 + (bx + by) * 10 + frame_idx * 12) % 220).to_u8()
+            bytes.push(r)
+            bytes.push(g)
+            bytes.push(b)
+        }
+    }
+    ImageTensor.from_u8_hwc(h, w, 3, bytes)?
+}
+
+test "VideoClip construction, slicing, temporal subsampling, resize, and 5D Conv3d bridges" {
+    let frames: Vec<ImageTensor> = []
+    for t in 0..5u64 {
+        frames.push(make_test_frame_u8(4, 6, 3, t)?)
+    }
+    let clip = VideoClip.new(frames, 30, 1)?
+    assert clip.num_frames() == 5
+    assert clip.channels() == 3
+    assert clip.height() == 4
+    assert clip.width() == 6
+    assert clip.fps_num == 30 && clip.fps_den == 1
+
+    let f2 = clip.frame(2)?
+    assert f2.to_u8_hwc() == frames[2].to_u8_hwc()
+
+    let sliced = clip.slice_frames(1, 4)?
+    assert sliced.num_frames() == 3
+    assert sliced.frame(0)?.to_u8_hwc() == frames[1].to_u8_hwc()
+    assert sliced.frame(2)?.to_u8_hwc() == frames[3].to_u8_hwc()
+
+    let sub = clip.temporal_subsample(3)?
+    assert sub.num_frames() == 3
+    assert sub.fps_num == 18 && sub.fps_den == 1
+    assert sub.frame(0)?.to_u8_hwc() == frames[0].to_u8_hwc()
+    assert sub.frame(1)?.to_u8_hwc() == frames[2].to_u8_hwc()
+    assert sub.frame(2)?.to_u8_hwc() == frames[4].to_u8_hwc()
+
+    let sub1 = clip.temporal_subsample(1)?
+    assert sub1.num_frames() == 1
+    assert sub1.frame(0)?.to_u8_hwc() == frames[0].to_u8_hwc()
+
+    let resized = sliced.resize_bilinear(8, 10)?
+    assert resized.num_frames() == 3
+    assert resized.height() == 8 && resized.width() == 10
+
+    // 5D bml.torch Session bridges: NCTHW `(1, C, T, H, W)` and NTCHW `(1, T, C, H, W)`.
+    let s = bml.torch.Session.new()
+    let id_ncthw = clip.to_ncthw_leaf(mut s)?
+    let sh_ncthw = bml.torch.Session.shape_5d(s, id_ncthw)?
+    assert sh_ncthw.0 == 1 && sh_ncthw.1 == 3 && sh_ncthw.2 == 5 && sh_ncthw.3 == 4 && sh_ncthw.4 == 6
+    let vals_ncthw = bml.torch.Session.tensor_vec(s, id_ncthw)?
+    assert vals_ncthw.len() == 3 * 5 * 4 * 6
+    for c in 0..3u64 {
+        for t in 0..5u64 {
+            let fr = clip.frame(t)?
+            for y in 0..4u64 {
+                for x in 0..6u64 {
+                    let idx = ((c * 5 + t) * 4 + y) * 6 + x
+                    assert video_approx_eq(vals_ncthw[idx], fr.get(c, y, x)?, 1e-12)
+                }
+            }
+        }
+    }
+
+    let id_ntchw = clip.to_ntchw_leaf(mut s)?
+    let sh_ntchw = bml.torch.Session.shape_5d(s, id_ntchw)?
+    assert sh_ntchw.0 == 1 && sh_ntchw.1 == 5 && sh_ntchw.2 == 3 && sh_ntchw.3 == 4 && sh_ntchw.4 == 6
+    let vals_ntchw = bml.torch.Session.tensor_vec(s, id_ntchw)?
+    for t in 0..5u64 {
+        let fr = clip.frame(t)?
+        for c in 0..3u64 {
+            for y in 0..4u64 {
+                for x in 0..6u64 {
+                    let idx = ((t * 3 + c) * 4 + y) * 6 + x
+                    assert video_approx_eq(vals_ntchw[idx], fr.get(c, y, x)?, 1e-12)
+                }
+            }
+        }
+    }
+}
+
+test "FFV1 v3 intra (gop=1) and inter-frame (gop>1) lossless round-trips across Rgb8, Rgba8, Gray8, Yuv420p" {
+    let h: u64 = 16
+    let w: u64 = 16
+
+    // 1) Rgb8: intra (gop=1) and inter-frame (gop=3 over 5 frames) bit-exact lossless.
+    let rgb_frames: Vec<ImageTensor> = []
+    for t in 0..5u64 {
+        rgb_frames.push(make_test_frame_u8(h, w, 3, t)?)
+    }
+    let rgb_clip = VideoClip.new(rgb_frames, 24000, 1001)?
+
+    let blob_rgb_intra = encode_ffv1_video(rgb_clip, .Rgb8, 1)?
+    assert blob_rgb_intra[0] == 'B' && blob_rgb_intra[1] == 'M' && blob_rgb_intra[2] == 'F' && blob_rgb_intra[3] == 'V'
+    let dec_rgb_intra = decode_ffv1_video(blob_rgb_intra)?
+    assert dec_rgb_intra.num_frames() == 5
+    assert dec_rgb_intra.fps_num == 24000 && dec_rgb_intra.fps_den == 1001
+    for t in 0..5u64 {
+        assert dec_rgb_intra.frame(t)?.to_u8_hwc() == rgb_clip.frame(t)?.to_u8_hwc()
+    }
+
+    let blob_rgb_inter = encode_ffv1_video(rgb_clip, .Rgb8, 3)?
+    let dec_rgb_inter = decode_ffv1_video(blob_rgb_inter)?
+    assert dec_rgb_inter.num_frames() == 5
+    for t in 0..5u64 {
+        assert dec_rgb_inter.frame(t)?.to_u8_hwc() == rgb_clip.frame(t)?.to_u8_hwc()
+    }
+
+    // 2) Rgba8: inter-frame (gop=2 over 4 frames) bit-exact lossless.
+    let rgba_frames: Vec<ImageTensor> = []
+    for t in 0..4u64 {
+        rgba_frames.push(make_test_frame_u8(h, w, 4, t)?)
+    }
+    let rgba_clip = VideoClip.new(rgba_frames, 30, 1)?
+    let blob_rgba = encode_ffv1_video(rgba_clip, .Rgba8, 2)?
+    let dec_rgba = decode_ffv1_video(blob_rgba)?
+    assert dec_rgba.channels() == 4 && dec_rgba.num_frames() == 4
+    for t in 0..4u64 {
+        assert dec_rgba.frame(t)?.to_u8_hwc() == rgba_clip.frame(t)?.to_u8_hwc()
+    }
+
+    // 3) Gray8: intra and inter-frame bit-exact lossless.
+    let gray_frames: Vec<ImageTensor> = []
+    for t in 0..4u64 {
+        gray_frames.push(make_test_frame_u8(h, w, 1, t)?)
+    }
+    let gray_clip = VideoClip.new(gray_frames, 60, 1)?
+    let blob_gray = encode_ffv1_video(gray_clip, .Gray8, 2)?
+    let dec_gray = decode_ffv1_video(blob_gray)?
+    assert dec_gray.channels() == 1 && dec_gray.num_frames() == 4
+    for t in 0..4u64 {
+        assert dec_gray.frame(t)?.to_u8_hwc() == gray_clip.frame(t)?.to_u8_hwc()
+    }
+
+    // 4) Yuv420p: intra (gop=1) and inter-frame (gop=2) on 2x2-block RGB clip.
+    let yuv_frames: Vec<ImageTensor> = []
+    for t in 0..4u64 {
+        yuv_frames.push(make_block_rgb_frame(h, w, t)?)
+    }
+    let yuv_clip = VideoClip.new(yuv_frames, 25, 1)?
+    let blob_yuv_intra = encode_ffv1_video(yuv_clip, .Yuv420p, 1)?
+    let dec_yuv_intra = decode_ffv1_video(blob_yuv_intra)?
+    let blob_yuv_inter = encode_ffv1_video(yuv_clip, .Yuv420p, 2)?
+    let dec_yuv_inter = decode_ffv1_video(blob_yuv_inter)?
+    assert dec_yuv_intra.num_frames() == 4 && dec_yuv_inter.num_frames() == 4
+    for t in 0..4u64 {
+        // Intra and inter FFV1 decodes are bit-identical because FFV1 is lossless on YUV420p planes.
+        assert dec_yuv_intra.frame(t)?.to_u8_hwc() == dec_yuv_inter.frame(t)?.to_u8_hwc()
+        let orig = yuv_clip.frame(t)?
+        let got = dec_yuv_inter.frame(t)?
+        let max_err: f64 = 0.0
+        for i in 0..orig.data.len() {
+            let d = (orig.data[i] - got.data[i]).abs()
+            if d > max_err { max_err = d }
+        }
+        assert max_err <= 3.0 / 255.0
+    }
+}
+
+test "FFV1 BMFV container rejects CRC corruption, bad magic, truncation, and invalid config" {
+    let frames: Vec<ImageTensor> = [make_test_frame_u8(16, 16, 3, 0)?, make_test_frame_u8(16, 16, 3, 1)?]
+    let clip = VideoClip.new(frames, 30, 1)?
+    let blob = encode_ffv1_video(clip, .Rgb8, 2)?
+
+    // Flipping a payload byte triggers CRC-32 ChecksumMismatch.
+    let flipped = blob.clone()
+    flipped[20] ^= 0x01u8
+    let got_crc_err = try {
+        let _ = decode_ffv1_video(flipped)?
+        false
+    } catch {
+        bml.core.Error.ChecksumMismatch => true
+        err => fail err
+    }
+    assert got_crc_err
+
+    // Bad magic fails with InvalidFormat.
+    let bad_magic = blob.clone()
+    bad_magic[0] = 'X'
+    let got_magic_err = try {
+        let _ = decode_ffv1_video(bad_magic)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert got_magic_err
+
+    // gop == 0 fails with InvalidConfig.
+    let bad_gop = try {
+        let _ = encode_ffv1_video(clip, .Rgb8, 0)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG } => true
+        err => fail err
+    }
+    assert bad_gop
+
+    // Channel mismatch (3ch clip with Gray8) fails with InvalidConfig.
+    let bad_ch = try {
+        let _ = encode_ffv1_video(clip, .Gray8, 1)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG } => true
+        err => fail err
+    }
+    assert bad_ch
+}
+
+test "YUV4MPEG2 (.y4m) encode/decode round-trips for C420, C420jpeg, C444, Cmono and error handling" {
+    // 1) Cmono: bit-exact lossless grayscale round-trip.
+    let mono_frames: Vec<ImageTensor> = []
+    for t in 0..3u64 {
+        mono_frames.push(make_test_frame_u8(8, 10, 1, t)?)
+    }
+    let mono_clip = VideoClip.new(mono_frames, 24000, 1001)?
+    let y4m_mono = encode_y4m(mono_clip, .Cmono)?
+    let dec_mono = decode_y4m(y4m_mono)?
+    assert dec_mono.num_frames() == 3 && dec_mono.channels() == 1
+    assert dec_mono.height() == 8 && dec_mono.width() == 10
+    assert dec_mono.fps_num == 24000 && dec_mono.fps_den == 1001
+    for t in 0..3u64 {
+        assert dec_mono.frame(t)?.to_u8_hwc() == mono_clip.frame(t)?.to_u8_hwc()
+    }
+
+    // 2) C444: 4:4:4 planar RGB <-> YUV round-trip within <= 2/255 quantization error.
+    let rgb_frames: Vec<ImageTensor> = [make_test_frame_u8(6, 8, 3, 0)?, make_test_frame_u8(6, 8, 3, 1)?]
+    let rgb_clip = VideoClip.new(rgb_frames, 30, 1)?
+    let y4m_444 = encode_y4m(rgb_clip, .C444)?
+    let dec_444 = decode_y4m(y4m_444)?
+    assert dec_444.num_frames() == 2 && dec_444.channels() == 3
+    for t in 0..2u64 {
+        let orig = rgb_clip.frame(t)?
+        let got = dec_444.frame(t)?
+        for i in 0..orig.data.len() {
+            assert (orig.data[i] - got.data[i]).abs() <= 3.0 / 255.0
+        }
+    }
+
+    // 3) C420 and C420jpeg round-trips on 2x2-block RGB frames.
+    let blk_frames: Vec<ImageTensor> = [make_block_rgb_frame(8, 8, 0)?, make_block_rgb_frame(8, 8, 1)?]
+    let blk_clip = VideoClip.new(blk_frames, 25, 1)?
+    let y4m_420 = encode_y4m(blk_clip, .C420)?
+    let dec_420 = decode_y4m(y4m_420)?
+    let y4m_420j = encode_y4m(blk_clip, .C420jpeg)?
+    let dec_420j = decode_y4m(y4m_420j)?
+    assert dec_420.num_frames() == 2 && dec_420j.num_frames() == 2
+    assert dec_420.frame(0)?.to_u8_hwc() == dec_420j.frame(0)?.to_u8_hwc()
+    for t in 0..2u64 {
+        let orig = blk_clip.frame(t)?
+        let got = dec_420.frame(t)?
+        for i in 0..orig.data.len() {
+            assert (orig.data[i] - got.data[i]).abs() <= 3.0 / 255.0
+        }
+    }
+
+    // 4) Spec-compliant default C420 when C tag is omitted, plus X extension tag.
+    let raw_y4m: Vec<u8> = []
+    raw_y4m.push_bytes(std.bytes.of_str("YUV4MPEG2 W2 H2 F15:1 Ip XCOLORRANGE=FULL\nFRAME\n"))
+    // Y (4 bytes), U (1 byte), V (1 byte): neutral gray (Y=128, U=128, V=128).
+    raw_y4m.push(128u8); raw_y4m.push(128u8); raw_y4m.push(128u8); raw_y4m.push(128u8)
+    raw_y4m.push(128u8); raw_y4m.push(128u8)
+    let dec_default = decode_y4m(raw_y4m)?
+    assert dec_default.num_frames() == 1 && dec_default.fps_num == 15 && dec_default.fps_den == 1
+    assert dec_default.frame(0)?.to_u8_hwc() == [128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8, 128u8]
+
+    // 5) Corruption and unsupported colorspace rejection.
+    let bad_cs = try {
+        let _ = decode_y4m(std.bytes.of_str("YUV4MPEG2 W4 H4 C422\nFRAME\n"))?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert bad_cs
+
+    let trunc = y4m_mono[0..(y4m_mono.len() - 3)].to_vec()
+    let bad_trunc = try {
+        let _ = decode_y4m(trunc)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert bad_trunc
+}

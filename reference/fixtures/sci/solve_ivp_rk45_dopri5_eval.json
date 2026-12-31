@@ -1,0 +1,215 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "sci/solve_ivp_rk45_dopri5_eval",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.integrate.solve_ivp"
+  },
+  "operation": "solve_ivp_rk45_dopri5",
+  "inputs": {
+    "y0_ho": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        1.0,
+        0.0
+      ]
+    },
+    "y0_vdp": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        2.0,
+        0.0
+      ]
+    },
+    "t_eval_vdp": {
+      "dtype": "f64",
+      "shape": [
+        9
+      ],
+      "data": [
+        0.0,
+        0.625,
+        1.25,
+        1.875,
+        2.5,
+        3.125,
+        3.75,
+        4.375,
+        5.0
+      ]
+    },
+    "y0_lv": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        1.5,
+        1.0
+      ]
+    },
+    "t_eval_lv": {
+      "dtype": "f64",
+      "shape": [
+        9
+      ],
+      "data": [
+        0.0,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        2.5,
+        3.0,
+        3.5,
+        4.0
+      ]
+    }
+  },
+  "options": {
+    "t1_ho": 6.0,
+    "mu": 1.5,
+    "rtol": 1e-08,
+    "atol": 1e-11
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "ho_y_end": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.9601702798069304,
+          0.2794154950192804
+        ]
+      },
+      "vdp_y_dense": {
+        "dtype": "f64",
+        "shape": [
+          9,
+          2
+        ],
+        "data": [
+          [
+            2.0,
+            0.0
+          ],
+          [
+            1.8096344321866373,
+            -0.45227348791621325
+          ],
+          [
+            1.4753404779036354,
+            -0.6284290135464834
+          ],
+          [
+            0.9822465759301385,
+            -1.016587408468036
+          ],
+          [
+            0.017035751852146022,
+            -2.345287902406132
+          ],
+          [
+            -1.7323828004240434,
+            -1.8231224216153727
+          ],
+          [
+            -1.97527766341352,
+            0.290504971459797
+          ],
+          [
+            -1.7138333189032096,
+            0.5054717394356348
+          ],
+          [
+            -1.3404693071216318,
+            0.7140068559777056
+          ]
+        ]
+      },
+      "lv_y_dense": {
+        "dtype": "f64",
+        "shape": [
+          9,
+          2
+        ],
+        "data": [
+          [
+            1.5,
+            1.0
+          ],
+          [
+            2.2043346183757064,
+            0.54781171531499
+          ],
+          [
+            3.6375760355433906,
+            0.5100183305414311
+          ],
+          [
+            5.3782496171111775,
+            1.1129062286849125
+          ],
+          [
+            3.9927220654827966,
+            3.179288347771999
+          ],
+          [
+            1.7099682488584107,
+            2.6382142085172324
+          ],
+          [
+            1.423622478410912,
+            1.2294656020554504
+          ],
+          [
+            1.949191125643036,
+            0.6202796037406283
+          ],
+          [
+            3.1789703391917112,
+            0.48314323912562546
+          ]
+        ]
+      }
+    }
+  },
+  "comparators": {
+    "ho_y_end": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-06
+    },
+    "vdp_y_dense": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-06
+    },
+    "lv_y_dense": {
+      "kind": "close",
+      "rtol": 1e-06,
+      "atol": 1e-06
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-06,
+    "atol": 1e-06
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p2_v2.py",
+    "recipe": "scipy.integrate.solve_ivp(method='RK45', rtol=1e-8, atol=1e-11) on harmonic oscillator, Van der Pol (mu=1.5), and Lotka-Volterra.",
+    "notes": "Direct coverage for Wave P2 solve_ivp_rk45_rhs and Shampine 4th-order dense solve_ivp_rk45_eval.",
+    "generated_on": "2026-12-30"
+  }
+}

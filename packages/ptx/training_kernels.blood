@@ -48,7 +48,7 @@ priv fn tk_addr_f32(mut kb: KernelBuilder, base: VReg, idx_u64: VReg) -> VReg {
     let off = kb.reg(.B64)
     let addr = kb.reg(.B64)
     kb.bin_imm_u64(.Shl, .B64, off, idx_u64, 2u64)
-    kb.bin(.Add, .None, .U64, addr, base, off)
+    kb.bin(.Add, .Implicit, .U64, addr, base, off)
     addr
 }
 
@@ -126,7 +126,7 @@ priv fn tk_warp_row_setup(mut kb: KernelBuilder) -> (VReg, VReg, VReg) {
     kb.mad_lo(.U32, g32, ctaid, ntid, tid)
     let gid = kb.cvt_u64_u32(g32)
     let total = kb.reg(.B64)
-    kb.bin(.MulWide, .None, .U32, total, ncta, ntid)
+    kb.bin(.MulWide, .Implicit, .U32, total, ncta, ntid)
 
     let lane = kb.reg(.B64)
     let warp_id = kb.reg(.B64)
@@ -149,8 +149,8 @@ priv fn tk_block_reduce_sum_256(
     let sh_off = kb.reg(.B32)
     let sh_addr = kb.reg(.B32)
     let c2 = kb.mov_u32(2u32)
-    kb.bin(.Shl, .None, .B32, sh_off, tid_u32, c2)
-    kb.bin(.Add, .None, .U32, sh_addr, sbase, sh_off)
+    kb.bin(.Shl, .Implicit, .B32, sh_off, tid_u32, c2)
+    kb.bin(.Add, .Implicit, .U32, sh_addr, sbase, sh_off)
     kb.push(Inst.St { pred: .None, space: .Shared, ty: .F32, addr: sh_addr, offset: 0i32, src: local_acc })
     kb.bar_sync(0u32)
 
@@ -222,7 +222,7 @@ priv fn emit_fill_f32(mut mb: ModuleBuilder) {
     kb.bra_if(p, l_done)
     let addr = tk_addr_f32(mut kb, g_out, i)
     tk_st_f32(mut kb, addr, val)
-    kb.bin(.Add, .None, .U64, i, i, stride)
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
     kb.bra(l_loop)
     kb.label(l_done)
     kb.ret()
@@ -253,7 +253,7 @@ priv fn emit_saxpy_f32_sm70(mut mb: ModuleBuilder) {
     let vo = kb.reg(.F32)
     kb.fma(.F32, vo, alpha, vx, vy)
     tk_st_f32(mut kb, tk_addr_f32(mut kb, g_out, i), vo)
-    kb.bin(.Add, .None, .U64, i, i, stride)
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
     kb.bra(l_loop)
     kb.label(l_done)
     kb.ret()
@@ -320,7 +320,7 @@ priv fn emit_gelu_fwd_f32(mut mb: ModuleBuilder) {
     kb.bin(.Mul, .Rn, .F32, out_v, hv, one_p_th)
     tk_st_f32(mut kb, tk_addr_f32(mut kb, g_out, i), out_v)
 
-    kb.bin(.Add, .None, .U64, i, i, stride)
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
     kb.bra(l_loop)
     kb.label(l_done)
     kb.ret()
@@ -420,7 +420,7 @@ priv fn emit_gelu_bwd_f32(mut mb: ModuleBuilder) {
     kb.bin(.Mul, .Rn, .F32, dx, dy, dgelu)
     tk_st_f32(mut kb, tk_addr_f32(mut kb, g_dx, i), dx)
 
-    kb.bin(.Add, .None, .U64, i, i, stride)
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
     kb.bra(l_loop)
     kb.label(l_done)
     kb.ret()
@@ -449,7 +449,7 @@ priv fn emit_silu_fwd_f32(mut mb: ModuleBuilder) {
     kb.bin(.Mul, .Rn, .F32, out_v, v, sig)
     tk_st_f32(mut kb, tk_addr_f32(mut kb, g_out, i), out_v)
 
-    kb.bin(.Add, .None, .U64, i, i, stride)
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
     kb.bra(l_loop)
     kb.label(l_done)
     kb.ret()
@@ -488,7 +488,7 @@ priv fn emit_silu_bwd_f32(mut mb: ModuleBuilder) {
     kb.bin(.Mul, .Rn, .F32, dx, dy, dsilu)
     tk_st_f32(mut kb, tk_addr_f32(mut kb, g_dx, i), dx)
 
-    kb.bin(.Add, .None, .U64, i, i, stride)
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
     kb.bra(l_loop)
     kb.label(l_done)
     kb.ret()
@@ -519,7 +519,7 @@ priv fn emit_row_softmax_fwd_f32(mut mb: ModuleBuilder) {
     kb.bra_if(p_row, l_done)
 
     let base = kb.reg(.B64)
-    kb.bin(.MulLo, .None, .U64, base, row, cols)
+    kb.bin(.MulLo, .Implicit, .U64, base, row, cols)
 
     // Init local_max from lane < cols ? x[base + lane] : x[base]
     let p_init = kb.reg(.Pred)
@@ -528,7 +528,7 @@ priv fn emit_row_softmax_fwd_f32(mut mb: ModuleBuilder) {
     let init_col = kb.reg(.B64)
     kb.selp(.U64, init_col, lane, zero64, p_init)
     let idx0 = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx0, base, init_col)
+    kb.bin(.Add, .Implicit, .U64, idx0, base, init_col)
     let local_max = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_x, idx0))
 
     let j = kb.reg(.B64)
@@ -540,7 +540,7 @@ priv fn emit_row_softmax_fwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_mx, j, cols)
     kb.bra_if(p_mx, l_mx_dn)
     let idx_j = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_j, base, j)
+    kb.bin(.Add, .Implicit, .U64, idx_j, base, j)
     let vj = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_x, idx_j))
     let p_gt = kb.reg(.Pred)
     kb.setp(.Gt, .F32, p_gt, vj, local_max)
@@ -562,7 +562,7 @@ priv fn emit_row_softmax_fwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_ex, k, cols)
     kb.bra_if(p_ex, l_ex_dn)
     let idx_k = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_k, base, k)
+    kb.bin(.Add, .Implicit, .U64, idx_k, base, k)
     let vx = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_x, idx_k))
     let diff = kb.reg(.F32)
     kb.bin(.Sub, .Rn, .F32, diff, vx, mx)
@@ -588,7 +588,7 @@ priv fn emit_row_softmax_fwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_nm, c, cols)
     kb.bra_if(p_nm, l_nm_dn)
     let idx_c = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_c, base, c)
+    kb.bin(.Add, .Implicit, .U64, idx_c, base, c)
     let o_addr = tk_addr_f32(mut kb, g_out, idx_c)
     let vo = tk_ld_f32(mut kb, o_addr)
     let yn = kb.reg(.F32)
@@ -598,7 +598,7 @@ priv fn emit_row_softmax_fwd_f32(mut mb: ModuleBuilder) {
     kb.bra(l_nm)
     kb.label(l_nm_dn)
 
-    kb.bin(.Add, .None, .U64, row, row, num_warps)
+    kb.bin(.Add, .Implicit, .U64, row, row, num_warps)
     kb.bra(l_row)
     kb.label(l_done)
     kb.ret()
@@ -627,7 +627,7 @@ priv fn emit_row_softmax_bwd_f32(mut mb: ModuleBuilder) {
     kb.bra_if(p_row, l_done)
 
     let base = kb.reg(.B64)
-    kb.bin(.MulLo, .None, .U64, base, row, cols)
+    kb.bin(.MulLo, .Implicit, .U64, base, row, cols)
 
     let local_dot = kb.mov_f32(0.0f32)
     let j = kb.reg(.B64)
@@ -639,7 +639,7 @@ priv fn emit_row_softmax_bwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_d, j, cols)
     kb.bra_if(p_d, l_dd)
     let idx_j = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_j, base, j)
+    kb.bin(.Add, .Implicit, .U64, idx_j, base, j)
     let vy = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_y, idx_j))
     let vdy = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_dy, idx_j))
     kb.fma(.F32, local_dot, vy, vdy, local_dot)
@@ -658,7 +658,7 @@ priv fn emit_row_softmax_bwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_w, c, cols)
     kb.bra_if(p_w, l_wd)
     let idx_c = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_c, base, c)
+    kb.bin(.Add, .Implicit, .U64, idx_c, base, c)
     let vy = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_y, idx_c))
     let vdy = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_dy, idx_c))
     let diff = kb.reg(.F32)
@@ -670,7 +670,7 @@ priv fn emit_row_softmax_bwd_f32(mut mb: ModuleBuilder) {
     kb.bra(l_w)
     kb.label(l_wd)
 
-    kb.bin(.Add, .None, .U64, row, row, num_warps)
+    kb.bin(.Add, .Implicit, .U64, row, row, num_warps)
     kb.bra(l_row)
     kb.label(l_done)
     kb.ret()
@@ -697,7 +697,7 @@ priv fn tk_emit_row_mean_inv_std(
     kb.setp(.Ge, .U64, p_m, j, cols)
     kb.bra_if(p_m, l_md)
     let idx_j = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_j, base, j)
+    kb.bin(.Add, .Implicit, .U64, idx_j, base, j)
     let vx = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_x, idx_j))
     kb.bin(.Add, .Rn, .F32, local_sum, local_sum, vx)
     kb.bin_imm_u64(.Add, .U64, j, j, 32u64)
@@ -717,7 +717,7 @@ priv fn tk_emit_row_mean_inv_std(
     kb.setp(.Ge, .U64, p_v, k, cols)
     kb.bra_if(p_v, l_vd)
     let idx_k = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_k, base, k)
+    kb.bin(.Add, .Implicit, .U64, idx_k, base, k)
     let vx = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_x, idx_k))
     let diff = kb.reg(.F32)
     kb.bin(.Sub, .Rn, .F32, diff, vx, mean)
@@ -762,7 +762,7 @@ priv fn emit_row_layernorm_fwd_f32(mut mb: ModuleBuilder) {
     kb.bra_if(p_row, l_done)
 
     let base = kb.reg(.B64)
-    kb.bin(.MulLo, .None, .U64, base, row, cols)
+    kb.bin(.MulLo, .Implicit, .U64, base, row, cols)
     let (mean, inv_std) = tk_emit_row_mean_inv_std(mut kb, g_x, base, cols, lane, inv_c, eps)
 
     let c = kb.reg(.B64)
@@ -774,7 +774,7 @@ priv fn emit_row_layernorm_fwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_w, c, cols)
     kb.bra_if(p_w, l_wd)
     let idx_c = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_c, base, c)
+    kb.bin(.Add, .Implicit, .U64, idx_c, base, c)
     let vx = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_x, idx_c))
     let diff = kb.reg(.F32)
     let y = kb.reg(.F32)
@@ -785,7 +785,7 @@ priv fn emit_row_layernorm_fwd_f32(mut mb: ModuleBuilder) {
     kb.bra(l_w)
     kb.label(l_wd)
 
-    kb.bin(.Add, .None, .U64, row, row, num_warps)
+    kb.bin(.Add, .Implicit, .U64, row, row, num_warps)
     kb.bra(l_row)
     kb.label(l_done)
     kb.ret()
@@ -820,7 +820,7 @@ priv fn emit_row_layernorm_bwd_f32(mut mb: ModuleBuilder) {
     kb.bra_if(p_row, l_done)
 
     let base = kb.reg(.B64)
-    kb.bin(.MulLo, .None, .U64, base, row, cols)
+    kb.bin(.MulLo, .Implicit, .U64, base, row, cols)
     let (mean, inv_std) = tk_emit_row_mean_inv_std(mut kb, g_x, base, cols, lane, inv_c, eps)
 
     let local_sdy = kb.mov_f32(0.0f32)
@@ -834,7 +834,7 @@ priv fn emit_row_layernorm_bwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_p, j, cols)
     kb.bra_if(p_p, l_pd)
     let idx_j = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_j, base, j)
+    kb.bin(.Add, .Implicit, .U64, idx_j, base, j)
     let vx = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_x, idx_j))
     let vdy = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_dy, idx_j))
     let diff = kb.reg(.F32)
@@ -861,7 +861,7 @@ priv fn emit_row_layernorm_bwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_w, c, cols)
     kb.bra_if(p_w, l_wd)
     let idx_c = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_c, base, c)
+    kb.bin(.Add, .Implicit, .U64, idx_c, base, c)
     let vx = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_x, idx_c))
     let vdy = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_dy, idx_c))
     let diff = kb.reg(.F32)
@@ -881,7 +881,7 @@ priv fn emit_row_layernorm_bwd_f32(mut mb: ModuleBuilder) {
     kb.bra(l_w)
     kb.label(l_wd)
 
-    kb.bin(.Add, .None, .U64, row, row, num_warps)
+    kb.bin(.Add, .Implicit, .U64, row, row, num_warps)
     kb.bra(l_row)
     kb.label(l_done)
     kb.ret()
@@ -918,7 +918,7 @@ priv fn emit_row_layernorm_affine_fwd_f32(mut mb: ModuleBuilder) {
     kb.bra_if(p_row, l_done)
 
     let base = kb.reg(.B64)
-    kb.bin(.MulLo, .None, .U64, base, row, cols)
+    kb.bin(.MulLo, .Implicit, .U64, base, row, cols)
     let (mean, inv_std) = tk_emit_row_mean_inv_std(mut kb, g_x, base, cols, lane, inv_c, eps)
 
     let c = kb.reg(.B64)
@@ -930,7 +930,7 @@ priv fn emit_row_layernorm_affine_fwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_w, c, cols)
     kb.bra_if(p_w, l_wd)
     let idx_c = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_c, base, c)
+    kb.bin(.Add, .Implicit, .U64, idx_c, base, c)
     let vx = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_x, idx_c))
     let vg = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_gamma, c))
     let vb = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_beta, c))
@@ -945,7 +945,7 @@ priv fn emit_row_layernorm_affine_fwd_f32(mut mb: ModuleBuilder) {
     kb.bra(l_w)
     kb.label(l_wd)
 
-    kb.bin(.Add, .None, .U64, row, row, num_warps)
+    kb.bin(.Add, .Implicit, .U64, row, row, num_warps)
     kb.bra(l_row)
     kb.label(l_done)
     kb.ret()
@@ -988,7 +988,7 @@ priv fn emit_row_layernorm_affine_bwd_f32(mut mb: ModuleBuilder) {
     kb.bra_if(p_row, l_done)
 
     let base = kb.reg(.B64)
-    kb.bin(.MulLo, .None, .U64, base, row, cols)
+    kb.bin(.MulLo, .Implicit, .U64, base, row, cols)
     let (mean, inv_std) = tk_emit_row_mean_inv_std(mut kb, g_x, base, cols, lane, inv_c, eps)
 
     let local_sdh = kb.mov_f32(0.0f32)
@@ -1002,7 +1002,7 @@ priv fn emit_row_layernorm_affine_bwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_p, j, cols)
     kb.bra_if(p_p, l_pd)
     let idx_j = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_j, base, j)
+    kb.bin(.Add, .Implicit, .U64, idx_j, base, j)
     let vx = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_x, idx_j))
     let vdy = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_dy, idx_j))
     let vg = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_gamma, j))
@@ -1032,7 +1032,7 @@ priv fn emit_row_layernorm_affine_bwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_w, c, cols)
     kb.bra_if(p_w, l_wd)
     let idx_c = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_c, base, c)
+    kb.bin(.Add, .Implicit, .U64, idx_c, base, c)
     let vx = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_x, idx_c))
     let vdy = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_dy, idx_c))
     let vg = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_gamma, c))
@@ -1063,7 +1063,7 @@ priv fn emit_row_layernorm_affine_bwd_f32(mut mb: ModuleBuilder) {
     kb.bra(l_w)
     kb.label(l_wd)
 
-    kb.bin(.Add, .None, .U64, row, row, num_warps)
+    kb.bin(.Add, .Implicit, .U64, row, row, num_warps)
     kb.bra(l_row)
     kb.label(l_done)
     kb.ret()
@@ -1102,7 +1102,7 @@ priv fn emit_mse_fwd_f32(mut mb: ModuleBuilder) {
     let d = kb.reg(.F32)
     kb.bin(.Sub, .Rn, .F32, d, vp, vt)
     kb.fma(.F32, acc, d, d, acc)
-    kb.bin(.Add, .None, .U64, i, i, stride)
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
     kb.bra(l_lp)
     kb.label(l_dn)
 
@@ -1157,7 +1157,7 @@ priv fn emit_mse_bwd_f32(mut mb: ModuleBuilder) {
     kb.unary(.Neg, .F32, gt, gp)
     tk_st_f32(mut kb, tk_addr_f32(mut kb, g_dp, i), gp)
     tk_st_f32(mut kb, tk_addr_f32(mut kb, g_dt, i), gt)
-    kb.bin(.Add, .None, .U64, i, i, stride)
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
     kb.bra(l_lp)
     kb.label(l_dn)
     kb.ret()
@@ -1166,12 +1166,14 @@ priv fn emit_mse_bwd_f32(mut mb: ModuleBuilder) {
 
 priv fn emit_cross_entropy_fwd_f32(mut mb: ModuleBuilder) {
     let kb = KernelBuilder.new(KERNEL_CROSS_ENTROPY_FWD_F32)
+    kb.set_reqntid(256u32)
     kb.add_param("param_logits", .U64)
     kb.add_param("param_targets", .U64)
     kb.add_param("param_out", .U64)
     kb.add_param("param_rows", .U64)
     kb.add_param("param_cols", .U64)
     kb.add_param("param_ls", .F32)
+    kb.add_shared("sbuf", 16u32, .F32, 256u64)
 
     let g_z = kb.cvta_global(kb.ld_param(.U64, "param_logits"))
     let g_t = kb.cvta_global(kb.ld_param(.U64, "param_targets"))
@@ -1197,7 +1199,7 @@ priv fn emit_cross_entropy_fwd_f32(mut mb: ModuleBuilder) {
     kb.bra_if(p_row, l_done)
 
     let base = kb.reg(.B64)
-    kb.bin(.MulLo, .None, .U64, base, row, cols)
+    kb.bin(.MulLo, .Implicit, .U64, base, row, cols)
 
     // Pass 1: row max
     let p_init = kb.reg(.Pred)
@@ -1206,7 +1208,7 @@ priv fn emit_cross_entropy_fwd_f32(mut mb: ModuleBuilder) {
     let init_col = kb.reg(.B64)
     kb.selp(.U64, init_col, lane, zero64, p_init)
     let idx0 = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx0, base, init_col)
+    kb.bin(.Add, .Implicit, .U64, idx0, base, init_col)
     let local_max = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_z, idx0))
 
     let j = kb.reg(.B64)
@@ -1218,7 +1220,7 @@ priv fn emit_cross_entropy_fwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_mx, j, cols)
     kb.bra_if(p_mx, l_mxd)
     let idx_j = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_j, base, j)
+    kb.bin(.Add, .Implicit, .U64, idx_j, base, j)
     let vj = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_z, idx_j))
     let p_gt = kb.reg(.Pred)
     kb.setp(.Gt, .F32, p_gt, vj, local_max)
@@ -1241,7 +1243,7 @@ priv fn emit_cross_entropy_fwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_p2, k, cols)
     kb.bra_if(p_p2, l_p2d)
     let idx_k = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_k, base, k)
+    kb.bin(.Add, .Implicit, .U64, idx_k, base, k)
     let vz = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_z, idx_k))
     let vt = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_t, idx_k))
     let diff = kb.reg(.F32)
@@ -1268,17 +1270,22 @@ priv fn emit_cross_entropy_fwd_f32(mut mb: ModuleBuilder) {
     kb.bin(.Sub, .Rn, .F32, rloss, term, dot)
     kb.bin(.Add, .Rn, .F32, warp_acc, warp_acc, rloss)
 
-    kb.bin(.Add, .None, .U64, row, row, num_warps)
+    kb.bin(.Add, .Implicit, .U64, row, row, num_warps)
     kb.bra(l_row)
     kb.label(l_done)
 
+    let zero_f = kb.mov_f32(0.0f32)
     let p_l0 = kb.reg(.Pred)
     kb.setp_imm_u64(.Eq, .U64, p_l0, lane, 0u64)
+    let lane_val = kb.reg(.F32)
+    kb.selp(.F32, lane_val, warp_acc, zero_f, p_l0)
+    let tid = kb.mov_sr(.TidX)
+    let (p_t0, block_sum) = tk_block_reduce_sum_256(mut kb, "sbuf", tid, lane_val)
     let rows_f = tk_cvt_f32_u64(mut kb, rows)
     let contrib = kb.reg(.F32)
-    kb.bin(.Div, .Rn, .F32, contrib, warp_acc, rows_f)
+    kb.bin(.Div, .Rn, .F32, contrib, block_sum, rows_f)
     let old = kb.reg(.F32)
-    kb.atom_global_add(.Some(p_l0), .F32, old, g_out, contrib)
+    kb.atom_global_add(.Some(p_t0), .F32, old, g_out, contrib)
     kb.ret()
     mb.add_kernel(move kb.finish())
 }
@@ -1325,7 +1332,7 @@ priv fn emit_cross_entropy_bwd_f32(mut mb: ModuleBuilder) {
     kb.bra_if(p_row, l_done)
 
     let base = kb.reg(.B64)
-    kb.bin(.MulLo, .None, .U64, base, row, cols)
+    kb.bin(.MulLo, .Implicit, .U64, base, row, cols)
 
     // Pass 1: max
     let p_init = kb.reg(.Pred)
@@ -1334,7 +1341,7 @@ priv fn emit_cross_entropy_bwd_f32(mut mb: ModuleBuilder) {
     let init_col = kb.reg(.B64)
     kb.selp(.U64, init_col, lane, zero64, p_init)
     let idx0 = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx0, base, init_col)
+    kb.bin(.Add, .Implicit, .U64, idx0, base, init_col)
     let local_max = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_z, idx0))
 
     let j = kb.reg(.B64)
@@ -1346,7 +1353,7 @@ priv fn emit_cross_entropy_bwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_mx, j, cols)
     kb.bra_if(p_mx, l_mxd)
     let idx_j = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_j, base, j)
+    kb.bin(.Add, .Implicit, .U64, idx_j, base, j)
     let vj = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_z, idx_j))
     let p_gt = kb.reg(.Pred)
     kb.setp(.Gt, .F32, p_gt, vj, local_max)
@@ -1368,7 +1375,7 @@ priv fn emit_cross_entropy_bwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_p2, k, cols)
     kb.bra_if(p_p2, l_p2d)
     let idx_k = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_k, base, k)
+    kb.bin(.Add, .Implicit, .U64, idx_k, base, k)
     let vz = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_z, idx_k))
     let vt = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_t, idx_k))
     let diff = kb.reg(.F32)
@@ -1398,7 +1405,7 @@ priv fn emit_cross_entropy_bwd_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_w, c, cols)
     kb.bra_if(p_w, l_wd)
     let idx_c = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx_c, base, c)
+    kb.bin(.Add, .Implicit, .U64, idx_c, base, c)
     let vz = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_z, idx_c))
     let vt = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_t, idx_c))
     let z_m_lse = kb.reg(.F32)
@@ -1424,7 +1431,7 @@ priv fn emit_cross_entropy_bwd_f32(mut mb: ModuleBuilder) {
     kb.bra(l_w)
     kb.label(l_wd)
 
-    kb.bin(.Add, .None, .U64, row, row, num_warps)
+    kb.bin(.Add, .Implicit, .U64, row, row, num_warps)
     kb.bra(l_row)
     kb.label(l_done)
     kb.ret()
@@ -1468,7 +1475,7 @@ priv fn emit_bcast_binary_f32(mut mb: ModuleBuilder, name: str, op_kind: BinKind
     kb.mad_lo(.U32, c0_32, cx, ntx, tx)
     let c0 = kb.cvt_u64_u32(c0_32)
     let c_stride = kb.reg(.B64)
-    kb.bin(.MulWide, .None, .U32, c_stride, ncx, ntx)
+    kb.bin(.MulWide, .Implicit, .U32, c_stride, ncx, ntx)
 
     let r = kb.cvt_u64_u32(cy)
     let r_stride = kb.cvt_u64_u32(ncy)
@@ -1483,9 +1490,9 @@ priv fn emit_bcast_binary_f32(mut mb: ModuleBuilder, name: str, op_kind: BinKind
     let a_row_off = kb.reg(.B64)
     let b_row_off = kb.reg(.B64)
     let o_row_off = kb.reg(.B64)
-    kb.bin(.MulLo, .None, .U64, a_row_off, r, a_rs)
-    kb.bin(.MulLo, .None, .U64, b_row_off, r, b_rs)
-    kb.bin(.MulLo, .None, .U64, o_row_off, r, cols)
+    kb.bin(.MulLo, .Implicit, .U64, a_row_off, r, a_rs)
+    kb.bin(.MulLo, .Implicit, .U64, b_row_off, r, b_rs)
+    kb.bin(.MulLo, .Implicit, .U64, o_row_off, r, cols)
 
     let c = kb.reg(.B64)
     kb.push(Inst.MovReg { dst: c, ty: .U64, src: c0 })
@@ -1501,7 +1508,7 @@ priv fn emit_bcast_binary_f32(mut mb: ModuleBuilder, name: str, op_kind: BinKind
     let o_idx = kb.reg(.B64)
     kb.mad_lo(.U64, a_idx, c, a_cs, a_row_off)
     kb.mad_lo(.U64, b_idx, c, b_cs, b_row_off)
-    kb.bin(.Add, .None, .U64, o_idx, o_row_off, c)
+    kb.bin(.Add, .Implicit, .U64, o_idx, o_row_off, c)
 
     let va = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_a, a_idx))
     let vb = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_b, b_idx))
@@ -1509,11 +1516,11 @@ priv fn emit_bcast_binary_f32(mut mb: ModuleBuilder, name: str, op_kind: BinKind
     kb.bin(op_kind, .Rn, .F32, vo, va, vb)
     tk_st_f32(mut kb, tk_addr_f32(mut kb, g_out, o_idx), vo)
 
-    kb.bin(.Add, .None, .U64, c, c, c_stride)
+    kb.bin(.Add, .Implicit, .U64, c, c, c_stride)
     kb.bra(l_col)
     kb.label(l_cold)
 
-    kb.bin(.Add, .None, .U64, r, r, r_stride)
+    kb.bin(.Add, .Implicit, .U64, r, r, r_stride)
     kb.bra(l_row)
     kb.label(l_done)
     kb.ret()
@@ -1559,14 +1566,14 @@ priv fn emit_sum_rows_f32(mut mb: ModuleBuilder) {
     let s_off = kb.reg(.B32)
     let s_addr = kb.reg(.B32)
     kb.mad_lo(.U32, s_idx, ty, c32, tx)
-    kb.bin(.Shl, .None, .B32, s_off, s_idx, c2)
-    kb.bin(.Add, .None, .U32, s_addr, sbase, s_off)
+    kb.bin(.Shl, .Implicit, .B32, s_off, s_idx, c2)
+    kb.bin(.Add, .Implicit, .U32, s_addr, sbase, s_off)
 
     // Column-head shared address for ty == 0: sbuf + (tx << 2)
     let col_off = kb.reg(.B32)
     let col_saddr = kb.reg(.B32)
-    kb.bin(.Shl, .None, .B32, col_off, tx, c2)
-    kb.bin(.Add, .None, .U32, col_saddr, sbase, col_off)
+    kb.bin(.Shl, .Implicit, .B32, col_off, tx, c2)
+    kb.bin(.Add, .Implicit, .U32, col_saddr, sbase, col_off)
 
     let z0 = kb.mov_u32(0u32)
     let p_ty0 = kb.reg(.Pred)
@@ -1580,7 +1587,7 @@ priv fn emit_sum_rows_f32(mut mb: ModuleBuilder) {
     kb.bra_if(p_cb, l_done)
 
     let c = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, c, c_base, tx64)
+    kb.bin(.Add, .Implicit, .U64, c, c_base, tx64)
     let p_in_c = kb.reg(.Pred)
     kb.setp(.Lt, .U64, p_in_c, c, cols)
 
@@ -1619,7 +1626,7 @@ priv fn emit_sum_rows_f32(mut mb: ModuleBuilder) {
     kb.label(l_wskip)
     kb.bar_sync(0u32)
 
-    kb.bin(.Add, .None, .U64, c_base, c_base, c_step)
+    kb.bin(.Add, .Implicit, .U64, c_base, c_base, c_step)
     kb.bra(l_cb)
     kb.label(l_done)
     kb.ret()
@@ -1647,7 +1654,7 @@ priv fn emit_sum_cols_f32(mut mb: ModuleBuilder) {
     kb.bra_if(p_row, l_done)
 
     let base = kb.reg(.B64)
-    kb.bin(.MulLo, .None, .U64, base, row, cols)
+    kb.bin(.MulLo, .Implicit, .U64, base, row, cols)
     let local_sum = kb.mov_f32(0.0f32)
     let c = kb.reg(.B64)
     kb.push(Inst.MovReg { dst: c, ty: .U64, src: lane })
@@ -1658,7 +1665,7 @@ priv fn emit_sum_cols_f32(mut mb: ModuleBuilder) {
     kb.setp(.Ge, .U64, p_c, c, cols)
     kb.bra_if(p_c, l_cd)
     let idx = kb.reg(.B64)
-    kb.bin(.Add, .None, .U64, idx, base, c)
+    kb.bin(.Add, .Implicit, .U64, idx, base, c)
     let vx = tk_ld_f32(mut kb, tk_addr_f32(mut kb, g_x, idx))
     kb.bin(.Add, .Rn, .F32, local_sum, local_sum, vx)
     kb.bin_imm_u64(.Add, .U64, c, c, 32u64)
@@ -1671,7 +1678,7 @@ priv fn emit_sum_cols_f32(mut mb: ModuleBuilder) {
     let o_addr = tk_addr_f32(mut kb, g_out, row)
     kb.push(Inst.St { pred: .Some(p_l0), space: .Global, ty: .F32, addr: o_addr, offset: 0i32, src: rsum })
 
-    kb.bin(.Add, .None, .U64, row, row, num_warps)
+    kb.bin(.Add, .Implicit, .U64, row, row, num_warps)
     kb.bra(l_row)
     kb.label(l_done)
     kb.ret()
@@ -1710,7 +1717,7 @@ priv fn emit_scalar_reduce_accum_f32(mut mb: ModuleBuilder, name: str, mode: Sca
         .Sum => kb.bin(.Add, .Rn, .F32, acc, acc, vx),
         .SumSq => kb.fma(.F32, acc, vx, vx, acc),
     }
-    kb.bin(.Add, .None, .U64, i, i, stride)
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
     kb.bra(l_lp)
     kb.label(l_dn)
 
@@ -1765,7 +1772,7 @@ priv fn emit_clip_scale_f32(mut mb: ModuleBuilder) {
     let scaled = kb.reg(.F32)
     kb.bin(.Mul, .Rn, .F32, scaled, vg, coef)
     tk_st_f32(mut kb, addr, scaled)
-    kb.bin(.Add, .None, .U64, i, i, stride)
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
     kb.bra(l_lp)
     kb.label(l_done)
     kb.ret()
@@ -1831,7 +1838,7 @@ priv fn emit_sgd_step_f32(mut mb: ModuleBuilder) {
     kb.fma(.F32, np, neg_lr, nv, vp)
     tk_st_f32(mut kb, p_addr, np)
 
-    kb.bin(.Add, .None, .U64, i, i, stride)
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
     kb.bra(l_lp)
     kb.label(l_done)
     kb.ret()
@@ -1931,7 +1938,7 @@ priv fn emit_adamw_step_f32(mut mb: ModuleBuilder) {
     kb.fma(.F32, np, neg_lr, dir, vp)
     tk_st_f32(mut kb, p_addr, np)
 
-    kb.bin(.Add, .None, .U64, i, i, stride)
+    kb.bin(.Add, .Implicit, .U64, i, i, stride)
     kb.bra(l_lp)
     kb.label(l_done)
     kb.ret()
@@ -1967,5 +1974,6 @@ pub fn build_sm70_training_module() -> str fails { Error } {
     emit_clip_scale_f32(mut mb)
     emit_sgd_step_f32(mut mb)
     emit_adamw_step_f32(mut mb)
+    emit_cnn_sdpa_training_kernels(mut mb)
     compile_module(mb.finish())?
 }

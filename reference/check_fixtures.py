@@ -110,6 +110,10 @@ VISION_IDS = {
     "vision/color_jitter_factors",
     "vision/box_iou_pairwise",
     "vision/nms_with_score_ties",
+    "vision/small_convnet_forward_backward",
+    "vision/resnet_basic_block_and_backbone",
+    "vision/vision_transformer_vit_forward_backward",
+    "vision/error_crop_out_of_bounds",
 }
 AUDIO_IDS = {
     "audio/stft_center_true_and_false",
@@ -119,6 +123,13 @@ AUDIO_IDS = {
     "audio/amplitude_to_db_power_and_mag",
     "audio/mfcc_and_dct_ortho",
     "audio/resample_sinc_down_and_up",
+    "audio/conformer_encoder_forward_backward",
+    "audio/ctc_loss_unreduced_mean_sum_and_decode",
+    "audio/rnnt_loss_and_model_forward",
+    "audio/spec_augment_freq_and_time_masking",
+    "audio/audio_classifier_mlp_forward_backward",
+    "audio/cmvn_and_compute_deltas",
+    "audio/error_ctc_target_exceeds_frames",
 }
 STATSMODELS_IDS = {
     "statsmodels/ols_intercept_true",
@@ -155,6 +166,10 @@ STATSMODELS_IDS = {
     "statsmodels/var_trend_ct_and_ctt",
     "statsmodels/gee_exchangeable_gaussian",
     "statsmodels/mixedlm_random_intercept_reml",
+    "statsmodels/logit_quasi_separated_armijo_damped",
+    "statsmodels/mixedlm_reml_nan_aic_bic",
+    "statsmodels/sarimax_exog_bse_and_forecast",
+    "statsmodels/error_ols_row_count_mismatch",
 }
 ML_WAVE2_IDS = {
     "ml/knn_classifier",
@@ -202,6 +217,29 @@ ML_WAVE2_IDS = {
     "ml/hist_gbdt_classifier_binary_nan",
     "ml/column_transformer_feature_pipeline",
     "ml/error_single_class_classifier",
+    "ml/gradient_boosting_regressor",
+    "ml/random_forest_classifier",
+    "ml/random_forest_regressor",
+    "ml/kmeans_centroids_and_inertia",
+    "ml/gaussian_mixture_em_full_cov",
+    "ml/sgd_classifier_log_loss",
+    "ml/sgd_regressor_squared_error",
+    "ml/svm_regressor_linear_epsilon",
+    "ml/stratified_kfold_exact_splits",
+    "ml/tsne_pca_init_cluster_separation",
+    "ml/umap_sparse_graph_and_transform",
+    "ml/logistic_multinomial_softmax_lbfgs",
+    "ml/huber_regressor_sklearn_owen_scale",
+    "ml/knn_distance_weighted_kdtree",
+    "ml/error_knn_zero_neighbors",
+    "ml/error_kmeans_clusters_exceed_rows",
+    "ml/error_logistic_nonfinite_nan",
+    "ml/error_pca_components_exceed_dims",
+    "ml/truncated_svd_dense_and_csr",
+    "ml/hnsw_ann_recall_and_distances",
+    "ml/ridge_dual_high_dim_p_gt_n",
+    "ml/svm_platt_proba_and_rbf_svr",
+    "ml/rf_oob_and_permutation_importance",
 }
 FRAME_IDS = {
     "frame/csv_infer",
@@ -222,6 +260,9 @@ FRAME_IDS = {
     "frame/get_dummies_str_i64",
     "frame/strings_categorical_dates",
     "frame/tsv_and_sealed_codec",
+    "frame/parquet_roundtrip_and_nulls",
+    "frame/parquet_to_array_allow_missing_nan",
+    "frame/error_parquet_corrupt_bytes",
 }
 TORCH_IDS = {
     "torch/add_broadcast",
@@ -288,6 +329,12 @@ TORCH_IDS = {
     "torch/conv_transpose1d_backward",
     "torch/conv_transpose2d_backward",
     "torch/conv3d_backward",
+    "torch/batch_norm2d_train_eval_backward",
+    "torch/error_matmul_inner_dim_mismatch",
+    "torch/error_leaf_nonfinite_nan",
+    "torch/gguf_quantized_q4_0_q4_1_q8_0",
+    "torch/error_gguf_truncated_quant_block",
+    "torch/tensor_backend_mlp_conv_grad_scaler",
 }
 NUMERIC_CORE_IDS = {
     "linalg/solve_3x3",
@@ -376,6 +423,36 @@ NUMERIC_CORE_IDS = {
     "linalg/error_singular_solve",
     "sci/special_nonfinite_poles_and_limits",
     "sci/error_normal_ppf_domain",
+    "array/nonfinite_div_exp_masks_f32_f64",
+    "array/error_ndarray_reshape_numel",
+    "array/error_array_index_oob",
+    "linalg/qr_square_and_tall_orthonormal",
+    "linalg/schur_real_quasi_triangular_6x6",
+    "linalg/hilbert_ill_conditioned_6x6",
+    "linalg/vandermonde_ill_conditioned_lstsq",
+    "linalg/error_cholesky_indefinite",
+    "linalg/error_inv_nonsquare",
+    "linalg/error_schur_nonsquare",
+    "linalg/error_qr_wide_unsupported",
+    "sci/minimize_lbfgsb_box_rosenbrock",
+    "sci/kdtree_and_balltree_knn_radius",
+    "sci/linprog_ipm_and_dual_simplex",
+    "sci/bdf_variable_order_stiff_decay",
+    "sci/linprog_infeasible_nan_objective",
+    "sci/error_lbfgsb_inverted_bounds",
+    "sci/error_kdtree_query_dim_mismatch",
+    "sci/error_linprog_ipm_bad_bounds",
+    "sci/error_bdf_invalid_rtol",
+    "sci/ndimage_uniform_gaussian_3d",
+    "sci/ndimage_morphology_3d",
+    "sci/ndimage_edt_anisotropic_2d_3d",
+    "sci/csr_scale_add_sub_transpose_large",
+    "sci/polyfit_centered_ill_conditioned_deg8",
+    "sci/solve_ivp_rk45_dopri5_eval",
+    "sci/error_rk45_try_rhs_propagated",
+    "linalg/logm_complex_schur_and_near_singular",
+    "linalg/eigh_householder_vectors_10x10",
+    "linalg/eig_dgebal_vectors_unbalanced_5x5",
 }
 PIPELINE_OUTPUT_KEYS = {
     "pipeline/scaler_logistic": {
@@ -564,7 +641,12 @@ def validate_fixture(
         pkg, ver, func = upstream["package"], upstream["version"], upstream["function"]
         if not all(isinstance(v, str) and v for v in (pkg, ver, func)):
             errors.append(f"{prefix} upstream package/version/function must be non-empty strings")
-        if pkg in EXTERNAL_VERSIONS:
+        if pkg == "python":
+            # Standard library oracles follow the recorded interpreter's major.minor.
+            recorded = ".".join(map(str, versions["python"]["version_info"][:2]))
+            if ver != recorded:
+                errors.append(f"{prefix} upstream python version {ver!r} != recorded {recorded!r}")
+        elif pkg in EXTERNAL_VERSIONS:
             if ver != EXTERNAL_VERSIONS[pkg]:
                 errors.append(f"{prefix} upstream {pkg} version {ver!r} != recorded external {EXTERNAL_VERSIONS[pkg]!r}")
         else:

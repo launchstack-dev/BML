@@ -231,24 +231,21 @@ pub fn fill_null_str(df: DataFrame, name: str, value: str) -> DataFrame fails { 
     df.with_column(filled)?
 }
 
-/// Drop rows with a null in any of the named columns. Missing names fail
-/// ERR_COLUMN_NOT_FOUND; an empty name list keeps every row.
+/// Drop rows with a null in any of the named columns using `bitmap.Roaring64` union masks.
+/// Missing names fail ERR_COLUMN_NOT_FOUND; an empty name list keeps every row.
 pub fn drop_nulls(df: DataFrame, names: [str]) -> DataFrame fails { bml.core.Error } {
-    for name in names {
-        if df_find_col(df, name).is_none() {
-            fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND }
-        }
+    let nulls = df.any_null_bitmap(names)?
+    if nulls.is_empty() {
+        return df.clone()
     }
-    let keep: Vec<u64> = []
+    if nulls.len() == df.nrows {
+        return df.slice(0, 0)?
+    }
+    let keep = std.Vec.with_capacity<u64>(df.nrows - nulls.len())
     for i in 0..df.nrows {
-        let has_null = false
-        for name in names {
-            let idx = df_find_col(df, name) ?? 0
-            if df.cols[idx].is_null(i)? {
-                has_null = true
-            }
+        if !nulls.contains(i) {
+            keep.push(i)
         }
-        if !has_null { keep.push(i) }
     }
     DataFrame.take(df, keep)?
 }

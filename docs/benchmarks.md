@@ -1,6 +1,6 @@
 # Benchmarks
 
-All timings in this document are verified engineering baselines measured in strict compliance with [benchmark-policy.md](benchmark-policy.md). Correctness was verified first via live remote Google Colab NVIDIA Tesla T4 GPU (`tools/bml_colab.ipynb`) and `bash tools/stage1-e2e.sh` (**496/496 workspace unit tests** = `477` pure-Blood incl. `141` `bml.ml`, `62` `bml.statsmodels`, `56` `bml.torch`, `55` `bml.sci`, `46` `bml.linalg`, `27` `bml.array`, `17` `bml.vision`, `15` `bml.audio`, `4` `bml.ptx` + `19` opt-in `bml.gpu`, **324/324 oracle conformance cassettes**, all standalone examples and sealed binary reloads passed) and the 11-package CI `blood lint` gate (**0 lint findings** across `core`, `array`, `linalg`, `sci`, `statsmodels`, `ml`, `vision`, `audio`, `ptx`, `gpu`, `examples`). Pure-Blood CPU results and optional `bml.gpu` CUDA PTX results are reported separately; default `bml.*` builds and `bml.ptx` never link or require CUDA or native libraries (`DT_NEEDED = [libc.so.6]`). Local WSL2 CUDA is disabled by default in `packages/gpu/cuda_shim.c` and `tools/run-gpu-benchmarks.sh` so GPU runs target remote Google Colab unless `BML_ALLOW_LOCAL_CUDA=1` is set explicitly. See [gpu-architecture.md](gpu-architecture.md) for the Anomaly `pkg/gpu`, pure-Blood `bml.ptx`, zero-fork Blood-to-NVPTX64 pipeline, `bml.gpu.Autograd`, `sm_89` Tensor Core, and live Colab Tesla T4 (`sm_75`) verification summary, and [upstream-anomaly-watch.md](upstream-anomaly-watch.md) for the upstream compiler and `pkg/*` watch report.
+All timings in this document are verified engineering baselines measured in strict compliance with [benchmark-policy.md](benchmark-policy.md). Correctness was verified first via live remote Google Colab NVIDIA Tesla T4 GPU (`tools/bml_colab.ipynb`) and `bash tools/stage1-e2e.sh` (**619/619 workspace unit tests** = `583` pure-Blood incl. `180` `bml.ml`, `73` `bml.torch`, `68` `bml.sci`, `66` `bml.statsmodels`, `53` `bml.linalg`, `34` `bml.array`, `34` `bml.frame`, `23` `bml.vision`, `22` `bml.audio`, `19` `bml.examples`, `4` `bml.core`, `4` `bml.ptx`, `3` `bml.micro` + `33` opt-in `bml.gpu` + `3` opt-in `bml.openblas` in both live Tesla T4 + live `libopenblas0` Run A and `BML_CUDA_DISABLE=1 BML_OPENBLAS_DISABLE=1` CPU-fallback Run B under `BLOOD_RT_SCRUB=1`, **416/416 oracle conformance cassettes**, freestanding `wasm32-unknown-unknown` core build, all standalone examples and sealed binary reloads passed) and the 17-member workspace `blood lint` gate (**0 lint findings** across all `packages/*`, `benchmarks/kaggle/blood`, and `benchmarks/micro`). Pure-Blood CPU results, optional `bml.openblas` runtime-`dlopen` results, and optional `bml.gpu` CUDA PTX results are reported separately; default `bml.*` builds, `bml.ptx`, and even binaries linking `bml.openblas` never link against native libraries (`DT_NEEDED = [libc.so.6]`). Local WSL2 CUDA is disabled by default in `packages/gpu/cuda_shim.c` and `tools/run-gpu-benchmarks.sh` so GPU runs target remote Google Colab unless `BML_ALLOW_LOCAL_CUDA=1` is set explicitly. See [gpu-benchmarks.md](gpu-benchmarks.md) and [gpu-architecture.md](gpu-architecture.md) for the live Colab Tesla T4 (`sm_75`) zero-PCIe `TensorBackend` training receipts, `sm_89` Tensor Core scaling, and zero-fork Blood-to-NVPTX64 pipeline, and [upstream-anomaly-watch.md](upstream-anomaly-watch.md) for the upstream compiler and `pkg/*` watch report.
 
 ## Visual summary
 
@@ -45,7 +45,7 @@ Regenerate all nine vector SVG plots directly from `artifacts/benchmarks-raw.jso
   - `packages/ptx/blood_kernels.blood`: `4ad76a335161390c295eb15c180e0c1684a1bfa6c0fd6bae6efa90a5e7fe8c92`
   - `packages/gpu/blood_nvptx_gen.blood`: `8c6bfc8f91bcdf9253cb2ca7f0291b1607265ce7dd9989db31454fe8f4304996`
   - `packages/examples/data/linear.csv`: `a351f00ebb8f72aa282b679054020ca230a78636f5056e579cf8a6416553df70`
-  - `artifacts/benchmarks-raw.json`: `7e91247b54ef855f2e1787ba933ba7086020222a2b36de036113f5722f7e0f3c`
+  - `artifacts/benchmarks-raw.json`: `c2657c516d6ac1bc23189818ed58ea7b8e58a16f99d0d7096a1331d5f8d5e4a4`
   - `artifacts/gpu-benchmarks-raw.json`: `85b85dd1abd14ee950703f631188e42e61308d2882cb8a9bad270317bd6c5217`
   - `artifacts/kaggle-benchmarks-raw.json`: `a014138995ce91296225c2411533bb6aeef0d9303891819d138bc6986a6e6eeb`
   - `artifacts/stage1-judge-report.json` (324 cassettes, Blood `0.0.25`, verified on live remote Colab Tesla T4 GPU): `08ad752b581506f209a352387d81596e32b60d1702f12ed02a58ad9584503299` (prior 318-cassette baseline: `06c146ea2369295caa85c9ee57751dad59b033bd2eca782119da4ed4f3a3117b`)
@@ -230,4 +230,43 @@ Comparing `artifacts/benchmarks-raw-before.json` (scalar CPU loops, naive global
 
 ## Kaggle competition end-to-end benchmarks
 
-See [kaggle-benchmarks.md](kaggle-benchmarks.md) for the six-dataset end-to-end benchmark suite replicating Kaggle winning-solution patterns in pure Blood (`DT_NEEDED = [libc.so.6]`, `--release --opt 3 --lto thin`, `f64`, single-threaded) against pinned `pandas`, `scipy`, `scikit-learn`, `statsmodels`, `PyTorch`, `torchvision`, and `torchaudio`.
+See [kaggle-benchmarks.md](kaggle-benchmarks.md) for the six-dataset end-to-end ABBA benchmark suite replicating Kaggle winning-solution patterns in pure Blood (`DT_NEEDED = [libc.so.6]`, `--release --opt 3 --lto thin`, `1T == 4T` bit-equality, `0`-bit zero-leakage proofs) against pinned `pandas`, `scipy`, `scikit-learn`, `statsmodels`, `PyTorch`, `torchvision`, and `torchaudio`, and [gpu-benchmarks.md](gpu-benchmarks.md) for the live Colab Tesla T4 (`sm_75`) GPU & zero-PCIe `TensorBackend` training receipt summary.
+
+<!-- BEGIN_GENERATED_MICROBENCH_RECEIPT_SUMMARY -->
+## Receipt-verified microbenchmark & 1T == 4T SHA-256 summary
+
+- **Receipt SHA-256**: `c2657c516d6ac1bc23189818ed58ea7b8e58a16f99d0d7096a1331d5f8d5e4a4`
+- **Blood compiler**: `blood 0.0.26 (#9278c48e, store vintage #33f2e756)` (`DT_NEEDED = ['libc.so.6']`)
+- **CPU**: `Intel(R) Xeon(R) CPU @ 2.00GHz` | **ABBA**: `ABBA`
+- **Full-element `1T == 4T` SHA-256 invariance**: `pass=True` (`4` checks, `0` bit diffs)
+
+| Kernel | Shape | Dtype | Threads | Median (ms) | p95 (ms) | Python (ms) | Full-Element SHA-256 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | --- |
+| `bml.array.matmul` | `128x128@128x128` | `f64` | `1` | `0.320` | `0.458` | `0.097` | `5ea861327e05bc4d` |
+| `bml.array.matmul` | `128x128@128x128` | `f32` | `1` | `0.160` | `0.228` | `0.050` | `1d269c783c17fc24` |
+| `bml.array.matmul` | `256x256@256x256` | `f64` | `1` | `2.448` | `2.938` | `0.693` | `81e3caa8c7063c06` |
+| `bml.array.matmul` | `256x256@256x256` | `f32` | `1` | `1.217` | `1.473` | `0.317` | `49c9d0887b53a6b0` |
+| `bml.array.matmul` | `512x512@512x512` | `f64` | `1` | `19.319` | `20.881` | `5.113` | `0e0dda576f15352d` |
+| `bml.array.matmul` | `512x512@512x512` | `f32` | `1` | `13.215` | `20.356` | `2.289` | `1ffe20546c2ad505` |
+| `bml.array.matmul_par_1t` | `256x256@256x256` | `f64` | `1` | `4.247` | `5.786` | `n/a` | `81e3caa8c7063c06` |
+| `bml.array.matmul_par_4t` | `256x256@256x256` | `f64` | `4` | `3.988` | `7.108` | `n/a` | `81e3caa8c7063c06` |
+| `bml.array.matmul_par_1t` | `512x512@512x512` | `f64` | `1` | `48.183` | `54.171` | `n/a` | `0e0dda576f15352d` |
+| `bml.array.matmul_par_4t` | `512x512@512x512` | `f64` | `4` | `49.896` | `69.954` | `n/a` | `0e0dda576f15352d` |
+| `bml.array.matmul_par_1t` | `256x256@256x256` | `f32` | `1` | `2.972` | `3.674` | `n/a` | `49c9d0887b53a6b0` |
+| `bml.array.matmul_par_4t` | `256x256@256x256` | `f32` | `4` | `3.091` | `3.712` | `n/a` | `49c9d0887b53a6b0` |
+| `bml.linalg.solve` | `64x64` | `f64` | `1` | `0.090` | `0.114` | `0.046` | `06ab3a7e1431d3cd` |
+| `bml.linalg.lu` | `64x64` | `f64` | `1` | `0.082` | `0.097` | `0.072` | `2d617451670c2821` |
+| `bml.linalg.cholesky` | `64x64` | `f64` | `1` | `0.100` | `0.148` | `0.028` | `0ec39f263359a55c` |
+| `bml.linalg.qr` | `64x64` | `f64` | `1` | `0.227` | `0.282` | `0.229` | `610b44b44aa7df86` |
+| `bml.linalg.eigh` | `64x64` | `f64` | `1` | `1.529` | `1.697` | `0.488` | `0b87e08a73b1f37f` |
+| `bml.linalg.svd` | `64x64` | `f64` | `1` | `19.830` | `23.931` | `0.986` | `b6a8b7b72fd56128` |
+| `bml.ml.Ridge.fit_predict` | `512x16` | `f64` | `1` | `0.221` | `0.236` | `1.268` | `34aca127221dff81` |
+| `bml.ml.HistGradientBoosting_1t` | `512x12 (50 trees, 15 leaves)` | `f64` | `1` | `61.189` | `73.730` | `70.595` | `3724078544028ec4` |
+| `bml.ml.HistGradientBoosting_4t` | `512x12 (50 trees, 15 leaves)` | `f64` | `4` | `43.505` | `61.452` | `n/a` | `3724078544028ec4` |
+| `bml.ml.RandomForestClassifier.fit_predict` | `128x8 (25 trees, depth<=6)` | `f64` | `1` | `1.016` | `1.114` | `n/a` | `244c14c3e1bac24f` |
+| `bml.sci.fft` | `4096` | `f64` | `1` | `0.206` | `0.242` | `0.062` | `544c64cd02f40e9f` |
+| `bml.torch.Mlp.train_step` | `64x16->32->1` | `f64` | `1` | `0.085` | `0.152` | `n/a` | `a2c31c80740a3bd5` |
+| `bml.torch.Conv2d.train_step` | `4x3x16x16->8 (k=3,s=1,p=1)` | `f64` | `1` | `0.339` | `0.483` | `n/a` | `39318e3ed492fc89` |
+| `bml.audio.stft` | `16000 (n_fft=512,hop=160,win=400)` | `f64` | `1` | `0.841` | `1.049` | `n/a` | `927351594fa92199` |
+| `bml.audio.mfcc` | `16000 (13x40,n_fft=512,hop=160)` | `f64` | `1` | `1.138` | `1.309` | `n/a` | `12a4000b52403a10` |
+<!-- END_GENERATED_MICROBENCH_RECEIPT_SUMMARY -->

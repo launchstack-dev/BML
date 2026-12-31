@@ -1,0 +1,1604 @@
+namespace bml.torch
+
+// Unified `TensorBackend` service, `CpuTensorBackend` pure-Blood layer,
+// `MixedPrecisionConfig` (`Fp32`, `Bf16`, `Fp16`), dynamic `GradScaler` loss
+// scaling with non-finite gradient detection & step skip, and backend-agnostic
+// neural building blocks (`BackendLinear`, `BackendMlp`, `BackendConv2d`,
+// `BackendBatchNorm2d`, `BackendMultiHeadAttention`, `BackendTransformerEncoderLayer`).
+// Zero GPU dependency and zero FFI (`caps: []`).
+
+/// Precision mode for `MixedPrecisionConfig` and `TensorBackend`.
+@derive(Copy, Eq, Show)
+pub enum PrecisionMode {
+    Fp32
+    Bf16
+    Fp16
+}
+
+/// Dynamic loss scaler for mixed-precision (`Fp16` / `Bf16`) training.
+/// Scales the scalar loss prior to `backward`, unscales gradients before
+/// clipping and `AdamW`, skips optimizer updates when non-finite gradients are
+/// detected (backing off `scale *= backoff_factor`), and grows
+/// `scale *= growth_factor` after `growth_interval` consecutive finite steps.
+@derive(Copy)
+pub struct GradScaler {
+    pub init_scale: f32 = 65536.0f32
+    pub growth_factor: f32 = 2.0f32
+    pub backoff_factor: f32 = 0.5f32
+    pub growth_interval: u32 = 2000u32
+    priv current_scale: f64 = 65536.0
+    priv growth_tracker: u32 = 0u32
+    priv skipped_steps: u32 = 0u32
+    pub enabled: bool = false
+}
+
+/// Disabled `GradScaler` (unit scale `1.0`, zero overhead).
+pub fn GradScaler.disabled() -> GradScaler {
+    GradScaler {
+        init_scale: 1.0f32,
+        growth_factor: 2.0f32,
+        backoff_factor: 0.5f32,
+        growth_interval: 2000u32,
+        current_scale: 1.0,
+        growth_tracker: 0u32,
+        skipped_steps: 0u32,
+        enabled: false,
+    }
+}
+
+/// Standard `Fp16` dynamic loss scaler (`init_scale = 65536.0`, `growth_factor = 2.0`,
+/// `backoff_factor = 0.5`, `growth_interval = 2000`).
+pub fn GradScaler.default_fp16() -> GradScaler {
+    GradScaler {
+        init_scale: 65536.0f32,
+        growth_factor: 2.0f32,
+        backoff_factor: 0.5f32,
+        growth_interval: 2000u32,
+        current_scale: 65536.0,
+        growth_tracker: 0u32,
+        skipped_steps: 0u32,
+        enabled: true,
+    }
+}
+
+/// Construct a validated enabled `GradScaler`.
+pub fn GradScaler.new(
+    init_scale: f64,
+    growth_factor: f64,
+    backoff_factor: f64,
+    growth_interval: u64,
+) -> GradScaler fails { bml.core.Error } {
+    if !init_scale.is_finite() || init_scale <= 0.0 || !init_scale.to_f32().is_finite()
+        || !growth_factor.is_finite() || growth_factor <= 1.0 || !growth_factor.to_f32().is_finite()
+        || !backoff_factor.is_finite() || backoff_factor <= 0.0 || backoff_factor >= 1.0
+        || growth_interval == 0 || growth_interval > 0xFFFF_FFFFu64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    GradScaler {
+        init_scale: init_scale.to_f32(),
+        growth_factor: growth_factor.to_f32(),
+        backoff_factor: backoff_factor.to_f32(),
+        growth_interval: growth_interval.to_u32(),
+        current_scale: init_scale,
+        growth_tracker: 0u32,
+        skipped_steps: 0u32,
+        enabled: true,
+    }
+}
+
+pub fn GradScaler.is_enabled(gs: GradScaler) -> bool { gs.enabled }
+pub fn GradScaler.scale(gs: GradScaler) -> f64 { if gs.enabled { gs.current_scale } else { 1.0 } }
+pub fn GradScaler.growth_tracker(gs: GradScaler) -> u64 { gs.growth_tracker.to_u64() }
+pub fn GradScaler.skipped_steps(gs: GradScaler) -> u64 { gs.skipped_steps.to_u64() }
+
+pub fn validate_grad_scaler(gs: GradScaler) -> () fails { bml.core.Error } {
+    if !gs.enabled {
+        return
+    }
+    if !gs.init_scale.is_finite() || gs.init_scale <= 0.0f32
+        || !gs.current_scale.is_finite() || gs.current_scale <= 0.0
+        || !gs.growth_factor.is_finite() || gs.growth_factor <= 1.0f32
+        || !gs.backoff_factor.is_finite() || gs.backoff_factor <= 0.0f32 || gs.backoff_factor >= 1.0f32
+        || gs.growth_interval == 0u32 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+}
+
+/// Update `GradScaler` state after checking unscaled parameter gradient finiteness.
+/// Returns `true` when all gradients are finite and the optimizer step should run,
+/// or `false` when non-finite gradients were detected and the step must be skipped.
+pub fn GradScaler.observe_step(mut gs: GradScaler, grads_finite: bool) -> bool {
+    if !gs.enabled {
+        if !grads_finite {
+            gs.skipped_steps += 1u32
+            return false
+        }
+        return true
+    }
+    if !grads_finite {
+        let next = gs.current_scale * gs.backoff_factor.to_f64()
+        gs.current_scale = if next > 1.0e-12 { next } else { 1.0e-12 }
+        gs.growth_tracker = 0u32
+        gs.skipped_steps += 1u32
+        return false
+    }
+    gs.growth_tracker += 1u32
+    if gs.growth_tracker >= gs.growth_interval {
+        let grown = gs.current_scale * gs.growth_factor.to_f64()
+        if grown.is_finite() {
+            gs.current_scale = grown
+        }
+        gs.growth_tracker = 0u32
+    }
+    true
+}
+
+/// Mixed-precision execution and loss-scaling configuration for `TensorBackend` and `Trainer`.
+@derive(Copy)
+pub struct MixedPrecisionConfig {
+    pub mode: PrecisionMode = PrecisionMode.Fp32
+    pub scaler: GradScaler = GradScaler.disabled()
+}
+
+pub fn MixedPrecisionConfig.fp32() -> MixedPrecisionConfig {
+    MixedPrecisionConfig { mode: .Fp32, scaler: GradScaler.disabled() }
+}
+
+pub fn MixedPrecisionConfig.bf16() -> MixedPrecisionConfig {
+    MixedPrecisionConfig { mode: .Bf16, scaler: GradScaler.disabled() }
+}
+
+pub fn MixedPrecisionConfig.fp16() -> MixedPrecisionConfig {
+    MixedPrecisionConfig { mode: .Fp16, scaler: GradScaler.default_fp16() }
+}
+
+pub fn MixedPrecisionConfig.with_scaler(mode: PrecisionMode, scaler: GradScaler) -> MixedPrecisionConfig {
+    MixedPrecisionConfig { mode, scaler }
+}
+
+// ============================================================================
+// Pure-Blood IEEE-754 BF16 and F16 round-to-nearest-even helpers
+// ============================================================================
+
+/// Round an `f32` value to IEEE-754 `bfloat16` (round-to-nearest-even) and back to `f32`.
+pub fn round_f32_to_bf16(v: f32) -> f32 {
+    let bits = std.f32.to_bits(v)
+    let abs_bits = bits & 0x7fff_ffffu32
+    if abs_bits > 0x7f80_0000u32 {
+        return std.f32.from_bits((bits | 0x0040_0000u32) & 0xffff_0000u32)
+    }
+    if abs_bits == 0x7f80_0000u32 {
+        return v
+    }
+    let lsb = (bits >> 16) & 1u32
+    let bias = 0x7fffu32 + lsb
+    std.f32.from_bits((bits.wrapping_add(bias)) & 0xffff_0000u32)
+}
+
+/// Encode an `f32` value into IEEE-754 binary16 (`u16`) using round-to-nearest-even
+/// (overflowing `|v| >= 65520.0` to `+-Inf` and handling subnormals accurately).
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = std.f32.to_bits(v)
+    let sign = ((bits >> 16) & 0x8000u32).to_u16()
+    let abs_bits = bits & 0x7fff_ffffu32
+    if abs_bits > 0x7f80_0000u32 {
+        let payload = ((abs_bits >> 13) & 0x01ffu32).to_u16()
+        return sign | 0x7e00u16 | payload
+    }
+    if abs_bits >= 0x477f_f000u32 {
+        return sign | 0x7c00u16
+    }
+    if abs_bits < 0x3300_0000u32 {
+        return sign
+    }
+    if abs_bits < 0x3880_0000u32 {
+        let exp32 = (abs_bits >> 23) & 0xffu32
+        let mant32 = (abs_bits & 0x007f_ffffu32) | 0x0080_0000u32
+        let shift = 126u32 - exp32
+        let half = 1u32 << (shift - 1u32)
+        let mask = (1u32 << shift) - 1u32
+        let q = mant32 >> shift
+        let rem = mant32 & mask
+        let rounded = if rem > half || (rem == half && (q & 1u32) != 0u32) { q + 1u32 } else { q }
+        return sign | rounded.to_u16()
+    }
+    let rebiased = abs_bits - 0x3800_0000u32
+    let lsb = (rebiased >> 13) & 1u32
+    let rounded = (rebiased + 0x0fffu32 + lsb) >> 13
+    sign | rounded.to_u16()
+}
+
+/// Round an `f32` value to IEEE-754 `binary16` (`f16`) and decode back to `f32`.
+pub fn round_f32_to_f16(v: f32) -> f32 {
+    f16_bits_to_f32(f32_to_f16_bits(v))
+}
+
+priv fn round_f64_for_mode(v: f64, mode: PrecisionMode) -> f64 {
+    match mode {
+        .Fp32 => v,
+        .Bf16 => round_f32_to_bf16(v.to_f32()).to_f64(),
+        .Fp16 => round_f32_to_f16(v.to_f32()).to_f64(),
+    }
+}
+
+// ============================================================================
+// Unified `TensorBackend` Service
+// ============================================================================
+
+/// Backend-agnostic differentiable tensor, neural operator, mixed-precision, and
+/// resident optimizer execution service implemented by `bml.torch.CpuTensorBackend`
+/// (pure Blood, `caps: []`) and `bml.gpu.GpuTensorBackend` (VRAM-resident CUDA
+/// `sm_70+` with automatic CPU fallback under `BML_CUDA_DISABLE=1`).
+pub service TensorBackend {
+    fn is_gpu() -> bool;
+    fn mixed_precision() -> MixedPrecisionConfig;
+    fn set_mixed_precision(config: MixedPrecisionConfig) -> () fails { bml.core.Error };
+    fn node_count() -> u64;
+    fn mark_tape() -> u64;
+    fn truncate_tape(mark: u64);
+    fn zero_grad();
+    fn reset_pci_counters();
+    fn h2d_transfers() -> u64;
+    fn d2h_transfers() -> u64;
+    fn pci_step_transfers() -> u64;
+
+    fn shape_nd(id: u64) -> TensorShape fails { bml.core.Error };
+    fn param_nd(shape: TensorShape, values: [f64]) -> u64 fails { bml.core.Error };
+    fn input_nd(shape: TensorShape, values: [f64]) -> u64 fails { bml.core.Error };
+    fn indices_1d(ids: [u64]) -> u64 fails { bml.core.Error };
+    fn read_f64_vec(id: u64) -> Vec<f64> fails { bml.core.Error };
+    fn grad_f64_vec(id: u64) -> Vec<f64> fails { bml.core.Error };
+    fn set_param_nd(id: u64, shape: TensorShape, values: [f64]) -> () fails { bml.core.Error };
+
+    fn reshape_nd(x_id: u64, shape: TensorShape) -> u64 fails { bml.core.Error };
+    fn flatten(x_id: u64) -> u64 fails { bml.core.Error };
+    fn add(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error };
+    fn mul(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error };
+    fn scale_const(x_id: u64, alpha: f64) -> u64 fails { bml.core.Error };
+    fn matmul(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error };
+    fn linear(x_id: u64, w_id: u64, b_id: u64) -> u64 fails { bml.core.Error };
+    fn relu(x_id: u64) -> u64 fails { bml.core.Error };
+    fn gelu(x_id: u64) -> u64 fails { bml.core.Error };
+    fn silu(x_id: u64) -> u64 fails { bml.core.Error };
+    fn sigmoid(x_id: u64) -> u64 fails { bml.core.Error };
+    fn softmax_rows(x_id: u64) -> u64 fails { bml.core.Error };
+    fn layer_norm(x_id: u64, eps: f64) -> u64 fails { bml.core.Error };
+    fn layer_norm_affine(x_id: u64, gamma_id: u64, beta_id: u64, eps: f64) -> u64 fails { bml.core.Error };
+
+    fn conv1d(
+        x_id: u64,
+        w_id: u64,
+        bias_id: Option<u64>,
+        stride: u64,
+        pad: u64,
+        dilation: u64,
+        groups: u64,
+    ) -> u64 fails { bml.core.Error };
+    fn conv2d(
+        x_id: u64,
+        w_id: u64,
+        bias_id: Option<u64>,
+        stride_h: u64,
+        stride_w: u64,
+        pad_h: u64,
+        pad_w: u64,
+        dilation_h: u64,
+        dilation_w: u64,
+        groups: u64,
+    ) -> u64 fails { bml.core.Error };
+    fn batch_norm2d_train_running(
+        x_id: u64,
+        gamma_id: u64,
+        beta_id: u64,
+        run_mean_id: u64,
+        run_var_id: u64,
+        eps: f64,
+        momentum: f64,
+    ) -> u64 fails { bml.core.Error };
+    fn batch_norm2d_infer(
+        x_id: u64,
+        gamma_id: u64,
+        beta_id: u64,
+        run_mean_id: u64,
+        run_var_id: u64,
+        eps: f64,
+    ) -> u64 fails { bml.core.Error };
+    fn max_pool2d(
+        x_id: u64,
+        kh: u64,
+        kw: u64,
+        stride_h: u64,
+        stride_w: u64,
+        pad_h: u64,
+        pad_w: u64,
+    ) -> u64 fails { bml.core.Error };
+    fn adaptive_avg_pool2d_1x1(x_id: u64) -> u64 fails { bml.core.Error };
+    fn mean_cols(x_id: u64) -> u64 fails { bml.core.Error };
+    fn split_heads(x_id: u64, num_heads: u64) -> u64 fails { bml.core.Error };
+    fn merge_heads(x_id: u64) -> u64 fails { bml.core.Error };
+    fn sdpa(q_id: u64, k_id: u64, v_id: u64, causal: bool) -> u64 fails { bml.core.Error };
+    fn slice_cols(x_id: u64, start: u64, end: u64) -> u64 fails { bml.core.Error };
+    fn repeat_rows(x_id: u64, repeats: u64) -> u64 fails { bml.core.Error };
+    fn concat_cols(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error };
+    fn dropout(x_id: u64, drop_prob: f64, mode: TrainMode, seed: u64) -> u64 fails { bml.core.Error };
+    fn embedding(weight_id: u64, indices_id: u64) -> u64 fails { bml.core.Error };
+    fn mse(pred_id: u64, target_id: u64) -> u64 fails { bml.core.Error };
+    fn cross_entropy_logits(logits_id: u64, targets_id: u64, label_smoothing: f64) -> u64 fails { bml.core.Error };
+
+    fn backward(loss_id: u64) -> () fails { bml.core.Error };
+    fn scale_grads(param_ids: [u64], factor: f64) -> () fails { bml.core.Error };
+    fn unscale_and_check_grads(param_ids: [u64], inv_scale: f64) -> bool fails { bml.core.Error };
+    fn clip_grad_norm(param_ids: [u64], max_norm: f64) -> f64 fails { bml.core.Error };
+    fn adamw_step_group(
+        param_ids: [u64],
+        lr: f64,
+        beta1: f64,
+        beta2: f64,
+        eps: f64,
+        weight_decay: f64,
+    ) -> () fails { bml.core.Error };
+}
+
+// ============================================================================
+// Pure-Blood `CpuTensorBackend` Layer (`caps: []`, zero GPU dep)
+// ============================================================================
+
+priv struct CpuBackendState {
+    session: Session
+    mp: MixedPrecisionConfig
+    adam_m: Vec<Option<Vec<f64>>>
+    adam_v: Vec<Option<Vec<f64>>>
+    adam_step: Vec<u64>
+    index_nodes: Vec<Option<Vec<u64>>>
+}
+
+priv fn make_cpu_backend_store(
+    mp: MixedPrecisionConfig,
+) -> std.sync.Shared<std.sync.Mutex<CpuBackendState>> fails { bml.core.Error } {
+    validate_grad_scaler(mp.scaler)?
+    std.sync.Shared.new_mutex(CpuBackendState {
+        session: Session.new(),
+        mp,
+        adam_m: [],
+        adam_v: [],
+        adam_step: [],
+        index_nodes: [],
+    })
+}
+
+priv fn cpu_apply_precision_node(mut st: CpuBackendState, id: u64) -> u64 fails { bml.core.Error } {
+    let mode = st.mp.mode
+    if mode == .Fp32 {
+        return id
+    }
+    let rows = st.session.nodes[id].value.rows()
+    let cols = st.session.nodes[id].value.cols()
+    let vec = st.session.nodes[id].value.take_f64_vec()
+    let vs = vec.view_of_mut()
+    for i in 0..vs.len() {
+        vs[i] = round_f64_for_mode(vs[i], mode)
+    }
+    st.session.nodes[id].value = bml.array.Array.from_vec_f64(rows, cols, move vec)?
+    id
+}
+
+@overflow(wrap)
+priv fn cpu_update_bn2d_running_nodes(
+    mut s: Session,
+    x_id: u64,
+    run_mean_id: u64,
+    run_var_id: u64,
+    momentum: f64,
+) -> () fails { bml.core.Error } {
+    if !momentum.is_finite() || momentum < 0.0 || momentum > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
+    }
+    let (n_batch, channels, h, w) = s.shape_4d(x_id)?
+    let (mr, mc) = s.value_shape(run_mean_id)?
+    let (vr, vc) = s.value_shape(run_var_id)?
+    if mr != 1 || mc != channels || vr != 1 || vc != channels {
+        fail bml.core.Error.DimensionMismatch { lhs: channels, rhs: mc }
+    }
+    let hw = h * w
+    let chw = channels * hw
+    let count = n_batch * hw
+    let inv_m = 1.0 / count.to_f64()
+    let bessel_denom = if count > 1 { (count - 1).to_f64() } else { 1.0 }
+    let keep = 1.0 - momentum
+
+    let next_mean = std.Vec.filled<f64>(channels, 0.0)
+    let next_var = std.Vec.filled<f64>(channels, 1.0)
+    {
+        let xv = node_f64_slice(s, x_id)?
+        let rm = node_f64_slice(s, run_mean_id)?
+        let rv = node_f64_slice(s, run_var_id)?
+        for c in 0..channels {
+            let sum: f64 = 0.0
+            for n in 0..n_batch {
+                let off = n * chw + c * hw
+                sum += bml.array.sum_f64_slice(xv[off..(off + hw)])
+            }
+            let mu = sum * inv_m
+            let var_sum: f64 = 0.0
+            for n in 0..n_batch {
+                let off = n * chw + c * hw
+                for k in 0..hw {
+                    let d = xv[off + k] - mu
+                    var_sum += d * d
+                }
+            }
+            let unbiased_var = if count > 1 { var_sum / bessel_denom } else { 0.0 }
+            next_mean[c] = keep * rm[c] + momentum * mu
+            next_var[c] = keep * rv[c] + momentum * unbiased_var
+        }
+    }
+    s.nodes[run_mean_id].value = bml.array.Array.from_vec_f64(1, channels, move next_mean)?
+    s.nodes[run_var_id].value = bml.array.Array.from_vec_f64(1, channels, move next_var)?
+}
+
+@overflow(wrap)
+priv fn cpu_unscale_and_check(
+    mut st: CpuBackendState,
+    param_ids: [u64],
+    inv_scale: f64,
+) -> bool fails { bml.core.Error } {
+    if !inv_scale.is_finite() || inv_scale <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_TRAINER_CONFIG }
+    }
+    validate_unique_param_ids(st.session, param_ids)?
+    let mode = st.mp.mode
+    let all_finite = true
+    for i in 0..param_ids.len() {
+        let id = param_ids[i]
+        if !st.session.nodes[id].grad.is_empty() {
+            let gr = st.session.nodes[id].grad.rows()
+            let gc = st.session.nodes[id].grad.cols()
+            let g_vec = st.session.nodes[id].grad.take_f64_vec()
+            let gs = g_vec.view_of_mut()
+            for k in 0..gs.len() {
+                let raw_g = if mode == .Fp16 {
+                    round_f32_to_f16(gs[k].to_f32()).to_f64()
+                } else if mode == .Bf16 {
+                    round_f32_to_bf16(gs[k].to_f32()).to_f64()
+                } else {
+                    gs[k]
+                }
+                let unscaled = raw_g * inv_scale
+                gs[k] = unscaled
+                if !unscaled.is_finite() {
+                    all_finite = false
+                }
+            }
+            st.session.nodes[id].grad = bml.array.Array.from_vec_f64(gr, gc, move g_vec)?
+        }
+    }
+    all_finite
+}
+
+@overflow(wrap)
+priv fn cpu_adamw_step_group(
+    mut st: CpuBackendState,
+    param_ids: [u64],
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    weight_decay: f64,
+) -> () fails { bml.core.Error } {
+    if !lr.is_finite() || lr < 0.0
+        || !beta1.is_finite() || beta1 < 0.0 || beta1 >= 1.0
+        || !beta2.is_finite() || beta2 < 0.0 || beta2 >= 1.0
+        || !eps.is_finite() || eps <= 0.0
+        || !weight_decay.is_finite() || weight_decay < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
+    }
+    validate_unique_param_ids(st.session, param_ids)?
+    let omb1 = 1.0 - beta1
+    let omb2 = 1.0 - beta2
+    let lr_wd = lr * weight_decay
+
+    for i in 0..param_ids.len() {
+        let id = param_ids[i]
+        while st.adam_m.len() <= id {
+            st.adam_m.push(.None)
+            st.adam_v.push(.None)
+            st.adam_step.push(0u64)
+        }
+        let vr = st.session.nodes[id].value.rows()
+        let vc = st.session.nodes[id].value.cols()
+        let count = vr * vc
+        let m_vec = match std.mem.replace(mut st.adam_m[id], .None) {
+            .Some(prev) => move prev,
+            .None => std.Vec.filled<f64>(count, 0.0),
+        }
+        let v_vec = match std.mem.replace(mut st.adam_v[id], .None) {
+            .Some(prev) => move prev,
+            .None => std.Vec.filled<f64>(count, 0.0),
+        }
+        let t = st.adam_step[id] + 1u64
+        let tf = t.to_f64()
+        let inv_bc1 = 1.0 / (1.0 - beta1.pow(tf))
+        let inv_bc2 = 1.0 / (1.0 - beta2.pow(tf))
+
+        let p_vec = st.session.nodes[id].value.take_f64_vec()
+        let g_slice = st.session.nodes[id].grad.as_f64_slice() ?? []
+        let ps = p_vec.view_of_mut()
+        let ms = m_vec.view_of_mut()
+        let vs = v_vec.view_of_mut()
+        let bad_idx: Option<u64> = .None
+
+        for k in 0..count {
+            let gv = if k < g_slice.len() { g_slice[k] } else { 0.0 }
+            let pv = ps[k]
+            let mv = beta1 * ms[k] + omb1 * gv
+            let vv = beta2 * vs[k] + omb2 * (gv * gv)
+            let pn = pv - (lr_wd * pv + lr * (mv * inv_bc1) / ((vv * inv_bc2).sqrt() + eps))
+            ms[k] = mv
+            vs[k] = vv
+            ps[k] = pn
+            if !mv.is_finite() || !vv.is_finite() || !pn.is_finite() {
+                bad_idx = .Some(k)
+                break
+            }
+        }
+
+        st.adam_m[id] = .Some(move m_vec)
+        st.adam_v[id] = .Some(move v_vec)
+        st.adam_step[id] = t
+        st.session.nodes[id].value = bml.array.Array.from_vec_f64(vr, vc, move p_vec)?
+        if bad_idx is .Some(bi) {
+            fail bml.core.Error.NonFinite { index: bi }
+        }
+    }
+}
+
+/// Pure-Blood CPU implementation of `TensorBackend` backed by `bml.torch.Session`
+/// (`caps: []`, zero GPU dependency, zero FFI).
+pub layer CpuTensorBackend(mp: MixedPrecisionConfig): TensorBackend fails { bml.core.Error } {
+    let store: std.sync.Shared<std.sync.Mutex<CpuBackendState>> = make_cpu_backend_store(mp)?
+
+    fn is_gpu() -> bool { false }
+
+    fn mixed_precision() -> MixedPrecisionConfig {
+        std.sync.Shared.with_mutex(store) { st => st.mp }
+    }
+
+    fn set_mixed_precision(config: MixedPrecisionConfig) -> () fails { bml.core.Error } {
+        validate_grad_scaler(config.scaler)?
+        std.sync.Shared.with_mutex(store) { st =>
+            st.mp = config
+        }
+    }
+
+    fn node_count() -> u64 {
+        std.sync.Shared.with_mutex(store) { st => st.session.node_count() }
+    }
+
+    fn mark_tape() -> u64 {
+        std.sync.Shared.with_mutex(store) { st => st.session.node_count() }
+    }
+
+    fn truncate_tape(mark: u64) {
+        std.sync.Shared.with_mutex(store) { st =>
+            let keep = mark
+            for i in 0..st.session.params.len() {
+                let p = st.session.params[i]
+                if p + 1 > keep {
+                    keep = p + 1
+                }
+            }
+            if keep < st.session.nodes.len() {
+                let scope = NoGradScope {
+                    prev_enabled: Session.is_grad_enabled(st.session),
+                    node_mark: keep,
+                    index_mark: st.session.index_buffers.len(),
+                }
+                Session.exit_no_grad_scoped(mut st.session, scope)
+            }
+            if st.index_nodes.len() > st.session.nodes.len() {
+                st.index_nodes.truncate(st.session.nodes.len())
+            }
+            Session.zero_grad(mut st.session)
+        }
+    }
+
+    fn zero_grad() {
+        std.sync.Shared.with_mutex(store) { st =>
+            Session.zero_grad(mut st.session)
+        }
+    }
+
+    fn reset_pci_counters() {}
+    fn h2d_transfers() -> u64 { 0u64 }
+    fn d2h_transfers() -> u64 { 0u64 }
+    fn pci_step_transfers() -> u64 { 0u64 }
+
+    fn shape_nd(id: u64) -> TensorShape fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            Session.shape_nd(st.session, id)?
+        }
+    }
+
+    fn param_nd(shape: TensorShape, values: [f64]) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            Session.param_nd(mut st.session, shape, values)?
+        }
+    }
+
+    fn input_nd(shape: TensorShape, values: [f64]) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            Session.leaf_nd(mut st.session, shape, values)?
+        }
+    }
+
+    fn indices_1d(ids: [u64]) -> u64 fails { bml.core.Error } {
+        if ids.is_empty() {
+            fail bml.core.Error.EmptyInput
+        }
+        std.sync.Shared.with_mutex(store) { st =>
+            let fvals = std.Vec.with_capacity<f64>(ids.len())
+            let copied = std.Vec.with_capacity<u64>(ids.len())
+            for v in ids {
+                fvals.push(v.to_f64())
+                copied.push(v)
+            }
+            let id = Session.leaf_nd(mut st.session, TensorShape.d1(ids.len())?, fvals)?
+            let need = id + 1
+            if st.index_nodes.len() < need {
+                st.index_nodes.reserve(need - st.index_nodes.len())
+                while st.index_nodes.len() < need {
+                    st.index_nodes.push(.None)
+                }
+            }
+            st.index_nodes[id] = .Some(move copied)
+            id
+        }
+    }
+
+    fn read_f64_vec(id: u64) -> Vec<f64> fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            Session.tensor_vec(st.session, id)?
+        }
+    }
+
+    fn grad_f64_vec(id: u64) -> Vec<f64> fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            Session.grad_vec(st.session, id)?
+        }
+    }
+
+    fn set_param_nd(id: u64, shape: TensorShape, values: [f64]) -> () fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            Session.set_param_nd(mut st.session, id, shape, values)?
+        }
+    }
+
+    fn reshape_nd(x_id: u64, shape: TensorShape) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.reshape_nd(mut st.session, x_id, shape)?
+        }
+    }
+
+    fn flatten(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.flatten(mut st.session, x_id)?
+        }
+    }
+
+    fn add(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.add(mut st.session, a_id, b_id)?
+        }
+    }
+
+    fn mul(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.mul(mut st.session, a_id, b_id)?
+        }
+    }
+
+    fn scale_const(x_id: u64, alpha: f64) -> u64 fails { bml.core.Error } {
+        if !alpha.is_finite() {
+            fail bml.core.Error.NonFinite { index: 0 }
+        }
+        std.sync.Shared.with_mutex(store) { st =>
+            let s_id = Session.leaf(mut st.session, bml.array.Array.from_f64(1, 1, [alpha])?)?
+            bml.torch.mul(mut st.session, x_id, s_id)?
+        }
+    }
+
+    fn matmul(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let out_id = bml.torch.matmul(mut st.session, a_id, b_id)?
+            cpu_apply_precision_node(mut st, out_id)?
+        }
+    }
+
+    fn linear(x_id: u64, w_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let (in_f, out_f) = Session.value_shape(st.session, w_id)?
+            let l = Linear { weight: w_id, bias: b_id, in_features: in_f, out_features: out_f }
+            let out_id = Linear.forward(l, mut st.session, x_id)?
+            cpu_apply_precision_node(mut st, out_id)?
+        }
+    }
+
+    fn relu(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.relu(mut st.session, x_id)?
+        }
+    }
+
+    fn gelu(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.gelu_tanh(mut st.session, x_id)?
+        }
+    }
+
+    fn silu(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.silu(mut st.session, x_id)?
+        }
+    }
+
+    fn sigmoid(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.sigmoid(mut st.session, x_id)?
+        }
+    }
+
+    fn softmax_rows(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.softmax_rows(mut st.session, x_id)?
+        }
+    }
+
+    fn layer_norm(x_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.layer_norm(mut st.session, x_id, eps)?
+        }
+    }
+
+    fn layer_norm_affine(x_id: u64, gamma_id: u64, beta_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.layer_norm_affine(mut st.session, x_id, gamma_id, beta_id, eps)?
+        }
+    }
+
+    fn conv1d(
+        x_id: u64,
+        w_id: u64,
+        bias_id: Option<u64>,
+        stride: u64,
+        pad: u64,
+        dilation: u64,
+        groups: u64,
+    ) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let out_id = bml.torch.conv1d_ex(mut st.session, x_id, w_id, bias_id, stride, pad, dilation, groups)?
+            cpu_apply_precision_node(mut st, out_id)?
+        }
+    }
+
+    fn conv2d(
+        x_id: u64,
+        w_id: u64,
+        bias_id: Option<u64>,
+        stride_h: u64,
+        stride_w: u64,
+        pad_h: u64,
+        pad_w: u64,
+        dilation_h: u64,
+        dilation_w: u64,
+        groups: u64,
+    ) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let out_id = bml.torch.conv2d_ex(
+                mut st.session, x_id, w_id, bias_id,
+                stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w, groups,
+            )?
+            cpu_apply_precision_node(mut st, out_id)?
+        }
+    }
+
+    fn batch_norm2d_train_running(
+        x_id: u64,
+        gamma_id: u64,
+        beta_id: u64,
+        run_mean_id: u64,
+        run_var_id: u64,
+        eps: f64,
+        momentum: f64,
+    ) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            cpu_update_bn2d_running_nodes(mut st.session, x_id, run_mean_id, run_var_id, momentum)?
+            bml.torch.batch_norm2d_train(mut st.session, x_id, gamma_id, beta_id, eps)?
+        }
+    }
+
+    fn batch_norm2d_infer(
+        x_id: u64,
+        gamma_id: u64,
+        beta_id: u64,
+        run_mean_id: u64,
+        run_var_id: u64,
+        eps: f64,
+    ) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.batch_norm2d_infer(mut st.session, x_id, gamma_id, beta_id, run_mean_id, run_var_id, eps)?
+        }
+    }
+
+    fn max_pool2d(
+        x_id: u64,
+        kh: u64,
+        kw: u64,
+        stride_h: u64,
+        stride_w: u64,
+        pad_h: u64,
+        pad_w: u64,
+    ) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.max_pool2d(mut st.session, x_id, kh, kw, stride_h, stride_w, pad_h, pad_w)?
+        }
+    }
+
+    fn adaptive_avg_pool2d_1x1(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.adaptive_avg_pool2d(mut st.session, x_id, 1, 1)?
+        }
+    }
+
+    fn mean_cols(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.mean_axis1(mut st.session, x_id)?
+        }
+    }
+
+    fn split_heads(x_id: u64, num_heads: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.split_heads(mut st.session, x_id, num_heads)?
+        }
+    }
+
+    fn merge_heads(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.merge_heads(mut st.session, x_id)?
+        }
+    }
+
+    fn sdpa(q_id: u64, k_id: u64, v_id: u64, causal: bool) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let mask = if causal { AttentionMask.Causal } else { AttentionMask.Unmasked }
+            let out_id = bml.torch.scaled_dot_product_attention(mut st.session, q_id, k_id, v_id, mask)?
+            cpu_apply_precision_node(mut st, out_id)?
+        }
+    }
+
+    fn slice_cols(x_id: u64, start: u64, end: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.slice_cols(mut st.session, x_id, start, end)?
+        }
+    }
+
+    fn repeat_rows(x_id: u64, repeats: u64) -> u64 fails { bml.core.Error } {
+        if repeats == 0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+        }
+        std.sync.Shared.with_mutex(store) { st =>
+            let (r, _) = Session.value_shape(st.session, x_id)?
+            if r != 1 {
+                fail bml.core.Error.DimensionMismatch { lhs: 1, rhs: r }
+            }
+            let ids = std.Vec.filled<u64>(repeats, x_id)
+            bml.torch.cat_rows_many(mut st.session, ids.view_of())?
+        }
+    }
+
+    fn concat_cols(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.concat_cols(mut st.session, a_id, b_id)?
+        }
+    }
+
+    fn dropout(x_id: u64, drop_prob: f64, mode: TrainMode, seed: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.dropout_mode(mut st.session, x_id, drop_prob, mode, seed)?
+        }
+    }
+
+    fn embedding(weight_id: u64, indices_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            if indices_id >= st.index_nodes.len() {
+                fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+            }
+            let .Some(ids) = st.index_nodes[indices_id].clone() else {
+                fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+            }
+            bml.torch.embedding(mut st.session, weight_id, ids.view_of())?
+        }
+    }
+
+    fn mse(pred_id: u64, target_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.mse(mut st.session, pred_id, target_id)?
+        }
+    }
+
+    fn cross_entropy_logits(logits_id: u64, targets_id: u64, label_smoothing: f64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.cross_entropy_logits_smoothed(mut st.session, logits_id, targets_id, label_smoothing)?
+        }
+    }
+
+    fn backward(loss_id: u64) -> () fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            Session.backward(mut st.session, loss_id)?
+        }
+    }
+
+    fn scale_grads(param_ids: [u64], factor: f64) -> () fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            scale_param_grads_in_place(mut st.session, param_ids, factor)?
+        }
+    }
+
+    fn unscale_and_check_grads(param_ids: [u64], inv_scale: f64) -> bool fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            cpu_unscale_and_check(mut st, param_ids, inv_scale)?
+        }
+    }
+
+    fn clip_grad_norm(param_ids: [u64], max_norm: f64) -> f64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            bml.torch.clip_grad_norm(mut st.session, param_ids, max_norm)?
+        }
+    }
+
+    fn adamw_step_group(
+        param_ids: [u64],
+        lr: f64,
+        beta1: f64,
+        beta2: f64,
+        eps: f64,
+        weight_decay: f64,
+    ) -> () fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            cpu_adamw_step_group(mut st, param_ids, lr, beta1, beta2, eps, weight_decay)?
+        }
+    }
+}
+
+// ============================================================================
+// Backend-Agnostic AdamW Parameter-Group Partitioning & Neural Modules
+// ============================================================================
+
+/// Backend-agnostic `AdamW` weight-decay exclusion rule matching `is_adamw_no_decay_param`.
+pub fn is_adamw_no_decay_shape(
+    name: str,
+    shape: TensorShape,
+    id: u64,
+    no_decay_ids: [u64],
+) -> bool {
+    for k in 0..no_decay_ids.len() {
+        if no_decay_ids[k] == id {
+            return true
+        }
+    }
+    let nb = std.bytes.of_str(name)
+    if bytes_eq(nb, std.bytes.of_str("bias"))
+        || bytes_ends_with(nb, std.bytes.of_str(".bias"))
+        || bytes_contains(nb, std.bytes.of_str("bias_")) {
+        return true
+    }
+    if bytes_eq(nb, std.bytes.of_str("gamma"))
+        || bytes_ends_with(nb, std.bytes.of_str(".gamma"))
+        || bytes_eq(nb, std.bytes.of_str("beta"))
+        || bytes_ends_with(nb, std.bytes.of_str(".beta"))
+        || bytes_contains(nb, std.bytes.of_str("norm."))
+        || bytes_contains(nb, std.bytes.of_str("_norm")) {
+        return true
+    }
+    if bytes_eq(nb, std.bytes.of_str("cls_token"))
+        || bytes_ends_with(nb, std.bytes.of_str(".cls_token"))
+        || bytes_eq(nb, std.bytes.of_str("pos_embed"))
+        || bytes_ends_with(nb, std.bytes.of_str(".pos_embed"))
+        || bytes_contains(nb, std.bytes.of_str("pos_emb")) {
+        return true
+    }
+    if bytes_contains(nb, std.bytes.of_str("embed"))
+        && !bytes_contains(nb, std.bytes.of_str("patch_embed")) {
+        return true
+    }
+    let sh = shape.dims.view_of()
+    if sh.len() == 1 {
+        return true
+    }
+    let is_weight_name = bytes_eq(nb, std.bytes.of_str("weight"))
+        || bytes_ends_with(nb, std.bytes.of_str(".weight"))
+        || bytes_contains(nb, std.bytes.of_str("weight_"))
+    if sh.len() == 2 && sh[0] == 1 && !is_weight_name {
+        return true
+    }
+    false
+}
+
+/// Partition named parameters registered on `TensorBackend` into `[decay_group, no_decay_group]`.
+pub fn build_adamw_param_groups_backend(
+    param_names: [str],
+    param_ids: [u64],
+    no_decay_ids: [u64],
+    weight_decay: f64,
+) -> Vec<ParamGroup> needs { TensorBackend } fails { bml.core.Error } {
+    if param_names.len() != param_ids.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: param_names.len(), rhs: param_ids.len() }
+    }
+    if !weight_decay.is_finite() || weight_decay < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_OPTIM_CONFIG }
+    }
+    let seen = std.Set.new<u64>()
+    let decay_ids: Vec<u64> = []
+    let zero_decay_ids: Vec<u64> = []
+    for i in 0..param_ids.len() {
+        let id = param_ids[i]
+        if !seen.insert(id) {
+            fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_PARAM }
+        }
+        let sh = TensorBackend.shape_nd(id)?
+        if is_adamw_no_decay_shape(param_names[i], sh, id, no_decay_ids) {
+            zero_decay_ids.push(id)
+        } else {
+            decay_ids.push(id)
+        }
+    }
+    let groups: Vec<ParamGroup> = []
+    if !decay_ids.is_empty() {
+        groups.push(ParamGroup.new(decay_ids, weight_decay))
+    }
+    if !zero_decay_ids.is_empty() {
+        groups.push(ParamGroup.new(zero_decay_ids, 0.0))
+    }
+    groups
+}
+
+/// Backend-agnostic linear layer (`x @ W + b`) over `TensorBackend`.
+@derive(Copy, Eq)
+pub struct BackendLinear {
+    pub weight: u64
+    pub bias: u64
+    pub in_features: u64
+    pub out_features: u64
+}
+
+pub fn BackendLinear.new(
+    seed: u64,
+    in_features: u64,
+    out_features: u64,
+) -> BackendLinear needs { TensorBackend } fails { bml.core.Error } {
+    if in_features == 0 || out_features == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let limit = (6.0 / (in_features.to_f64() + out_features.to_f64())).sqrt()
+    let count = in_features * out_features
+    let values = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        values.push((2.0 * rng.next_f64() - 1.0) * limit)
+    }
+    let weight = TensorBackend.param_nd(TensorShape.d2(in_features, out_features)?, values)?
+    let bias = TensorBackend.param_nd(TensorShape.d2(1, out_features)?, std.Vec.filled<f64>(out_features, 0.0))?
+    BackendLinear { weight, bias, in_features, out_features }
+}
+
+pub fn BackendLinear.new_kaiming(
+    seed: u64,
+    in_features: u64,
+    out_features: u64,
+) -> BackendLinear needs { TensorBackend } fails { bml.core.Error } {
+    if in_features == 0 || out_features == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ZERO_DIM }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let bound = 1.0 / in_features.to_f64().sqrt()
+    let count = in_features * out_features
+    let values = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        values.push((2.0 * rng.next_f64() - 1.0) * bound)
+    }
+    let b_vals = std.Vec.with_capacity<f64>(out_features)
+    for _ in 0..out_features {
+        b_vals.push((2.0 * rng.next_f64() - 1.0) * bound)
+    }
+    let weight = TensorBackend.param_nd(TensorShape.d2(in_features, out_features)?, values)?
+    let bias = TensorBackend.param_nd(TensorShape.d2(1, out_features)?, b_vals)?
+    BackendLinear { weight, bias, in_features, out_features }
+}
+
+pub fn BackendLinear.forward(l: BackendLinear, x_id: u64) -> u64 needs { TensorBackend } fails { bml.core.Error } {
+    TensorBackend.linear(x_id, l.weight, l.bias)?
+}
+
+pub fn BackendLinear.parameters(l: BackendLinear) -> Vec<u64> {
+    [l.weight, l.bias]
+}
+
+/// Backend-agnostic 2-layer MLP (`Linear -> ReLU -> optional Dropout -> Linear`) over `TensorBackend`.
+@derive(Copy, Eq)
+pub struct BackendMlp {
+    pub fc1: BackendLinear
+    pub fc2: BackendLinear
+}
+
+pub fn BackendMlp.new(
+    seed: u64,
+    in_features: u64,
+    hidden: u64,
+    out_features: u64,
+) -> BackendMlp needs { TensorBackend } fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let s1 = rng.next_u64()
+    let s2 = rng.next_u64()
+    let fc1 = BackendLinear.new(s1, in_features, hidden)?
+    let fc2 = BackendLinear.new(s2, hidden, out_features)?
+    BackendMlp { fc1, fc2 }
+}
+
+pub fn BackendMlp.new_kaiming(
+    seed: u64,
+    in_features: u64,
+    hidden: u64,
+    out_features: u64,
+) -> BackendMlp needs { TensorBackend } fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(seed)
+    let s1 = rng.next_u64()
+    let s2 = rng.next_u64()
+    let fc1 = BackendLinear.new_kaiming(s1, in_features, hidden)?
+    let fc2 = BackendLinear.new_kaiming(s2, hidden, out_features)?
+    BackendMlp { fc1, fc2 }
+}
+
+pub fn BackendMlp.parameters(m: BackendMlp) -> Vec<u64> {
+    [m.fc1.weight, m.fc1.bias, m.fc2.weight, m.fc2.bias]
+}
+
+pub fn BackendMlp.forward_mode(
+    m: BackendMlp,
+    x_id: u64,
+    drop_prob: f64,
+    mode: TrainMode,
+    seed: u64,
+) -> u64 needs { TensorBackend } fails { bml.core.Error } {
+    let h0 = BackendLinear.forward(m.fc1, x_id)?
+    let h1 = TensorBackend.relu(h0)?
+    let h2 = if drop_prob > 0.0 && mode.is_train() {
+        TensorBackend.dropout(h1, drop_prob, mode, seed)?
+    } else {
+        h1
+    }
+    BackendLinear.forward(m.fc2, h2)?
+}
+
+/// Backend-agnostic 2D convolution module over `TensorBackend`.
+@derive(Eq)
+pub struct BackendConv2d {
+    pub weight: u64
+    pub bias: Option<u64>
+    pub in_channels: u64
+    pub out_channels: u64
+    pub kernel_h: u64
+    pub kernel_w: u64
+    pub stride_h: u64
+    pub stride_w: u64
+    pub pad_h: u64
+    pub pad_w: u64
+    pub dilation_h: u64 = 1
+    pub dilation_w: u64 = 1
+    pub groups: u64 = 1
+}
+
+pub fn BackendConv2d.new(
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    use_bias: bool,
+) -> BackendConv2d needs { TensorBackend } fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || kernel_size == 0 || stride == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let fan_in = in_channels * kernel_size * kernel_size
+    let fan_out = out_channels * kernel_size * kernel_size
+    let limit = (6.0 / (fan_in.to_f64() + fan_out.to_f64())).sqrt()
+    let rng = bml.core.SplitMix64.new(seed)
+    let count = out_channels * in_channels * kernel_size * kernel_size
+    let w_vals = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        w_vals.push((2.0 * rng.next_f64() - 1.0) * limit)
+    }
+    let weight = TensorBackend.param_nd(
+        TensorShape.d4(out_channels, in_channels, kernel_size, kernel_size)?,
+        w_vals,
+    )?
+    let bias: Option<u64> = if use_bias {
+        .Some(TensorBackend.param_nd(TensorShape.d2(1, out_channels)?, std.Vec.filled<f64>(out_channels, 0.0))?)
+    } else {
+        .None
+    }
+    BackendConv2d {
+        weight,
+        bias,
+        in_channels,
+        out_channels,
+        kernel_h: kernel_size,
+        kernel_w: kernel_size,
+        stride_h: stride,
+        stride_w: stride,
+        pad_h: padding,
+        pad_w: padding,
+    }
+}
+
+pub fn BackendConv2d.new_kaiming(
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    use_bias: bool,
+) -> BackendConv2d needs { TensorBackend } fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || kernel_size == 0 || stride == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_CONV_CONFIG }
+    }
+    let fan_in = in_channels * kernel_size * kernel_size
+    let bound = 1.0 / fan_in.to_f64().sqrt()
+    let rng = bml.core.SplitMix64.new(seed)
+    let count = out_channels * in_channels * kernel_size * kernel_size
+    let w_vals = std.Vec.with_capacity<f64>(count)
+    for _ in 0..count {
+        w_vals.push((2.0 * rng.next_f64() - 1.0) * bound)
+    }
+    let weight = TensorBackend.param_nd(
+        TensorShape.d4(out_channels, in_channels, kernel_size, kernel_size)?,
+        w_vals,
+    )?
+    let bias: Option<u64> = if use_bias {
+        let b_vals = std.Vec.with_capacity<f64>(out_channels)
+        for _ in 0..out_channels {
+            b_vals.push((2.0 * rng.next_f64() - 1.0) * bound)
+        }
+        .Some(TensorBackend.param_nd(TensorShape.d2(1, out_channels)?, b_vals)?)
+    } else {
+        .None
+    }
+    BackendConv2d {
+        weight,
+        bias,
+        in_channels,
+        out_channels,
+        kernel_h: kernel_size,
+        kernel_w: kernel_size,
+        stride_h: stride,
+        stride_w: stride,
+        pad_h: padding,
+        pad_w: padding,
+    }
+}
+
+pub fn BackendConv2d.parameters(c: BackendConv2d) -> Vec<u64> {
+    let out: Vec<u64> = [c.weight]
+    if c.bias is .Some(bid) {
+        out.push(bid)
+    }
+    out
+}
+
+pub fn BackendConv2d.forward(c: BackendConv2d, x_id: u64) -> u64 needs { TensorBackend } fails { bml.core.Error } {
+    TensorBackend.conv2d(
+        x_id,
+        c.weight,
+        c.bias,
+        c.stride_h,
+        c.stride_w,
+        c.pad_h,
+        c.pad_w,
+        c.dilation_h,
+        c.dilation_w,
+        c.groups,
+    )?
+}
+
+/// Backend-agnostic 4D NCHW BatchNorm2d keeping `run_mean` and `run_var` resident
+/// on `TensorBackend` (zero PCIe transfers during both training and inference).
+@derive(Copy)
+pub struct BackendBatchNorm2d {
+    pub gamma: u64
+    pub beta: u64
+    pub run_mean: u64
+    pub run_var: u64
+    pub channels: u64
+    pub eps: f64
+    pub momentum: f64
+}
+
+pub fn BackendBatchNorm2d.new(channels: u64) -> BackendBatchNorm2d needs { TensorBackend } fails { bml.core.Error } {
+    if channels == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_NORM_CONFIG }
+    }
+    let row_sh = TensorShape.d2(1, channels)?
+    let gamma = TensorBackend.param_nd(row_sh, std.Vec.filled<f64>(channels, 1.0))?
+    let beta = TensorBackend.param_nd(row_sh, std.Vec.filled<f64>(channels, 0.0))?
+    let run_mean = TensorBackend.input_nd(row_sh, std.Vec.filled<f64>(channels, 0.0))?
+    let run_var = TensorBackend.input_nd(row_sh, std.Vec.filled<f64>(channels, 1.0))?
+    BackendBatchNorm2d {
+        gamma,
+        beta,
+        run_mean,
+        run_var,
+        channels,
+        eps: 1.0e-5,
+        momentum: 0.1,
+    }
+}
+
+pub fn BackendBatchNorm2d.parameters(bn: BackendBatchNorm2d) -> Vec<u64> {
+    [bn.gamma, bn.beta]
+}
+
+pub fn BackendBatchNorm2d.forward_mode(
+    bn: BackendBatchNorm2d,
+    x_id: u64,
+    mode: TrainMode,
+) -> u64 needs { TensorBackend } fails { bml.core.Error } {
+    match mode {
+        .Train => TensorBackend.batch_norm2d_train_running(
+            x_id, bn.gamma, bn.beta, bn.run_mean, bn.run_var, bn.eps, bn.momentum,
+        )?,
+        .Eval => TensorBackend.batch_norm2d_infer(
+            x_id, bn.gamma, bn.beta, bn.run_mean, bn.run_var, bn.eps,
+        )?,
+    }
+}
+
+/// Backend-agnostic Multi-Head Self/Cross Attention over `TensorBackend`.
+@derive(Eq)
+pub struct BackendMultiHeadAttention {
+    pub q_proj: BackendLinear
+    pub k_proj: BackendLinear
+    pub v_proj: BackendLinear
+    pub out_proj: BackendLinear
+    pub embed_dim: u64
+    pub num_heads: u64
+    pub head_dim: u64
+}
+
+pub fn BackendMultiHeadAttention.new(
+    seed: u64,
+    embed_dim: u64,
+    num_heads: u64,
+) -> BackendMultiHeadAttention needs { TensorBackend } fails { bml.core.Error } {
+    if embed_dim == 0 || num_heads == 0 || embed_dim % num_heads != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let sq = rng.next_u64()
+    let sk = rng.next_u64()
+    let sv = rng.next_u64()
+    let so = rng.next_u64()
+    BackendMultiHeadAttention {
+        q_proj: BackendLinear.new(sq, embed_dim, embed_dim)?,
+        k_proj: BackendLinear.new(sk, embed_dim, embed_dim)?,
+        v_proj: BackendLinear.new(sv, embed_dim, embed_dim)?,
+        out_proj: BackendLinear.new(so, embed_dim, embed_dim)?,
+        embed_dim,
+        num_heads,
+        head_dim: embed_dim / num_heads,
+    }
+}
+
+pub fn BackendMultiHeadAttention.parameters(mha: BackendMultiHeadAttention) -> Vec<u64> {
+    [
+        mha.q_proj.weight, mha.q_proj.bias,
+        mha.k_proj.weight, mha.k_proj.bias,
+        mha.v_proj.weight, mha.v_proj.bias,
+        mha.out_proj.weight, mha.out_proj.bias,
+    ]
+}
+
+pub fn BackendMultiHeadAttention.forward_self(
+    mha: BackendMultiHeadAttention,
+    x_id: u64,
+    causal: bool,
+) -> u64 needs { TensorBackend } fails { bml.core.Error } {
+    let sh = TensorBackend.shape_nd(x_id)?
+    let rank = sh.ndim()
+    if rank != 2 && rank != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    let b: u64 = if rank == 3 { sh.dims[0] } else { 1 }
+    let seq_len: u64 = if rank == 3 { sh.dims[1] } else { sh.dims[0] }
+    let d_in: u64 = if rank == 3 { sh.dims[2] } else { sh.dims[1] }
+    if d_in != mha.embed_dim {
+        fail bml.core.Error.DimensionMismatch { lhs: d_in, rhs: mha.embed_dim }
+    }
+    let x_2d = TensorBackend.reshape_nd(x_id, TensorShape.d2(b * seq_len, mha.embed_dim)?)?
+    let q_lin = BackendLinear.forward(mha.q_proj, x_2d)?
+    let k_lin = BackendLinear.forward(mha.k_proj, x_2d)?
+    let v_lin = BackendLinear.forward(mha.v_proj, x_2d)?
+
+    let sh_3d = TensorShape.d3(b, seq_len, mha.embed_dim)?
+    let q_3d = TensorBackend.reshape_nd(q_lin, sh_3d)?
+    let k_3d = TensorBackend.reshape_nd(k_lin, sh_3d)?
+    let v_3d = TensorBackend.reshape_nd(v_lin, sh_3d)?
+
+    let q_h = TensorBackend.split_heads(q_3d, mha.num_heads)?
+    let k_h = TensorBackend.split_heads(k_3d, mha.num_heads)?
+    let v_h = TensorBackend.split_heads(v_3d, mha.num_heads)?
+
+    let attn_h = TensorBackend.sdpa(q_h, k_h, v_h, causal)?
+    let merged_3d = TensorBackend.merge_heads(attn_h)?
+    let merged_2d = TensorBackend.reshape_nd(merged_3d, TensorShape.d2(b * seq_len, mha.embed_dim)?)?
+    let out_2d = BackendLinear.forward(mha.out_proj, merged_2d)?
+    if rank == 3 {
+        TensorBackend.reshape_nd(out_2d, sh_3d)?
+    } else {
+        out_2d
+    }
+}
+
+/// Backend-agnostic Post-LN Transformer encoder layer over `TensorBackend`.
+pub struct BackendTransformerEncoderLayer {
+    pub self_attn: BackendMultiHeadAttention
+    pub norm1_gamma: u64
+    pub norm1_beta: u64
+    pub ffn1: BackendLinear
+    pub ffn2: BackendLinear
+    pub norm2_gamma: u64
+    pub norm2_beta: u64
+    pub d_model: u64
+    pub num_heads: u64
+    pub dim_feedforward: u64
+    pub eps: f64
+    pub dropout_p: f64 = 0.0
+}
+
+pub fn BackendTransformerEncoderLayer.new(
+    seed: u64,
+    d_model: u64,
+    num_heads: u64,
+    dim_feedforward: u64,
+) -> BackendTransformerEncoderLayer needs { TensorBackend } fails { bml.core.Error } {
+    if d_model == 0 || num_heads == 0 || dim_feedforward == 0 || d_model % num_heads != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let s_attn = rng.next_u64()
+    let s_ffn1 = rng.next_u64()
+    let s_ffn2 = rng.next_u64()
+
+    let self_attn = BackendMultiHeadAttention.new(s_attn, d_model, num_heads)?
+    let row_sh = TensorShape.d2(1, d_model)?
+    let ones = std.Vec.filled<f64>(d_model, 1.0)
+    let zeros = std.Vec.filled<f64>(d_model, 0.0)
+    let norm1_gamma = TensorBackend.param_nd(row_sh, ones.view_of())?
+    let norm1_beta = TensorBackend.param_nd(row_sh, zeros.view_of())?
+    let ffn1 = BackendLinear.new(s_ffn1, d_model, dim_feedforward)?
+    let ffn2 = BackendLinear.new(s_ffn2, dim_feedforward, d_model)?
+    let norm2_gamma = TensorBackend.param_nd(row_sh, ones.view_of())?
+    let norm2_beta = TensorBackend.param_nd(row_sh, zeros.view_of())?
+
+    BackendTransformerEncoderLayer {
+        self_attn,
+        norm1_gamma,
+        norm1_beta,
+        ffn1,
+        ffn2,
+        norm2_gamma,
+        norm2_beta,
+        d_model,
+        num_heads,
+        dim_feedforward,
+        eps: 1.0e-5,
+        dropout_p: 0.0,
+    }
+}
+
+pub fn BackendTransformerEncoderLayer.with_dropout(
+    layer: BackendTransformerEncoderLayer,
+    dropout_p: f64,
+) -> BackendTransformerEncoderLayer fails { bml.core.Error } {
+    if !dropout_p.is_finite() || dropout_p < 0.0 || dropout_p >= 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_BAD_DOMAIN }
+    }
+    BackendTransformerEncoderLayer {
+        self_attn: BackendMultiHeadAttention {
+            q_proj: layer.self_attn.q_proj,
+            k_proj: layer.self_attn.k_proj,
+            v_proj: layer.self_attn.v_proj,
+            out_proj: layer.self_attn.out_proj,
+            embed_dim: layer.self_attn.embed_dim,
+            num_heads: layer.self_attn.num_heads,
+            head_dim: layer.self_attn.head_dim,
+        },
+        norm1_gamma: layer.norm1_gamma,
+        norm1_beta: layer.norm1_beta,
+        ffn1: layer.ffn1,
+        ffn2: layer.ffn2,
+        norm2_gamma: layer.norm2_gamma,
+        norm2_beta: layer.norm2_beta,
+        d_model: layer.d_model,
+        num_heads: layer.num_heads,
+        dim_feedforward: layer.dim_feedforward,
+        eps: layer.eps,
+        dropout_p,
+    }
+}
+
+pub fn BackendTransformerEncoderLayer.parameters(layer: BackendTransformerEncoderLayer) -> Vec<u64> {
+    let out = BackendMultiHeadAttention.parameters(layer.self_attn)
+    out.push(layer.norm1_gamma)
+    out.push(layer.norm1_beta)
+    out.push(layer.ffn1.weight)
+    out.push(layer.ffn1.bias)
+    out.push(layer.ffn2.weight)
+    out.push(layer.ffn2.bias)
+    out.push(layer.norm2_gamma)
+    out.push(layer.norm2_beta)
+    out
+}
+
+@overflow(wrap)
+pub fn BackendTransformerEncoderLayer.forward_mode(
+    layer: BackendTransformerEncoderLayer,
+    x_id: u64,
+    causal: bool,
+    mode: TrainMode,
+    seed: u64,
+) -> u64 needs { TensorBackend } fails { bml.core.Error } {
+    let x_sh = TensorBackend.shape_nd(x_id)?
+    let rank = x_sh.ndim()
+    if rank != 2 && rank != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_ATTN_CONFIG }
+    }
+    let b: u64 = if rank == 3 { x_sh.dims[0] } else { 1 }
+    let seq_len: u64 = if rank == 3 { x_sh.dims[1] } else { x_sh.dims[0] }
+    let d_in: u64 = if rank == 3 { x_sh.dims[2] } else { x_sh.dims[1] }
+    if d_in != layer.d_model {
+        fail bml.core.Error.DimensionMismatch { lhs: d_in, rhs: layer.d_model }
+    }
+
+    let attn_raw = BackendMultiHeadAttention.forward_self(layer.self_attn, x_id, causal)?
+    let attn_out = if layer.dropout_p > 0.0 && mode.is_train() {
+        TensorBackend.dropout(attn_raw, layer.dropout_p, mode, seed ^ 0x9E3779B97F4A7C15u64)?
+    } else {
+        attn_raw
+    }
+    let sh_2d = TensorShape.d2(b * seq_len, layer.d_model)?
+    let x_2d = TensorBackend.reshape_nd(x_id, sh_2d)?
+    let attn_2d = TensorBackend.reshape_nd(attn_out, sh_2d)?
+    let res1 = TensorBackend.add(x_2d, attn_2d)?
+    let x1_2d = TensorBackend.layer_norm_affine(res1, layer.norm1_gamma, layer.norm1_beta, layer.eps)?
+
+    let f1 = BackendLinear.forward(layer.ffn1, x1_2d)?
+    let f_act = TensorBackend.relu(f1)?
+    let f_drop = if layer.dropout_p > 0.0 && mode.is_train() {
+        TensorBackend.dropout(f_act, layer.dropout_p, mode, seed ^ 0xBF58476D1CE4E5B9u64)?
+    } else {
+        f_act
+    }
+    let f2_raw = BackendLinear.forward(layer.ffn2, f_drop)?
+    let f2 = if layer.dropout_p > 0.0 && mode.is_train() {
+        TensorBackend.dropout(f2_raw, layer.dropout_p, mode, seed ^ 0x94D049BB133111EBu64)?
+    } else {
+        f2_raw
+    }
+    let res2 = TensorBackend.add(x1_2d, f2)?
+    let x2_2d = TensorBackend.layer_norm_affine(res2, layer.norm2_gamma, layer.norm2_beta, layer.eps)?
+    if rank == 3 {
+        TensorBackend.reshape_nd(x2_2d, TensorShape.d3(b, seq_len, layer.d_model)?)?
+    } else {
+        x2_2d
+    }
+}

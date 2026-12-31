@@ -33,7 +33,14 @@ if [ -x "$py_frame" ]; then "$py_frame" reference/oracles/gen_frame.py; else ech
 if [ -x "$py_sm" ]; then "$py_sm" reference/oracles/gen_statsmodels.py; else echo "  skip statsmodels fixtures: $py_sm not installed"; fi
 if [ -x "$py_va" ]; then "$py_va" reference/oracles/gen_vision.py; else echo "  skip vision fixtures: $py_va not installed"; fi
 if [ -x "$py_va" ]; then "$py_va" reference/oracles/gen_audio.py; else echo "  skip audio fixtures: $py_va not installed"; fi
-"$py" reference/check_fixtures.py | tail -n 3
+if [ -x "$py_torch" ] && [ -x "$py_frame" ] && [ -x "$py_sm" ] && [ -x "$py_va" ] && [ "$py" = "$py_torch" ]; then
+  "$py" reference/oracles/gen_p1_v2.py >/dev/null
+  "$py" reference/oracles/gen_p2_v2.py >/dev/null
+else
+  "$py" reference/oracles/gen_p1_v2.py --stage1-only >/dev/null
+  "$py" reference/oracles/gen_p2_v2.py --stage1-only >/dev/null
+fi
+"$py" reference/check_fixtures.py --skip-venv-versions | tail -n 3
 
 echo "[2/7] Emit pure-Blood conformance cases from the fixtures"
 "$py" reference/oracles/emit_blood_conformance.py
@@ -44,9 +51,11 @@ if [[ "$root" == /mnt/* ]] || [[ "$fstype" == "v9fs" ]] || [[ "$fstype" == "9p" 
   work_dir="${BML_E2E_STAGE_DIR:-/tmp/bml-e2e-ws}"
   echo "  staging workspace on native ext4 ($work_dir) because $root is on $fstype"
   mkdir -p "$work_dir"
-  rm -rf "$work_dir/packages" "$work_dir/datasets" "$work_dir/artifacts"
+  rm -rf "$work_dir/packages" "$work_dir/benchmarks" "$work_dir/datasets" "$work_dir/artifacts"
   cp "$root/workspace.blood" "$root/package.lock" "$work_dir/"
+  if [ -f "$root/blood-lint.json" ]; then cp "$root/blood-lint.json" "$work_dir/"; fi
   cp -r "$root/packages" "$work_dir/packages"
+  cp -r "$root/benchmarks" "$work_dir/benchmarks"
   cp -r "$root/datasets" "$work_dir/datasets"
   mkdir -p "$work_dir/artifacts"
 else

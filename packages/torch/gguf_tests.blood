@@ -1,0 +1,355 @@
+namespace bml.torch
+
+priv fn push_u16_le_qtest(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xffu16).to_u8())
+    out.push(((v >> 8) & 0xffu16).to_u8())
+}
+
+priv fn push_i8_qtest(mut out: Vec<u8>, v: i32) {
+    let b: u8 = if v < 0i32 { (v + 256i32).to_u8() } else { v.to_u8() }
+    out.push(b)
+}
+
+priv fn push_gguf_str_qtest(mut out: Vec<u8>, s: str) {
+    let b = std.bytes.of_str(s)
+    bml.core.push_u64_le(mut out, b.len())
+    out.push_bytes(b)
+}
+
+priv fn align_up_qtest(mut out: Vec<u8>, alignment: u64) {
+    let rem = out.len() % alignment
+    if rem != 0 {
+        for _ in 0..(alignment - rem) { out.push(0u8) }
+    }
+}
+
+test "IEEE-754 f16_bits_to_f32 handles signed zero, subnormals, normals, Inf, and NaN" {
+    // +0.0 and -0.0 preserve sign bit
+    let pzero = f16_bits_to_f32(0x0000u16)
+    let nzero = f16_bits_to_f32(0x8000u16)
+    assert std.f32.to_bits(pzero) == 0x0000_0000u32
+    assert std.f32.to_bits(nzero) == 0x8000_0000u32
+
+    // Smallest positive subnormal: 0x0001 -> 2^-24 = 0x3380_0000
+    let sub_min = f16_bits_to_f32(0x0001u16)
+    assert std.f32.to_bits(sub_min) == 0x3380_0000u32
+    assert (sub_min.to_f64() - 5.9604644775390625e-8).abs() == 0.0
+
+    // Negative subnormal: 0x8002 -> -2 * 2^-24 = -2^-23 = 0xb400_0000
+    let sub_neg = f16_bits_to_f32(0x8002u16)
+    assert std.f32.to_bits(sub_neg) == 0xb400_0000u32
+
+    // Largest positive subnormal: 0x03ff -> 1023 * 2^-24
+    let sub_max = f16_bits_to_f32(0x03ffu16)
+    let expected_sub_max = 1023.0 * 5.9604644775390625e-8
+    assert (sub_max.to_f64() - expected_sub_max).abs() == 0.0
+
+    // Smallest positive normal: 0x0400 -> 2^-14 = 0.00006103515625
+    assert f16_bits_to_f32(0x0400u16).to_f64() == 0.00006103515625
+    // Standard normals: 1.0 (0x3c00), -0.5 (0xb800), -2.5 (0xc100), max finite 65504.0 (0x7bff)
+    assert f16_bits_to_f32(0x3c00u16) == 1.0f32
+    assert f16_bits_to_f32(0xb800u16) == -0.5f32
+    assert f16_bits_to_f32(0xc100u16) == -2.5f32
+    assert f16_bits_to_f32(0x7bffu16) == 65504.0f32
+    assert f16_bits_to_f32(0xfbffu16) == -65504.0f32
+
+    // +Inf (0x7c00), -Inf (0xfc00), and NaN (0x7e00 / 0x7c01)
+    let pinf = f16_bits_to_f32(0x7c00u16)
+    let ninf = f16_bits_to_f32(0xfc00u16)
+    let qnan = f16_bits_to_f32(0x7e00u16)
+    let snan = f16_bits_to_f32(0x7c01u16)
+    assert pinf.is_infinite() && pinf > 0.0f32
+    assert ninf.is_infinite() && ninf < 0.0f32
+    assert qnan.is_nan()
+    assert snan.is_nan()
+}
+
+test "dequantize_q8_0 matches hand-computed multi-block reference with negative and subnormal scales" {
+    // 2 blocks = 64 elements = 68 bytes.
+    // Block 0: scale d0 = -0.25 (f16 0xb400), qs[j] = (j as i32) - 16 for j in 0..32 -> [-16..15]
+    //          plus extreme i8 endpoints at j=0 (-128 -> +32.0) and j=31 (+127 -> -31.75).
+    // Block 1: scale d1 = smallest positive subnormal 0x0001 (2^-24), qs[j] = (-1)^j * (j + 1).
+    let raw: Vec<u8> = []
+    push_u16_le_qtest(mut raw, 0xb400u16) // -0.25
+    push_i8_qtest(mut raw, -128i32)
+    for j in 1..31i32 {
+        push_i8_qtest(mut raw, j - 16i32)
+    }
+    push_i8_qtest(mut raw, 127i32)
+
+    // Block 1: subnormal scale 0x0001 (2^-24)
+    push_u16_le_qtest(mut raw, 0x0001u16)
+    for j in 0..32i32 {
+        let sign = if j % 2i32 == 0i32 { 1i32 } else { -1i32 }
+        push_i8_qtest(mut raw, sign * (j + 1i32))
+    }
+    assert raw.len() == 68u64
+
+    let got = dequantize_q8_0(raw, 64u64)?
+    assert got.len() == 64u64
+    assert got[0] == 32.0f32
+    assert got[31] == -31.75f32
+    for j in 1..31u64 {
+        let q = j.to_i32() - 16i32
+        let expected = -0.25f32 * q.to_f32()
+        assert got[j] == expected
+    }
+    let sub_d = std.f32.from_bits(0x3380_0000u32)
+    for j in 0..32u64 {
+        let sign: f32 = if j % 2u64 == 0u64 { 1.0f32 } else { -1.0f32 }
+        let mag = (j + 1u64).to_f32()
+        assert got[32u64 + j] == sub_d * sign * mag
+    }
+}
+
+test "dequantize_q4_0 matches hand-computed 64-element reference with negative and zero scales" {
+    // 2 blocks = 64 elements = 36 bytes.
+    // Block 0: scale d0 = -0.5 (f16 0xb800).
+    //   For j in 0..16: low nibble = j (centered -> j - 8), high nibble = 15 - j (centered -> 7 - j).
+    // Block 1: scale d1 = -0.0 (f16 0x8000) -> all 32 decoded values must be 0.0.
+    let raw: Vec<u8> = []
+    push_u16_le_qtest(mut raw, 0xb800u16) // -0.5
+    for j in 0..16u8 {
+        let lo = j & 0x0fu8
+        let hi = (15u8 - j) & 0x0fu8
+        raw.push(lo | (hi << 4))
+    }
+    push_u16_le_qtest(mut raw, 0x8000u16) // -0.0
+    for j in 0..16u8 {
+        raw.push((j & 0x0fu8) | (((j * 3u8) & 0x0fu8) << 4))
+    }
+    assert raw.len() == 36u64
+
+    let got = dequantize_q4_0(raw, 64u64)?
+    assert got.len() == 64u64
+    for j in 0..16u64 {
+        let lo_q = j.to_i32() - 8i32
+        let hi_q = (15u64 - j).to_i32() - 8i32
+        assert got[j] == -0.5f32 * lo_q.to_f32()
+        assert got[16u64 + j] == -0.5f32 * hi_q.to_f32()
+    }
+    for j in 32..64u64 {
+        assert got[j] == 0.0f32 && got[j].is_finite()
+    }
+}
+
+test "dequantize_q4_1 matches hand-computed 64-element reference with negative min and subnormal scale" {
+    // 2 blocks = 64 elements = 40 bytes.
+    // Block 0: scale d0 = 0.125 (f16 0x3000), min m0 = -1.5 (f16 0xbe00).
+    //   low nibble = j (0..15), high nibble = (j * 5 + 3) & 0xF.
+    // Block 1: scale d1 = subnormal 0x0200 (512 * 2^-24 = 2^-15), min m1 = +0.0 (0x0000).
+    let raw: Vec<u8> = []
+    push_u16_le_qtest(mut raw, 0x3000u16) // 0.125
+    push_u16_le_qtest(mut raw, 0xbe00u16) // -1.5
+    for j in 0..16u8 {
+        let lo = j & 0x0fu8
+        let hi = (j * 5u8 + 3u8) & 0x0fu8
+        raw.push(lo | (hi << 4))
+    }
+    push_u16_le_qtest(mut raw, 0x0200u16) // 2^-15 = 0.000030517578125
+    push_u16_le_qtest(mut raw, 0x0000u16) // 0.0
+    for j in 0..16u8 {
+        let lo = (15u8 - j) & 0x0fu8
+        let hi = j & 0x0fu8
+        raw.push(lo | (hi << 4))
+    }
+    assert raw.len() == 40u64
+
+    let got = dequantize_q4_1(raw, 64u64)?
+    assert got.len() == 64u64
+    for j in 0..16u64 {
+        let lo_q = j.to_f32()
+        let hi_q = ((j * 5u64 + 3u64) & 0x0fu64).to_f32()
+        assert got[j] == 0.125f32 * lo_q - 1.5f32
+        assert got[16u64 + j] == 0.125f32 * hi_q - 1.5f32
+    }
+    let d1 = 0.000030517578125f32
+    for j in 0..16u64 {
+        assert got[32u64 + j] == d1 * (15u64 - j).to_f32()
+        assert got[48u64 + j] == d1 * j.to_f32()
+    }
+}
+
+priv fn build_quantized_gguf_v3() -> Vec<u8> {
+    let buf: Vec<u8> = []
+    buf.push('G')
+    buf.push('G')
+    buf.push('U')
+    buf.push('F')
+    bml.core.push_u32_le(mut buf, 3u32)
+    // 3 quantized tensors (w_q8_0, w_q4_0, w_q4_1), 1 KV entry
+    bml.core.push_u64_le(mut buf, 3u64)
+    bml.core.push_u64_le(mut buf, 1u64)
+
+    push_gguf_str_qtest(mut buf, "general.architecture")
+    bml.core.push_u32_le(mut buf, 8u32)
+    push_gguf_str_qtest(mut buf, "bml-quant")
+
+    // Tensor 0: w_q8_0, inner-first dims [32, 2] -> row-major [2, 32], 2 blocks = 68B @ offset 0
+    push_gguf_str_qtest(mut buf, "w_q8_0")
+    bml.core.push_u32_le(mut buf, 2u32)
+    bml.core.push_u64_le(mut buf, 32u64)
+    bml.core.push_u64_le(mut buf, 2u64)
+    bml.core.push_u32_le(mut buf, GGUF_TYPE_Q8_0)
+    bml.core.push_u64_le(mut buf, 0u64)
+
+    // Tensor 1: w_q4_0, inner-first dims [32, 2] -> row-major [2, 32], 2 blocks = 36B @ offset 96 (68 aligned to 32)
+    push_gguf_str_qtest(mut buf, "w_q4_0")
+    bml.core.push_u32_le(mut buf, 2u32)
+    bml.core.push_u64_le(mut buf, 32u64)
+    bml.core.push_u64_le(mut buf, 2u64)
+    bml.core.push_u32_le(mut buf, GGUF_TYPE_Q4_0)
+    bml.core.push_u64_le(mut buf, 96u64)
+
+    // Tensor 2: w_q4_1, 1D [64], 2 blocks = 40B @ offset 160 (96 + 36 = 132 -> aligned to 32 = 160)
+    push_gguf_str_qtest(mut buf, "w_q4_1")
+    bml.core.push_u32_le(mut buf, 1u32)
+    bml.core.push_u64_le(mut buf, 64u64)
+    bml.core.push_u32_le(mut buf, GGUF_TYPE_Q4_1)
+    bml.core.push_u64_le(mut buf, 160u64)
+
+    align_up_qtest(mut buf, 32u64)
+
+    // Data @ 0: w_q8_0 (2 blocks = 68B)
+    // Block 0: d = 0.5 (0x3800), qs[i] = i - 16
+    push_u16_le_qtest(mut buf, 0x3800u16)
+    for i in 0..32i32 { push_i8_qtest(mut buf, i - 16i32) }
+    // Block 1: d = -0.25 (0xb400), qs[i] = 16 - i
+    push_u16_le_qtest(mut buf, 0xb400u16)
+    for i in 0..32i32 { push_i8_qtest(mut buf, 16i32 - i) }
+    align_up_qtest(mut buf, 32u64)
+
+    // Data @ 96: w_q4_0 (2 blocks = 36B)
+    // Block 0: d = 0.25 (0x3400), lo = j, hi = 15 - j
+    push_u16_le_qtest(mut buf, 0x3400u16)
+    for j in 0..16u8 { raw_nibble_push_qtest(mut buf, j, 15u8 - j) }
+    // Block 1: d = -0.5 (0xb800), lo = 8, hi = 10 -> lo_q = 0, hi_q = +2 -> -1.0
+    push_u16_le_qtest(mut buf, 0xb800u16)
+    for _ in 0..16u8 { raw_nibble_push_qtest(mut buf, 8u8, 10u8) }
+    align_up_qtest(mut buf, 32u64)
+
+    // Data @ 160: w_q4_1 (2 blocks = 40B)
+    // Block 0: d = 0.5 (0x3800), m = -2.0 (0xc000), lo = 4 (-> 0.0), hi = 6 (-> 1.0)
+    push_u16_le_qtest(mut buf, 0x3800u16)
+    push_u16_le_qtest(mut buf, 0xc000u16)
+    for _ in 0..16u8 { raw_nibble_push_qtest(mut buf, 4u8, 6u8) }
+    // Block 1: d = 0.25 (0x3400), m = 1.0 (0x3c00), lo = 2 (-> 1.5), hi = 12 (-> 4.0)
+    push_u16_le_qtest(mut buf, 0x3400u16)
+    push_u16_le_qtest(mut buf, 0x3c00u16)
+    for _ in 0..16u8 { raw_nibble_push_qtest(mut buf, 2u8, 12u8) }
+
+    buf
+}
+
+priv fn raw_nibble_push_qtest(mut out: Vec<u8>, lo: u8, hi: u8) {
+    out.push((lo & 0x0fu8) | ((hi & 0x0fu8) << 4))
+}
+
+test "load_gguf_tensor decodes Q8_0, Q4_0, and Q4_1 GGUF v3 tensors and differentiates through them" {
+    let raw = build_quantized_gguf_v3()
+    let summary = inspect_gguf(raw)?
+    assert summary.version == 3u32
+    assert summary.tensor_count == 3u64
+    assert summary.architecture == "bml-quant"
+
+    let s = Session.new()
+    let q8_id = load_gguf_tensor(mut s, raw, "w_q8_0", true)?
+    let q40_id = load_gguf_tensor(mut s, raw, "w_q4_0", true)?
+    let q41_id = load_gguf_tensor(mut s, raw, "w_q4_1", false)?
+
+    assert s.shape_nd(q8_id)? == TensorShape.d2(2, 32)?
+    assert s.shape_nd(q40_id)? == TensorShape.d2(2, 32)?
+    assert s.shape_nd(q41_id)? == TensorShape.d1(64)?
+
+    let v8 = s.tensor_vec(q8_id)?
+    assert v8[0] == -8.0 && v8[16] == 0.0 && v8[31] == 7.5
+    assert v8[32] == -4.0 && v8[48] == 0.0 && v8[63] == 3.75
+
+    let v40 = s.tensor_vec(q40_id)?
+    assert v40[0] == -2.0 && v40[8] == 0.0 && v40[15] == 1.75
+    assert v40[16] == 1.75 && v40[31] == -2.0
+    for j in 0..16u64 {
+        assert v40[32u64 + j] == 0.0
+        assert v40[48u64 + j] == -1.0
+    }
+
+    let v41 = s.tensor_vec(q41_id)?
+    for j in 0..16u64 {
+        assert v41[j] == 0.0
+        assert v41[16u64 + j] == 1.0
+        assert v41[32u64 + j] == 1.5
+        assert v41[48u64 + j] == 4.0
+    }
+
+    // Autograd forward + backward through loaded quantized parameter matrices
+    let x_vals = std.Vec.filled<f64>(32, 0.5)
+    let x_id = Session.leaf_nd(mut s, TensorShape.d2(32, 1)?, x_vals)?
+    let y8 = matmul(mut s, q8_id, x_id)?
+    let y4 = matmul(mut s, q40_id, x_id)?
+    let loss = sum_all(mut s, add(mut s, y8, y4)?)?
+    Session.backward(mut s, loss)?
+    let g8 = s.grad_vec(q8_id)?
+    let g4 = s.grad_vec(q40_id)?
+    assert g8.len() == 64 && g4.len() == 64
+    for i in 0..64u64 {
+        assert g8[i] == 0.5 && g4[i] == 0.5
+    }
+}
+
+test "quantized GGUF decoders reject truncated buffers, non-block sizes, and non-finite scales" {
+    // Non-multiple of 32 elements
+    let bad_numel = try { let _ = dequantize_q8_0(std.Vec.filled<u8>(34, 0u8), 30u64)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert bad_numel
+
+    // Truncated Q8_0 (33 bytes instead of 34), Q4_0 (17 instead of 18), Q4_1 (19 instead of 20)
+    let bad_q8 = try { let _ = dequantize_q8_0(std.Vec.filled<u8>(33, 0u8), 32u64)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert bad_q8
+
+    let bad_q40 = try { let _ = dequantize_q4_0(std.Vec.filled<u8>(17, 0u8), 32u64)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert bad_q40
+
+    let bad_q41 = try { let _ = dequantize_q4_1(std.Vec.filled<u8>(19, 0u8), 32u64)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert bad_q41
+
+    // Multi-block truncation (64 elements needs 36B for Q4_0, give 35B)
+    let bad_multi = try { let _ = dequantize_q4_0(std.Vec.filled<u8>(35, 0u8), 64u64)?; false } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert bad_multi
+
+    // Non-finite f16 scale (0x7c00 = +Inf) rejected with NonFinite
+    let inf_q40 = std.Vec.filled<u8>(18, 0u8)
+    inf_q40[0] = 0x00u8
+    inf_q40[1] = 0x7cu8
+    let bad_inf = try { let _ = dequantize_q4_0(inf_q40, 32u64)?; false } catch {
+        bml.core.Error.NonFinite { .. } => true
+        _ => ?
+    }
+    assert bad_inf
+
+    // Truncated full GGUF v3 file rejected by load_gguf_tensor
+    let full = build_quantized_gguf_v3()
+    let cut = full[0..(full.len() - 5)].to_vec()
+    let bad_file = try {
+        let s = Session.new()
+        let _ = load_gguf_tensor(mut s, cut, "w_q4_1", false)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        _ => ?
+    }
+    assert bad_file
+}

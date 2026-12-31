@@ -1,0 +1,769 @@
+namespace bml.ml
+
+// Internal pure-Blood spatial search structures (`KDTree`, `BallTree`, and
+// tie-aware binary max-heap) for exact k-NN and radius queries (`caps: []`).
+//
+// Tie-breaking is 100% deterministic and bit-for-bit identical to brute-force:
+// pairs `(sq_dist, train_index)` are ordered lexicographically ascending, and
+// subtree pruning uses strict inequality `lb_dist2 > worst_dist2` so equal-
+// distance candidates with smaller `train_index` are never pruned.
+
+// ===========================================================================
+// 1. Tie-aware binary max-heap for top-k smallest `(sq_dist, train_index)`
+
+priv struct NeighborHeap {
+    dists: Vec<f64>
+    indices: Vec<u64>
+}
+
+@inline(always)
+priv fn ml_heap_worse(da: f64, ia: u64, db: f64, ib: u64) -> bool {
+    da > db || (da == db && ia > ib)
+}
+
+priv fn ml_heap_with_capacity(k: u64) -> NeighborHeap {
+    NeighborHeap {
+        dists: std.Vec.with_capacity<f64>(k)
+        indices: std.Vec.with_capacity<u64>(k)
+    }
+}
+
+priv fn ml_heap_clear(mut h: NeighborHeap) {
+    h.dists.clear()
+    h.indices.clear()
+}
+
+@overflow(wrap)
+priv fn ml_heap_sift_up(mut dists: [f64], mut indices: [u64], pos_in: u64) {
+    let pos = pos_in
+    while pos > 0 {
+        let parent = (pos - 1) / 2
+        if ml_heap_worse(dists[pos], indices[pos], dists[parent], indices[parent]) {
+            let td = dists[pos]
+            let ti = indices[pos]
+            dists[pos] = dists[parent]
+            indices[pos] = indices[parent]
+            dists[parent] = td
+            indices[parent] = ti
+            pos = parent
+        } else {
+            break
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ml_heap_sift_down(mut dists: [f64], mut indices: [u64], len: u64, pos_in: u64) {
+    let pos = pos_in
+    loop {
+        let left = 2 * pos + 1
+        if left >= len {
+            break
+        }
+        let right = left + 1
+        let worst = if right < len && ml_heap_worse(dists[right], indices[right], dists[left], indices[left]) {
+            right
+        } else {
+            left
+        }
+        if ml_heap_worse(dists[worst], indices[worst], dists[pos], indices[pos]) {
+            let td = dists[pos]
+            let ti = indices[pos]
+            dists[pos] = dists[worst]
+            indices[pos] = indices[worst]
+            dists[worst] = td
+            indices[worst] = ti
+            pos = worst
+        } else {
+            break
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ml_heap_push(mut h: NeighborHeap, k: u64, d2: f64, idx: u64) {
+    let cur = h.dists.len()
+    if cur < k {
+        h.dists.push(d2)
+        h.indices.push(idx)
+        ml_heap_sift_up(mut h.dists.view_of_mut(), mut h.indices.view_of_mut(), cur)
+    } else if ml_heap_worse(h.dists[0], h.indices[0], d2, idx) {
+        h.dists[0] = d2
+        h.indices[0] = idx
+        ml_heap_sift_down(mut h.dists.view_of_mut(), mut h.indices.view_of_mut(), k, 0)
+    }
+}
+
+@inline(always)
+priv fn ml_heap_can_prune(h: NeighborHeap, k: u64, lb_d2: f64) -> bool {
+    h.dists.len() == k && lb_d2 > h.dists[0]
+}
+
+@overflow(wrap)
+priv fn ml_heap_extract_sorted(mut h: NeighborHeap, mut out_idx: Vec<u64>, mut out_d2: Vec<f64>) {
+    let m = h.dists.len()
+    out_idx.clear()
+    out_d2.clear()
+    for _ in 0..m {
+        out_idx.push(0)
+        out_d2.push(0.0)
+    }
+    let rem = m
+    while rem > 0 {
+        rem -= 1
+        out_d2[rem] = h.dists[0]
+        out_idx[rem] = h.indices[0]
+        if rem > 0 {
+            h.dists[0] = h.dists[rem]
+            h.indices[0] = h.indices[rem]
+            ml_heap_sift_down(mut h.dists.view_of_mut(), mut h.indices.view_of_mut(), rem, 0)
+        }
+    }
+    h.dists.clear()
+    h.indices.clear()
+}
+
+// ===========================================================================
+// 2. Quickselect median partition helper (`O(m)` expected/deterministic pivot)
+
+@overflow(wrap)
+priv fn ml_quickselect_by_key(mut order: [u64], keys: [f64], start: u64, end: u64, target: u64) {
+    let lo = start
+    let hi = end - 1
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        // Median-of-three pivot on `(key, orig_idx)` to prevent quadratic behavior on sorted arrays
+        let a = order[lo]
+        let b = order[mid]
+        let c = order[hi]
+        let ka = keys[a]
+        let kb = keys[b]
+        let kc = keys[c]
+        let piv_pos = if (ka < kb || (ka == kb && a < b)) {
+            if (kb < kc || (kb == kc && b < c)) {
+                mid
+            } else if (ka < kc || (ka == kc && a < c)) {
+                hi
+            } else {
+                lo
+            }
+        } else {
+            if (ka < kc || (ka == kc && a < c)) {
+                lo
+            } else if (kb < kc || (kb == kc && b < c)) {
+                hi
+            } else {
+                mid
+            }
+        }
+        let piv_id = order[piv_pos]
+        order[piv_pos] = order[hi]
+        order[hi] = piv_id
+        let piv_key = keys[piv_id]
+
+        let store = lo
+        for idx in lo..hi {
+            let cur_id = order[idx]
+            let ck = keys[cur_id]
+            if ck < piv_key || (ck == piv_key && cur_id < piv_id) {
+                order[idx] = order[store]
+                order[store] = cur_id
+                store += 1
+            }
+        }
+        order[hi] = order[store]
+        order[store] = piv_id
+
+        if target == store {
+            return
+        } else if target < store {
+            hi = store - 1
+        } else {
+            lo = store + 1
+        }
+    }
+}
+
+// ===========================================================================
+// 3. Exact KD-Tree with Arya-Mount O(1) incremental hyperrectangle bounds
+
+@derive(Copy)
+priv struct KdNode {
+    start: u64
+    end: u64
+    split_dim: u64
+    split_val: f64
+    left: u64
+    right: u64
+    is_leaf: bool
+}
+
+priv struct KdTree {
+    perm_x: Vec<f64>
+    perm_idx: Vec<u64>
+    nodes: Vec<KdNode>
+    n_samples: u64
+    n_features: u64
+}
+
+@overflow(wrap)
+priv fn ml_kd_build_rec(
+    xv: [f64],
+    p: u64,
+    leaf_size: u64,
+    mut order: [u64],
+    mut key_buf: [f64],
+    mut nodes: Vec<KdNode>,
+    start: u64,
+    end: u64,
+) -> u64 {
+    let count = end - start
+    let node_id = nodes.len()
+    nodes.push(KdNode {
+        start
+        end
+        split_dim: 0
+        split_val: 0.0
+        left: 0
+        right: 0
+        is_leaf: true
+    })
+    if count <= leaf_size {
+        return node_id
+    }
+
+    // Choose dimension with widest spread in [start, end)
+    let best_dim: u64 = 0
+    let best_spread: f64 = 0.0
+    let first_row = order[start] * p
+    for d in 0..p {
+        let lo_v = xv[first_row + d]
+        let hi_v = lo_v
+        for t in (start + 1)..end {
+            let v = xv[order[t] * p + d]
+            if v < lo_v { lo_v = v }
+            if v > hi_v { hi_v = v }
+        }
+        let sp = hi_v - lo_v
+        if sp > best_spread {
+            best_spread = sp
+            best_dim = d
+        }
+    }
+    if best_spread <= 0.0 {
+        return node_id
+    }
+
+    for t in start..end {
+        let rid = order[t]
+        key_buf[rid] = xv[rid * p + best_dim]
+    }
+    let mid = start + count / 2
+    ml_quickselect_by_key(mut order, key_buf, start, end, mid)
+    let split_val = key_buf[order[mid]]
+
+    let left_id = ml_kd_build_rec(xv, p, leaf_size, mut order, mut key_buf, mut nodes, start, mid)
+    let right_id = ml_kd_build_rec(xv, p, leaf_size, mut order, mut key_buf, mut nodes, mid, end)
+    nodes[node_id] = KdNode {
+        start
+        end
+        split_dim: best_dim
+        split_val
+        left: left_id
+        right: right_id
+        is_leaf: false
+    }
+    node_id
+}
+
+@overflow(wrap)
+priv fn ml_kd_build(xv: [f64], n: u64, p: u64, leaf_size: u64) -> KdTree {
+    let order = std.Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    let key_buf = std.Vec.filled<f64>(n, 0.0)
+    let nodes: Vec<KdNode> = []
+    if n > 0 {
+        let _ = ml_kd_build_rec(
+            xv,
+            p,
+            leaf_size,
+            mut order.view_of_mut(),
+            mut key_buf.view_of_mut(),
+            mut nodes,
+            0,
+            n,
+        )
+    }
+    let perm_x = std.Vec.filled<f64>(n * p, 0.0)
+    {
+        let pxm = perm_x.view_of_mut()
+        for pos in 0..n {
+            let src = order[pos] * p
+            let dst = pos * p
+            let _ = std.slice.copy_from<f64>(mut pxm[dst..(dst + p)], xv[src..(src + p)])
+        }
+    }
+    KdTree {
+        perm_x
+        perm_idx: order
+        nodes
+        n_samples: n
+        n_features: p
+    }
+}
+
+@overflow(wrap)
+priv fn ml_kd_query_k_rec(
+    tree: KdTree,
+    node_id: u64,
+    query: [f64],
+    q_off: u64,
+    k: u64,
+    exclude_opt: Option<u64>,
+    box_d2: f64,
+    mut axis_off: [f64],
+    mut heap: NeighborHeap,
+) {
+    if ml_heap_can_prune(heap, k, box_d2) {
+        return
+    }
+    let node = tree.nodes[node_id]
+    let p = tree.n_features
+    if node.is_leaf {
+        let pxs = tree.perm_x.view_of()
+        for pos in node.start..node.end {
+            let orig_idx = tree.perm_idx[pos]
+            match exclude_opt {
+                .Some(ex) if ex == orig_idx => continue,
+                _ => {}
+            }
+            let d2 = bml.array.sq_dist_f64_offset(query, q_off, pxs, pos * p, p)
+            ml_heap_push(mut heap, k, d2, orig_idx)
+        }
+        return
+    }
+
+    let d = node.split_dim
+    let qd = query[q_off + d]
+    let sv = node.split_val
+    let near_id = if qd <= sv { node.left } else { node.right }
+    let far_id = if qd <= sv { node.right } else { node.left }
+
+    ml_kd_query_k_rec(tree, near_id, query, q_off, k, exclude_opt, box_d2, mut axis_off, mut heap)
+
+    let old_off = axis_off[d]
+    let new_off = (qd - sv).abs()
+    let far_box_d2 = box_d2 - old_off * old_off + new_off * new_off
+    if !ml_heap_can_prune(heap, k, far_box_d2) {
+        axis_off[d] = new_off
+        ml_kd_query_k_rec(tree, far_id, query, q_off, k, exclude_opt, far_box_d2, mut axis_off, mut heap)
+        axis_off[d] = old_off
+    }
+}
+
+@overflow(wrap)
+priv fn ml_kd_query_radius_rec(
+    tree: KdTree,
+    node_id: u64,
+    query: [f64],
+    q_off: u64,
+    eps_sq: f64,
+    box_d2: f64,
+    mut axis_off: [f64],
+    mut out: Vec<u64>,
+) {
+    if box_d2 > eps_sq {
+        return
+    }
+    let node = tree.nodes[node_id]
+    let p = tree.n_features
+    if node.is_leaf {
+        let pxs = tree.perm_x.view_of()
+        for pos in node.start..node.end {
+            let d2 = bml.array.sq_dist_f64_offset(query, q_off, pxs, pos * p, p)
+            if d2 <= eps_sq {
+                out.push(tree.perm_idx[pos])
+            }
+        }
+        return
+    }
+
+    let d = node.split_dim
+    let qd = query[q_off + d]
+    let sv = node.split_val
+    let near_id = if qd <= sv { node.left } else { node.right }
+    let far_id = if qd <= sv { node.right } else { node.left }
+
+    ml_kd_query_radius_rec(tree, near_id, query, q_off, eps_sq, box_d2, mut axis_off, mut out)
+
+    let old_off = axis_off[d]
+    let new_off = (qd - sv).abs()
+    let far_box_d2 = box_d2 - old_off * old_off + new_off * new_off
+    if far_box_d2 <= eps_sq {
+        axis_off[d] = new_off
+        ml_kd_query_radius_rec(tree, far_id, query, q_off, eps_sq, far_box_d2, mut axis_off, mut out)
+        axis_off[d] = old_off
+    }
+}
+
+// ===========================================================================
+// 4. Exact Ball-Tree (metric ball triangle-inequality pruning for medium/high p)
+
+@derive(Copy)
+priv struct BallNode {
+    start: u64
+    end: u64
+    radius: f64
+    left: u64
+    right: u64
+    is_leaf: bool
+}
+
+priv struct BallTree {
+    perm_x: Vec<f64>
+    perm_idx: Vec<u64>
+    centers: Vec<f64>
+    nodes: Vec<BallNode>
+    n_samples: u64
+    n_features: u64
+}
+
+@overflow(wrap)
+priv fn ml_ball_build_rec(
+    xv: [f64],
+    p: u64,
+    leaf_size: u64,
+    mut order: [u64],
+    mut key_buf: [f64],
+    mut dir_buf: [f64],
+    mut centers: Vec<f64>,
+    mut nodes: Vec<BallNode>,
+    start: u64,
+    end: u64,
+) -> u64 {
+    let count = end - start
+    let node_id = nodes.len()
+    let c_off = node_id * p
+    for _ in 0..p {
+        centers.push(0.0)
+    }
+
+    // Compute node centroid
+    let inv_cnt = 1.0 / count.to_f64()
+    {
+        let cm = centers.view_of_mut()
+        for t in start..end {
+            bml.array.axpy_f64_offset(mut cm, c_off, xv, order[t] * p, 1.0, p)
+        }
+        for j in 0..p {
+            cm[c_off + j] *= inv_cnt
+        }
+    }
+
+    // Compute exact bounding ball radius + farthest pivot `piv_a`
+    let max_d2: f64 = 0.0
+    let piv_a = order[start]
+    {
+        let cs = centers.view_of()
+        for t in start..end {
+            let rid = order[t]
+            let d2 = bml.array.sq_dist_f64_offset(cs, c_off, xv, rid * p, p)
+            if d2 > max_d2 {
+                max_d2 = d2
+                piv_a = rid
+            }
+        }
+    }
+    // Slight (1 - 1e-12) shrink on lower bound via (1 + 1e-12) radius guard prevents
+    // any IEEE-754 ULP under-estimation in `d_center - radius`.
+    let radius = max_d2.sqrt() * (1.0 + 1e-12)
+    nodes.push(BallNode {
+        start
+        end
+        radius
+        left: 0
+        right: 0
+        is_leaf: true
+    })
+
+    if count <= leaf_size || max_d2 <= 0.0 {
+        return node_id
+    }
+
+    // Second anchor `piv_b`: farthest point from `piv_a`
+    let piv_b = piv_a
+    let max_ab: f64 = 0.0
+    for t in start..end {
+        let rid = order[t]
+        let d2 = bml.array.sq_dist_f64_offset(xv, piv_a * p, xv, rid * p, p)
+        if d2 > max_ab {
+            max_ab = d2
+            piv_b = rid
+        }
+    }
+    if max_ab <= 0.0 {
+        return node_id
+    }
+
+    for j in 0..p {
+        dir_buf[j] = xv[piv_b * p + j] - xv[piv_a * p + j]
+    }
+    for t in start..end {
+        let rid = order[t]
+        key_buf[rid] = bml.array.dot_f64_offset(xv, rid * p, dir_buf, 0, p)
+    }
+    let mid = start + count / 2
+    ml_quickselect_by_key(mut order, key_buf, start, end, mid)
+
+    let left_id = ml_ball_build_rec(xv, p, leaf_size, mut order, mut key_buf, mut dir_buf, mut centers, mut nodes, start, mid)
+    let right_id = ml_ball_build_rec(xv, p, leaf_size, mut order, mut key_buf, mut dir_buf, mut centers, mut nodes, mid, end)
+    nodes[node_id] = BallNode {
+        start
+        end
+        radius
+        left: left_id
+        right: right_id
+        is_leaf: false
+    }
+    node_id
+}
+
+@overflow(wrap)
+priv fn ml_ball_build(xv: [f64], n: u64, p: u64, leaf_size: u64) -> BallTree {
+    let order = std.Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    let key_buf = std.Vec.filled<f64>(n, 0.0)
+    let dir_buf = std.Vec.filled<f64>(p, 0.0)
+    let centers: Vec<f64> = []
+    let nodes: Vec<BallNode> = []
+    if n > 0 {
+        let _ = ml_ball_build_rec(
+            xv,
+            p,
+            leaf_size,
+            mut order.view_of_mut(),
+            mut key_buf.view_of_mut(),
+            mut dir_buf.view_of_mut(),
+            mut centers,
+            mut nodes,
+            0,
+            n,
+        )
+    }
+    let perm_x = std.Vec.filled<f64>(n * p, 0.0)
+    {
+        let pxm = perm_x.view_of_mut()
+        for pos in 0..n {
+            let src = order[pos] * p
+            let dst = pos * p
+            let _ = std.slice.copy_from<f64>(mut pxm[dst..(dst + p)], xv[src..(src + p)])
+        }
+    }
+    BallTree {
+        perm_x
+        perm_idx: order
+        centers
+        nodes
+        n_samples: n
+        n_features: p
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn ml_ball_node_lb2(tree: BallTree, node_id: u64, query: [f64], q_off: u64) -> f64 {
+    let p = tree.n_features
+    let dc = bml.array.sq_dist_f64_offset(query, q_off, tree.centers.view_of(), node_id * p, p).sqrt()
+    let gap = dc - tree.nodes[node_id].radius
+    if gap > 0.0 { gap * gap } else { 0.0 }
+}
+
+@overflow(wrap)
+priv fn ml_ball_query_k_rec(
+    tree: BallTree,
+    node_id: u64,
+    lb_d2: f64,
+    query: [f64],
+    q_off: u64,
+    k: u64,
+    exclude_opt: Option<u64>,
+    mut heap: NeighborHeap,
+) {
+    if ml_heap_can_prune(heap, k, lb_d2) {
+        return
+    }
+    let node = tree.nodes[node_id]
+    let p = tree.n_features
+    if node.is_leaf {
+        let pxs = tree.perm_x.view_of()
+        for pos in node.start..node.end {
+            let orig_idx = tree.perm_idx[pos]
+            match exclude_opt {
+                .Some(ex) if ex == orig_idx => continue,
+                _ => {}
+            }
+            let d2 = bml.array.sq_dist_f64_offset(query, q_off, pxs, pos * p, p)
+            ml_heap_push(mut heap, k, d2, orig_idx)
+        }
+        return
+    }
+
+    let lb_l = ml_ball_node_lb2(tree, node.left, query, q_off)
+    let lb_r = ml_ball_node_lb2(tree, node.right, query, q_off)
+    if lb_l <= lb_r {
+        ml_ball_query_k_rec(tree, node.left, lb_l, query, q_off, k, exclude_opt, mut heap)
+        ml_ball_query_k_rec(tree, node.right, lb_r, query, q_off, k, exclude_opt, mut heap)
+    } else {
+        ml_ball_query_k_rec(tree, node.right, lb_r, query, q_off, k, exclude_opt, mut heap)
+        ml_ball_query_k_rec(tree, node.left, lb_l, query, q_off, k, exclude_opt, mut heap)
+    }
+}
+
+@overflow(wrap)
+priv fn ml_ball_query_radius_rec(
+    tree: BallTree,
+    node_id: u64,
+    lb_d2: f64,
+    query: [f64],
+    q_off: u64,
+    eps_sq: f64,
+    mut out: Vec<u64>,
+) {
+    if lb_d2 > eps_sq {
+        return
+    }
+    let node = tree.nodes[node_id]
+    let p = tree.n_features
+    if node.is_leaf {
+        let pxs = tree.perm_x.view_of()
+        for pos in node.start..node.end {
+            let d2 = bml.array.sq_dist_f64_offset(query, q_off, pxs, pos * p, p)
+            if d2 <= eps_sq {
+                out.push(tree.perm_idx[pos])
+            }
+        }
+        return
+    }
+    let lb_l = ml_ball_node_lb2(tree, node.left, query, q_off)
+    if lb_l <= eps_sq {
+        ml_ball_query_radius_rec(tree, node.left, lb_l, query, q_off, eps_sq, mut out)
+    }
+    let lb_r = ml_ball_node_lb2(tree, node.right, query, q_off)
+    if lb_r <= eps_sq {
+        ml_ball_query_radius_rec(tree, node.right, lb_r, query, q_off, eps_sq, mut out)
+    }
+}
+
+// ===========================================================================
+// 5. Unified spatial index wrapper (`KDTree` for p <= 16, `BallTree` for p > 16)
+
+priv enum SpatialIndex {
+    Kd(KdTree)
+    Ball(BallTree)
+}
+
+priv struct SpatialScratch {
+    heap: NeighborHeap
+    axis_off: Vec<f64>
+}
+
+priv fn ml_spatial_scratch_new(k: u64, p: u64) -> SpatialScratch {
+    SpatialScratch {
+        heap: ml_heap_with_capacity(k)
+        axis_off: std.Vec.filled<f64>(p, 0.0)
+    }
+}
+
+priv fn ml_build_spatial_index_slices(xv: [f64], n: u64, p: u64) -> SpatialIndex {
+    let leaf_size: u64 = 16
+    if p <= 16 {
+        .Kd(ml_kd_build(xv, n, p, leaf_size))
+    } else {
+        .Ball(ml_ball_build(xv, n, p, leaf_size))
+    }
+}
+
+priv fn ml_spatial_query_k(
+    idx: SpatialIndex,
+    query: [f64],
+    q_off: u64,
+    k: u64,
+    exclude_opt: Option<u64>,
+    mut scratch: SpatialScratch,
+    mut out_idx: Vec<u64>,
+    mut out_d2: Vec<f64>,
+) {
+    ml_heap_clear(mut scratch.heap)
+    match idx {
+        .Kd(tree) => {
+            if tree.n_samples == 0 {
+                out_idx.clear()
+                out_d2.clear()
+                return
+            }
+            {
+                let aom = scratch.axis_off.view_of_mut()
+                for j in 0..tree.n_features {
+                    aom[j] = 0.0
+                }
+            }
+            ml_kd_query_k_rec(
+                tree,
+                0,
+                query,
+                q_off,
+                k,
+                exclude_opt,
+                0.0,
+                mut scratch.axis_off.view_of_mut(),
+                mut scratch.heap,
+            )
+        }
+        .Ball(tree) => {
+            if tree.n_samples == 0 {
+                out_idx.clear()
+                out_d2.clear()
+                return
+            }
+            let lb0 = ml_ball_node_lb2(tree, 0, query, q_off)
+            ml_ball_query_k_rec(tree, 0, lb0, query, q_off, k, exclude_opt, mut scratch.heap)
+        }
+    }
+    ml_heap_extract_sorted(mut scratch.heap, mut out_idx, mut out_d2)
+}
+
+priv fn ml_spatial_query_radius_sorted(
+    idx: SpatialIndex,
+    query: [f64],
+    q_off: u64,
+    eps_sq: f64,
+    mut axis_off: [f64],
+    mut out: Vec<u64>,
+) {
+    out.clear()
+    match idx {
+        .Kd(tree) => {
+            if tree.n_samples == 0 {
+                return
+            }
+            for j in 0..tree.n_features {
+                axis_off[j] = 0.0
+            }
+            ml_kd_query_radius_rec(tree, 0, query, q_off, eps_sq, 0.0, mut axis_off, mut out)
+        }
+        .Ball(tree) => {
+            if tree.n_samples == 0 {
+                return
+            }
+            let lb0 = ml_ball_node_lb2(tree, 0, query, q_off)
+            ml_ball_query_radius_rec(tree, 0, lb0, query, q_off, eps_sq, mut out)
+        }
+    }
+    std.slice.sort_unstable_by<u64>(mut out.view_of_mut(), { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+}

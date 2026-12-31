@@ -3,22 +3,12 @@ namespace bml.statsmodels
 // Linear Mixed-Effects Models (MixedLM):
 //   y_g = X_g beta + Z_g u_g + eps_g,   u_g ~ N(0, Psi),   eps_g ~ N(0, sigma^2 I)
 //
-// Fitted by exact profiled REML (`reml: true`) or profiled MLE (`reml: false`)
-// matching `statsmodels.regression.mixed_linear_model.MixedLM`.
-//
-// Parameterization and numerical design:
-// - Write Psi = sigma^2 * D with D = L L^T where L is q x q lower-triangular.
-// - Using the Sylvester determinant theorem and Woodbury identity on
-//   M_g = I_q + L^T (Z_g^T Z_g) L (always strictly SPD with eigenvalues >= 1,
-//   even on the boundary L = 0), every profiled log-likelihood evaluation uses
-//   only O(G * (q^3 + q^2 p + q p^2)) sufficient statistics.
-// - For q == 1 (random intercept), uses a deterministic multi-bracket scan plus
-//   golden-section refinement (`bml.sci.minimize_scalar_golden`) for global
-//   accuracy down to 1e-12, including boundary solutions D = 0.
-// - For q >= 2 (random slopes), uses multi-start BFGS + Nelder-Mead polish +
-//   final BFGS refinement in unconstrained lower-triangular Cholesky coordinates.
-// - Fixed-effect covariance uses the exact GLS / expected Fisher information
-//   `sigma^2 * (X^T V*^{-1} X)^{-1}`, which is guaranteed symmetric positive definite.
+// Features:
+// - O(N + G log G) open-addressing SplitMix64 hash grouping + sorted group ID bucketing.
+// - Cancellation-free Henderson / Bates-Pinheiro penalized sum-of-squares profiled REML/MLE
+//   objective `||y - X beta - Z u_hat||^2 + sum_g ||v_g||^2` (strictly positive even at ||L|| >> 1).
+// - Stabilized optimization using adaptive bracket expansion (q == 1) and L-BFGS-B (`L_{ii} >= 0`
+//   Cholesky diagonal bounds eliminating mirror sign-flip saddle ridges) + BFGS/Nelder-Mead polish.
 
 /// Invalid random-effects design matrix `exog_re`.
 pub const ERR_BAD_EXOG_RE: u64 = 80
@@ -35,17 +25,6 @@ pub struct MixedLm {
 }
 
 /// Fitted linear mixed-effects model results.
-///
-/// Conventions:
-/// - `fe_params`, `bse_fe`, `zvalues`, `pvalues`, and `conf_int(alpha)` provide
-///   fixed-effect Wald inference (intercept first when `add_intercept` is true).
-/// - `cov_re` is the estimated `q x q` random-effects covariance matrix `Psi`.
-/// - `scale` is the residual variance `sigma^2`.
-/// - `llf` is the exact profiled REML or MLE log-likelihood.
-/// - `aic` and `bic` return `-2 * llf + 2 * k` and `-2 * llf + k * ln(n)` under
-///   MLE (`k = p + q*(q+1)/2 + 1`), and `NaN` under REML (matching statsmodels).
-/// - `random_effects` is an `(n_groups, q)` matrix of empirical-Bayes BLUPs
-///   ordered by ascending `group_ids`.
 pub struct MixedLmResults {
     priv fe_params: bml.array.Vector
     priv bse_fe: bml.array.Vector
@@ -66,40 +45,23 @@ pub struct MixedLmResults {
     priv converged: bool
 }
 
-/// Estimated fixed-effects parameter vector `beta`.
 pub fn MixedLmResults.fe_params(r: MixedLmResults) -> bml.array.Vector { r.fe_params.clone() }
-/// Standard errors of the fixed-effects estimates.
 pub fn MixedLmResults.bse_fe(r: MixedLmResults) -> bml.array.Vector { r.bse_fe.clone() }
-/// Wald z-statistics (`fe_params / bse_fe`).
 pub fn MixedLmResults.zvalues(r: MixedLmResults) -> bml.array.Vector { r.zvalues.clone() }
-/// Two-sided normal p-values for fixed effects.
 pub fn MixedLmResults.pvalues(r: MixedLmResults) -> bml.array.Vector { r.pvalues.clone() }
-/// Fixed-effects covariance matrix (`p x p`).
 pub fn MixedLmResults.cov_fe(r: MixedLmResults) -> bml.array.Array { r.cov_fe.clone() }
-/// Random-effects covariance matrix `Psi` (`q x q`).
 pub fn MixedLmResults.cov_re(r: MixedLmResults) -> bml.array.Array { r.cov_re.clone() }
-/// Residual variance estimate `sigma^2`.
 pub fn MixedLmResults.scale(r: MixedLmResults) -> f64 { r.scale }
-/// Maximized REML or MLE log-likelihood.
 pub fn MixedLmResults.llf(r: MixedLmResults) -> f64 { r.llf }
-/// Akaike information criterion (MLE only; `NaN` for REML matching statsmodels).
 pub fn MixedLmResults.aic(r: MixedLmResults) -> f64 { r.aic }
-/// Bayesian information criterion (MLE only; `NaN` for REML matching statsmodels).
 pub fn MixedLmResults.bic(r: MixedLmResults) -> f64 { r.bic }
-/// Empirical-Bayes BLUP random effects (`n_groups x q`), ordered by ascending `group_ids`.
 pub fn MixedLmResults.random_effects(r: MixedLmResults) -> bml.array.Array { r.random_effects.clone() }
-/// Sorted unique cluster IDs corresponding to the rows of `random_effects`.
 pub fn MixedLmResults.group_ids(r: MixedLmResults) -> bml.array.Vector { r.group_ids.clone() }
-/// Number of observations.
 pub fn MixedLmResults.nobs(r: MixedLmResults) -> u64 { r.nobs }
-/// Number of distinct clusters.
 pub fn MixedLmResults.n_groups(r: MixedLmResults) -> u64 { r.n_groups }
-/// Whether REML estimation was used (`false` means MLE).
 pub fn MixedLmResults.reml(r: MixedLmResults) -> bool { r.reml }
-/// Whether the variance-component optimizer converged.
 pub fn MixedLmResults.converged(r: MixedLmResults) -> bool { r.converged }
 
-/// Two-sided Wald confidence intervals `(lower, upper)` for `fe_params` at level `1 - alpha`.
 pub fn MixedLmResults.conf_int(r: MixedLmResults, alpha: f64) -> (bml.array.Vector, bml.array.Vector) fails { bml.core.Error } {
     if !std.f64.is_finite(alpha) || alpha <= 0.0 || alpha >= 1.0 {
         fail bml.core.Error.InvalidConfig { code: ERR_BAD_ALPHA }
@@ -117,8 +79,6 @@ pub fn MixedLmResults.conf_int(r: MixedLmResults, alpha: f64) -> (bml.array.Vect
     (bml.array.Vector.from_f64(lo), bml.array.Vector.from_f64(hi))
 }
 
-/// Marginal (fixed-effect) linear prediction `X_new @ fe_params`.
-/// Expects `x_new` without an intercept column when `add_intercept` is true.
 pub fn MixedLmResults.predict(r: MixedLmResults, x_new: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
     if x_new.is_empty() {
         fail bml.core.Error.EmptyInput
@@ -146,11 +106,8 @@ pub fn MixedLmResults.predict(r: MixedLmResults, x_new: bml.array.Array) -> bml.
 // ---------------------------------------------------------------------------
 // Internal flat-matrix linear algebra & sufficient statistics
 
-/// Lower-triangular Cholesky factorization `A = C C^T` of an `m x m` symmetric
-/// positive definite matrix. Returns `(ok, c_flat)`.
 priv fn mlm_cholesky_flat(a: [f64], m: u64) -> (bool, Vec<f64>) {
-    let c: Vec<f64> = []
-    for _ in 0..(m * m) { c.push(0.0) }
+    let c = std.Vec.filled<f64>(m * m, 0.0)
     for i in 0..m {
         for j in 0..=i {
             let acc = a[i * m + j]
@@ -170,9 +127,8 @@ priv fn mlm_cholesky_flat(a: [f64], m: u64) -> (bool, Vec<f64>) {
     (true, c)
 }
 
-/// Forward substitution: solve `C x = b` where `C` is `m x m` lower-triangular.
 priv fn mlm_solve_lower_vec(c: [f64], b: [f64], m: u64) -> Vec<f64> {
-    let x: Vec<f64> = []
+    let x = std.Vec.with_capacity<f64>(m)
     for i in 0..m {
         let acc = b[i]
         for j in 0..i {
@@ -183,10 +139,8 @@ priv fn mlm_solve_lower_vec(c: [f64], b: [f64], m: u64) -> Vec<f64> {
     x
 }
 
-/// Backward substitution: solve `C^T x = b` where `C` is `m x m` lower-triangular.
 priv fn mlm_solve_upper_t_vec(c: [f64], b: [f64], m: u64) -> Vec<f64> {
-    let x: Vec<f64> = []
-    for _ in 0..m { x.push(0.0) }
+    let x = std.Vec.filled<f64>(m, 0.0)
     for step in 0..m {
         let i = m - 1 - step
         let acc = b[i]
@@ -198,10 +152,8 @@ priv fn mlm_solve_upper_t_vec(c: [f64], b: [f64], m: u64) -> Vec<f64> {
     x
 }
 
-/// Solve `C X = B` where `C` is `m x m` lower-triangular and `B` is `m x n` row-major.
 priv fn mlm_solve_lower_mat(c: [f64], b: [f64], m: u64, n: u64) -> Vec<f64> {
-    let x: Vec<f64> = []
-    for _ in 0..(m * n) { x.push(0.0) }
+    let x = std.Vec.filled<f64>(m * n, 0.0)
     for col in 0..n {
         for i in 0..m {
             let acc = b[i * n + col]
@@ -214,20 +166,17 @@ priv fn mlm_solve_lower_mat(c: [f64], b: [f64], m: u64, n: u64) -> Vec<f64> {
     x
 }
 
-/// Invert an `m x m` SPD matrix given its Cholesky factor `C` (`A = C C^T`).
 priv fn mlm_inv_from_chol(c: [f64], m: u64) -> Vec<f64> {
-    let out: Vec<f64> = []
-    for _ in 0..(m * m) { out.push(0.0) }
+    let out = std.Vec.filled<f64>(m * m, 0.0)
     for col in 0..m {
-        let e: Vec<f64> = []
-        for i in 0..m { e.push(if i == col { 1.0 } else { 0.0 }) }
+        let e = std.Vec.filled<f64>(m, 0.0)
+        e[col] = 1.0
         let y = mlm_solve_lower_vec(c, e, m)
         let x = mlm_solve_upper_t_vec(c, y, m)
         for i in 0..m {
             out[i * m + col] = x[i]
         }
     }
-    // Symmetrize
     for i in 0..m {
         for j in (i + 1)..m {
             let v = 0.5 * (out[i * m + j] + out[j * m + i])
@@ -238,10 +187,8 @@ priv fn mlm_inv_from_chol(c: [f64], m: u64) -> Vec<f64> {
     out
 }
 
-/// Unpack `q*(q+1)/2` parameters into a `q x q` lower-triangular matrix `L`.
 priv fn mlm_unpack_lower(theta: [f64], q: u64) -> Vec<f64> {
-    let l: Vec<f64> = []
-    for _ in 0..(q * q) { l.push(0.0) }
+    let l = std.Vec.filled<f64>(q * q, 0.0)
     let idx: u64 = 0
     for i in 0..q {
         for j in 0..=i {
@@ -252,23 +199,24 @@ priv fn mlm_unpack_lower(theta: [f64], q: u64) -> Vec<f64> {
     l
 }
 
-/// Precomputed per-group and global sufficient statistics for O(G) profiled evaluation.
 priv struct MlmStats {
     n: u64
     p: u64
     q: u64
     n_groups: u64
     x_flat: Vec<f64>
+    z_flat: Vec<f64>
     y_flat: Vec<f64>
-    xtx_tot: Vec<f64>
-    xty_tot: Vec<f64>
+    row_gid: Vec<u64>
+    xtx_all: Vec<f64>
+    xty_all: Vec<f64>
     ztz_all: Vec<f64>
     ztx_all: Vec<f64>
     zty_all: Vec<f64>
 }
 
-/// Partition observations by unique group ID sorted in ascending order.
-priv fn mlm_partition_sorted_groups(groups: bml.array.Vector, n: u64) -> (Vec<f64>, Vec<Vec<u64>>) fails { bml.core.Error } {
+/// `O(N + G log G)` hash-based partitioning of observations by unique group ID sorted in ascending order.
+priv fn mlm_partition_sorted_groups(groups: bml.array.Vector, n: u64) -> (Vec<f64>, Vec<Vec<u64>>, Vec<u64>) fails { bml.core.Error } {
     if groups.len() != n {
         fail bml.core.Error.DimensionMismatch { lhs: n, rhs: groups.len() }
     }
@@ -278,43 +226,80 @@ priv fn mlm_partition_sorted_groups(groups: bml.array.Vector, n: u64) -> (Vec<f6
             fail bml.core.Error.InvalidConfig { code: ERR_BAD_GROUPS }
         }
     }
+
+    let cap = stats_next_pow2(n * 2 + 8)
+    let mask = cap - 1
+    let slot_used = std.Vec.filled<bool>(cap, false)
+    let slot_key = std.Vec.filled<u64>(cap, 0)
     let ids: Vec<f64> = []
+
+    // Pass 1: O(N) unique group discovery.
     for i in 0..n {
-        let g = gv[i]
-        let seen = for j in 0..ids.len() {
-            if ids[j] == g {
-                break true
-            }
-        } else {
-            false
-        }
-        if !seen { ids.push(g) }
-    }
-    // Sort unique group IDs ascending (insertion sort; deterministic).
-    for i in 1..ids.len() {
-        let key = ids[i]
-        let j = i
-        while j > 0 && ids[j - 1] > key {
-            ids[j] = ids[j - 1]
-            j -= 1
-        }
-        ids[j] = key
-    }
-    let clusters: Vec<Vec<u64>> = []
-    for _ in 0..ids.len() {
-        let empty_rows: Vec<u64> = []
-        clusters.push(empty_rows)
-    }
-    for i in 0..n {
-        let g = gv[i]
-        for idx in 0..ids.len() {
-            if ids[idx] == g {
-                clusters[idx].push(i)
+        let g = if gv[i] == 0.0 { 0.0 } else { gv[i] }
+        let kbits = stats_group_key_bits(g)
+        let pos = stats_hash_u64(kbits) & mask
+        loop {
+            if !slot_used[pos] {
+                slot_used[pos] = true
+                slot_key[pos] = kbits
+                ids.push(g)
                 break
             }
+            if slot_key[pos] == kbits {
+                break
+            }
+            pos = (pos + 1) & mask
         }
     }
-    (ids, clusters)
+
+    // O(G log G) sort of unique IDs.
+    ids.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+
+    // Pass 2: index sorted IDs into fresh O(G) hash table and bucket all N rows in O(N).
+    let g_cnt = ids.len()
+    let cap2 = stats_next_pow2(g_cnt * 2 + 8)
+    let mask2 = cap2 - 1
+    let used2 = std.Vec.filled<bool>(cap2, false)
+    let key2 = std.Vec.filled<u64>(cap2, 0)
+    let rank2 = std.Vec.filled<u64>(cap2, 0)
+
+    for r in 0..g_cnt {
+        let kbits = stats_group_key_bits(ids[r])
+        let pos = stats_hash_u64(kbits) & mask2
+        loop {
+            if !used2[pos] {
+                used2[pos] = true
+                key2[pos] = kbits
+                rank2[pos] = r
+                break
+            }
+            pos = (pos + 1) & mask2
+        }
+    }
+
+    let clusters = std.Vec.with_capacity<Vec<u64>>(g_cnt)
+    for _ in 0..g_cnt {
+        clusters.push([])
+    }
+    let row_gid = std.Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let kbits = stats_group_key_bits(gv[i])
+        let pos = stats_hash_u64(kbits) & mask2
+        let r_idx: u64 = 0
+        loop {
+            if used2[pos] && key2[pos] == kbits {
+                r_idx = rank2[pos]
+                break
+            }
+            pos = (pos + 1) & mask2
+        }
+        clusters[r_idx].push(i)
+        row_gid.push(r_idx)
+    }
+
+    (ids, clusters, row_gid)
 }
 
 priv fn mlm_build_stats(
@@ -322,6 +307,7 @@ priv fn mlm_build_stats(
     yv: [f64],
     exog_re: bml.array.Array,
     clusters: Vec<Vec<u64>>,
+    row_gid: Vec<u64>,
 ) -> MlmStats {
     let n = design.rows()
     let p = design.cols()
@@ -330,52 +316,46 @@ priv fn mlm_build_stats(
 
     let x_flat = design.to_f64_vec()
     let z_flat = exog_re.to_f64_vec()
-    let y_flat: Vec<f64> = []
-    for v in yv { y_flat.push(v) }
+    let y_flat = yv.to_vec()
 
-    let xtx_tot: Vec<f64> = []
-    for _ in 0..(p * p) { xtx_tot.push(0.0) }
-    let xty_tot: Vec<f64> = []
-    for _ in 0..p { xty_tot.push(0.0) }
-    for i in 0..n {
-        let xoff = i * p
-        let yi = y_flat[i]
-        for a in 0..p {
-            let xia = x_flat[xoff + a]
-            xty_tot[a] += xia * yi
-            for b in 0..p {
-                xtx_tot[a * p + b] += xia * x_flat[xoff + b]
-            }
-        }
-    }
+    let xtx_all = std.Vec.with_capacity<f64>(g_cnt * p * p)
+    let xty_all = std.Vec.with_capacity<f64>(g_cnt * p)
+    let ztz_all = std.Vec.with_capacity<f64>(g_cnt * q * q)
+    let ztx_all = std.Vec.with_capacity<f64>(g_cnt * q * p)
+    let zty_all = std.Vec.with_capacity<f64>(g_cnt * q)
 
-    let ztz_all: Vec<f64> = []
-    let ztx_all: Vec<f64> = []
-    let zty_all: Vec<f64> = []
     for g in 0..g_cnt {
         let rows = clusters[g].clone()
-        let ztz: Vec<f64> = []
-        for _ in 0..(q * q) { ztz.push(0.0) }
-        let ztx: Vec<f64> = []
-        for _ in 0..(q * p) { ztx.push(0.0) }
-        let zty: Vec<f64> = []
-        for _ in 0..q { zty.push(0.0) }
+        let xtx = std.Vec.filled<f64>(p * p, 0.0)
+        let xty = std.Vec.filled<f64>(p, 0.0)
+        let ztz = std.Vec.filled<f64>(q * q, 0.0)
+        let ztx = std.Vec.filled<f64>(q * p, 0.0)
+        let zty = std.Vec.filled<f64>(q, 0.0)
         for idx in 0..rows.len() {
             let r = rows[idx]
             let zoff = r * q
             let xoff = r * p
             let yr = y_flat[r]
+            for a in 0..p {
+                let xra = x_flat[xoff + a]
+                xty[a] = xty[a] + xra * yr
+                for b in 0..p {
+                    xtx[a * p + b] = xtx[a * p + b] + xra * x_flat[xoff + b]
+                }
+            }
             for a in 0..q {
                 let zra = z_flat[zoff + a]
-                zty[a] += zra * yr
+                zty[a] = zty[a] + zra * yr
                 for b in 0..q {
-                    ztz[a * q + b] += zra * z_flat[zoff + b]
+                    ztz[a * q + b] = ztz[a * q + b] + zra * z_flat[zoff + b]
                 }
                 for b in 0..p {
-                    ztx[a * p + b] += zra * x_flat[xoff + b]
+                    ztx[a * p + b] = ztx[a * p + b] + zra * x_flat[xoff + b]
                 }
             }
         }
+        for v in xtx { xtx_all.push(v) }
+        for v in xty { xty_all.push(v) }
         for v in ztz { ztz_all.push(v) }
         for v in ztx { ztx_all.push(v) }
         for v in zty { zty_all.push(v) }
@@ -387,9 +367,11 @@ priv fn mlm_build_stats(
         q
         n_groups: g_cnt
         x_flat
+        z_flat
         y_flat
-        xtx_tot
-        xty_tot
+        row_gid: row_gid.clone()
+        xtx_all
+        xty_all
         ztz_all
         ztx_all
         zty_all
@@ -397,30 +379,37 @@ priv fn mlm_build_stats(
 }
 
 /// Evaluate exact profiled negative REML or MLE log-likelihood at Cholesky
-/// parameters `theta` (`D = L L^T`). Returns `(neg_ll, scale, beta, xtvx_chol)`.
+/// parameters `theta` (`D = L L^T`), using per-group PSD contribution assembly and
+/// cancellation-free Henderson penalized sum-of-squares `||y - X beta - Z u_hat||^2 + sum_g ||v_g||^2`.
 priv fn mlm_eval_profiled(
     st: MlmStats,
     theta: [f64],
     reml: bool,
 ) -> (f64, f64, Vec<f64>, Vec<f64>) {
+    for v in theta {
+        if !std.f64.is_finite(v) || v.abs() > 1.0e6 {
+            return (1.0e30, 1.0, [], [])
+        }
+    }
     let n = st.n
     let p = st.p
     let q = st.q
     let g_cnt = st.n_groups
     let l_mat = mlm_unpack_lower(theta, q)
 
-    let xtvx: Vec<f64> = st.xtx_tot.clone()
-    let xtvy: Vec<f64> = st.xty_tot.clone()
+    let xtvx = std.Vec.filled<f64>(p * p, 0.0)
+    let xtvy = std.Vec.filled<f64>(p, 0.0)
     let logdet_v: f64 = 0.0
-    let c_g_list: Vec<Vec<f64>> = []
+    let c_g_list = std.Vec.with_capacity<Vec<f64>>(g_cnt)
 
     for g in 0..g_cnt {
+        let xtx_off = g * p * p
+        let xty_off = g * p
         let ztz_off = g * q * q
         let ztx_off = g * q * p
         let zty_off = g * q
 
-        // Compute A = ZtZ_g * L (q x q), then M_g = I_q + L^T * A (q x q).
-        let a_mat: Vec<f64> = []
+        let a_mat = std.Vec.with_capacity<f64>(q * q)
         for i in 0..q {
             for j in 0..q {
                 let acc: f64 = 0.0
@@ -430,7 +419,7 @@ priv fn mlm_eval_profiled(
                 a_mat.push(acc)
             }
         }
-        let m_mat: Vec<f64> = []
+        let m_mat = std.Vec.with_capacity<f64>(q * q)
         for i in 0..q {
             for j in 0..q {
                 let acc: f64 = if i == j { 1.0 } else { 0.0 }
@@ -449,8 +438,7 @@ priv fn mlm_eval_profiled(
         }
         c_g_list.push(c_g.clone())
 
-        // Compute L^T * ZtX_g (q x p) and L^T * Zty_g (q).
-        let lt_ztx: Vec<f64> = []
+        let lt_ztx = std.Vec.with_capacity<f64>(q * p)
         for i in 0..q {
             for j in 0..p {
                 let acc: f64 = 0.0
@@ -460,7 +448,7 @@ priv fn mlm_eval_profiled(
                 lt_ztx.push(acc)
             }
         }
-        let lt_zty: Vec<f64> = []
+        let lt_zty = std.Vec.with_capacity<f64>(q)
         for i in 0..q {
             let acc: f64 = 0.0
             for k in 0..q {
@@ -469,27 +457,27 @@ priv fn mlm_eval_profiled(
             lt_zty.push(acc)
         }
 
-        // Solve C_g W_x = L^T ZtX_g and C_g w_y = L^T Zty_g.
         let wx = mlm_solve_lower_mat(c_g, lt_ztx, q, p)
         let wy = mlm_solve_lower_vec(c_g, lt_zty, q)
 
+        // Accumulate per-group contribution X_g^T V_g^{-1} X_g = X_g^T X_g - W_x^T W_x
+        // directly per group to minimize dynamic-range rounding loss across groups.
         for a in 0..p {
             let acc_y: f64 = 0.0
             for k in 0..q {
                 acc_y += wx[k * p + a] * wy[k]
             }
-            xtvy[a] -= acc_y
+            xtvy[a] = xtvy[a] + (st.xty_all[xty_off + a] - acc_y)
             for b in 0..p {
                 let acc_x: f64 = 0.0
                 for k in 0..q {
                     acc_x += wx[k * p + a] * wx[k * p + b]
                 }
-                xtvx[a * p + b] -= acc_x
+                xtvx[a * p + b] = xtvx[a * p + b] + (st.xtx_all[xtx_off + a * p + b] - acc_x)
             }
         }
     }
 
-    // Symmetrize XtVinvX before Cholesky.
     for i in 0..p {
         for j in (i + 1)..p {
             let v = 0.5 * (xtvx[i * p + j] + xtvx[j * p + i])
@@ -504,23 +492,15 @@ priv fn mlm_eval_profiled(
     let z_rhs = mlm_solve_lower_vec(c_x, xtvy, p)
     let beta = mlm_solve_upper_t_vec(c_x, z_rhs, p)
 
-    // Cancellation-free quadratic form:
-    //   r^T V*^{-1} r = ||y - X beta||^2 - sum_g ||C_g^{-1} L^T (Zty_g - ZtX_g beta)||^2.
-    let rss: f64 = 0.0
-    for i in 0..n {
-        let xoff = i * p
-        let pred: f64 = 0.0
-        for j in 0..p {
-            pred += st.x_flat[xoff + j] * beta[j]
-        }
-        let r = st.y_flat[i] - pred
-        rss += r * r
-    }
-    let re_corr: f64 = 0.0
+    // Compute per-group conditional modes u_hat_g = L * v_g (v_g = M_g^{-1} L^T Z_g^T r_g)
+    // and cancellation-free sum-of-squares:
+    //   quad = sum_{i=0..n-1} (y_i - x_i^T beta - z_i^T u_hat_{g(i)})^2 + sum_{g=0..G-1} ||v_g||^2.
+    let u_hat_flat = std.Vec.filled<f64>(g_cnt * q, 0.0)
+    let pen_sq: f64 = 0.0
     for g in 0..g_cnt {
         let ztx_off = g * q * p
         let zty_off = g * q
-        let ztr: Vec<f64> = []
+        let ztr = std.Vec.with_capacity<f64>(q)
         for i in 0..q {
             let acc = st.zty_all[zty_off + i]
             for j in 0..p {
@@ -528,7 +508,7 @@ priv fn mlm_eval_profiled(
             }
             ztr.push(acc)
         }
-        let lt_ztr: Vec<f64> = []
+        let lt_ztr = std.Vec.with_capacity<f64>(q)
         for i in 0..q {
             let acc: f64 = 0.0
             for k in 0..q {
@@ -537,12 +517,35 @@ priv fn mlm_eval_profiled(
             lt_ztr.push(acc)
         }
         let wr = mlm_solve_lower_vec(c_g_list[g], lt_ztr, q)
+        let vg = mlm_solve_upper_t_vec(c_g_list[g], wr, q)
         for i in 0..q {
-            re_corr += wr[i] * wr[i]
+            pen_sq += vg[i] * vg[i]
+            let u_gi: f64 = 0.0
+            for k in 0..q {
+                u_gi += l_mat[i * q + k] * vg[k]
+            }
+            u_hat_flat[g * q + i] = u_gi
         }
     }
-    let quad = rss - re_corr
-    if !std.f64.is_finite(quad) || quad <= 1.0e-24 {
+
+    let cond_rss: f64 = 0.0
+    for i in 0..n {
+        let xoff = i * p
+        let zoff = i * q
+        let goff = st.row_gid[i] * q
+        let pred: f64 = 0.0
+        for j in 0..p {
+            pred += st.x_flat[xoff + j] * beta[j]
+        }
+        for k in 0..q {
+            pred += st.z_flat[zoff + k] * u_hat_flat[goff + k]
+        }
+        let e = st.y_flat[i] - pred
+        cond_rss += e * e
+    }
+
+    let quad = cond_rss + pen_sq
+    if !std.f64.is_finite(quad) || quad <= 1.0e-30 {
         return (1.0e30, 1.0, beta, c_x)
     }
 
@@ -567,166 +570,8 @@ priv fn mlm_eval_profiled(
     (-ll, scale, beta, c_x)
 }
 
-/// Central finite-difference gradient of the profiled negative log-likelihood.
-priv fn mlm_grad(st: MlmStats, theta: [f64], reml: bool) -> Vec<f64> {
-    let m = theta.len()
-    let h: f64 = 1.0e-6
-    let g: Vec<f64> = []
-    for j in 0..m {
-        let step = h * (1.0 + theta[j].abs())
-        let tp: Vec<f64> = []
-        let tm: Vec<f64> = []
-        for i in 0..m {
-            tp.push(if i == j { theta[i] + step } else { theta[i] })
-            tm.push(if i == j { theta[i] - step } else { theta[i] })
-        }
-        let (fp, _, _, _) = mlm_eval_profiled(st, tp, reml)
-        let (fm, _, _, _) = mlm_eval_profiled(st, tm, reml)
-        g.push((fp - fm) / (2.0 * step))
-    }
-    g
-}
-
-/// BFGS minimizer with Armijo backtracking line search for profiled MixedLM.
-priv fn mlm_bfgs(
-    st: MlmStats,
-    theta0: [f64],
-    reml: bool,
-    max_iter: u64,
-    tol: f64,
-) -> (Vec<f64>, f64, bool) {
-    let m = theta0.len()
-    let x: Vec<f64> = []
-    for v in theta0 { x.push(v) }
-    let (fx0, _, _, _) = mlm_eval_profiled(st, x, reml)
-    let fx: f64 = fx0
-    let grad = mlm_grad(st, x, reml)
-
-    let h_inv: Vec<f64> = []
-    for i in 0..m {
-        for j in 0..m {
-            h_inv.push(if i == j { 1.0 } else { 0.0 })
-        }
-    }
-
-    let converged: bool = false
-    for _ in 0..max_iter {
-        let gnorm: f64 = 0.0
-        for j in 0..m {
-            if grad[j].abs() > gnorm { gnorm = grad[j].abs() }
-        }
-        if gnorm <= tol {
-            converged = true
-            break
-        }
-
-        let dir: Vec<f64> = []
-        let slope: f64 = 0.0
-        for i in 0..m {
-            let acc: f64 = 0.0
-            for j in 0..m {
-                acc -= h_inv[i * m + j] * grad[j]
-            }
-            dir.push(acc)
-            slope += grad[i] * acc
-        }
-        if slope >= 0.0 || !std.f64.is_finite(slope) {
-            dir = []
-            slope = 0.0
-            for i in 0..m {
-                dir.push(-grad[i])
-                slope -= grad[i] * grad[i]
-                for j in 0..m {
-                    h_inv[i * m + j] = if i == j { 1.0 } else { 0.0 }
-                }
-            }
-        }
-
-        let dmax: f64 = 0.0
-        for j in 0..m {
-            if dir[j].abs() > dmax { dmax = dir[j].abs() }
-        }
-        let step: f64 = if dmax > 5.0 { 5.0 / dmax } else { 1.0 }
-        let accepted: bool = false
-        let x_next: Vec<f64> = x.clone()
-        let f_next: f64 = fx
-        for _ in 0..40 {
-            let cand: Vec<f64> = []
-            for j in 0..m {
-                cand.push(x[j] + step * dir[j])
-            }
-            let (fc, _, _, _) = mlm_eval_profiled(st, cand, reml)
-            if std.f64.is_finite(fc) && fc <= fx + 1.0e-4 * step * slope {
-                x_next = cand
-                f_next = fc
-                accepted = true
-                break
-            }
-            step *= 0.5
-        }
-        if !accepted {
-            if gnorm <= 1.0e-5 { converged = true }
-            break
-        }
-
-        let s_vec: Vec<f64> = []
-        let step_norm: f64 = 0.0
-        for j in 0..m {
-            let sj = x_next[j] - x[j]
-            s_vec.push(sj)
-            if sj.abs() > step_norm { step_norm = sj.abs() }
-        }
-        let g_next = mlm_grad(st, x_next, reml)
-        let y_vec: Vec<f64> = []
-        let sy: f64 = 0.0
-        let sn2: f64 = 0.0
-        let yn2: f64 = 0.0
-        for j in 0..m {
-            let yj = g_next[j] - grad[j]
-            y_vec.push(yj)
-            sy += s_vec[j] * yj
-            sn2 += s_vec[j] * s_vec[j]
-            yn2 += yj * yj
-        }
-        let f_imp = (fx - f_next).abs()
-        x = x_next
-        fx = f_next
-        grad = g_next
-
-        if step_norm <= tol && f_imp <= tol * (1.0 + fx.abs()) {
-            converged = true
-            break
-        }
-
-        if sy > 1.0e-12 * (sn2 * yn2).sqrt() {
-            let rho = 1.0 / sy
-            let hy: Vec<f64> = []
-            for i in 0..m {
-                let acc: f64 = 0.0
-                for j in 0..m { acc += h_inv[i * m + j] * y_vec[j] }
-                hy.push(acc)
-            }
-            let yhy: f64 = 0.0
-            for j in 0..m { yhy += y_vec[j] * hy[j] }
-            let coeff = (1.0 + rho * yhy) * rho
-            for i in 0..m {
-                for j in 0..m {
-                    h_inv[i * m + j] += coeff * s_vec[i] * s_vec[j] - rho * (hy[i] * s_vec[j] + s_vec[i] * hy[j])
-                }
-            }
-            for i in 0..m {
-                for j in (i + 1)..m {
-                    let v = 0.5 * (h_inv[i * m + j] + h_inv[j * m + i])
-                    h_inv[i * m + j] = v
-                    h_inv[j * m + i] = v
-                }
-            }
-        }
-    }
-    (x, fx, converged)
-}
-
-/// Exact 1D global optimizer for random-intercept (`q == 1`) profiled likelihood.
+/// Exact 1D global optimizer for random-intercept (`q == 1`) profiled likelihood
+/// with dynamic right-bracket expansion for high between-group SNR datasets.
 priv fn mlm_optimize_1d(st: MlmStats, reml: bool, tol: f64, max_iter: u64) -> (Vec<f64>, bool) fails { bml.core.Error } {
     let grid: Vec<f64> = [0.0, 0.01, 0.05, 0.15, 0.4, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 128.0]
     let best_idx: u64 = 0
@@ -738,8 +583,20 @@ priv fn mlm_optimize_1d(st: MlmStats, reml: bool, tol: f64, max_iter: u64) -> (V
             best_idx = i
         }
     }
+    // Expand grid dynamically if optimum exceeds 128.0!
+    while best_idx == grid.len() - 1 && grid[best_idx] < 65536.0 {
+        let next_s = grid[best_idx] * 2.0
+        grid.push(next_s)
+        let (fn_v, _, _, _) = mlm_eval_profiled(st, [next_s], reml)
+        if fn_v < best_f {
+            best_f = fn_v
+            best_idx = grid.len() - 1
+        } else {
+            break
+        }
+    }
     let lo = if best_idx == 0 { 0.0 } else { grid[best_idx - 1] }
-    let hi = if best_idx + 1 < grid.len() { grid[best_idx + 1] } else { grid[best_idx] * 4.0 }
+    let hi = if best_idx + 1 < grid.len() { grid[best_idx + 1] } else { grid[best_idx] * 2.0 }
     let gtol = if tol < 1.0e-12 { tol } else { 1.0e-12 }
     let (s_opt, f_opt, _, conv) = bml.sci.minimize_scalar_golden(
         { s =>
@@ -751,7 +608,6 @@ priv fn mlm_optimize_1d(st: MlmStats, reml: bool, tol: f64, max_iter: u64) -> (V
         gtol,
         if max_iter < 200 { 200 } else { max_iter },
     )?
-    // Explicitly compare with exact boundary s = 0.0.
     let (f0, _, _, _) = mlm_eval_profiled(st, [0.0], reml)
     if f0 <= f_opt {
         return ([0.0], true)
@@ -759,67 +615,108 @@ priv fn mlm_optimize_1d(st: MlmStats, reml: bool, tol: f64, max_iter: u64) -> (V
     ([s_opt], conv)
 }
 
-/// General multi-start optimizer for `q >= 2` random slopes.
+/// Stabilized multi-start optimizer for `q >= 2` random slopes using box-constrained
+/// `bml.sci.minimize_lbfgsb_fd` with `L_{ii} >= 0.0` (eliminating `2^q` mirror sign-flip
+/// saddle degeneracies) plus Nelder-Mead / L-BFGS-B polish.
 priv fn mlm_optimize_nd(st: MlmStats, reml: bool, tol: f64, max_iter: u64) -> (Vec<f64>, bool) fails { bml.core.Error } {
     let q = st.q
     let m = (q * (q + 1)) / 2
 
-    // Candidate 0: boundary L = 0.
-    let zero_t: Vec<f64> = []
-    for _ in 0..m { zero_t.push(0.0) }
+    // Build box bounds: Cholesky diagonals L_{ii} >= 0.0, off-diagonals in [-1e4, 1e4].
+    let lb_v: Vec<f64> = []
+    let ub_v: Vec<f64> = []
+    for i in 0..q {
+        for j in 0..=i {
+            lb_v.push(if i == j { 0.0 } else { -1.0e4 })
+            ub_v.push(1.0e4)
+        }
+    }
+    let lb = bml.array.Vector.from_f64(lb_v.clone())
+    let ub = bml.array.Vector.from_f64(ub_v.clone())
+
+    let zero_t = std.Vec.filled<f64>(m, 0.0)
     let (best_f, _, _, _) = mlm_eval_profiled(st, zero_t, reml)
     let best_t = zero_t
-    let best_conv: bool = true
+    let best_conv = true
 
-    // Candidate 1: L = 0.5 * I_q.
-    let t1: Vec<f64> = []
-    for i in 0..q {
-        for j in 0..=i {
-            t1.push(if i == j { 0.5 } else { 0.0 })
+    for diag_init in [0.25f64, 0.75, 2.0] {
+        let t0: Vec<f64> = []
+        for i in 0..q {
+            for j in 0..=i {
+                t0.push(if i == j { diag_init } else { 0.0 })
+            }
+        }
+        let res = bml.sci.minimize_lbfgsb_fd(
+            { v =>
+                let (val, _, _, _) = mlm_eval_profiled(st, v.to_f64_vec(), reml)
+                val
+            },
+            bml.array.Vector.from_vec_f64(move t0),
+            .Some(lb.clone()),
+            .Some(ub.clone()),
+            if tol > 1.0e-8 { tol } else { 1.0e-8 },
+            max_iter,
+            10,
+        )?
+        if res.fun < best_f {
+            best_f = res.fun
+            best_t = res.x.to_f64_vec()
+            best_conv = res.converged
         }
     }
-    let (opt1, f1, c1) = mlm_bfgs(st, t1, reml, max_iter, tol)
-    if f1 < best_f {
-        best_f = f1
-        best_t = opt1
-        best_conv = c1
-    }
 
-    // Candidate 2: L = 1.5 * I_q.
-    let t2: Vec<f64> = []
-    for i in 0..q {
-        for j in 0..=i {
-            t2.push(if i == j { 1.5 } else { 0.0 })
-        }
-    }
-    let (opt2, f2, c2) = mlm_bfgs(st, t2, reml, max_iter, tol)
-    if f2 < best_f {
-        best_f = f2
-        best_t = opt2
-        best_conv = c2
-    }
-
-    // Nelder-Mead polish + final BFGS refinement.
-    let nm_x0 = bml.array.Vector.from_f64(best_t.clone())
+    // Nelder-Mead local polish (reflecting diagonals >= 0) + final L-BFGS-B polish.
     let (nm_x, nm_f, _, _) = bml.sci.nelder_mead(
+        { v =>
+            let tv = v.to_f64_vec()
+            let idx: u64 = 0
+            for i in 0..q {
+                for j in 0..=i {
+                    if i == j && tv[idx] < 0.0 {
+                        tv[idx] = -tv[idx]
+                    }
+                    idx += 1
+                }
+            }
+            let (val, _, _, _) = mlm_eval_profiled(st, tv, reml)
+            val
+        },
+        bml.array.Vector.from_f64(best_t.clone()),
+        0.04,
+        tol,
+        max_iter * 4,
+    )?
+    let nm_tv = nm_x.to_f64_vec()
+    let idx2: u64 = 0
+    for i in 0..q {
+        for j in 0..=i {
+            if i == j && nm_tv[idx2] < 0.0 {
+                nm_tv[idx2] = -nm_tv[idx2]
+            }
+            idx2 += 1
+        }
+    }
+    if nm_f <= best_f {
+        best_f = nm_f
+        best_t = nm_tv.clone()
+        best_conv = true
+    }
+
+    let pol = bml.sci.minimize_lbfgsb_fd(
         { v =>
             let (val, _, _, _) = mlm_eval_profiled(st, v.to_f64_vec(), reml)
             val
         },
-        nm_x0,
-        0.05,
-        tol,
-        max_iter * 5,
+        bml.array.Vector.from_f64(best_t.clone()),
+        .Some(lb),
+        .Some(ub),
+        if tol > 1.0e-9 { tol } else { 1.0e-9 },
+        max_iter,
+        10,
     )?
-    if nm_f < best_f {
-        let (pol_t, pol_f, pol_c) = mlm_bfgs(st, nm_x.to_f64_vec(), reml, max_iter, tol)
-        if pol_f <= nm_f {
-            best_t = pol_t
-            best_conv = pol_c || best_conv
-        } else {
-            best_t = nm_x.to_f64_vec()
-            best_conv = true
-        }
+    if pol.fun <= best_f {
+        best_t = pol.x.to_f64_vec()
+        best_conv = pol.converged || best_conv
     }
 
     (best_t, best_conv)
@@ -836,9 +733,8 @@ pub fn MixedLm.fit(
     if n == 0 {
         fail bml.core.Error.EmptyInput
     }
-    let ones: Vec<f64> = []
-    for _ in 0..n { ones.push(1.0) }
-    let z = bml.array.Array.from_f64(n, 1, ones)?
+    let ones = std.Vec.filled<f64>(n, 1.0)
+    let z = bml.array.Array.from_vec_f64(n, 1, move ones)?
     model.fit_with_re(x, y, groups, z)?
 }
 
@@ -864,13 +760,13 @@ pub fn MixedLm.fit_with_re(
     }
     exog_re.require_finite()?
 
-    let (group_ids_v, clusters) = mlm_partition_sorted_groups(groups, n)?
+    let (group_ids_v, clusters, row_gid) = mlm_partition_sorted_groups(groups, n)?
     let design = build_design(x, model.add_intercept)?
     let p = design.cols()
     let q = exog_re.cols()
     let yv = y.to_f64_vec()
 
-    let stats = mlm_build_stats(design, yv, exog_re, clusters)
+    let stats = mlm_build_stats(design, yv, exog_re, clusters, row_gid)
 
     let (theta_opt, conv) = if q == 1 {
         mlm_optimize_1d(stats, model.reml, model.tol, model.max_iter)?
@@ -884,13 +780,12 @@ pub fn MixedLm.fit_with_re(
     }
     let llf = -neg_ll
 
-    // Fixed-effects covariance `scale * (X^T V*^{-1} X)^{-1}` and Wald inference.
     let xtvx_inv = mlm_inv_from_chol(c_x, p)
-    let cov_fe_vals: Vec<f64> = []
+    let cov_fe_vals = std.Vec.with_capacity<f64>(p * p)
     for idx in 0..(p * p) {
         cov_fe_vals.push(scale * xtvx_inv[idx])
     }
-    let cov_fe = bml.array.Array.from_f64(p, p, cov_fe_vals)?
+    let cov_fe = bml.array.Array.from_vec_f64(p, p, move cov_fe_vals)?
     let bse_vals: Vec<f64> = []
     let z_vals: Vec<f64> = []
     let p_vals: Vec<f64> = []
@@ -903,9 +798,8 @@ pub fn MixedLm.fit_with_re(
         p_vals.push(normal_two_sided_pvalue(z))
     }
 
-    // Random-effects covariance `Psi = scale * L L^T`.
     let l_mat = mlm_unpack_lower(theta_opt, q)
-    let cov_re_vals: Vec<f64> = []
+    let cov_re_vals = std.Vec.with_capacity<f64>(q * q)
     for i in 0..q {
         for j in 0..q {
             let acc: f64 = 0.0
@@ -915,18 +809,16 @@ pub fn MixedLm.fit_with_re(
             cov_re_vals.push(scale * acc)
         }
     }
-    let cov_re = bml.array.Array.from_f64(q, q, cov_re_vals)?
+    let cov_re = bml.array.Array.from_vec_f64(q, q, move cov_re_vals)?
 
-    // Empirical-Bayes BLUP random effects:
-    //   u_hat_g = L * M_g^{-1} * (L^T * (Zty_g - ZtX_g * beta)).
     let g_cnt = stats.n_groups
-    let re_flat: Vec<f64> = []
+    let re_flat = std.Vec.with_capacity<f64>(g_cnt * q)
     for g in 0..g_cnt {
         let ztz_off = g * q * q
         let ztx_off = g * q * p
         let zty_off = g * q
 
-        let a_mat: Vec<f64> = []
+        let a_mat = std.Vec.with_capacity<f64>(q * q)
         for i in 0..q {
             for j in 0..q {
                 let acc: f64 = 0.0
@@ -936,7 +828,7 @@ pub fn MixedLm.fit_with_re(
                 a_mat.push(acc)
             }
         }
-        let m_mat: Vec<f64> = []
+        let m_mat = std.Vec.with_capacity<f64>(q * q)
         for i in 0..q {
             for j in 0..q {
                 let acc: f64 = if i == j { 1.0 } else { 0.0 }
@@ -950,7 +842,7 @@ pub fn MixedLm.fit_with_re(
         if !ok_m {
             fail bml.core.Error.Singular { pivot: 0 }
         }
-        let ztr: Vec<f64> = []
+        let ztr = std.Vec.with_capacity<f64>(q)
         for i in 0..q {
             let acc = stats.zty_all[zty_off + i]
             for j in 0..p {
@@ -958,7 +850,7 @@ pub fn MixedLm.fit_with_re(
             }
             ztr.push(acc)
         }
-        let lt_ztr: Vec<f64> = []
+        let lt_ztr = std.Vec.with_capacity<f64>(q)
         for i in 0..q {
             let acc: f64 = 0.0
             for k in 0..q {
@@ -976,9 +868,8 @@ pub fn MixedLm.fit_with_re(
             re_flat.push(u_i)
         }
     }
-    let random_effects = bml.array.Array.from_f64(g_cnt, q, re_flat)?
+    let random_effects = bml.array.Array.from_vec_f64(g_cnt, q, move re_flat)?
 
-    // Information criteria (finite for MLE, NaN for REML matching statsmodels).
     let aic: f64 = std.f64.NAN
     let bic: f64 = std.f64.NAN
     if !model.reml {

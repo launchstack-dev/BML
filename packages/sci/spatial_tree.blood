@@ -1,0 +1,834 @@
+namespace bml.sci
+
+/// Deterministic radius-neighbors query result returned by `KDTree.query_radius` and `BallTree.query_radius`.
+pub struct RadiusResult {
+    /// Per-query neighbor training indices (`n_queries` rows), sorted by ascending `(distance, index)`.
+    pub indices: Vec<Vec<u64>>
+    /// Per-query distances matching `indices`.
+    pub distances: Vec<Vec<f64>>
+}
+
+priv struct KdNode {
+    is_leaf: bool
+    split_dim: u64
+    split_val: f64
+    left: u64
+    right: u64
+    start: u64
+    end: u64
+    bbox_min_off: u64
+    bbox_max_off: u64
+}
+
+/// Exact space-partitioning k-d tree for fast `query_k` and `query_radius`
+/// across `Euclidean`, `SqEuclidean`, `Manhattan`, and `Chebyshev` metrics.
+pub struct KDTree {
+    priv data: Vec<f64>
+    priv order: Vec<u64>
+    priv nodes: Vec<KdNode>
+    priv bbox_mins: Vec<f64>
+    priv bbox_maxs: Vec<f64>
+    priv n_pts: u64
+    priv dim: u64
+    priv leaf_sz: u64
+}
+
+@derive(Copy)
+priv struct BallNode {
+    is_leaf: bool
+    radius: f64
+    center_off: u64
+    left: u64
+    right: u64
+    start: u64
+    end: u64
+}
+
+/// Exact metric-space ball tree (hypersphere hierarchy) for fast `query_k` and `query_radius`
+/// across `Euclidean`, `SqEuclidean`, `Manhattan`, and `Chebyshev` metrics.
+pub struct BallTree {
+    priv data: Vec<f64>
+    priv order: Vec<u64>
+    priv nodes: Vec<BallNode>
+    priv centers: Vec<f64>
+    priv n_pts: u64
+    priv dim: u64
+    priv leaf_sz: u64
+    priv tree_metric: Metric
+}
+
+@derive(Copy)
+priv struct HeapEntry {
+    dist: f64
+    idx: u64
+}
+
+priv fn tree_validate_metric(metric: Metric) -> () fails { bml.core.Error } {
+    match metric {
+        .Euclidean => {}
+        .SqEuclidean => {}
+        .Manhattan => {}
+        .Chebyshev => {}
+        .Cosine => { fail bml.core.Error.InvalidConfig { code: 922 } }
+    }
+}
+
+/// True iff `(da, ia)` is strictly worse (larger distance, or equal distance with larger index) than `(db, ib)`.
+@inline(always)
+priv fn heap_is_worse(da: f64, ia: u64, db: f64, ib: u64) -> bool {
+    if da > db {
+        true
+    } else if da == db {
+        ia > ib
+    } else {
+        false
+    }
+}
+
+priv fn heap_push_knn(mut heap: Vec<HeapEntry>, k: u64, dist: f64, idx: u64) {
+    if heap.len() < k {
+        heap.push(HeapEntry { dist, idx })
+        let cur = heap.len() - 1
+        while cur > 0 {
+            let parent = (cur - 1) / 2
+            if heap_is_worse(heap[cur].dist, heap[cur].idx, heap[parent].dist, heap[parent].idx) {
+                let tmp = heap[parent]
+                heap[parent] = heap[cur]
+                heap[cur] = tmp
+                cur = parent
+            } else {
+                break
+            }
+        }
+        return
+    }
+    if !heap_is_worse(heap[0].dist, heap[0].idx, dist, idx) {
+        return
+    }
+    heap[0] = HeapEntry { dist, idx }
+    let n = heap.len()
+    let cur: u64 = 0
+    loop {
+        let left = 2 * cur + 1
+        if left >= n {
+            break
+        }
+        let right = left + 1
+        let worst = cur
+        if heap_is_worse(heap[left].dist, heap[left].idx, heap[worst].dist, heap[worst].idx) {
+            worst = left
+        }
+        if right < n && heap_is_worse(heap[right].dist, heap[right].idx, heap[worst].dist, heap[worst].idx) {
+            worst = right
+        }
+        if worst == cur {
+            break
+        }
+        let tmp = heap[cur]
+        heap[cur] = heap[worst]
+        heap[worst] = tmp
+        cur = worst
+    }
+}
+
+priv fn heap_extract_sorted(mut heap: Vec<HeapEntry>) -> (Vec<u64>, Vec<f64>) {
+    heap.sort_by { a, b =>
+        if a.dist < b.dist {
+            .Less
+        } else if a.dist > b.dist {
+            .Greater
+        } else if a.idx < b.idx {
+            .Less
+        } else if a.idx > b.idx {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let idxs = std.Vec.with_capacity<u64>(heap.len())
+    let dists = std.Vec.with_capacity<f64>(heap.len())
+    for e in heap {
+        idxs.push(e.idx)
+        dists.push(e.dist)
+    }
+    (idxs, dists)
+}
+
+/// Partition `order[start..end]` by coordinate `split_dim` around median position `mid` (Hoare quickselect).
+priv fn tree_nth_element_dim(
+    data: [f64],
+    dim: u64,
+    split_dim: u64,
+    mut order: Vec<u64>,
+    start: u64,
+    end: u64,
+    mid: u64,
+) {
+    let lo = start
+    let hi = end - 1
+    while lo < hi {
+        let piv_idx = order[(lo + hi) / 2]
+        let piv_val = data[piv_idx * dim + split_dim]
+        let i = lo
+        let j = hi
+        loop {
+            while {
+                let oi = order[i]
+                let vi = data[oi * dim + split_dim]
+                vi < piv_val || (vi == piv_val && oi < piv_idx)
+            } {
+                i += 1
+            }
+            while {
+                let oj = order[j]
+                let vj = data[oj * dim + split_dim]
+                vj > piv_val || (vj == piv_val && oj > piv_idx)
+            } {
+                if j == 0 { break }
+                j -= 1
+            }
+            if i <= j {
+                let tmp = order[i]
+                order[i] = order[j]
+                order[j] = tmp
+                i += 1
+                if j == 0 { break }
+                j -= 1
+            }
+            if i > j {
+                break
+            }
+        }
+        if j < mid {
+            lo = i
+        }
+        if i > mid {
+            hi = j
+        }
+        if j >= mid && i <= mid {
+            break
+        }
+    }
+}
+
+priv fn kd_build_rec(
+    data: [f64],
+    dim: u64,
+    leaf_sz: u64,
+    mut order: Vec<u64>,
+    mut nodes: Vec<KdNode>,
+    mut bbox_mins: Vec<f64>,
+    mut bbox_maxs: Vec<f64>,
+    start: u64,
+    end: u64,
+) -> u64 {
+    let node_id = nodes.len()
+    let min_off = bbox_mins.len()
+    let max_off = bbox_maxs.len()
+    let first_pt = order[start] * dim
+    for d in 0..dim {
+        let v0 = data[first_pt + d]
+        bbox_mins.push(v0)
+        bbox_maxs.push(v0)
+    }
+    for p in (start + 1)..end {
+        let off = order[p] * dim
+        for d in 0..dim {
+            let v = data[off + d]
+            if v < bbox_mins[min_off + d] { bbox_mins[min_off + d] = v }
+            if v > bbox_maxs[max_off + d] { bbox_maxs[max_off + d] = v }
+        }
+    }
+
+    nodes.push(KdNode {
+        is_leaf: true,
+        split_dim: 0,
+        split_val: 0.0,
+        left: 0,
+        right: 0,
+        start,
+        end,
+        bbox_min_off: min_off,
+        bbox_max_off: max_off,
+    })
+
+    if end - start <= leaf_sz {
+        return node_id
+    }
+
+    // Split along axis of widest bounding-box spread.
+    let best_d: u64 = 0
+    let best_spread: f64 = -1.0
+    for d in 0..dim {
+        let sp = bbox_maxs[max_off + d] - bbox_mins[min_off + d]
+        if sp > best_spread {
+            best_spread = sp
+            best_d = d
+        }
+    }
+    if best_spread <= 0.0 {
+        return node_id
+    }
+
+    let mid = start + (end - start) / 2
+    tree_nth_element_dim(data, dim, best_d, mut order, start, end, mid)
+    let split_val = data[order[mid] * dim + best_d]
+
+    let left_id = kd_build_rec(data, dim, leaf_sz, mut order, mut nodes, mut bbox_mins, mut bbox_maxs, start, mid)
+    let right_id = kd_build_rec(data, dim, leaf_sz, mut order, mut nodes, mut bbox_mins, mut bbox_maxs, mid, end)
+    nodes[node_id] = KdNode {
+        is_leaf: false,
+        split_dim: best_d,
+        split_val,
+        left: left_id,
+        right: right_id,
+        start,
+        end,
+        bbox_min_off: min_off,
+        bbox_max_off: max_off,
+    }
+    node_id
+}
+
+/// Exact IEEE-754 monotone lower bound on distance from `q[q_off..q_off+dim]` to hyperrectangle `[bmin, bmax]`.
+@inline(always)
+priv fn kd_bbox_min_dist(
+    q: [f64],
+    q_off: u64,
+    bmin: [f64],
+    min_off: u64,
+    bmax: [f64],
+    max_off: u64,
+    dim: u64,
+    metric: Metric,
+) -> f64 {
+    match metric {
+        .SqEuclidean => {
+            let acc: f64 = 0.0
+            for d in 0..dim {
+                let qv = q[q_off + d]
+                let lo = bmin[min_off + d]
+                let hi = bmax[max_off + d]
+                let delta = if qv < lo { lo - qv } else if qv > hi { qv - hi } else { 0.0 }
+                acc += delta * delta
+            }
+            acc
+        }
+        .Euclidean => {
+            let acc: f64 = 0.0
+            for d in 0..dim {
+                let qv = q[q_off + d]
+                let lo = bmin[min_off + d]
+                let hi = bmax[max_off + d]
+                let delta = if qv < lo { lo - qv } else if qv > hi { qv - hi } else { 0.0 }
+                acc += delta * delta
+            }
+            acc.sqrt()
+        }
+        .Manhattan => {
+            let acc: f64 = 0.0
+            for d in 0..dim {
+                let qv = q[q_off + d]
+                let lo = bmin[min_off + d]
+                let hi = bmax[max_off + d]
+                let delta = if qv < lo { lo - qv } else if qv > hi { qv - hi } else { 0.0 }
+                acc += delta
+            }
+            acc
+        }
+        .Chebyshev => {
+            let best: f64 = 0.0
+            for d in 0..dim {
+                let qv = q[q_off + d]
+                let lo = bmin[min_off + d]
+                let hi = bmax[max_off + d]
+                let delta = if qv < lo { lo - qv } else if qv > hi { qv - hi } else { 0.0 }
+                if delta > best { best = delta }
+            }
+            best
+        }
+        .Cosine => 0.0,
+    }
+}
+
+/// Build an exact `KDTree` over `data` (`n_samples x n_features`, `leaf_size >= 1`).
+pub fn KDTree.build(data: bml.array.Array, leaf_size: u64 = 16) -> KDTree fails { bml.core.Error } {
+    let n = data.rows()
+    let dim = data.cols()
+    if n == 0 || dim == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if leaf_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: 924 }
+    }
+    data.require_finite()?
+    let dv = data.to_f64_vec()
+    let order = std.Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    let nodes: Vec<KdNode> = []
+    let bbox_mins: Vec<f64> = []
+    let bbox_maxs: Vec<f64> = []
+    let _ = kd_build_rec(dv, dim, leaf_size, mut order, mut nodes, mut bbox_mins, mut bbox_maxs, 0, n)
+    KDTree {
+        data: move dv,
+        order: move order,
+        nodes: move nodes,
+        bbox_mins: move bbox_mins,
+        bbox_maxs: move bbox_maxs,
+        n_pts: n,
+        dim,
+        leaf_sz: leaf_size,
+    }
+}
+
+/// Alias of `KDTree.build`.
+pub fn KDTree.new(data: bml.array.Array, leaf_size: u64 = 16) -> KDTree fails { bml.core.Error } {
+    KDTree.build(data, leaf_size)?
+}
+
+pub fn KDTree.n_samples(tree: KDTree) -> u64 { tree.n_pts }
+pub fn KDTree.n_features(tree: KDTree) -> u64 { tree.dim }
+pub fn KDTree.leaf_size(tree: KDTree) -> u64 { tree.leaf_sz }
+
+/// Exact `k`-nearest-neighbor search using a bounded max-heap and hyperrectangle pruning.
+/// Matches `spatial_knn` bit-for-bit on distances and deterministic smaller-index tie-breaking.
+pub fn KDTree.query_k(
+    tree: KDTree,
+    queries: bml.array.Array,
+    k: u64,
+    metric: Metric = .Euclidean,
+) -> KnnResult fails { bml.core.Error } {
+    let nq = queries.rows()
+    let dq = queries.cols()
+    if nq == 0 || dq == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if dq != tree.dim {
+        fail bml.core.Error.DimensionMismatch { lhs: tree.dim, rhs: dq }
+    }
+    if k == 0 || k > tree.n_pts {
+        fail bml.core.Error.InvalidConfig { code: 921 }
+    }
+    tree_validate_metric(metric)?
+    queries.require_finite()?
+    let qv = queries.to_f64_vec()
+
+    let all_indices = std.Vec.with_capacity<Vec<u64>>(nq)
+    let out_dists = std.Vec.with_capacity<f64>(nq * k)
+    let stack: Vec<u64> = []
+
+    for q in 0..nq {
+        let q_off = q * tree.dim
+        let heap = std.Vec.with_capacity<HeapEntry>(k)
+        stack.clear()
+        stack.push(0)
+
+        while !stack.is_empty() {
+            let nid = stack.pop() ?? 0
+            let node = tree.nodes[nid]
+            if heap.len() == k {
+                let lb_d = kd_bbox_min_dist(
+                    qv, q_off,
+                    tree.bbox_mins, node.bbox_min_off,
+                    tree.bbox_maxs, node.bbox_max_off,
+                    tree.dim, metric,
+                )
+                // Strict `>` preserves equal-distance candidates with smaller training indices!
+                if lb_d > heap[0].dist {
+                    continue
+                }
+            }
+            if node.is_leaf {
+                for pos in node.start..node.end {
+                    let pidx = tree.order[pos]
+                    let d = spatial_priv_pair_dist(qv, q_off, tree.data, pidx * tree.dim, tree.dim, metric)
+                    heap_push_knn(mut heap, k, d, pidx)
+                }
+            } else {
+                let q_coord = qv[q_off + node.split_dim]
+                // Push farther child first so nearer child is popped and explored first.
+                if q_coord <= node.split_val {
+                    stack.push(node.right)
+                    stack.push(node.left)
+                } else {
+                    stack.push(node.left)
+                    stack.push(node.right)
+                }
+            }
+        }
+
+        let (q_idx, q_dst) = heap_extract_sorted(mut heap)
+        for dv_i in q_dst {
+            out_dists.push(dv_i)
+        }
+        all_indices.push(move q_idx)
+    }
+
+    KnnResult {
+        indices: move all_indices,
+        distances: bml.array.Array.from_vec_f64(nq, k, move out_dists)?,
+    }
+}
+
+/// Exact fixed-radius neighbor search returning all training points with `dist(q, x_i) <= radius`,
+/// sorted deterministically by ascending `(distance, index)`.
+pub fn KDTree.query_radius(
+    tree: KDTree,
+    queries: bml.array.Array,
+    radius: f64,
+    metric: Metric = .Euclidean,
+) -> RadiusResult fails { bml.core.Error } {
+    let nq = queries.rows()
+    let dq = queries.cols()
+    if nq == 0 || dq == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if dq != tree.dim {
+        fail bml.core.Error.DimensionMismatch { lhs: tree.dim, rhs: dq }
+    }
+    if !std.f64.is_finite(radius) || radius < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 923 }
+    }
+    tree_validate_metric(metric)?
+    queries.require_finite()?
+    let qv = queries.to_f64_vec()
+
+    let all_indices = std.Vec.with_capacity<Vec<u64>>(nq)
+    let all_distances = std.Vec.with_capacity<Vec<f64>>(nq)
+    let stack: Vec<u64> = []
+
+    for q in 0..nq {
+        let q_off = q * tree.dim
+        let hits: Vec<HeapEntry> = []
+        stack.clear()
+        stack.push(0)
+
+        while !stack.is_empty() {
+            let nid = stack.pop() ?? 0
+            let node = tree.nodes[nid]
+            let lb_d = kd_bbox_min_dist(
+                qv, q_off,
+                tree.bbox_mins, node.bbox_min_off,
+                tree.bbox_maxs, node.bbox_max_off,
+                tree.dim, metric,
+            )
+            if lb_d > radius {
+                continue
+            }
+            if node.is_leaf {
+                for pos in node.start..node.end {
+                    let pidx = tree.order[pos]
+                    let d = spatial_priv_pair_dist(qv, q_off, tree.data, pidx * tree.dim, tree.dim, metric)
+                    if d <= radius {
+                        hits.push(HeapEntry { dist: d, idx: pidx })
+                    }
+                }
+            } else {
+                stack.push(node.right)
+                stack.push(node.left)
+            }
+        }
+
+        let (q_idx, q_dst) = heap_extract_sorted(mut hits)
+        all_indices.push(move q_idx)
+        all_distances.push(move q_dst)
+    }
+
+    RadiusResult {
+        indices: move all_indices,
+        distances: move all_distances,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BallTree (metric hypersphere tree; true metric distance for triangle inequality)
+
+priv fn ball_true_metric(metric: Metric) -> Metric {
+    match metric {
+        .SqEuclidean => .Euclidean
+        other => other
+    }
+}
+
+priv fn ball_build_rec(
+    data: [f64],
+    dim: u64,
+    leaf_sz: u64,
+    true_metric: Metric,
+    mut order: Vec<u64>,
+    mut nodes: Vec<BallNode>,
+    mut centers: Vec<f64>,
+    start: u64,
+    end: u64,
+) -> u64 {
+    let node_id = nodes.len()
+    let c_off = centers.len()
+    let count = end - start
+    let inv_cnt = 1.0 / count.to_f64()
+
+    for d in 0..dim {
+        let acc: f64 = 0.0
+        for p in start..end {
+            acc += data[order[p] * dim + d]
+        }
+        centers.push(acc * inv_cnt)
+    }
+
+    let radius: f64 = 0.0
+    let best_d: u64 = 0
+    let best_spread: f64 = -1.0
+    for d in 0..dim {
+        let lo = data[order[start] * dim + d]
+        let hi = lo
+        for p in (start + 1)..end {
+            let v = data[order[p] * dim + d]
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        let sp = hi - lo
+        if sp > best_spread {
+            best_spread = sp
+            best_d = d
+        }
+    }
+    for p in start..end {
+        let dist = spatial_priv_pair_dist(centers, c_off, data, order[p] * dim, dim, true_metric)
+        if dist > radius {
+            radius = dist
+        }
+    }
+
+    nodes.push(BallNode {
+        is_leaf: true,
+        radius,
+        center_off: c_off,
+        left: 0,
+        right: 0,
+        start,
+        end,
+    })
+
+    if count <= leaf_sz || best_spread <= 0.0 {
+        return node_id
+    }
+
+    let mid = start + count / 2
+    tree_nth_element_dim(data, dim, best_d, mut order, start, end, mid)
+    let left_id = ball_build_rec(data, dim, leaf_sz, true_metric, mut order, mut nodes, mut centers, start, mid)
+    let right_id = ball_build_rec(data, dim, leaf_sz, true_metric, mut order, mut nodes, mut centers, mid, end)
+
+    nodes[node_id] = BallNode {
+        is_leaf: false,
+        radius,
+        center_off: c_off,
+        left: left_id,
+        right: right_id,
+        start,
+        end,
+    }
+    node_id
+}
+
+/// Conservative IEEE-754 triangle-inequality lower bound in `tree.tree_metric` units.
+@inline(always)
+priv fn ball_lower_bound(dist_qc_true: f64, radius_true: f64, query_metric: Metric) -> f64 {
+    let raw = dist_qc_true - radius_true
+    if raw <= 0.0 {
+        return 0.0
+    }
+    // Conservative 1e-12 relative slack guarantees zero false pruning from sub-ULP rounding.
+    let safe = raw * (1.0 - 1.0e-12)
+    if query_metric == .SqEuclidean {
+        safe * safe
+    } else {
+        safe
+    }
+}
+
+/// Build an exact `BallTree` over `data` (`n_samples x n_features`, `leaf_size >= 1`).
+pub fn BallTree.build(
+    data: bml.array.Array,
+    leaf_size: u64 = 16,
+    metric: Metric = .Euclidean,
+) -> BallTree fails { bml.core.Error } {
+    let n = data.rows()
+    let dim = data.cols()
+    if n == 0 || dim == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if leaf_size == 0 {
+        fail bml.core.Error.InvalidConfig { code: 924 }
+    }
+    tree_validate_metric(metric)?
+    data.require_finite()?
+    let dv = data.to_f64_vec()
+    let order = std.Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    let nodes: Vec<BallNode> = []
+    let centers: Vec<f64> = []
+    let tm = ball_true_metric(metric)
+    let _ = ball_build_rec(dv, dim, leaf_size, tm, mut order, mut nodes, mut centers, 0, n)
+    BallTree {
+        data: move dv,
+        order: move order,
+        nodes: move nodes,
+        centers: move centers,
+        n_pts: n,
+        dim,
+        leaf_sz: leaf_size,
+        tree_metric: metric,
+    }
+}
+
+/// Alias of `BallTree.build`.
+pub fn BallTree.new(
+    data: bml.array.Array,
+    leaf_size: u64 = 16,
+    metric: Metric = .Euclidean,
+) -> BallTree fails { bml.core.Error } {
+    BallTree.build(data, leaf_size, metric)?
+}
+
+pub fn BallTree.n_samples(tree: BallTree) -> u64 { tree.n_pts }
+pub fn BallTree.n_features(tree: BallTree) -> u64 { tree.dim }
+pub fn BallTree.leaf_size(tree: BallTree) -> u64 { tree.leaf_sz }
+pub fn BallTree.metric(tree: BallTree) -> Metric { tree.tree_metric }
+
+/// Exact `k`-nearest-neighbor search using a bounded max-heap and metric triangle-inequality pruning.
+/// Matches `spatial_knn` bit-for-bit on distances and deterministic smaller-index tie-breaking.
+pub fn BallTree.query_k(
+    tree: BallTree,
+    queries: bml.array.Array,
+    k: u64,
+) -> KnnResult fails { bml.core.Error } {
+    let nq = queries.rows()
+    let dq = queries.cols()
+    if nq == 0 || dq == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if dq != tree.dim {
+        fail bml.core.Error.DimensionMismatch { lhs: tree.dim, rhs: dq }
+    }
+    if k == 0 || k > tree.n_pts {
+        fail bml.core.Error.InvalidConfig { code: 921 }
+    }
+    queries.require_finite()?
+    let qv = queries.to_f64_vec()
+    let tm = ball_true_metric(tree.tree_metric)
+
+    let all_indices = std.Vec.with_capacity<Vec<u64>>(nq)
+    let out_dists = std.Vec.with_capacity<f64>(nq * k)
+    let stack: Vec<u64> = []
+
+    for q in 0..nq {
+        let q_off = q * tree.dim
+        let heap = std.Vec.with_capacity<HeapEntry>(k)
+        stack.clear()
+        stack.push(0)
+
+        while !stack.is_empty() {
+            let nid = stack.pop() ?? 0
+            let node = tree.nodes[nid]
+            let d_qc = spatial_priv_pair_dist(qv, q_off, tree.centers, node.center_off, tree.dim, tm)
+            if heap.len() == k {
+                let lb_d = ball_lower_bound(d_qc, node.radius, tree.tree_metric)
+                if lb_d > heap[0].dist {
+                    continue
+                }
+            }
+            if node.is_leaf {
+                for pos in node.start..node.end {
+                    let pidx = tree.order[pos]
+                    let d = spatial_priv_pair_dist(qv, q_off, tree.data, pidx * tree.dim, tree.dim, tree.tree_metric)
+                    heap_push_knn(mut heap, k, d, pidx)
+                }
+            } else {
+                let d_left = spatial_priv_pair_dist(qv, q_off, tree.centers, tree.nodes[node.left].center_off, tree.dim, tm)
+                let d_right = spatial_priv_pair_dist(qv, q_off, tree.centers, tree.nodes[node.right].center_off, tree.dim, tm)
+                if d_left <= d_right {
+                    stack.push(node.right)
+                    stack.push(node.left)
+                } else {
+                    stack.push(node.left)
+                    stack.push(node.right)
+                }
+            }
+        }
+
+        let (q_idx, q_dst) = heap_extract_sorted(mut heap)
+        for dv_i in q_dst {
+            out_dists.push(dv_i)
+        }
+        all_indices.push(move q_idx)
+    }
+
+    KnnResult {
+        indices: move all_indices,
+        distances: bml.array.Array.from_vec_f64(nq, k, move out_dists)?,
+    }
+}
+
+/// Exact fixed-radius neighbor search on `BallTree` returning all training points with
+/// `dist(q, x_i) <= radius`, sorted deterministically by ascending `(distance, index)`.
+pub fn BallTree.query_radius(
+    tree: BallTree,
+    queries: bml.array.Array,
+    radius: f64,
+) -> RadiusResult fails { bml.core.Error } {
+    let nq = queries.rows()
+    let dq = queries.cols()
+    if nq == 0 || dq == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if dq != tree.dim {
+        fail bml.core.Error.DimensionMismatch { lhs: tree.dim, rhs: dq }
+    }
+    if !std.f64.is_finite(radius) || radius < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 923 }
+    }
+    queries.require_finite()?
+    let qv = queries.to_f64_vec()
+    let tm = ball_true_metric(tree.tree_metric)
+
+    let all_indices = std.Vec.with_capacity<Vec<u64>>(nq)
+    let all_distances = std.Vec.with_capacity<Vec<f64>>(nq)
+    let stack: Vec<u64> = []
+
+    for q in 0..nq {
+        let q_off = q * tree.dim
+        let hits: Vec<HeapEntry> = []
+        stack.clear()
+        stack.push(0)
+
+        while !stack.is_empty() {
+            let nid = stack.pop() ?? 0
+            let node = tree.nodes[nid]
+            let d_qc = spatial_priv_pair_dist(qv, q_off, tree.centers, node.center_off, tree.dim, tm)
+            let lb_d = ball_lower_bound(d_qc, node.radius, tree.tree_metric)
+            if lb_d > radius {
+                continue
+            }
+            if node.is_leaf {
+                for pos in node.start..node.end {
+                    let pidx = tree.order[pos]
+                    let d = spatial_priv_pair_dist(qv, q_off, tree.data, pidx * tree.dim, tree.dim, tree.tree_metric)
+                    if d <= radius {
+                        hits.push(HeapEntry { dist: d, idx: pidx })
+                    }
+                }
+            } else {
+                stack.push(node.right)
+                stack.push(node.left)
+            }
+        }
+
+        let (q_idx, q_dst) = heap_extract_sorted(mut hits)
+        all_indices.push(move q_idx)
+        all_distances.push(move q_dst)
+    }
+
+    RadiusResult {
+        indices: move all_indices,
+        distances: move all_distances,
+    }
+}

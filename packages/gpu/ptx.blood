@@ -3636,6 +3636,422 @@ L_mm32acc_r1:
 L_mm32acc_done:
     ret;
 }
+
+.visible .entry vec_scale_f32(
+    .param .u64 param_x,
+    .param .u64 param_out,
+    .param .u64 param_n,
+    .param .f32 param_alpha
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<13>;
+    .reg .f32 %f<3>;
+
+    ld.param.u64 %rd1, [param_x];
+    ld.param.u64 %rd2, [param_out];
+    ld.param.u64 %rd3, [param_n];
+    ld.param.f32 %f0, [param_alpha];
+
+    cvta.to.global.u64 %rd4, %rd1;
+    cvta.to.global.u64 %rd5, %rd2;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    cvt.u64.u32 %rd6, %r4;
+
+    mov.u32 %r1, %nctaid.x;
+    mul.wide.u32 %rd7, %r1, %r2;
+
+L_vec_scale_f32_loop:
+    setp.ge.u64 %p1, %rd6, %rd3;
+    @%p1 bra L_vec_scale_f32_done;
+    shl.b64 %rd8, %rd6, 2;
+    add.u64 %rd9, %rd4, %rd8;
+    add.u64 %rd10, %rd5, %rd8;
+    ld.global.f32 %f1, [%rd9];
+    mul.rn.f32 %f2, %f1, %f0;
+    st.global.f32 [%rd10], %f2;
+    add.u64 %rd6, %rd6, %rd7;
+    bra L_vec_scale_f32_loop;
+
+L_vec_scale_f32_done:
+    ret;
+}
+
+.visible .entry vec_sigmoid_f32(
+    .param .u64 param_x,
+    .param .u64 param_out,
+    .param .u64 param_n
+)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<13>;
+    .reg .f32 %f<9>;
+
+    ld.param.u64 %rd1, [param_x];
+    ld.param.u64 %rd2, [param_out];
+    ld.param.u64 %rd3, [param_n];
+
+    cvta.to.global.u64 %rd4, %rd1;
+    cvta.to.global.u64 %rd5, %rd2;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    cvt.u64.u32 %rd6, %r4;
+
+    mov.u32 %r1, %nctaid.x;
+    mul.wide.u32 %rd7, %r1, %r2;
+
+L_vec_sigmoid_f32_loop:
+    setp.ge.u64 %p1, %rd6, %rd3;
+    @%p1 bra L_vec_sigmoid_f32_done;
+    shl.b64 %rd8, %rd6, 2;
+    add.u64 %rd9, %rd4, %rd8;
+    add.u64 %rd10, %rd5, %rd8;
+    ld.global.f32 %f1, [%rd9];
+    abs.f32 %f2, %f1;
+    neg.f32 %f3, %f2;
+    mul.f32 %f4, %f3, 0f3FB8AA3B;
+    ex2.approx.f32 %f5, %f4;
+    add.rn.f32 %f6, %f5, 0f3F800000;
+    setp.ge.f32 %p2, %f1, 0f00000000;
+    selp.f32 %f7, 0f3F800000, %f5, %p2;
+    div.rn.f32 %f8, %f7, %f6;
+    st.global.f32 [%rd10], %f8;
+    add.u64 %rd6, %rd6, %rd7;
+    bra L_vec_sigmoid_f32_loop;
+
+L_vec_sigmoid_f32_done:
+    ret;
+}
+
+.visible .entry vec_sigmoid_bwd_f32(
+    .param .u64 param_y,
+    .param .u64 param_dy,
+    .param .u64 param_dx,
+    .param .u64 param_n
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<14>;
+    .reg .f32 %f<6>;
+
+    ld.param.u64 %rd1, [param_y];
+    ld.param.u64 %rd2, [param_dy];
+    ld.param.u64 %rd3, [param_dx];
+    ld.param.u64 %rd4, [param_n];
+
+    cvta.to.global.u64 %rd5, %rd1;
+    cvta.to.global.u64 %rd6, %rd2;
+    cvta.to.global.u64 %rd7, %rd3;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    cvt.u64.u32 %rd8, %r4;
+
+    mov.u32 %r1, %nctaid.x;
+    mul.wide.u32 %rd9, %r1, %r2;
+
+L_vec_sigmoid_bwd_loop:
+    setp.ge.u64 %p1, %rd8, %rd4;
+    @%p1 bra L_vec_sigmoid_bwd_done;
+    shl.b64 %rd10, %rd8, 2;
+    add.u64 %rd11, %rd5, %rd10;
+    add.u64 %rd12, %rd6, %rd10;
+    add.u64 %rd13, %rd7, %rd10;
+    ld.global.f32 %f1, [%rd11];
+    ld.global.f32 %f2, [%rd12];
+    sub.rn.f32 %f3, 0f3F800000, %f1;
+    mul.rn.f32 %f4, %f1, %f3;
+    mul.rn.f32 %f5, %f2, %f4;
+    st.global.f32 [%rd13], %f5;
+    add.u64 %rd8, %rd8, %rd9;
+    bra L_vec_sigmoid_bwd_loop;
+
+L_vec_sigmoid_bwd_done:
+    ret;
+}
+
+.visible .entry vec_round_bf16_f32(
+    .param .u64 param_x,
+    .param .u64 param_out,
+    .param .u64 param_n
+)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<11>;
+    .reg .b64 %rd<13>;
+    .reg .f32 %f<3>;
+
+    ld.param.u64 %rd1, [param_x];
+    ld.param.u64 %rd2, [param_out];
+    ld.param.u64 %rd3, [param_n];
+
+    cvta.to.global.u64 %rd4, %rd1;
+    cvta.to.global.u64 %rd5, %rd2;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    cvt.u64.u32 %rd6, %r4;
+
+    mov.u32 %r1, %nctaid.x;
+    mul.wide.u32 %rd7, %r1, %r2;
+
+L_vec_round_bf16_loop:
+    setp.ge.u64 %p1, %rd6, %rd3;
+    @%p1 bra L_vec_round_bf16_done;
+    shl.b64 %rd8, %rd6, 2;
+    add.u64 %rd9, %rd4, %rd8;
+    add.u64 %rd10, %rd5, %rd8;
+    ld.global.f32 %f1, [%rd9];
+    mov.b32 %r5, %f1;
+    and.b32 %r6, %r5, 0x7fffffff;
+    setp.gt.u32 %p2, %r6, 0x7f800000;
+    shr.u32 %r7, %r5, 16;
+    and.b32 %r7, %r7, 1;
+    add.u32 %r8, %r7, 0x7fff;
+    add.u32 %r8, %r5, %r8;
+    and.b32 %r8, %r8, 0xffff0000;
+    or.b32 %r9, %r5, 0x00400000;
+    and.b32 %r9, %r9, 0xffff0000;
+    selp.b32 %r10, %r9, %r8, %p2;
+    mov.b32 %f2, %r10;
+    st.global.f32 [%rd10], %f2;
+    add.u64 %rd6, %rd6, %rd7;
+    bra L_vec_round_bf16_loop;
+
+L_vec_round_bf16_done:
+    ret;
+}
+
+.visible .entry vec_round_fp16_f32(
+    .param .u64 param_x,
+    .param .u64 param_out,
+    .param .u64 param_n
+)
+{
+    .reg .pred %p<2>;
+    .reg .b16 %h<2>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<13>;
+    .reg .f32 %f<3>;
+
+    ld.param.u64 %rd1, [param_x];
+    ld.param.u64 %rd2, [param_out];
+    ld.param.u64 %rd3, [param_n];
+
+    cvta.to.global.u64 %rd4, %rd1;
+    cvta.to.global.u64 %rd5, %rd2;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    cvt.u64.u32 %rd6, %r4;
+
+    mov.u32 %r1, %nctaid.x;
+    mul.wide.u32 %rd7, %r1, %r2;
+
+L_vec_round_fp16_loop:
+    setp.ge.u64 %p1, %rd6, %rd3;
+    @%p1 bra L_vec_round_fp16_done;
+    shl.b64 %rd8, %rd6, 2;
+    add.u64 %rd9, %rd4, %rd8;
+    add.u64 %rd10, %rd5, %rd8;
+    ld.global.f32 %f1, [%rd9];
+    cvt.rn.f16.f32 %h1, %f1;
+    cvt.f32.f16 %f2, %h1;
+    st.global.f32 [%rd10], %f2;
+    add.u64 %rd6, %rd6, %rd7;
+    bra L_vec_round_fp16_loop;
+
+L_vec_round_fp16_done:
+    ret;
+}
+
+.visible .entry unscale_check_finite_f32(
+    .param .u64 param_g,
+    .param .u64 param_bad_flag,
+    .param .u64 param_n,
+    .param .f32 param_inv_scale
+)
+{
+    .reg .pred %p<3>;
+    .reg .b32 %r<7>;
+    .reg .b64 %rd<12>;
+    .reg .f32 %f<3>;
+
+    ld.param.u64 %rd1, [param_g];
+    ld.param.u64 %rd2, [param_bad_flag];
+    ld.param.u64 %rd3, [param_n];
+    ld.param.f32 %f0, [param_inv_scale];
+
+    cvta.to.global.u64 %rd4, %rd1;
+    cvta.to.global.u64 %rd5, %rd2;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    cvt.u64.u32 %rd6, %r4;
+
+    mov.u32 %r1, %nctaid.x;
+    mul.wide.u32 %rd7, %r1, %r2;
+
+L_unscale_chk_loop:
+    setp.ge.u64 %p1, %rd6, %rd3;
+    @%p1 bra L_unscale_chk_done;
+    shl.b64 %rd8, %rd6, 2;
+    add.u64 %rd9, %rd4, %rd8;
+    ld.global.f32 %f1, [%rd9];
+    mul.rn.f32 %f2, %f1, %f0;
+    st.global.f32 [%rd9], %f2;
+    mov.b32 %r5, %f2;
+    and.b32 %r6, %r5, 0x7f800000;
+    setp.eq.u32 %p2, %r6, 0x7f800000;
+    @%p2 st.global.f32 [%rd5], 0f3F800000;
+    add.u64 %rd6, %rd6, %rd7;
+    bra L_unscale_chk_loop;
+
+L_unscale_chk_done:
+    ret;
+}
+
+.visible .entry permute_0213_f32(
+    .param .u64 param_src,
+    .param .u64 param_dst,
+    .param .u64 param_d0,
+    .param .u64 param_d1,
+    .param .u64 param_d2,
+    .param .u64 param_d3
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<23>;
+    .reg .f32 %f<2>;
+
+    ld.param.u64 %rd1, [param_src];
+    ld.param.u64 %rd2, [param_dst];
+    ld.param.u64 %rd3, [param_d0];
+    ld.param.u64 %rd4, [param_d1];
+    ld.param.u64 %rd5, [param_d2];
+    ld.param.u64 %rd6, [param_d3];
+
+    cvta.to.global.u64 %rd7, %rd1;
+    cvta.to.global.u64 %rd8, %rd2;
+
+    mul.lo.u64 %rd9, %rd3, %rd4;
+    mul.lo.u64 %rd9, %rd9, %rd5;
+    mul.lo.u64 %rd9, %rd9, %rd6;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    cvt.u64.u32 %rd10, %r4;
+
+    mov.u32 %r1, %nctaid.x;
+    mul.wide.u32 %rd11, %r1, %r2;
+
+L_perm0213_loop:
+    setp.ge.u64 %p1, %rd10, %rd9;
+    @%p1 bra L_perm0213_done;
+    rem.u64 %rd12, %rd10, %rd6;
+    div.u64 %rd13, %rd10, %rd6;
+    rem.u64 %rd14, %rd13, %rd4;
+    div.u64 %rd15, %rd13, %rd4;
+    rem.u64 %rd16, %rd15, %rd5;
+    div.u64 %rd17, %rd15, %rd5;
+
+    mad.lo.u64 %rd18, %rd17, %rd4, %rd14;
+    mad.lo.u64 %rd18, %rd18, %rd5, %rd16;
+    mad.lo.u64 %rd18, %rd18, %rd6, %rd12;
+
+    shl.b64 %rd19, %rd18, 2;
+    shl.b64 %rd20, %rd10, 2;
+    add.u64 %rd21, %rd7, %rd19;
+    add.u64 %rd22, %rd8, %rd20;
+    ld.global.f32 %f1, [%rd21];
+    st.global.f32 [%rd22], %f1;
+    add.u64 %rd10, %rd10, %rd11;
+    bra L_perm0213_loop;
+
+L_perm0213_done:
+    ret;
+}
+
+.visible .entry submatrix_cols_copy_f32(
+    .param .u64 param_src,
+    .param .u64 param_dst,
+    .param .u64 param_rows,
+    .param .u64 param_src_cols,
+    .param .u64 param_src_off,
+    .param .u64 param_dst_cols,
+    .param .u64 param_dst_off,
+    .param .u64 param_copy_cols
+)
+{
+    .reg .pred %p<2>;
+    .reg .b32 %r<5>;
+    .reg .b64 %rd<23>;
+    .reg .f32 %f<2>;
+
+    ld.param.u64 %rd1, [param_src];
+    ld.param.u64 %rd2, [param_dst];
+    ld.param.u64 %rd3, [param_rows];
+    ld.param.u64 %rd4, [param_src_cols];
+    ld.param.u64 %rd5, [param_src_off];
+    ld.param.u64 %rd6, [param_dst_cols];
+    ld.param.u64 %rd7, [param_dst_off];
+    ld.param.u64 %rd8, [param_copy_cols];
+
+    cvta.to.global.u64 %rd9, %rd1;
+    cvta.to.global.u64 %rd10, %rd2;
+    mul.lo.u64 %rd11, %rd3, %rd8;
+
+    mov.u32 %r1, %ctaid.x;
+    mov.u32 %r2, %ntid.x;
+    mov.u32 %r3, %tid.x;
+    mad.lo.u32 %r4, %r1, %r2, %r3;
+    cvt.u64.u32 %rd12, %r4;
+
+    mov.u32 %r1, %nctaid.x;
+    mul.wide.u32 %rd13, %r1, %r2;
+
+L_subcols_loop:
+    setp.ge.u64 %p1, %rd12, %rd11;
+    @%p1 bra L_subcols_done;
+    div.u64 %rd14, %rd12, %rd8;
+    rem.u64 %rd15, %rd12, %rd8;
+    add.u64 %rd16, %rd5, %rd15;
+    add.u64 %rd17, %rd7, %rd15;
+    mad.lo.u64 %rd18, %rd14, %rd4, %rd16;
+    mad.lo.u64 %rd19, %rd14, %rd6, %rd17;
+    shl.b64 %rd18, %rd18, 2;
+    shl.b64 %rd19, %rd19, 2;
+    add.u64 %rd20, %rd9, %rd18;
+    add.u64 %rd21, %rd10, %rd19;
+    ld.global.f32 %f1, [%rd20];
+    st.global.f32 [%rd21], %f1;
+    add.u64 %rd12, %rd12, %rd13;
+    bra L_subcols_loop;
+
+L_subcols_done:
+    ret;
+}
 "#
 
 /// Kernel symbol names inside `PTX_MODULE`.
@@ -3659,3 +4075,11 @@ pub const KERNEL_MATMUL_TN_F64: str = "matmul_tn_f64"
 pub const KERNEL_MATMUL_TN_F32: str = "matmul_tn_f32"
 pub const KERNEL_MATMUL_BIAS_RELU_F64: str = "matmul_bias_relu_f64"
 pub const KERNEL_MATMUL_BIAS_RELU_F32: str = "matmul_bias_relu_f32"
+pub const KERNEL_VEC_SCALE_F32: str = "vec_scale_f32"
+pub const KERNEL_VEC_SIGMOID_F32: str = "vec_sigmoid_f32"
+pub const KERNEL_VEC_SIGMOID_BWD_F32: str = "vec_sigmoid_bwd_f32"
+pub const KERNEL_VEC_ROUND_BF16_F32: str = "vec_round_bf16_f32"
+pub const KERNEL_VEC_ROUND_FP16_F32: str = "vec_round_fp16_f32"
+pub const KERNEL_UNSCALE_CHECK_FINITE_F32: str = "unscale_check_finite_f32"
+pub const KERNEL_PERMUTE_0213_F32: str = "permute_0213_f32"
+pub const KERNEL_SUBMATRIX_COLS_COPY_F32: str = "submatrix_cols_copy_f32"

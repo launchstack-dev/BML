@@ -72,6 +72,51 @@ test "SvmClassifier RBF, Polynomial and Sigmoid kernels" {
     assert sig_fit.score(x_sig, y_sig)? == 1.0
 }
 
+test "SvmClassifier LRU kernel cache eviction parity and Platt calibrated predict_proba" {
+    let rng = bml.core.SplitMix64.new(9001)
+    let n: u64 = 40
+    let p: u64 = 3
+    let xv = std.Vec.with_capacity<f64>(n * p)
+    let yv = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let label = if i < 20 { 0.0 } else { 1.0 }
+        let center = if i < 20 { -1.1 } else { 1.1 }
+        xv.push(center + (rng.next_f64() * 1.4 - 0.7))
+        xv.push(center * 0.8 + (rng.next_f64() * 1.4 - 0.7))
+        xv.push(rng.next_f64() * 2.0 - 1.0)
+        yv.push(label)
+    }
+    let x = bml.array.Array.from_vec_f64(n, p, move xv)?
+    let y = bml.array.Vector.from_vec_f64(move yv)
+
+    // Small 3-row LRU cache (forcing frequent row evictions on n=40) must match full 256-row cache bit-for-bit.
+    let fit_small = (SvmClassifier { C: 2.0, kernel: .Rbf { gamma: 0.6 }, cache_rows: 3, tol: 1e-5 }).fit(x, y)?
+    let fit_full = (SvmClassifier { C: 2.0, kernel: .Rbf { gamma: 0.6 }, cache_rows: 256, tol: 1e-5 }).fit(x, y)?
+    assert fit_small.n_support_vectors() == fit_full.n_support_vectors()
+    assert std.f64.to_bits(fit_small.intercept()) == std.f64.to_bits(fit_full.intercept())
+    let d1 = fit_small.decision_function(x)?
+    let d2 = fit_full.decision_function(x)?
+    let p1 = fit_small.predict_proba(x)?
+    let p2 = fit_full.predict_proba(x)?
+    assert p1.shape() == (n, 2)
+    for i in 0..n {
+        assert std.f64.to_bits(d1.get(i)?) == std.f64.to_bits(d2.get(i)?)
+        let pr0 = p1.get(i, 0)?
+        let pr1 = p1.get(i, 1)?
+        assert std.f64.to_bits(pr0) == std.f64.to_bits(p2.get(i, 0)?)
+        assert std.f64.to_bits(pr1) == std.f64.to_bits(p2.get(i, 1)?)
+        assert pr0 >= 0.0 && pr0 <= 1.0 && pr1 >= 0.0 && pr1 <= 1.0
+        assert (pr0 + pr1 - 1.0).abs() < 1e-12
+    }
+    let (pa, pb) = fit_full.platt_params()
+    assert pa < 0.0 && pa.is_finite() && pb.is_finite()
+
+    let q_modes = bml.array.Array.from_f64(2, 3, [-1.1, -0.88, 0.0, 1.1, 0.88, 0.0])?
+    let pq = fit_full.predict_proba(q_modes)?
+    assert pq.get(0, 0)? > 0.85
+    assert pq.get(1, 1)? > 0.85
+}
+
 test "SvmClassifier validation and error paths" {
     let x = bml.array.Array.from_f64(4, 2, [-1.0, 0.0, -2.0, 0.0, 1.0, 0.0, 2.0, 0.0])?
     let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
@@ -84,6 +129,15 @@ test "SvmClassifier validation and error paths" {
         err => fail err,
     }
     assert bad_c
+
+    let bad_cache = try {
+        let _ = (SvmClassifier { cache_rows: 0 }).fit(x, y)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 30 } => true,
+        err => fail err,
+    }
+    assert bad_cache
 
     let bad_gamma = try {
         let _ = (SvmClassifier { kernel: .Rbf { gamma: -0.5 } }).fit(x, y)?
@@ -132,8 +186,8 @@ test "SvmClassifier validation and error paths" {
     assert dim_err
 }
 
-test "SvmRegressor fits linear target and validates configuration" {
-    // y = 3.0 * x0 - 2.0 * x1 + 1.5
+test "SvmRegressor kernelized dual coordinate descent fits Linear, RBF, and Polynomial targets" {
+    // 1. Linear target: y = 3.0 * x0 - 2.0 * x1 + 1.5
     let x = bml.array.Array.from_f64(8, 2, [
         -2.0,  1.0,
         -1.0, -1.0,
@@ -155,21 +209,58 @@ test "SvmRegressor fits linear target and validates configuration" {
          7.0,
     ])
     let fit = (SvmRegressor { C: 5.0, epsilon: 0.05, max_iter: 3000, eta0: 0.05, tol: 1e-8 }).fit(x, y)?
-    assert fit.score(x, y)? > 0.99
+    assert fit.score(x, y)? > 0.999
     let coef = fit.coefficients()
-    assert (coef.get(0)? - 3.0).abs() < 0.15
-    assert (coef.get(1)? + 2.0).abs() < 0.15
-    assert (fit.intercept() - 1.5).abs() < 0.15
+    assert (coef.get(0)? - 3.0).abs() < 0.05
+    assert (coef.get(1)? + 2.0).abs() < 0.05
+    assert (fit.intercept() - 1.5).abs() < 0.05
     assert fit.n_iter() > 0
 
-    let bad_kernel = try {
-        let _ = (SvmRegressor { kernel: .Rbf { gamma: 1.0 } }).fit(x, y)?
-        false
-    } catch {
-        bml.core.Error.InvalidConfig { code: _ } => true,
-        err => fail err,
+    // 2. Non-linear sine wave via RBF SVR + LRU cache eviction parity (cache_rows=3 vs 256)
+    let n_sin: u64 = 25
+    let xs_vec = std.Vec.with_capacity<f64>(n_sin)
+    let ys_vec = std.Vec.with_capacity<f64>(n_sin)
+    for i in 0..n_sin {
+        let t = -3.0 + 6.0 * (i.to_f64() / (n_sin - 1).to_f64())
+        xs_vec.push(t)
+        ys_vec.push(t.sin())
     }
-    assert bad_kernel
+    let x_sin = bml.array.Array.from_vec_f64(n_sin, 1, move xs_vec)?
+    let y_sin = bml.array.Vector.from_vec_f64(move ys_vec)
+
+    let rbf_svr_small = (SvmRegressor {
+        C: 10.0
+        epsilon: 0.02
+        kernel: .Rbf { gamma: 0.8 }
+        tol: 1e-6
+        cache_rows: 3
+    }).fit(x_sin, y_sin)?
+    let rbf_svr_full = (SvmRegressor {
+        C: 10.0
+        epsilon: 0.02
+        kernel: .Rbf { gamma: 0.8 }
+        tol: 1e-6
+        cache_rows: 256
+    }).fit(x_sin, y_sin)?
+    assert rbf_svr_full.score(x_sin, y_sin)? > 0.99
+    assert rbf_svr_full.n_support_vectors() > 0
+    assert rbf_svr_full.coefficients().len() == 0
+    let p_small = rbf_svr_small.predict(x_sin)?
+    let p_full = rbf_svr_full.predict(x_sin)?
+    for i in 0..n_sin {
+        assert std.f64.to_bits(p_small.get(i)?) == std.f64.to_bits(p_full.get(i)?)
+    }
+
+    // 3. Quadratic parabola y = x^2 - 1.0 via degree-2 Polynomial SVR
+    let x_quad = bml.array.Array.from_f64(9, 1, [-2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0])?
+    let y_quad = bml.array.Vector.from_f64([3.0, 1.25, 0.0, -0.75, -1.0, -0.75, 0.0, 1.25, 3.0])
+    let poly_svr = (SvmRegressor {
+        C: 10.0
+        epsilon: 0.02
+        kernel: .Polynomial { degree: 2, coef0: 1.0, gamma: 0.5 }
+        tol: 1e-6
+    }).fit(x_quad, y_quad)?
+    assert poly_svr.score(x_quad, y_quad)? > 0.995
 
     let bad_eps = try {
         let _ = (SvmRegressor { epsilon: -0.1 }).fit(x, y)?

@@ -89,3 +89,66 @@ test "image codecs reject corrupted bytes and invalid JPEG quality" {
     }
     assert bad_q
 }
+
+test "TGA and TIFF lossless decoding via decode_image and decode_image_rgb" {
+    let rgba_pixels: Vec<u8> = [
+        255u8, 0u8, 0u8, 128u8,    0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 64u8,     20u8, 40u8, 60u8, 200u8,
+    ]
+    let rgb_pixels: Vec<u8> = [
+        255u8, 0u8, 0u8,    0u8, 255u8, 0u8,
+        0u8, 0u8, 255u8,    20u8, 40u8, 60u8,
+    ]
+    let src_rgba = image.Image { w: 2u32, h: 2u32, pixels: rgba_pixels.clone() }
+    let opaque_pixels: Vec<u8> = [
+        255u8, 0u8, 0u8, 255u8,    0u8, 255u8, 0u8, 255u8,
+        0u8, 0u8, 255u8, 255u8,    20u8, 40u8, 60u8, 255u8,
+    ]
+    let src_opaque = image.Image { w: 2u32, h: 2u32, pixels: opaque_pixels }
+
+    // TGA RGBA uncompressed round-trip via decode_image (4ch) and decode_image_rgb (3ch).
+    let tga_rgba = try {
+        image.tga_encode(src_rgba, image.TgaEncodeOptions {})?
+    } catch {
+        e => fail map_image_err(e)
+    }
+    let dec_tga_a = decode_image(tga_rgba.clone())?
+    assert dec_tga_a.shape() == (4, 2, 2)
+    assert dec_tga_a.to_u8_hwc() == rgba_pixels
+    let dec_tga_rgb = decode_image_rgb(tga_rgba)?
+    assert dec_tga_rgb.shape() == (3, 2, 2)
+    assert dec_tga_rgb.to_u8_hwc() == rgb_pixels
+
+    // TGA opaque RLE round-trip yields 3-channel RGB tensor.
+    let tga_rle = try {
+        image.tga_encode(src_opaque, image.TgaEncodeOptions { color: .Rgb, compression: .Rle, origin: .TopLeft })?
+    } catch {
+        e => fail map_image_err(e)
+    }
+    let dec_tga_rle = decode_image(tga_rle)?
+    assert dec_tga_rle.shape() == (3, 2, 2)
+    assert dec_tga_rle.to_u8_hwc() == rgb_pixels
+
+    // TIFF RGBA round-trip via decode_image (4ch) and decode_image_rgb (3ch).
+    let tiff_rgba = try {
+        image.tiff_encode(src_rgba, .Rgba, image.TiffEncodeOptions {})?
+    } catch {
+        e => fail map_image_err(e)
+    }
+    let dec_tiff_a = decode_image(tiff_rgba.clone())?
+    assert dec_tiff_a.shape() == (4, 2, 2)
+    assert dec_tiff_a.to_u8_hwc() == rgba_pixels
+    let dec_tiff_rgb = decode_image_rgb(tiff_rgba)?
+    assert dec_tiff_rgb.shape() == (3, 2, 2)
+    assert dec_tiff_rgb.to_u8_hwc() == rgb_pixels
+
+    // TIFF opaque RGB round-trip yields 3-channel RGB tensor.
+    let tiff_rgb = try {
+        image.tiff_encode(src_opaque, .Rgb, image.TiffEncodeOptions {})?
+    } catch {
+        e => fail map_image_err(e)
+    }
+    let dec_tiff_o = decode_image(tiff_rgb)?
+    assert dec_tiff_o.shape() == (3, 2, 2)
+    assert dec_tiff_o.to_u8_hwc() == rgb_pixels
+}

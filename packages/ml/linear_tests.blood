@@ -230,3 +230,73 @@ test "FittedLinear predict and score errors" {
     }
     assert score_dim
 }
+
+test "Ridge dual p > n high-dimensional solver matches primal normal equations to 1e-12" {
+    let rng = bml.core.SplitMix64.new(2026)
+    let n: u64 = 24
+    let p: u64 = 96
+    let xv = std.Vec.with_capacity<f64>(n * p)
+    for _ in 0..(n * p) {
+        xv.push(rng.next_f64() * 4.0 - 2.0)
+    }
+    let yv = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        yv.push(1.75 + 0.5 * xv[i * p + 0] - 1.2 * xv[i * p + 7] + 0.8 * xv[i * p + 41] + (rng.next_f64() - 0.5) * 0.1)
+    }
+    let x = bml.array.Array.from_f64(n, p, xv.clone())?
+    let y = bml.array.Vector.from_f64(yv.clone())
+
+    // Verify centered fit_intercept=true normal equations: (X_c^T X_c + alpha I_p) w == X_c^T y_c
+    let alpha = 2.5
+    let fit = (Ridge { alpha, fit_intercept: true }).fit(x, y)?
+    let w = fit.coefficients()
+    assert w.len() == p
+
+    let xbar = std.Vec.filled<f64>(p, 0.0)
+    let ybar = y.mean()?
+    for i in 0..n {
+        for j in 0..p {
+            xbar[j] += xv[i * p + j] / n.to_f64()
+        }
+    }
+    let xw_c = std.Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let acc: f64 = 0.0
+        for j in 0..p {
+            acc += (xv[i * p + j] - xbar[j]) * w.get(j)?
+        }
+        xw_c[i] = acc
+    }
+    for j in 0..p {
+        let lhs: f64 = alpha * w.get(j)?
+        let rhs: f64 = 0.0
+        for i in 0..n {
+            let xij = xv[i * p + j] - xbar[j]
+            lhs += xij * xw_c[i]
+            rhs += xij * (yv[i] - ybar)
+        }
+        assert (lhs - rhs).abs() < 1e-11
+    }
+
+    // Also verify fit_intercept=false normal equations: (X^T X + alpha I_p) w == X^T y
+    let fit_no_int = (Ridge { alpha: 0.75, fit_intercept: false }).fit(x, y)?
+    assert fit_no_int.intercept() == 0.0
+    let w0 = fit_no_int.coefficients()
+    let xw0 = std.Vec.filled<f64>(n, 0.0)
+    for i in 0..n {
+        let acc: f64 = 0.0
+        for j in 0..p {
+            acc += xv[i * p + j] * w0.get(j)?
+        }
+        xw0[i] = acc
+    }
+    for j in 0..p {
+        let lhs: f64 = 0.75 * w0.get(j)?
+        let rhs: f64 = 0.0
+        for i in 0..n {
+            lhs += xv[i * p + j] * xw0[i]
+            rhs += xv[i * p + j] * yv[i]
+        }
+        assert (lhs - rhs).abs() < 1e-11
+    }
+}

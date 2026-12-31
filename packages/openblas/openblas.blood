@@ -1,0 +1,447 @@
+namespace bml.openblas
+
+// Opt-in runtime-`dlopen("libopenblas.so.0")` `blas.Blas` provider with zero
+// compile-time OpenBLAS headers, zero `-lopenblas` link flags (`DT_NEEDED`
+// never includes `libopenblas.so`), and transparent automatic fallback to
+// pure-Blood `bml.array.SimdBlas` when `BML_OPENBLAS_DISABLE=1` is set or
+// `libopenblas.so.0` is unavailable on the host.
+
+/// Raw runtime-`dlopen` C shim bindings (sealed with `priv fn` so external
+/// packages cannot pass unvalidated raw slice lengths).
+pub shareable extern service Sys {
+    priv fn is_available() -> i32 = "bml_openblas_is_available";
+    priv fn probe_path(lib_path: std.ffi.CStr) -> i32 = "bml_openblas_probe_path";
+
+    priv fn sdot(
+        n: u64,
+        x: [f32],
+        incx: u64,
+        y: [f32],
+        incy: u64,
+        mut out: f32,
+    ) -> i32 = "bml_openblas_sdot";
+
+    priv fn ddot(
+        n: u64,
+        x: [f64],
+        incx: u64,
+        y: [f64],
+        incy: u64,
+        mut out: f64,
+    ) -> i32 = "bml_openblas_ddot";
+
+    priv fn saxpy(
+        n: u64,
+        alpha: f32,
+        x: [f32],
+        incx: u64,
+        mut y: [f32],
+        incy: u64,
+    ) -> i32 = "bml_openblas_saxpy";
+
+    priv fn daxpy(
+        n: u64,
+        alpha: f64,
+        x: [f64],
+        incx: u64,
+        mut y: [f64],
+        incy: u64,
+    ) -> i32 = "bml_openblas_daxpy";
+
+    priv fn sscal(
+        n: u64,
+        alpha: f32,
+        mut x: [f32],
+        incx: u64,
+    ) -> i32 = "bml_openblas_sscal";
+
+    priv fn dscal(
+        n: u64,
+        alpha: f64,
+        mut x: [f64],
+        incx: u64,
+    ) -> i32 = "bml_openblas_dscal";
+
+    priv fn snrm2(
+        n: u64,
+        x: [f32],
+        incx: u64,
+        mut out: f32,
+    ) -> i32 = "bml_openblas_snrm2";
+
+    priv fn dnrm2(
+        n: u64,
+        x: [f64],
+        incx: u64,
+        mut out: f64,
+    ) -> i32 = "bml_openblas_dnrm2";
+
+    priv fn sgemv(
+        trans_flag: i32,
+        m: u64,
+        n: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        x: [f32],
+        incx: u64,
+        beta: f32,
+        mut y: [f32],
+        incy: u64,
+    ) -> i32 = "bml_openblas_sgemv";
+
+    priv fn dgemv(
+        trans_flag: i32,
+        m: u64,
+        n: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        x: [f64],
+        incx: u64,
+        beta: f64,
+        mut y: [f64],
+        incy: u64,
+    ) -> i32 = "bml_openblas_dgemv";
+
+    priv fn sgemm(
+        trans_a_flag: i32,
+        trans_b_flag: i32,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        b: [f32],
+        ldb: u64,
+        beta: f32,
+        mut c: [f32],
+        ldc: u64,
+    ) -> i32 = "bml_openblas_sgemm";
+
+    priv fn dgemm(
+        trans_a_flag: i32,
+        trans_b_flag: i32,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        b: [f64],
+        ldb: u64,
+        beta: f64,
+        mut c: [f64],
+        ldc: u64,
+    ) -> i32 = "bml_openblas_dgemm";
+}
+
+priv fn trans_to_flag(t: blas.Transpose) -> i32 {
+    match t {
+        .NoTrans => 0i32,
+        .Trans => 1i32,
+    }
+}
+
+/// Returns `true` when `libopenblas.so.0` was loaded dynamically via `dlopen`
+/// with all LP64 CBLAS symbols resolved and `BML_OPENBLAS_DISABLE` is not set.
+pub fn openblas_available() -> bool needs { Sys } {
+    Sys.is_available() == 1i32
+}
+
+/// Probes a specific shared library path via `dlopen` + symbol verification,
+/// closing the temporary handle immediately without mutating global state.
+pub fn probe_openblas_path(lib_path: std.ffi.CStr) -> bool needs { Sys } {
+    Sys.probe_path(lib_path) == 1i32
+}
+
+/// Official `blas.Blas` provider backed by runtime-`dlopen("libopenblas.so.0")`
+/// LP64 CBLAS (`cblas_dgemm`, `cblas_sgemm`, `cblas_dgemv`, `cblas_sgemv`,
+/// `cblas_ddot`, `cblas_sdot`, `cblas_dnrm2`, `cblas_snrm2`, `cblas_daxpy`,
+/// `cblas_saxpy`, `cblas_dscal`, `cblas_sscal`), falling back transparently to
+/// pure-Blood `bml.array.SimdBlas` when `BML_OPENBLAS_DISABLE=1` or OpenBLAS is
+/// absent.
+pub layer OpenBlas: blas.Blas needs { Sys } {
+    fn sdot(n: u64, x: [f32], incx: u64, y: [f32], incy: u64) -> f32 fails { blas.Error } {
+        blas.validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        if n == 0u64 { return 0.0f32 }
+        let out: f32 = 0.0f32
+        let rc = Sys.sdot(n, x, incx, y, incy, mut out)
+        if rc == 0i32 {
+            return out
+        }
+        provide { bml.array.SimdBlas } {
+            blas.Blas.sdot(n, x, incx, y, incy)?
+        }
+    }
+
+    fn ddot(n: u64, x: [f64], incx: u64, y: [f64], incy: u64) -> f64 fails { blas.Error } {
+        blas.validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        if n == 0u64 { return 0.0f64 }
+        let out: f64 = 0.0f64
+        let rc = Sys.ddot(n, x, incx, y, incy, mut out)
+        if rc == 0i32 {
+            return out
+        }
+        provide { bml.array.SimdBlas } {
+            blas.Blas.ddot(n, x, incx, y, incy)?
+        }
+    }
+
+    fn saxpy(n: u64, alpha: f32, x: [f32], incx: u64, mut y: [f32], incy: u64) fails { blas.Error } {
+        blas.validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        if n == 0u64 || alpha == 0.0f32 { return }
+        let rc = Sys.saxpy(n, alpha, x, incx, mut y, incy)
+        if rc == 0i32 {
+            return
+        }
+        provide { bml.array.SimdBlas } {
+            blas.Blas.saxpy(n, alpha, x, incx, mut y, incy)?
+        }
+    }
+
+    fn daxpy(n: u64, alpha: f64, x: [f64], incx: u64, mut y: [f64], incy: u64) fails { blas.Error } {
+        blas.validate_binary_vec(n, incx, x.len(), incy, y.len())?
+        if n == 0u64 || alpha == 0.0f64 { return }
+        let rc = Sys.daxpy(n, alpha, x, incx, mut y, incy)
+        if rc == 0i32 {
+            return
+        }
+        provide { bml.array.SimdBlas } {
+            blas.Blas.daxpy(n, alpha, x, incx, mut y, incy)?
+        }
+    }
+
+    fn sscal(n: u64, alpha: f32, mut x: [f32], incx: u64) fails { blas.Error } {
+        blas.validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 || alpha == 1.0f32 { return }
+        if alpha == 0.0f32 {
+            provide { bml.array.SimdBlas } {
+                blas.Blas.sscal(n, alpha, mut x, incx)?
+            }
+            return
+        }
+        let rc = Sys.sscal(n, alpha, mut x, incx)
+        if rc == 0i32 {
+            return
+        }
+        provide { bml.array.SimdBlas } {
+            blas.Blas.sscal(n, alpha, mut x, incx)?
+        }
+    }
+
+    fn dscal(n: u64, alpha: f64, mut x: [f64], incx: u64) fails { blas.Error } {
+        blas.validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 || alpha == 1.0f64 { return }
+        if alpha == 0.0f64 {
+            provide { bml.array.SimdBlas } {
+                blas.Blas.dscal(n, alpha, mut x, incx)?
+            }
+            return
+        }
+        let rc = Sys.dscal(n, alpha, mut x, incx)
+        if rc == 0i32 {
+            return
+        }
+        provide { bml.array.SimdBlas } {
+            blas.Blas.dscal(n, alpha, mut x, incx)?
+        }
+    }
+
+    fn snrm2(n: u64, x: [f32], incx: u64) -> f32 fails { blas.Error } {
+        blas.validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 { return 0.0f32 }
+        let out: f32 = 0.0f32
+        let rc = Sys.snrm2(n, x, incx, mut out)
+        if rc == 0i32 && out.is_finite() {
+            return out
+        }
+        provide { bml.array.SimdBlas } {
+            blas.Blas.snrm2(n, x, incx)?
+        }
+    }
+
+    fn dnrm2(n: u64, x: [f64], incx: u64) -> f64 fails { blas.Error } {
+        blas.validate_unary_vec(n, incx, x.len())?
+        if n == 0u64 { return 0.0f64 }
+        let out: f64 = 0.0f64
+        let rc = Sys.dnrm2(n, x, incx, mut out)
+        if rc == 0i32 && out.is_finite() {
+            return out
+        }
+        provide { bml.array.SimdBlas } {
+            blas.Blas.dnrm2(n, x, incx)?
+        }
+    }
+
+    fn sgemv(
+        trans: blas.Transpose,
+        m: u64,
+        n: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        x: [f32],
+        incx: u64,
+        beta: f32,
+        mut y: [f32],
+        incy: u64,
+    ) fails { blas.Error } {
+        blas.validate_gemv(trans, m, n, lda, a.len(), incx, x.len(), incy, y.len())?
+        let (len_x, len_y) = blas.gemv_lens(trans, m, n)
+        if len_y == 0u64 { return }
+        if beta == 0.0f32 {
+            blas.scale_or_zero_vec_f32(len_y, 0.0f32, mut y, incy)?
+        }
+        if alpha == 0.0f32 || len_x == 0u64 {
+            if beta != 0.0f32 {
+                blas.scale_or_zero_vec_f32(len_y, beta, mut y, incy)?
+            }
+            return
+        }
+        let eff_beta = if beta == 0.0f32 { 0.0f32 } else { beta }
+        let rc = Sys.sgemv(trans_to_flag(trans), m, n, alpha, a, lda, x, incx, eff_beta, mut y, incy)
+        if rc == 0i32 {
+            return
+        }
+        provide { bml.array.SimdBlas } {
+            blas.Blas.sgemv(trans, m, n, alpha, a, lda, x, incx, eff_beta, mut y, incy)?
+        }
+    }
+
+    fn dgemv(
+        trans: blas.Transpose,
+        m: u64,
+        n: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        x: [f64],
+        incx: u64,
+        beta: f64,
+        mut y: [f64],
+        incy: u64,
+    ) fails { blas.Error } {
+        blas.validate_gemv(trans, m, n, lda, a.len(), incx, x.len(), incy, y.len())?
+        let (len_x, len_y) = blas.gemv_lens(trans, m, n)
+        if len_y == 0u64 { return }
+        if beta == 0.0f64 {
+            blas.scale_or_zero_vec_f64(len_y, 0.0f64, mut y, incy)?
+        }
+        if alpha == 0.0f64 || len_x == 0u64 {
+            if beta != 0.0f64 {
+                blas.scale_or_zero_vec_f64(len_y, beta, mut y, incy)?
+            }
+            return
+        }
+        let eff_beta = if beta == 0.0f64 { 0.0f64 } else { beta }
+        let rc = Sys.dgemv(trans_to_flag(trans), m, n, alpha, a, lda, x, incx, eff_beta, mut y, incy)
+        if rc == 0i32 {
+            return
+        }
+        provide { bml.array.SimdBlas } {
+            blas.Blas.dgemv(trans, m, n, alpha, a, lda, x, incx, eff_beta, mut y, incy)?
+        }
+    }
+
+    fn sgemm(
+        trans_a: blas.Transpose,
+        trans_b: blas.Transpose,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f32,
+        a: [f32],
+        lda: u64,
+        b: [f32],
+        ldb: u64,
+        beta: f32,
+        mut c: [f32],
+        ldc: u64,
+    ) fails { blas.Error } {
+        blas.validate_gemm(trans_a, trans_b, m, n, k, lda, a.len(), ldb, b.len(), ldc, c.len())?
+        if m == 0u64 || n == 0u64 { return }
+        if beta == 0.0f32 {
+            blas.scale_or_zero_matrix_f32(m, n, 0.0f32, mut c, ldc)?
+        }
+        if alpha == 0.0f32 || k == 0u64 {
+            if beta != 0.0f32 {
+                blas.scale_or_zero_matrix_f32(m, n, beta, mut c, ldc)?
+            }
+            return
+        }
+        let eff_beta = if beta == 0.0f32 { 0.0f32 } else { beta }
+        let rc = Sys.sgemm(
+            trans_to_flag(trans_a),
+            trans_to_flag(trans_b),
+            m,
+            n,
+            k,
+            alpha,
+            a,
+            lda,
+            b,
+            ldb,
+            eff_beta,
+            mut c,
+            ldc,
+        )
+        if rc == 0i32 {
+            return
+        }
+        provide { bml.array.SimdBlas } {
+            blas.Blas.sgemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, eff_beta, mut c, ldc)?
+        }
+    }
+
+    fn dgemm(
+        trans_a: blas.Transpose,
+        trans_b: blas.Transpose,
+        m: u64,
+        n: u64,
+        k: u64,
+        alpha: f64,
+        a: [f64],
+        lda: u64,
+        b: [f64],
+        ldb: u64,
+        beta: f64,
+        mut c: [f64],
+        ldc: u64,
+    ) fails { blas.Error } {
+        blas.validate_gemm(trans_a, trans_b, m, n, k, lda, a.len(), ldb, b.len(), ldc, c.len())?
+        if m == 0u64 || n == 0u64 { return }
+        if beta == 0.0f64 {
+            blas.scale_or_zero_matrix_f64(m, n, 0.0f64, mut c, ldc)?
+        }
+        if alpha == 0.0f64 || k == 0u64 {
+            if beta != 0.0f64 {
+                blas.scale_or_zero_matrix_f64(m, n, beta, mut c, ldc)?
+            }
+            return
+        }
+        let eff_beta = if beta == 0.0f64 { 0.0f64 } else { beta }
+        let rc = Sys.dgemm(
+            trans_to_flag(trans_a),
+            trans_to_flag(trans_b),
+            m,
+            n,
+            k,
+            alpha,
+            a,
+            lda,
+            b,
+            ldb,
+            eff_beta,
+            mut c,
+            ldc,
+        )
+        if rc == 0i32 {
+            return
+        }
+        provide { bml.array.SimdBlas } {
+            blas.Blas.dgemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, eff_beta, mut c, ldc)?
+        }
+    }
+}

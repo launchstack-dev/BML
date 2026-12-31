@@ -1,0 +1,46 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "linalg/error_cholesky_indefinite",
+  "module": "linalg",
+  "upstream": {
+    "package": "numpy",
+    "version": "2.5.5",
+    "function": "numpy.linalg.cholesky"
+  },
+  "operation": "error_cholesky_indefinite",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          2.0,
+          3.0
+        ],
+        [
+          3.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "error",
+    "error_category": "Singular"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "cholesky([[2, 3], [3, 1]]) with det = -7 < 0 fails with Singular.",
+    "notes": "Adversarial indefinite symmetric matrix error cassette.",
+    "generated_on": "2026-12-30"
+  }
+}

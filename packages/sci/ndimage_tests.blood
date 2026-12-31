@@ -113,3 +113,173 @@ test "ndimage validates invalid parameters" {
     let bad_med = try { median_filter_2d(img, 3, 0, .Reflect)?; false } catch { bml.core.Error.InvalidConfig { code: 934 } => true, err => fail err }
     assert bad_med
 }
+
+test "ndimage uniform_filter_nd and gaussian_filter_nd work on 1D, 2D, 3D, and 4D NdArrays" {
+    // 1D uniform_filter_nd matches exact sliding mean
+    let v1 = bml.array.NdArray.from_f64([6], [1.0, 4.0, 9.0, 16.0, 25.0, 36.0])?
+    let u1 = uniform_filter_nd(v1, [3], .Constant { cval: 0.0 })?
+    assert u1.shape() == [6]
+    assert (u1.get([0])? - 5.0 / 3.0).abs() < 1e-14
+    assert (u1.get([1])? - 14.0 / 3.0).abs() < 1e-14
+    assert (u1.get([2])? - 29.0 / 3.0).abs() < 1e-14
+    assert (u1.get([5])? - 61.0 / 3.0).abs() < 1e-14
+
+    // 2D uniform_filter_nd matches uniform_filter_2d across modes
+    let a2 = bml.array.Array.from_f64(3, 4, [
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0,
+    ])?
+    let nd2 = bml.array.NdArray.from_array_2d(a2.clone())?
+    let u2_arr = uniform_filter_2d(a2, 2, 3, .Wrap)?
+    let u2_nd = uniform_filter_nd(nd2, [2, 3], .Wrap)?
+    let diff2 = u2_nd.to_f64_vec()
+    let ref2 = u2_arr.to_f64_vec()
+    for i in 0..ref2.len() {
+        assert (diff2[i] - ref2[i]).abs() < 1e-14
+    }
+
+    // 3D uniform_filter_nd (constant preservation + non-trivial 3x4x5 volume)
+    let vals3 = std.Vec.with_capacity<f64>(60)
+    for i in 0..60 { vals3.push((i + 1).to_f64()) }
+    let nd3 = bml.array.NdArray.from_vec_f64([3, 4, 5], move vals3)?
+    let u3 = uniform_filter_nd(nd3.clone(), [3, 2, 3], .Reflect)?
+    assert u3.shape() == [3, 4, 5]
+    // Interior linear ramp center [1, 2, 2]: average over z in [0,1,2] (mean 1), y in [1,2] (mean 1.5), x in [1,2,3] (mean 2)
+    // flat = 20*z + 5*y + x + 1 -> 20*1 + 5*1.5 + 2 + 1 = 30.5
+    assert (u3.get([1, 2, 2])? - 30.5).abs() < 1e-13
+
+    // 4D uniform_filter_nd preserves constant field and matches impulse response
+    let c4 = bml.array.NdArray.full([2, 3, 4, 5], 7.25)?
+    let u4 = uniform_filter_nd(c4, [2, 3, 2, 4], .Nearest)?
+    assert u4.shape() == [2, 3, 4, 5]
+    assert (u4.get([0, 0, 0, 0])? - 7.25).abs() < 1e-13
+    assert (u4.get([1, 2, 3, 4])? - 7.25).abs() < 1e-13
+
+    // 3D gaussian_filter_nd: separable 3D impulse equals product of 1D Gaussian impulses
+    let imp3 = bml.array.NdArray.zeros([5, 5, 5])?
+    imp3.set([2, 2, 2], 1.0)?
+    let g3 = gaussian_filter_nd(imp3, [1.0, 0.0, 1.0], 4.0, .Constant { cval: 0.0 })?
+    let p0 = 0.39894346935609776
+    let p1 = 0.24197144565660073
+    assert (g3.get([2, 2, 2])? - p0 * p0).abs() < 1e-14
+    assert (g3.get([2, 2, 1])? - p0 * p1).abs() < 1e-14
+    assert (g3.get([1, 2, 3])? - p1 * p1).abs() < 1e-14
+    assert g3.get([2, 1, 2])?.abs() < 1e-15
+}
+
+test "ndimage grey and binary morphology match SciPy 1.18.1 on even/odd 2D and 3D grids" {
+    let a = bml.array.NdArray.from_f64([3, 4], [
+        1.0, 2.0, 3.0, 4.0,
+        5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0,
+    ])?
+    let ge = grey_erosion_nd(a.clone(), [2, 2], .Reflect)?
+    assert ge.to_f64_vec() == [1.0, 1.0, 2.0, 3.0, 1.0, 1.0, 2.0, 3.0, 5.0, 5.0, 6.0, 7.0]
+    let gd = grey_dilation_nd(a, [2, 2], .Reflect)?
+    assert gd.to_f64_vec() == [6.0, 7.0, 8.0, 8.0, 10.0, 11.0, 12.0, 12.0, 10.0, 11.0, 12.0, 12.0]
+
+    let m = bml.array.NdArray.from_f64([4, 4], [
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 1.0, 0.0,
+        0.0, 1.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ])?
+    let be = binary_erosion_nd(m.clone(), [2, 2])?
+    assert be.to_f64_vec() == [
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ]
+    let bd = binary_dilation_nd(m.clone(), [2, 2])?
+    assert bd.to_f64_vec() == [
+        1.0, 1.0, 1.0, 0.0,
+        1.0, 1.0, 1.0, 0.0,
+        1.0, 1.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 0.0,
+    ]
+    let bo = binary_opening_nd(m.clone(), [2, 2])?
+    assert bo.to_f64_vec() == m.to_f64_vec()
+    let bc = binary_closing_nd(m.clone(), [2, 2])?
+    assert bc.to_f64_vec() == m.to_f64_vec()
+
+    // 3D binary opening removes isolated single-voxel speck while preserving 3x3x3 block
+    let vol = bml.array.NdArray.zeros([6, 6, 6])?
+    vol.set([0, 0, 0], 1.0)?
+    for z in 2..5 {
+        for y in 2..5 {
+            for x in 2..5 {
+                vol.set([z, y, x], 1.0)?
+            }
+        }
+    }
+    let opened3 = binary_opening_nd(vol, [3, 3, 3])?
+    assert opened3.get([0, 0, 0])? == 0.0
+    assert opened3.get([3, 3, 3])? == 1.0
+    assert opened3.get([2, 2, 2])? == 1.0
+    assert opened3.get([4, 4, 4])? == 1.0
+}
+
+test "ndimage exact O(N) Felzenszwalb-Huttenlocher EDT matches SciPy on 2D and 3D anisotropic grids" {
+    let m2_arr = bml.array.Array.from_f64(3, 4, [
+        1.0, 1.0, 1.0, 1.0,
+        1.0, 0.0, 1.0, 1.0,
+        1.0, 1.0, 1.0, 0.0,
+    ])?
+    let edt2_arr = distance_transform_edt_2d(m2_arr)?
+    let s2: f64 = 2.0
+    let expected2: Vec<f64> = [
+        s2.sqrt(), 1.0, s2.sqrt(), 2.0,
+        1.0,       0.0, 1.0,       1.0,
+        s2.sqrt(), 1.0, 1.0,       0.0,
+    ]
+    let got2 = edt2_arr.to_f64_vec()
+    for i in 0..expected2.len() {
+        assert (got2[i] - expected2[i]).abs() < 1e-14
+    }
+
+    // Anisotropic 2D sampling=(0.5, 2.0) and default isotropic sampling=.None
+    let m2_nd = bml.array.NdArray.from_array_2d(m2_arr)?
+    let edt2_iso_default = distance_transform_edt(m2_nd)?
+    let got2_def = edt2_iso_default.to_f64_vec()
+    for i in 0..expected2.len() {
+        assert (got2_def[i] - expected2[i]).abs() < 1e-14
+    }
+    let edt2_aniso = distance_transform_edt(m2_nd, .Some([0.5, 2.0]))?
+    let hyp: f64 = (0.25 + 4.0f64).sqrt()
+    let exp_aniso: Vec<f64> = [
+        hyp, 0.5, hyp, 1.0,
+        2.0, 0.0, 2.0, 0.5,
+        hyp, 0.5, 2.0, 0.0,
+    ]
+    let got_aniso = edt2_aniso.to_f64_vec()
+    for i in 0..exp_aniso.len() {
+        assert (got_aniso[i] - exp_aniso[i]).abs() < 1e-14
+    }
+
+    // 3D anisotropic grid verified against exact O(N^2) brute-force ground truth
+    let shape3: Vec<u64> = [4, 5, 6]
+    let sp3: Vec<f64> = [0.7, 1.3, 2.5]
+    let m3 = bml.array.NdArray.ones(shape3)?
+    let zeros3: Vec<(u64, u64, u64)> = [(0, 1, 2), (2, 3, 0), (3, 4, 5), (1, 0, 4)]
+    for pt in zeros3 {
+        m3.set([pt.0, pt.1, pt.2], 0.0)?
+    }
+    let edt3 = distance_transform_edt(m3, .Some(sp3))?
+    for z in 0..4 {
+        for y in 0..5 {
+            for x in 0..6 {
+                let best: f64 = std.f64.INFINITY
+                for pt in zeros3 {
+                    let dz = (z.to_i64() - pt.0.to_i64()).to_f64() * sp3[0]
+                    let dy = (y.to_i64() - pt.1.to_i64()).to_f64() * sp3[1]
+                    let dx = (x.to_i64() - pt.2.to_i64()).to_f64() * sp3[2]
+                    let d = (dz * dz + dy * dy + dx * dx).sqrt()
+                    if d < best { best = d }
+                }
+                assert (edt3.get([z, y, x])? - best).abs() < 1e-13
+            }
+        }
+    }
+}

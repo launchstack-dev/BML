@@ -1,0 +1,220 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "ml/gaussian_mixture_em_full_cov",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.mixture.GaussianMixture"
+  },
+  "operation": "gaussian_mixture_full",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        16,
+        2
+      ],
+      "data": [
+        [
+          -4.0,
+          -2.0
+        ],
+        [
+          -3.7,
+          -1.8
+        ],
+        [
+          -4.3,
+          -2.2
+        ],
+        [
+          -3.9,
+          -2.3
+        ],
+        [
+          -4.1,
+          -1.7
+        ],
+        [
+          -3.8,
+          -2.1
+        ],
+        [
+          -4.2,
+          -1.9
+        ],
+        [
+          -4.0,
+          -2.0
+        ],
+        [
+          4.0,
+          3.0
+        ],
+        [
+          4.4,
+          3.2
+        ],
+        [
+          3.6,
+          2.8
+        ],
+        [
+          4.2,
+          2.7
+        ],
+        [
+          3.8,
+          3.3
+        ],
+        [
+          4.1,
+          3.1
+        ],
+        [
+          3.9,
+          2.9
+        ],
+        [
+          4.0,
+          3.0
+        ]
+      ]
+    },
+    "X_eval": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        2
+      ],
+      "data": [
+        [
+          -4.0,
+          -2.0
+        ],
+        [
+          4.0,
+          3.0
+        ],
+        [
+          0.0,
+          0.5
+        ]
+      ]
+    }
+  },
+  "options": {
+    "n_components": 2,
+    "max_iter": 200,
+    "tol": 1e-09,
+    "reg_covar": 1e-06,
+    "seed": 3
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "sorted_weights": {
+        "dtype": "f64",
+        "shape": [
+          2
+        ],
+        "data": [
+          0.5,
+          0.5
+        ]
+      },
+      "sorted_means": {
+        "dtype": "f64",
+        "shape": [
+          2,
+          2
+        ],
+        "data": [
+          [
+            -3.999999999999999,
+            -1.9999999999999996
+          ],
+          [
+            3.999999999999999,
+            2.9999999999999996
+          ]
+        ]
+      },
+      "sorted_covs": {
+        "dtype": "f64",
+        "shape": [
+          4,
+          2
+        ],
+        "data": [
+          [
+            0.03500099999999998,
+            0.002499999999999998
+          ],
+          [
+            0.002499999999999998,
+            0.035001
+          ],
+          [
+            0.05250100000000003,
+            0.007500000000000018
+          ],
+          [
+            0.007500000000000018,
+            0.03500099999999999
+          ]
+        ]
+      },
+      "score_samples": {
+        "dtype": "f64",
+        "shape": [
+          3
+        ],
+        "data": [
+          0.8239118033225564,
+          0.6341711489234122,
+          -206.55487909720378
+        ]
+      },
+      "score": -68.36559871498594
+    }
+  },
+  "comparators": {
+    "sorted_weights": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "sorted_means": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "sorted_covs": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "score_samples": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "score": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-05,
+    "atol": 1e-05
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "GaussianMixture(n_components=2, covariance_type='full', tol=1e-9, reg_covar=1e-6) on 16x2 mixture.",
+    "notes": "Direct coverage for bml.ml.GaussianMixture.",
+    "generated_on": "2026-12-30"
+  }
+}

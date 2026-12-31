@@ -1,0 +1,133 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "ml/stratified_kfold_exact_splits",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.model_selection.StratifiedKFold"
+  },
+  "operation": "stratified_kfold_splits",
+  "inputs": {
+    "y": {
+      "dtype": "i64",
+      "shape": [
+        18
+      ],
+      "data": [
+        0,
+        1,
+        0,
+        2,
+        0,
+        1,
+        0,
+        0,
+        1,
+        2,
+        0,
+        1,
+        0,
+        1,
+        0,
+        2,
+        0,
+        1
+      ]
+    }
+  },
+  "options": {
+    "n_splits": 3
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "train_sizes": {
+        "dtype": "i64",
+        "shape": [
+          3
+        ],
+        "data": [
+          12,
+          12,
+          12
+        ]
+      },
+      "test_sizes": {
+        "dtype": "i64",
+        "shape": [
+          3
+        ],
+        "data": [
+          6,
+          6,
+          6
+        ]
+      },
+      "fold0_class_counts": {
+        "dtype": "i64",
+        "shape": [
+          3
+        ],
+        "data": [
+          3,
+          2,
+          1
+        ]
+      },
+      "fold1_class_counts": {
+        "dtype": "i64",
+        "shape": [
+          3
+        ],
+        "data": [
+          3,
+          2,
+          1
+        ]
+      },
+      "fold2_class_counts": {
+        "dtype": "i64",
+        "shape": [
+          3
+        ],
+        "data": [
+          3,
+          2,
+          1
+        ]
+      },
+      "disjoint_complete": 1
+    }
+  },
+  "comparators": {
+    "train_sizes": {
+      "kind": "int_exact"
+    },
+    "test_sizes": {
+      "kind": "int_exact"
+    },
+    "fold0_class_counts": {
+      "kind": "int_exact"
+    },
+    "fold1_class_counts": {
+      "kind": "int_exact"
+    },
+    "fold2_class_counts": {
+      "kind": "int_exact"
+    },
+    "disjoint_complete": {
+      "kind": "int_exact"
+    }
+  },
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "StratifiedKFold(n_splits=3, shuffle=False) exact fold sizes, per-fold class stratification [3,2,1], and disjoint cover.",
+    "notes": "Direct coverage for bml.ml.StratifiedKFold.",
+    "generated_on": "2026-12-30"
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "torch/error_gguf_truncated_quant_block",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.frombuffer"
+  },
+  "operation": "error_gguf_truncated",
+  "inputs": {
+    "raw_hex": "0034121212121212121212121212121212120034343434343434343434343434343434"
+  },
+  "options": {
+    "numel": 64
+  },
+  "expected": {
+    "status": "error",
+    "error_category": "InvalidFormat"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p2_v2.py",
+    "recipe": "dequantize_q4_0 on 35-byte truncated payload for 64 elements (expected 2 * 18 = 36 bytes) fails with InvalidFormat.",
+    "notes": "Adversarial quantized GGUF bounds check.",
+    "generated_on": "2026-12-30"
+  }
+}

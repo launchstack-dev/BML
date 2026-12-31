@@ -1,0 +1,129 @@
+namespace bml.sci
+
+/// Deterministic SplitMix64 generator for reproducible 500x8 non-trivial point clouds
+/// including cluster centers, heavy-tailed outliers, and exact duplicate/equidistant points.
+@overflow(wrap)
+priv fn tree_test_cloud(n_rows: u64, dim: u64, seed_init: u64) -> bml.array.Array fails { bml.core.Error } {
+    let state = seed_init
+    let out = std.Vec.with_capacity<f64>(n_rows * dim)
+    for r in 0..n_rows {
+        let cluster = (r % 7).to_f64() * 3.5 - 10.5
+        for d in 0..dim {
+            state = state + 0x9e3779b97f4a7c15u64
+            let z = state
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebu64
+            z = z ^ (z >> 31)
+            let u = (z >> 11).to_f64() * (1.0 / 9007199254740992.0)
+            // Inject exact duplicates every 50th point to exercise tie-breaking
+            if r >= 50 && r % 50 == 0 {
+                out.push(out[(r - 25) * dim + d])
+            } else {
+                out.push(cluster * ((d + 1).to_f64() * 0.25).cos() + (u * 4.0 - 2.0))
+            }
+        }
+    }
+    bml.array.Array.from_vec_f64(n_rows, dim, move out)?
+}
+
+priv fn assert_knn_bit_exact(a: KnnResult, b: KnnResult) -> () fails { bml.core.Error } {
+    assert a.indices.len() == b.indices.len()
+    assert a.distances.shape() == b.distances.shape()
+    let nq = a.indices.len()
+    let k = a.distances.cols()
+    for q in 0..nq {
+        assert a.indices[q] == b.indices[q]
+        for j in 0..k {
+            let da = a.distances.get(q, j)?
+            let db = b.distances.get(q, j)?
+            assert std.f64.to_bits(da) == std.f64.to_bits(db)
+        }
+    }
+}
+
+test "KDTree and BallTree match brute-force spatial_knn bit-for-bit on 500x8 point clouds across metrics" {
+    let train = tree_test_cloud(500, 8, 0x1234_5678_9abc_def0u64)?
+    let queries = tree_test_cloud(80, 8, 0xfedc_ba98_7654_3210u64)?
+
+    let kd = KDTree.build(train, 12)?
+    assert kd.n_samples() == 500 && kd.n_features() == 8 && kd.leaf_size() == 12
+
+    let metrics: Vec<Metric> = [.Euclidean, .Manhattan, .Chebyshev, .SqEuclidean]
+    for metric in metrics {
+        let bt = BallTree.build(train, 12, metric)?
+        assert bt.n_samples() == 500 && bt.n_features() == 8 && bt.metric() == metric
+        for k in [1u64, 7u64, 24u64] {
+            let brute = spatial_knn(train, queries, k, metric)?
+            let kd_res = kd.query_k(queries, k, metric)?
+            let bt_res = bt.query_k(queries, k)?
+            assert_knn_bit_exact(brute, kd_res)?
+            let brute2 = spatial_knn(train, queries, k, metric)?
+            assert_knn_bit_exact(brute2, bt_res)?
+        }
+    }
+}
+
+test "KDTree and BallTree query_radius match brute-force cdist bit-for-bit across metrics" {
+    let train = tree_test_cloud(500, 8, 0x55aa_77cc_1122_3344u64)?
+    let queries = tree_test_cloud(40, 8, 0x9988_7766_5544_3322u64)?
+    let kd = KDTree.build(train, 10)?
+
+    for (metric, rad) in [(Metric.Euclidean, 3.25f64), (Metric.Manhattan, 7.5f64), (Metric.Chebyshev, 1.85f64)] {
+        let bt = BallTree.build(train, 10, metric)?
+        let cd = cdist(queries, train, metric)?
+        let kd_rad = kd.query_radius(queries, rad, metric)?
+        let bt_rad = bt.query_radius(queries, rad)?
+
+        for q in 0..40u64 {
+            assert kd_rad.indices[q] == bt_rad.indices[q]
+            assert kd_rad.distances[q].len() == bt_rad.distances[q].len()
+            let count_brute: u64 = 0
+            for j in 0..500u64 {
+                if cd.get(q, j)? <= rad {
+                    count_brute += 1
+                }
+            }
+            assert kd_rad.indices[q].len() == count_brute
+            for pos in 0..count_brute {
+                let idx = kd_rad.indices[q][pos]
+                let d_exact = cd.get(q, idx)?
+                assert std.f64.to_bits(kd_rad.distances[q][pos]) == std.f64.to_bits(d_exact)
+                assert std.f64.to_bits(bt_rad.distances[q][pos]) == std.f64.to_bits(d_exact)
+                if pos > 0 {
+                    let prev_d = kd_rad.distances[q][pos - 1]
+                    let cur_d = kd_rad.distances[q][pos]
+                    assert prev_d < cur_d || (prev_d == cur_d && kd_rad.indices[q][pos - 1] < idx)
+                }
+            }
+        }
+    }
+}
+
+test "KDTree and BallTree deterministic tie-breaking and error validation" {
+    let train = bml.array.Array.from_f64(5, 2, [-1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, -1.0, 2.0, 2.0])?
+    let queries = bml.array.Array.from_f64(2, 2, [0.0, 0.0, 1.9, 2.0])?
+    let kd = KDTree.new(train, 2)?
+    let bt = BallTree.new(train, 2, .Euclidean)?
+    let brute = spatial_knn(train, queries, 3, .Euclidean)?
+    assert_knn_bit_exact(brute, kd.query_k(queries, 3, .Euclidean)?)?
+    let brute2 = spatial_knn(train, queries, 3, .Euclidean)?
+    assert_knn_bit_exact(brute2, bt.query_k(queries, 3)?)?
+
+    let bad_metric = try {
+        let _ = kd.query_k(queries, 2, .Cosine)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 922 } => true,
+        err => fail err
+    }
+    assert bad_metric
+
+    let bad_rad = try {
+        let _ = bt.query_radius(queries, -0.5)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 923 } => true,
+        err => fail err
+    }
+    assert bad_rad
+}

@@ -204,68 +204,138 @@ pub fn Csr.matmat(a: Csr, b: bml.array.Array) -> bml.array.Array fails { bml.cor
     bml.array.Array.from_f64(a.rows, b.cols(), vals)?
 }
 
+/// `O(nnz + rows + cols)` two-pass counting-sort CSR transpose producing canonical sorted column indices per row.
 pub fn Csr.transpose(a: Csr) -> Csr fails { bml.core.Error } {
-    let rows: Vec<u64> = []
-    let cols: Vec<u64> = []
-    let vals: Vec<f64> = []
-    for i in 0..a.rows {
-        for p in a.indptr[i]..a.indptr[i + 1] {
-            rows.push(a.indices[p])
-            cols.push(i)
-            vals.push(a.data[p])
+    let nnz = a.data.len()
+    let counts = std.Vec.filled<u64>(a.cols + 1, 0)
+    for p in 0..nnz {
+        let col = a.indices[p]
+        if col >= a.cols {
+            fail bml.core.Error.IndexOutOfBounds { index: col, len: a.cols }
+        }
+        counts[col + 1] = counts[col + 1] + 1
+    }
+    for c in 0..a.cols {
+        counts[c + 1] = counts[c + 1] + counts[c]
+    }
+    let ptrs = counts.clone()
+    let t_indices = std.Vec.filled<u64>(nnz, 0)
+    let t_data = std.Vec.filled<f64>(nnz, 0.0)
+    for r in 0..a.rows {
+        for p in a.indptr[r]..a.indptr[r + 1] {
+            let col = a.indices[p]
+            let dst = counts[col]
+            t_indices[dst] = r
+            t_data[dst] = a.data[p]
+            counts[col] = dst + 1
         }
     }
-    Csr.from_coo(a.cols, a.rows, rows, cols, vals)?
+    Csr { rows: a.cols, cols: a.rows, indptr: move ptrs, indices: move t_indices, data: move t_data }
 }
 
-pub fn Csr.scale(a: Csr, s: f64) -> Csr fails { bml.core.Error } {
-    if !std.f64.is_finite(s) { fail bml.core.Error.NonFinite { index: 0 } }
-    let rows: Vec<u64> = []
-    let cols: Vec<u64> = []
-    let vals: Vec<f64> = []
-    for i in 0..a.rows {
-        for p in a.indptr[i]..a.indptr[i + 1] {
-            rows.push(i)
-            cols.push(a.indices[p])
-            vals.push(a.data[p] * s)
+/// `O(nnz + rows)` scalar multiplication `alpha * a`, dropping exact zeros to preserve canonical CSR.
+pub fn Csr.scale(a: Csr, alpha: f64) -> Csr fails { bml.core.Error } {
+    if !std.f64.is_finite(alpha) { fail bml.core.Error.NonFinite { index: 0 } }
+    if alpha == 0.0 {
+        return Csr {
+            rows: a.rows,
+            cols: a.cols,
+            indptr: std.Vec.filled<u64>(a.rows + 1, 0),
+            indices: [],
+            data: [],
         }
     }
-    Csr.from_coo(a.rows, a.cols, rows, cols, vals)?
-}
-
-priv fn csr_entries(a: Csr) -> (Vec<u64>, Vec<u64>, Vec<f64>) {
-    let rows: Vec<u64> = []
-    let cols: Vec<u64> = []
-    let vals: Vec<f64> = []
+    let ptrs = std.Vec.with_capacity<u64>(a.rows + 1)
+    ptrs.push(0)
+    let idx = std.Vec.with_capacity<u64>(a.data.len())
+    let vals = std.Vec.with_capacity<f64>(a.data.len())
     for i in 0..a.rows {
         for p in a.indptr[i]..a.indptr[i + 1] {
-            rows.push(i)
-            cols.push(a.indices[p])
-            vals.push(a.data[p])
+            let v = a.data[p] * alpha
+            if !std.f64.is_finite(v) { fail bml.core.Error.NonFinite { index: p } }
+            if v != 0.0 {
+                idx.push(a.indices[p])
+                vals.push(v)
+            }
         }
+        ptrs.push(idx.len())
     }
-    (rows, cols, vals)
+    Csr { rows: a.rows, cols: a.cols, indptr: move ptrs, indices: move idx, data: move vals }
 }
 
+/// `O(nnz_a + nnz_b + rows)` sorted two-pointer per-row linear combination `a + sign_b * b`.
+priv fn csr_linear_comb(a: Csr, b: Csr, sign_b: f64) -> Csr fails { bml.core.Error } {
+    if a.rows != b.rows { fail bml.core.Error.DimensionMismatch { lhs: a.rows, rhs: b.rows } }
+    if a.cols != b.cols { fail bml.core.Error.DimensionMismatch { lhs: a.cols, rhs: b.cols } }
+    let ptrs = std.Vec.with_capacity<u64>(a.rows + 1)
+    ptrs.push(0)
+    let cap = a.data.len() + b.data.len()
+    let idx = std.Vec.with_capacity<u64>(cap)
+    let vals = std.Vec.with_capacity<f64>(cap)
+    for i in 0..a.rows {
+        let pa = a.indptr[i]
+        let a_end = a.indptr[i + 1]
+        let pb = b.indptr[i]
+        let b_end = b.indptr[i + 1]
+        while pa < a_end && pb < b_end {
+            let ca = a.indices[pa]
+            let cb = b.indices[pb]
+            if ca < cb {
+                let va = a.data[pa]
+                if va != 0.0 {
+                    idx.push(ca)
+                    vals.push(va)
+                }
+                pa += 1
+            } else if cb < ca {
+                let vb = sign_b * b.data[pb]
+                if vb != 0.0 {
+                    idx.push(cb)
+                    vals.push(vb)
+                }
+                pb += 1
+            } else {
+                let v = a.data[pa] + sign_b * b.data[pb]
+                if !std.f64.is_finite(v) { fail bml.core.Error.NonFinite { index: pa } }
+                if v != 0.0 {
+                    idx.push(ca)
+                    vals.push(v)
+                }
+                pa += 1
+                pb += 1
+            }
+        }
+        while pa < a_end {
+            let va = a.data[pa]
+            if va != 0.0 {
+                idx.push(a.indices[pa])
+                vals.push(va)
+            }
+            pa += 1
+        }
+        while pb < b_end {
+            let vb = sign_b * b.data[pb]
+            if vb != 0.0 {
+                idx.push(b.indices[pb])
+                vals.push(vb)
+            }
+            pb += 1
+        }
+        ptrs.push(idx.len())
+    }
+    Csr { rows: a.rows, cols: a.cols, indptr: move ptrs, indices: move idx, data: move vals }
+}
+
+/// `O(nnz_a + nnz_b + rows)` sparse addition `a + b` via sorted two-pointer merge per row.
+/// Exact zero cancellations are omitted to preserve canonical CSR.
 pub fn Csr.add(a: Csr, b: Csr) -> Csr fails { bml.core.Error } {
-    if a.shape() != b.shape() { fail bml.core.Error.DimensionMismatch { lhs: a.rows, rhs: b.rows } }
-    let (ar, ac, av) = csr_entries(a)
-    let (br, bc, bv) = csr_entries(b)
-    let rows: Vec<u64> = []
-    let cols: Vec<u64> = []
-    let vals: Vec<f64> = []
-    for x in ar { rows.push(x) }
-    for x in ac { cols.push(x) }
-    for x in av { vals.push(x) }
-    for x in br { rows.push(x) }
-    for x in bc { cols.push(x) }
-    for x in bv { vals.push(x) }
-    Csr.from_coo(a.rows, a.cols, rows, cols, vals)?
+    csr_linear_comb(a, b, 1.0)?
 }
 
+/// `O(nnz_a + nnz_b + rows)` sparse subtraction `a - b` via sorted two-pointer merge per row.
+/// Exact zero cancellations are omitted to preserve canonical CSR.
 pub fn Csr.sub(a: Csr, b: Csr) -> Csr fails { bml.core.Error } {
-    let neg = b.scale(-1.0)?
-    a.add(neg)?
+    csr_linear_comb(a, b, -1.0)?
 }
 
 pub fn Csr.diagonal(a: Csr) -> bml.array.Vector fails { bml.core.Error } {
@@ -434,4 +504,139 @@ test "conjugate gradient solves an SPD sparse system" {
     let a2 = Csr.from_dense(bml.array.Array.from_f64(2, 3, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0])?)
     let bad = try { solve_cg(a2, bml.array.Vector.from_f64([1.0, 2.0]), .None, 1e-10, 10)?; false } catch { bml.core.Error.InvalidShape { rows: 2, cols: 3 } => true, err => fail err }
     assert bad
+}
+
+test "O(nnz) CSR scale, add, sub, and transpose match dense Array ops and scale to 500x500" {
+    // Non-square dense parity check including zero cancellations, empty rows/cols, and alpha == 0.0
+    let da = bml.array.Array.from_f64(4, 5, [
+        0.0,  2.5,  0.0, -1.0,  0.0,
+        0.0,  0.0,  0.0,  0.0,  0.0,
+        3.0,  0.0, -4.0,  0.0,  5.0,
+        0.0,  1.25, 0.0,  0.0, -2.0,
+    ])?
+    let db = bml.array.Array.from_f64(4, 5, [
+        1.5, -2.5,  0.0,  0.0,  4.0,
+        0.0,  0.0,  0.0,  0.0,  0.0,
+       -3.0,  2.0,  0.0,  0.0,  1.0,
+        0.0,  1.25, 0.0,  3.0,  2.0,
+    ])?
+    let ca = Csr.from_dense(da)
+    let cb = Csr.from_dense(db)
+
+    let sum_csr = ca.add(cb)?
+    let sum_dense = da.add(db)?
+    assert sum_csr.to_dense()?.to_f64_vec() == sum_dense.to_f64_vec()
+    // Cancelled entries (0,1), (2,0), (3,4) must be omitted from canonical CSR (11 - 3 = 8)
+    assert sum_csr.nnz() == 8
+
+    let diff_csr = ca.sub(cb)?
+    let diff_dense = da.sub(db)?
+    assert diff_csr.to_dense()?.to_f64_vec() == diff_dense.to_f64_vec()
+    // Cancelled entry (3,1) must be omitted
+    assert diff_csr.get(3, 1)? == 0.0
+
+    let scaled_csr = ca.scale(-3.5)?
+    assert scaled_csr.to_dense()?.to_f64_vec() == da.mul_scalar(-3.5).to_f64_vec()
+    let zero_csr = ca.scale(0.0)?
+    assert zero_csr.nnz() == 0 && zero_csr.shape() == (4, 5)
+
+    let tr_csr = ca.transpose()?
+    assert tr_csr.shape() == (5, 4) && tr_csr.nnz() == ca.nnz()
+    assert tr_csr.to_dense()?.to_f64_vec() == da.transpose().to_f64_vec()
+    let tr_tr = tr_csr.transpose()?
+    assert tr_tr.indptr() == ca.indptr() && tr_tr.indices() == ca.indices() && tr_tr.data() == ca.data()
+
+    // Large 500x500 sparse matrix with ~2,500 nnz (5-point stencil + deterministic off-diagonal pattern)
+    let n: u64 = 500
+    let a_ptrs = std.Vec.with_capacity<u64>(n + 1)
+    a_ptrs.push(0)
+    let a_idx = std.Vec.with_capacity<u64>(2500)
+    let a_val = std.Vec.with_capacity<f64>(2500)
+    let b_ptrs = std.Vec.with_capacity<u64>(n + 1)
+    b_ptrs.push(0)
+    let b_idx = std.Vec.with_capacity<u64>(2500)
+    let b_val = std.Vec.with_capacity<f64>(2500)
+
+    for r in 0..n {
+        if r >= 10 {
+            a_idx.push(r - 10)
+            a_val.push(-0.5)
+        }
+        if r >= 1 {
+            a_idx.push(r - 1)
+            a_val.push(-1.0)
+            b_idx.push(r - 1)
+            b_val.push(1.0)
+        }
+        a_idx.push(r)
+        a_val.push(4.0 + (r % 7).to_f64() * 0.25)
+        b_idx.push(r)
+        b_val.push(2.0)
+        if r + 1 < n {
+            a_idx.push(r + 1)
+            a_val.push(-1.0)
+            b_idx.push(r + 1)
+            b_val.push(0.5)
+        }
+        if r + 10 < n {
+            a_idx.push(r + 10)
+            a_val.push(0.75)
+            b_idx.push(r + 10)
+            b_val.push(-0.75)
+        }
+        if r + 25 < n {
+            b_idx.push(r + 25)
+            b_val.push(1.25)
+        }
+        a_ptrs.push(a_idx.len())
+        b_ptrs.push(b_idx.len())
+    }
+    let big_a = Csr.new(n, n, a_ptrs, a_idx, a_val)?
+    let big_b = Csr.new(n, n, b_ptrs, b_idx, b_val)?
+    assert big_a.nnz() == 2478
+
+    let big_t = big_a.transpose()?
+    assert big_t.shape() == (n, n) && big_t.nnz() == big_a.nnz()
+    // Verify canonical strictly-increasing column indices per row in transpose
+    let t_ptrs = big_t.indptr()
+    let t_idx = big_t.indices()
+    for r in 0..n {
+        for p in (t_ptrs[r] + 1)..t_ptrs[r + 1] {
+            assert t_idx[p] > t_idx[p - 1]
+        }
+    }
+    let big_tt = big_t.transpose()?
+    assert big_tt.indptr() == big_a.indptr() && big_tt.indices() == big_a.indices() && big_tt.data() == big_a.data()
+
+    // Verify (A + B) x == A x + B x, (A - B) x == A x - B x, (2.5 A) x == 2.5 (A x), and <A^T x, y> == <x, A y>
+    let big_add = big_a.add(big_b)?
+    let big_sub = big_a.sub(big_b)?
+    let big_sc = big_a.scale(2.5)?
+    let xv_vals = std.Vec.with_capacity<f64>(n)
+    let yv_vals = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        xv_vals.push(((i % 13).to_f64() - 6.0) * 0.1)
+        yv_vals.push(((i % 11).to_f64() - 5.0) * 0.1)
+    }
+    let xv = bml.array.Vector.from_vec_f64(move xv_vals)
+    let yv = bml.array.Vector.from_vec_f64(move yv_vals)
+    let ax = big_a.matvec(xv)?
+    let bx = big_b.matvec(xv)?
+    let add_x = big_add.matvec(xv)?
+    let sub_x = big_sub.matvec(xv)?
+    let sc_x = big_sc.matvec(xv)?
+    for i in 0..n {
+        assert (add_x.get(i)? - (ax.get(i)? + bx.get(i)?)).abs() < 1e-12
+        assert (sub_x.get(i)? - (ax.get(i)? - bx.get(i)?)).abs() < 1e-12
+        assert (sc_x.get(i)? - 2.5 * ax.get(i)?).abs() < 1e-12
+    }
+    let atx = big_t.matvec(xv)?
+    let ay = big_a.matvec(yv)?
+    let lhs_dot: f64 = 0.0
+    let rhs_dot: f64 = 0.0
+    for i in 0..n {
+        lhs_dot += atx.get(i)? * yv.get(i)?
+        rhs_dot += xv.get(i)? * ay.get(i)?
+    }
+    assert (lhs_dot - rhs_dot).abs() < 1e-11
 }

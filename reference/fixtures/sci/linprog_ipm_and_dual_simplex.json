@@ -1,0 +1,233 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "sci/linprog_ipm_and_dual_simplex",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.optimize.linprog"
+  },
+  "operation": "linprog_ipm_dual",
+  "inputs": {
+    "c": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        -3.0,
+        -2.5,
+        -1.8,
+        -4.2,
+        -1.1,
+        -2.9,
+        -3.4,
+        -1.6
+      ]
+    },
+    "a_ub": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        8
+      ],
+      "data": [
+        [
+          2.0,
+          1.0,
+          1.0,
+          0.5,
+          0.0,
+          1.0,
+          0.5,
+          0.2
+        ],
+        [
+          0.5,
+          2.0,
+          0.5,
+          1.5,
+          1.0,
+          0.0,
+          0.5,
+          1.0
+        ],
+        [
+          1.0,
+          0.0,
+          2.5,
+          1.0,
+          0.5,
+          1.5,
+          0.0,
+          0.5
+        ],
+        [
+          0.2,
+          1.0,
+          0.5,
+          2.0,
+          1.5,
+          0.5,
+          2.0,
+          0.5
+        ]
+      ]
+    },
+    "b_ub": {
+      "dtype": "f64",
+      "shape": [
+        4
+      ],
+      "data": [
+        12.0,
+        14.0,
+        11.0,
+        15.0
+      ]
+    },
+    "a_eq": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        8
+      ],
+      "data": [
+        [
+          1.0,
+          1.0,
+          0.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0,
+          1.0
+        ],
+        [
+          0.0,
+          0.0,
+          1.0,
+          1.0,
+          0.0,
+          1.0,
+          1.0,
+          0.0
+        ]
+      ]
+    },
+    "b_eq": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        6.5,
+        7.5
+      ]
+    },
+    "lb": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "ub": {
+      "dtype": "f64",
+      "shape": [
+        8
+      ],
+      "data": [
+        3.5,
+        3.5,
+        3.0,
+        3.5,
+        3.0,
+        3.0,
+        3.5,
+        3.0
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "ipm_x": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          3.3863636363636367,
+          0.11363636363636331,
+          0.0,
+          3.5,
+          0.0,
+          1.5272727272727264,
+          2.472727272727273,
+          3.0
+        ]
+      },
+      "ipm_fun": -42.779545454545456,
+      "dual_x": {
+        "dtype": "f64",
+        "shape": [
+          8
+        ],
+        "data": [
+          3.3863636363636367,
+          0.11363636363636331,
+          0.0,
+          3.5,
+          0.0,
+          1.5272727272727264,
+          2.472727272727273,
+          3.0
+        ]
+      },
+      "dual_fun": -42.779545454545456
+    }
+  },
+  "comparators": {
+    "ipm_x": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "ipm_fun": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "dual_x": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "dual_fun": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    }
+  },
+  "tolerance": {
+    "rtol": 1e-05,
+    "atol": 1e-05
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "8-variable coupled box+inequality+equality LP solved by highs-ipm vs linprog_ipm and linprog_dual_simplex.",
+    "notes": "Direct coverage for Wave P1a Mehrotra predictor-corrector IPM and Revised Dual Simplex.",
+    "generated_on": "2026-12-30"
+  }
+}

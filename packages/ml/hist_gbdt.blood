@@ -68,7 +68,7 @@ pub struct HistGradientBoostingClassifier {
     pub seed: u64 = 0
 }
 
-@derive(Copy)
+@derive(Copy, std.SoA)
 struct HistTreeNode {
     is_leaf: bool
     missing_go_left: bool
@@ -77,6 +77,17 @@ struct HistTreeNode {
     left: u64
     right: u64
     value: f64
+}
+
+@inline(always)
+priv fn hist_soa_set(mut nodes: HistTreeNode.SoA, idx: u64, nd: HistTreeNode) {
+    nodes.is_leaf[idx] = nd.is_leaf
+    nodes.missing_go_left[idx] = nd.missing_go_left
+    nodes.feature[idx] = nd.feature
+    nodes.threshold[idx] = nd.threshold
+    nodes.left[idx] = nd.left
+    nodes.right[idx] = nd.right
+    nodes.value[idx] = nd.value
 }
 
 @derive(Copy)
@@ -126,7 +137,7 @@ struct HistBinMapper {
 
 /// Fitted histogram gradient boosting regressor.
 pub struct FittedHistGradientBoostingRegressor {
-    priv trees: Vec<Vec<HistTreeNode>>
+    priv trees: Vec<HistTreeNode.SoA>
     priv init_prediction_v: f64
     priv learning_rate_v: f64
     priv n_features_v: u64
@@ -137,7 +148,7 @@ pub struct FittedHistGradientBoostingRegressor {
 
 /// Fitted histogram gradient boosting classifier.
 pub struct FittedHistGradientBoostingClassifier {
-    priv trees: Vec<Vec<HistTreeNode>>
+    priv trees: Vec<HistTreeNode.SoA>
     priv init_raw_v: Vec<f64>
     priv classes_v: Vec<f64>
     priv learning_rate_v: f64
@@ -860,7 +871,7 @@ priv fn hist_fit_tree_seq(
     mut samples: [u64],
     n_sub: u64,
     config: HistTreeConfig,
-) -> (Vec<HistTreeNode>, Vec<f64>) {
+) -> (HistTreeNode.SoA, Vec<f64>) {
     let importances = std.Vec.filled<f64>(p, 0.0)
     let sum_g: f64 = 0.0
     let sum_h: f64 = 0.0
@@ -870,7 +881,8 @@ priv fn hist_fit_tree_seq(
         sum_h += hess[idx]
     }
     let root_val = hist_leaf_weight(sum_g, sum_h, config.l2_regularization)
-    let nodes: Vec<HistTreeNode> = [HistTreeNode {
+    let nodes = HistTreeNode.SoA.new()
+    nodes.push(HistTreeNode {
         is_leaf: true
         missing_go_left: true
         feature: 0
@@ -878,7 +890,7 @@ priv fn hist_fit_tree_seq(
         left: 0
         right: 0
         value: root_val
-    }]
+    })
     let can_split_root = n_sub >= 2 * config.min_samples_leaf && sum_h >= 2.0 * config.min_hessian_leaf
     if !can_split_root {
         return (nodes, importances)
@@ -954,7 +966,7 @@ priv fn hist_fit_tree_seq(
             right: 0
             value: hist_leaf_weight(gr, hr, config.l2_regularization)
         })
-        nodes[leaf.node_id] = HistTreeNode {
+        hist_soa_set(mut nodes, leaf.node_id, HistTreeNode {
             is_leaf: false
             missing_go_left: sp.missing_go_left
             feature: sp.feature
@@ -962,7 +974,7 @@ priv fn hist_fit_tree_seq(
             left: left_id
             right: right_id
             value: 0.0
-        }
+        })
         importances[sp.feature] += sp.gain
         n_leaves += 1
         if n_leaves >= config.max_leaves {
@@ -1097,7 +1109,7 @@ priv fn hist_fit_tree_par(
     mut samples: [u64],
     n_sub: u64,
     config: HistTreeConfig,
-) -> (Vec<HistTreeNode>, Vec<f64>) needs { std.tasks.Tasks } {
+) -> (HistTreeNode.SoA, Vec<f64>) needs { std.tasks.Tasks } {
     let importances = std.Vec.filled<f64>(p, 0.0)
     let sum_g: f64 = 0.0
     let sum_h: f64 = 0.0
@@ -1107,7 +1119,8 @@ priv fn hist_fit_tree_par(
         sum_h += hess[idx]
     }
     let root_val = hist_leaf_weight(sum_g, sum_h, config.l2_regularization)
-    let nodes: Vec<HistTreeNode> = [HistTreeNode {
+    let nodes = HistTreeNode.SoA.new()
+    nodes.push(HistTreeNode {
         is_leaf: true
         missing_go_left: true
         feature: 0
@@ -1115,7 +1128,7 @@ priv fn hist_fit_tree_par(
         left: 0
         right: 0
         value: root_val
-    }]
+    })
     let can_split_root = n_sub >= 2 * config.min_samples_leaf && sum_h >= 2.0 * config.min_hessian_leaf
     if !can_split_root {
         return (nodes, importances)
@@ -1191,7 +1204,7 @@ priv fn hist_fit_tree_par(
             right: 0
             value: hist_leaf_weight(gr, hr, config.l2_regularization)
         })
-        nodes[leaf.node_id] = HistTreeNode {
+        hist_soa_set(mut nodes, leaf.node_id, HistTreeNode {
             is_leaf: false
             missing_go_left: sp.missing_go_left
             feature: sp.feature
@@ -1199,7 +1212,7 @@ priv fn hist_fit_tree_par(
             left: left_id
             right: right_id
             value: 0.0
-        }
+        })
         importances[sp.feature] += sp.gain
         n_leaves += 1
         if n_leaves >= config.max_leaves {
@@ -1324,22 +1337,21 @@ priv fn hist_fit_tree_par(
 }
 
 @inline(always)
-priv fn hist_eval_tree_row(nodes: [HistTreeNode], xv: [f64], row_off: u64) -> f64 {
+priv fn hist_eval_tree_row(nodes: HistTreeNode.SoA.View, xv: [f64], row_off: u64) -> f64 {
     loop (cur: u64 = 0) {
-        let nd = nodes[cur]
-        if nd.is_leaf {
-            break nd.value
+        if nodes.is_leaf[cur] {
+            break nodes.value[cur]
         }
-        let v = xv[row_off + nd.feature]
+        let v = xv[row_off + nodes.feature[cur]]
         let go_left = if v.is_nan() {
-            nd.missing_go_left
+            nodes.missing_go_left[cur]
         } else {
-            v <= nd.threshold
+            v <= nodes.threshold[cur]
         }
         if go_left {
-            continue(nd.left)
+            continue(nodes.left[cur])
         } else {
-            continue(nd.right)
+            continue(nodes.right[cur])
         }
     }
 }
@@ -1649,7 +1661,7 @@ pub fn HistGradientBoostingRegressor.fit(
         min_split_gain: model.min_split_gain
     }
 
-    let trees: Vec<Vec<HistTreeNode>> = []
+    let trees: Vec<HistTreeNode.SoA> = []
     let tree_imps: Vec<Vec<f64>> = []
     let rng = bml.core.SplitMix64.new(model.seed)
     let use_early = model.n_iter_no_change > 0
@@ -1710,7 +1722,7 @@ pub fn HistGradientBoostingRegressor.fit(
     }
 
     let kept = if use_early && best_iter > 0 && best_iter < trees.len() { best_iter } else { trees.len() }
-    let kept_trees: Vec<Vec<HistTreeNode>> = []
+    let kept_trees: Vec<HistTreeNode.SoA> = []
     let imp_acc = std.Vec.filled<f64>(p, 0.0)
     let k_idx: u64 = 0
     for nd in move trees {
@@ -1777,7 +1789,7 @@ pub fn HistGradientBoostingRegressor.fit_par(
         min_split_gain: model.min_split_gain
     }
 
-    let trees: Vec<Vec<HistTreeNode>> = []
+    let trees: Vec<HistTreeNode.SoA> = []
     let tree_imps: Vec<Vec<f64>> = []
     let rng = bml.core.SplitMix64.new(model.seed)
     let use_early = model.n_iter_no_change > 0
@@ -1838,7 +1850,7 @@ pub fn HistGradientBoostingRegressor.fit_par(
     }
 
     let kept = if use_early && best_iter > 0 && best_iter < trees.len() { best_iter } else { trees.len() }
-    let kept_trees: Vec<Vec<HistTreeNode>> = []
+    let kept_trees: Vec<HistTreeNode.SoA> = []
     let imp_acc = std.Vec.filled<f64>(p, 0.0)
     let k_idx: u64 = 0
     for nd in move trees {
@@ -2021,7 +2033,7 @@ pub fn HistGradientBoostingClassifier.fit(
         min_split_gain: model.min_split_gain
     }
 
-    let trees: Vec<Vec<HistTreeNode>> = []
+    let trees: Vec<HistTreeNode.SoA> = []
     let iter_imps: Vec<Vec<f64>> = []
     let rng = bml.core.SplitMix64.new(model.seed)
     let use_early = model.n_iter_no_change > 0
@@ -2165,7 +2177,7 @@ pub fn HistGradientBoostingClassifier.fit(
     let total_iters = iter_imps.len()
     let kept_iters = if use_early && best_iter > 0 && best_iter < total_iters { best_iter } else { total_iters }
     let kept_tree_count = kept_iters * k_trees_per_iter
-    let kept_trees: Vec<Vec<HistTreeNode>> = []
+    let kept_trees: Vec<HistTreeNode.SoA> = []
     let k_idx: u64 = 0
     for nd in move trees {
         if k_idx < kept_tree_count {
@@ -2267,7 +2279,7 @@ pub fn HistGradientBoostingClassifier.fit_par(
         min_split_gain: model.min_split_gain
     }
 
-    let trees: Vec<Vec<HistTreeNode>> = []
+    let trees: Vec<HistTreeNode.SoA> = []
     let iter_imps: Vec<Vec<f64>> = []
     let rng = bml.core.SplitMix64.new(model.seed)
     let use_early = model.n_iter_no_change > 0
@@ -2410,7 +2422,7 @@ pub fn HistGradientBoostingClassifier.fit_par(
     let total_iters = iter_imps.len()
     let kept_iters = if use_early && best_iter > 0 && best_iter < total_iters { best_iter } else { total_iters }
     let kept_tree_count = kept_iters * k_trees_per_iter
-    let kept_trees: Vec<Vec<HistTreeNode>> = []
+    let kept_trees: Vec<HistTreeNode.SoA> = []
     let k_idx: u64 = 0
     for nd in move trees {
         if k_idx < kept_tree_count {
@@ -2563,20 +2575,20 @@ pub fn FittedHistGradientBoostingClassifier.best_iteration(f: FittedHistGradient
 // ===========================================================================
 // Sealed BMW3 / BML1 persistence for HistGradientBoostingRegressor & Classifier
 
-priv fn w3c_encode_hist_trees(mut out: Vec<u8>, trees: [Vec<HistTreeNode>]) {
+priv fn w3c_encode_hist_trees(mut out: Vec<u8>, trees: [HistTreeNode.SoA]) {
     bml.core.push_u64_le(mut out, trees.len())
     for t in 0..trees.len() {
         let nodes = trees[t].view_of()
-        bml.core.push_u64_le(mut out, nodes.len())
-        for idx in 0..nodes.len() {
-            let nd = nodes[idx]
-            out.push(if nd.is_leaf { 1u8 } else { 0u8 })
-            out.push(if nd.missing_go_left { 1u8 } else { 0u8 })
-            bml.core.push_u64_le(mut out, nd.feature)
-            w3c_push_f64(mut out, nd.threshold)
-            bml.core.push_u64_le(mut out, nd.left)
-            bml.core.push_u64_le(mut out, nd.right)
-            w3c_push_f64(mut out, nd.value)
+        let n_nodes = nodes.is_leaf.len()
+        bml.core.push_u64_le(mut out, n_nodes)
+        for idx in 0..n_nodes {
+            out.push(if nodes.is_leaf[idx] { 1u8 } else { 0u8 })
+            out.push(if nodes.missing_go_left[idx] { 1u8 } else { 0u8 })
+            bml.core.push_u64_le(mut out, nodes.feature[idx])
+            w3c_push_f64(mut out, nodes.threshold[idx])
+            bml.core.push_u64_le(mut out, nodes.left[idx])
+            bml.core.push_u64_le(mut out, nodes.right[idx])
+            w3c_push_f64(mut out, nodes.value[idx])
         }
     }
 }
@@ -2586,7 +2598,7 @@ priv fn w3c_decode_hist_trees(
     start: u64,
     n_features: u64,
     expected_trees: u64,
-) -> (Vec<Vec<HistTreeNode>>, u64) fails { bml.core.Error } {
+) -> (Vec<HistTreeNode.SoA>, u64) fails { bml.core.Error } {
     let at = start
     let n_trees = w3c_read_u64(bytes, at)?
     at += 8
@@ -2594,7 +2606,7 @@ priv fn w3c_decode_hist_trees(
     if n_trees == 0 || n_trees != expected_trees || n_trees > remaining / 50 {
         fail bml.core.Error.InvalidFormat
     }
-    let trees: Vec<Vec<HistTreeNode>> = []
+    let trees: Vec<HistTreeNode.SoA> = []
     for _ in 0..n_trees {
         let count = w3c_read_u64(bytes, at)?
         at += 8
@@ -2602,7 +2614,7 @@ priv fn w3c_decode_hist_trees(
         if count == 0 || count > rem / 42 {
             fail bml.core.Error.InvalidFormat
         }
-        let nodes = std.Vec.with_capacity<HistTreeNode>(count)
+        let nodes = HistTreeNode.SoA.with_capacity(count)
         for idx in 0..count {
             let is_leaf = w3c_read_bool(bytes, at)?
             at += 1

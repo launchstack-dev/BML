@@ -1,0 +1,1213 @@
+/// Zero-PCIe `sm_70+` tensor layout, reduction, activation, and mixed-precision
+/// `Autograd` operations backing `GpuTensorBackend` across all 5 vision/audio
+/// architectures (`SmallConvNet`, `ResNet`, `Transformer`, `Classifier`, `ConformerEncoder`).
+namespace bml.gpu
+
+// ---------------------------------------------------------------------------
+// Low-level `Session` launchers & `ManagedId` device helpers (0 PCIe on compute)
+// ---------------------------------------------------------------------------
+
+priv fn raw_scale_f32(
+    mut s: Session,
+    x: BufMeta,
+    out: BufMeta,
+    alpha: f32,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let count = checked_shape_len(x.rows, x.cols)?
+    if count == 0u64 { return }
+    let slot = ensure_kernel(mut s, KERNEL_VEC_SCALE_F32, c"vec_scale_f32")?
+    CudaDriver.launch_unary_f32_param(slot, s.stream, x.dev_buf, out.dev_buf, count, alpha)?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+priv fn managed_scale_const(
+    mut s: Session,
+    x: ManagedId,
+    alpha: f32,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x)?
+    let out = managed_new_f32(mut s, xm.rows, xm.cols)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_scale_f32(mut s, xm, managed_meta(s, out)?, alpha)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_scale_in_place(
+    mut s: Session,
+    x: ManagedId,
+    alpha: f32,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x)?
+    raw_scale_f32(mut s, xm, xm, alpha)?
+}
+
+priv fn raw_sigmoid_f32(
+    mut s: Session,
+    x: BufMeta,
+    out: BufMeta,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let count = checked_shape_len(x.rows, x.cols)?
+    if count == 0u64 { return }
+    let slot = ensure_kernel(mut s, KERNEL_VEC_SIGMOID_F32, c"vec_sigmoid_f32")?
+    CudaDriver.launch_unary(slot, s.stream, x.dev_buf, out.dev_buf, count)?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+priv fn raw_sigmoid_bwd_f32(
+    mut s: Session,
+    y: BufMeta,
+    dy: BufMeta,
+    dx: BufMeta,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let count = checked_shape_len(y.rows, y.cols)?
+    if count == 0u64 { return }
+    let slot = ensure_kernel(mut s, KERNEL_VEC_SIGMOID_BWD_F32, c"vec_sigmoid_bwd_f32")?
+    CudaDriver.launch_binary(slot, s.stream, y.dev_buf, dy.dev_buf, dx.dev_buf, count)?
+    record_pending_use(mut s, y.resource)?
+    record_pending_use(mut s, dy.resource)?
+    record_pending_use(mut s, dx.resource)?
+}
+
+priv fn managed_sigmoid(mut s: Session, x: ManagedId) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x)?
+    let out = managed_new_f32(mut s, xm.rows, xm.cols)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_sigmoid_f32(mut s, xm, managed_meta(s, out)?)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_sigmoid_bwd(
+    mut s: Session,
+    y: ManagedId,
+    dy: ManagedId,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let ym = managed_meta(s, y)?
+    let dym = managed_meta(s, dy)?
+    let out = managed_new_f32(mut s, ym.rows, ym.cols)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_sigmoid_bwd_f32(mut s, ym, dym, managed_meta(s, out)?)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn raw_round_bf16_f32(
+    mut s: Session,
+    x: BufMeta,
+    out: BufMeta,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let count = checked_shape_len(x.rows, x.cols)?
+    if count == 0u64 { return }
+    let slot = ensure_kernel(mut s, KERNEL_VEC_ROUND_BF16_F32, c"vec_round_bf16_f32")?
+    CudaDriver.launch_unary(slot, s.stream, x.dev_buf, out.dev_buf, count)?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+priv fn raw_round_fp16_f32(
+    mut s: Session,
+    x: BufMeta,
+    out: BufMeta,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let count = checked_shape_len(x.rows, x.cols)?
+    if count == 0u64 { return }
+    let slot = ensure_kernel(mut s, KERNEL_VEC_ROUND_FP16_F32, c"vec_round_fp16_f32")?
+    CudaDriver.launch_unary(slot, s.stream, x.dev_buf, out.dev_buf, count)?
+    record_pending_use(mut s, x.resource)?
+    record_pending_use(mut s, out.resource)?
+}
+
+priv fn managed_round_precision(
+    mut s: Session,
+    x: ManagedId,
+    mode: bml.torch.PrecisionMode,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x)?
+    let out = managed_new_f32(mut s, xm.rows, xm.cols)?
+    let res: Result<(), bml.core.Error> = try {
+        let om = managed_meta(s, out)?
+        match mode {
+            .Fp32 => raw_copy_dtod(mut s, xm, om)?,
+            .Bf16 => raw_round_bf16_f32(mut s, xm, om)?,
+            .Fp16 => raw_round_fp16_f32(mut s, xm, om)?,
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn raw_unscale_check_finite_f32(
+    mut s: Session,
+    g: BufMeta,
+    bad_flag: BufMeta,
+    inv_scale: f32,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let count = checked_shape_len(g.rows, g.cols)?
+    if count == 0u64 { return }
+    let slot = ensure_kernel(mut s, KERNEL_UNSCALE_CHECK_FINITE_F32, c"unscale_check_finite_f32")?
+    CudaDriver.launch_unary_f32_param(slot, s.stream, g.dev_buf, bad_flag.dev_buf, count, inv_scale)?
+    record_pending_use(mut s, g.resource)?
+    record_pending_use(mut s, bad_flag.resource)?
+}
+
+priv fn managed_mean_cols(
+    mut s: Session,
+    x: ManagedId,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x)?
+    let out = managed_sum_cols(mut s, x)?
+    let inv = 1.0f32 / xm.cols.to_f32()
+    let res: Result<(), bml.core.Error> = try {
+        managed_scale_in_place(mut s, out, inv)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_mean_cols_bwd(
+    mut s: Session,
+    dy: ManagedId,
+    rows: u64,
+    cols: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let scaled = managed_scale_const(mut s, dy, 1.0f32 / cols.to_f32())?
+    let zeros = try {
+        managed_alloc_zeros_f32(mut s, rows, cols)?
+    } catch {
+        e => { free_managed(mut s, scaled); fail e }
+    }
+    let res: Result<ManagedId, bml.core.Error> = try {
+        Result.Ok(managed_add(mut s, zeros, scaled)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    free_managed(mut s, zeros)
+    free_managed(mut s, scaled)
+    match res {
+        .Ok(dx) => dx,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn managed_repeat_rows(
+    mut s: Session,
+    x: ManagedId,
+    repeats: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x)?
+    let zeros = managed_alloc_zeros_f32(mut s, repeats, xm.cols)?
+    let res: Result<ManagedId, bml.core.Error> = try {
+        Result.Ok(managed_add(mut s, zeros, x)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    free_managed(mut s, zeros)
+    match res {
+        .Ok(out) => out,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn raw_permute_0213_f32(
+    mut s: Session,
+    src: BufMeta,
+    dst: BufMeta,
+    d0: u64,
+    d1: u64,
+    d2: u64,
+    d3: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let slot = ensure_kernel(mut s, KERNEL_PERMUTE_0213_F32, c"permute_0213_f32")?
+    CudaDriver.launch_permute_0213(slot, s.stream, src.dev_buf, dst.dev_buf, d0, d1, d2, d3)?
+    record_pending_use(mut s, src.resource)?
+    record_pending_use(mut s, dst.resource)?
+}
+
+priv fn managed_permute_0213(
+    mut s: Session,
+    src: ManagedId,
+    out_rows: u64,
+    out_cols: u64,
+    d0: u64,
+    d1: u64,
+    d2: u64,
+    d3: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let sm = managed_meta(s, src)?
+    let out = managed_new_f32(mut s, out_rows, out_cols)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_permute_0213_f32(mut s, sm, managed_meta(s, out)?, d0, d1, d2, d3)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn raw_submatrix_cols_copy_f32(
+    mut s: Session,
+    src: BufMeta,
+    dst: BufMeta,
+    rows: u64,
+    src_cols: u64,
+    src_off: u64,
+    dst_cols: u64,
+    dst_off: u64,
+    copy_cols: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    if rows == 0u64 || copy_cols == 0u64 { return }
+    let slot = ensure_kernel(mut s, KERNEL_SUBMATRIX_COLS_COPY_F32, c"submatrix_cols_copy_f32")?
+    CudaDriver.launch_submatrix_cols(
+        slot, s.stream, src.dev_buf, dst.dev_buf,
+        rows, src_cols, src_off, dst_cols, dst_off, copy_cols,
+    )?
+    record_pending_use(mut s, src.resource)?
+    record_pending_use(mut s, dst.resource)?
+}
+
+priv fn managed_slice_cols(
+    mut s: Session,
+    x: ManagedId,
+    start: u64,
+    end: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x)?
+    let width = end - start
+    let out = managed_new_f32(mut s, xm.rows, width)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_submatrix_cols_copy_f32(
+            mut s, xm, managed_meta(s, out)?,
+            xm.rows, xm.cols, start, width, 0u64, width,
+        )?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_slice_cols_bwd(
+    mut s: Session,
+    dy: ManagedId,
+    full_cols: u64,
+    start: u64,
+    width: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let dym = managed_meta(s, dy)?
+    let dx = managed_alloc_zeros_f32(mut s, dym.rows, full_cols)?
+    let res: Result<(), bml.core.Error> = try {
+        raw_submatrix_cols_copy_f32(
+            mut s, dym, managed_meta(s, dx)?,
+            dym.rows, width, 0u64, full_cols, start, width,
+        )?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => dx,
+        .Err(e) => { free_managed(mut s, dx); fail e }
+    }
+}
+
+priv fn managed_concat_cols(
+    mut s: Session,
+    a: ManagedId,
+    b: ManagedId,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let am = managed_meta(s, a)?
+    let bm = managed_meta(s, b)?
+    let out_cols = am.cols + bm.cols
+    let out = managed_new_f32(mut s, am.rows, out_cols)?
+    let res: Result<(), bml.core.Error> = try {
+        let om = managed_meta(s, out)?
+        raw_submatrix_cols_copy_f32(mut s, am, om, am.rows, am.cols, 0u64, out_cols, 0u64, am.cols)?
+        raw_submatrix_cols_copy_f32(mut s, bm, om, bm.rows, bm.cols, 0u64, out_cols, am.cols, bm.cols)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => out,
+        .Err(e) => { free_managed(mut s, out); fail e }
+    }
+}
+
+priv fn managed_concat_cols_bwd(
+    mut s: Session,
+    dy: ManagedId,
+    cols_a: u64,
+    cols_b: u64,
+) -> (ManagedId, ManagedId) needs { CudaDriver } fails { bml.core.Error } {
+    let dym = managed_meta(s, dy)?
+    let total_cols = cols_a + cols_b
+    let da = managed_new_f32(mut s, dym.rows, cols_a)?
+    let db = try {
+        managed_new_f32(mut s, dym.rows, cols_b)?
+    } catch {
+        e => { free_managed(mut s, da); fail e }
+    }
+    let res: Result<(), bml.core.Error> = try {
+        raw_submatrix_cols_copy_f32(mut s, dym, managed_meta(s, da)?, dym.rows, total_cols, 0u64, cols_a, 0u64, cols_a)?
+        raw_submatrix_cols_copy_f32(mut s, dym, managed_meta(s, db)?, dym.rows, total_cols, cols_a, cols_b, 0u64, cols_b)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match res {
+        .Ok(_) => (da, db),
+        .Err(e) => { free_managed(mut s, db); free_managed(mut s, da); fail e }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CPU fallback reference kernels for new `Autograd` operations
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn cpu_permute_0213_f32(src: [f32], d0: u64, d1: u64, d2: u64, d3: u64) -> Vec<f32> {
+    let total = d0 * d1 * d2 * d3
+    let dst = std.Vec.filled<f32>(total, 0.0f32)
+    for i0 in 0..d0 {
+        for i1 in 0..d1 {
+            for i2 in 0..d2 {
+                let src_base = ((i0 * d1 + i1) * d2 + i2) * d3
+                let dst_base = ((i0 * d2 + i2) * d1 + i1) * d3
+                for i3 in 0..d3 {
+                    dst[dst_base + i3] = src[src_base + i3]
+                }
+            }
+        }
+    }
+    dst
+}
+
+// ---------------------------------------------------------------------------
+// Public `Autograd` operations for `GpuTensorBackend`
+// ---------------------------------------------------------------------------
+
+/// Replace the value of an existing trainable N-D parameter leaf in-place.
+pub fn Autograd.set_param_nd(
+    mut ag: Autograd,
+    id: u64,
+    shape: bml.torch.TensorShape,
+    values: [f32],
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    ensure_param_node(ag, id)?
+    if ag.nodes[id].shape != shape {
+        fail bml.core.Error.ShapeMismatch {
+            rows: ag.nodes[id].rows,
+            cols: ag.nodes[id].cols,
+            len: values.len(),
+        }
+    }
+    let n = shape.numel()
+    if values.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: values.len() }
+    }
+    validate_f32_slice(values)?
+    let arr = bml.array.Array.from_f32(ag.nodes[id].rows, ag.nodes[id].cols, values)?
+    if ag.use_cuda {
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_upload(mut s, arr)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        match res {
+            .Ok(new_slot) => {
+                let prev = ag.nodes[id].val_dev
+                ag.nodes[id].val_dev = .Some(new_slot)
+                if prev is .Some(old) {
+                    free_managed(mut s, old)
+                }
+                put_session(mut ag, move s)
+            }
+            .Err(e) => {
+                put_session(mut ag, move s)
+                fail e
+            }
+        }
+    } else {
+        ag.nodes[id].val_cpu = .Some(move arr)
+    }
+}
+
+/// Multiply tensor `x_id` by scalar constant `alpha` on-device (0 PCIe transfers, preserves N-D shape).
+@overflow(wrap)
+pub fn Autograd.scale_const(
+    mut ag: Autograd,
+    x_id: u64,
+    alpha: f32,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_valid_node(ag, x_id)?
+    if !alpha.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0u64 }
+    }
+    let rows = ag.nodes[x_id].rows
+    let cols = ag.nodes[x_id].cols
+    let sh = ag.nodes[x_id].shape.clone()
+    let alpha_bits = std.f32.to_bits(alpha)
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_scale_const(mut s, rx, alpha)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, rows, cols, sh, false, .ScaleConst(x_id, alpha_bits), slot, .None, .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let out = std.Vec.with_capacity<f32>(xv.len())
+        for i in 0..xv.len() {
+            out.push(xv[i] * alpha)
+        }
+        let arr = bml.array.Array.from_vec_f32(rows, cols, move out)?
+        push_cpu_node_nd(mut ag, sh, false, .ScaleConst(x_id, alpha_bits), move arr, .None, .None, .None)
+    }
+}
+
+/// Elementwise logistic sigmoid `1 / (1 + exp(-x))` (0 PCIe on GPU, preserves N-D shape).
+@overflow(wrap)
+pub fn Autograd.sigmoid(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_valid_node(ag, x_id)?
+    let rows = ag.nodes[x_id].rows
+    let cols = ag.nodes[x_id].cols
+    let sh = ag.nodes[x_id].shape.clone()
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_sigmoid(mut s, rx)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, rows, cols, sh, false, .Sigmoid(x_id), slot, .None, .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let out = std.Vec.with_capacity<f32>(xv.len())
+        for i in 0..xv.len() {
+            out.push(cpu_sigmoid_f64(xv[i].to_f64()).to_f32())
+        }
+        let arr = bml.array.Array.from_vec_f32(rows, cols, move out)?
+        push_cpu_node_nd(mut ag, sh, false, .Sigmoid(x_id), move arr, .None, .None, .None)
+    }
+}
+
+/// Row-wise mean reduction over columns `(R, C) -> (R, 1)` (0 PCIe on GPU).
+@overflow(wrap)
+pub fn Autograd.mean_cols(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_valid_node(ag, x_id)?
+    if ag.nodes[x_id].shape.ndim() != 2u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let rows = ag.nodes[x_id].rows
+    let cols = ag.nodes[x_id].cols
+    let out_sh = bml.torch.TensorShape.d2(rows, 1u64)?
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_mean_cols(mut s, rx)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, rows, 1u64, out_sh, false, .MeanCols(x_id), slot, .None, .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let out = std.Vec.with_capacity<f32>(rows)
+        let inv = 1.0 / cols.to_f64()
+        for r in 0..rows {
+            let base = r * cols
+            let acc: f64 = 0.0
+            for c in 0..cols {
+                acc += xv[base + c].to_f64()
+            }
+            out.push((acc * inv).to_f32())
+        }
+        let arr = bml.array.Array.from_vec_f32(rows, 1u64, move out)?
+        push_cpu_node_nd(mut ag, out_sh, false, .MeanCols(x_id), move arr, .None, .None, .None)
+    }
+}
+
+/// Global spatial average pooling `(N, C, H, W) -> (N, C, 1, 1)` (0 PCIe on GPU).
+pub fn Autograd.adaptive_avg_pool2d_1x1(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    let (n, c, h, w) = nd_shape_4d(ag, x_id)?
+    let flat_id = ag.reshape(x_id, bml.torch.TensorShape.d2(n * c, h * w)?)?
+    let pooled = ag.mean_cols(flat_id)?
+    ag.reshape(pooled, bml.torch.TensorShape.d4(n, c, 1u64, 1u64)?)?
+}
+
+/// Permute 3D `(B, S, H * Dh)` into 4D `(B, H, S, Dh)` for multi-head attention (0 PCIe on GPU).
+pub fn Autograd.split_heads(
+    mut ag: Autograd,
+    x_id: u64,
+    num_heads: u64,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    let (b, s_len, d_model) = nd_shape_3d(ag, x_id)?
+    if num_heads == 0u64 || d_model % num_heads != 0u64 || num_heads > 0xFFFF_FFFFu64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let dh = d_model / num_heads
+    let out_sh = bml.torch.TensorShape.d4(b, num_heads, s_len, dh)?
+    let (orows, ocols) = out_sh.as_2d_storage()
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_permute_0213(mut s, rx, orows, ocols, b, s_len, num_heads, dh)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, orows, ocols, out_sh, false, .SplitHeads(x_id, num_heads.to_u32()), slot, .None, .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let ov = cpu_permute_0213_f32(xv, b, s_len, num_heads, dh)
+        let arr = bml.array.Array.from_vec_f32(orows, ocols, move ov)?
+        push_cpu_node_nd(mut ag, out_sh, false, .SplitHeads(x_id, num_heads.to_u32()), move arr, .None, .None, .None)
+    }
+}
+
+/// Permute 4D `(B, H, S, Dh)` back into 3D `(B, S, H * Dh)` (0 PCIe on GPU).
+pub fn Autograd.merge_heads(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    let (b, h, s_len, dh) = nd_shape_4d(ag, x_id)?
+    let out_sh = bml.torch.TensorShape.d3(b, s_len, h * dh)?
+    let (orows, ocols) = out_sh.as_2d_storage()
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_permute_0213(mut s, rx, orows, ocols, b, h, s_len, dh)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, orows, ocols, out_sh, false, .MergeHeads(x_id), slot, .None, .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let ov = cpu_permute_0213_f32(xv, b, h, s_len, dh)
+        let arr = bml.array.Array.from_vec_f32(orows, ocols, move ov)?
+        push_cpu_node_nd(mut ag, out_sh, false, .MergeHeads(x_id), move arr, .None, .None, .None)
+    }
+}
+
+/// Extract column range `x[:, start..end]` of a 2D `(R, C)` tensor (0 PCIe on GPU).
+@overflow(wrap)
+pub fn Autograd.slice_cols(
+    mut ag: Autograd,
+    x_id: u64,
+    start: u64,
+    end: u64,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_valid_node(ag, x_id)?
+    if ag.nodes[x_id].shape.ndim() != 2u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let rows = ag.nodes[x_id].rows
+    let cols = ag.nodes[x_id].cols
+    if start >= end || end > cols || start > 0xFFFF_FFFFu64 || (end - start) > 0xFFFF_FFFFu64 {
+        fail bml.core.Error.IndexOutOfBounds { index: end, len: cols }
+    }
+    let width = end - start
+    let out_sh = bml.torch.TensorShape.d2(rows, width)?
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_slice_cols(mut s, rx, start, end)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, rows, width, out_sh, false, .SliceCols(x_id, start.to_u32(), width.to_u32()), slot, .None, .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let out = std.Vec.with_capacity<f32>(rows * width)
+        for r in 0..rows {
+            let base = r * cols + start
+            for c in 0..width {
+                out.push(xv[base + c])
+            }
+        }
+        let arr = bml.array.Array.from_vec_f32(rows, width, move out)?
+        push_cpu_node_nd(mut ag, out_sh, false, .SliceCols(x_id, start.to_u32(), width.to_u32()), move arr, .None, .None, .None)
+    }
+}
+
+/// Tile a `(1, C)` row vector across `repeats` rows `(repeats, C)` (0 PCIe on GPU).
+@overflow(wrap)
+pub fn Autograd.repeat_rows(
+    mut ag: Autograd,
+    x_id: u64,
+    repeats: u64,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_valid_node(ag, x_id)?
+    if repeats == 0u64 || ag.nodes[x_id].shape.ndim() != 2u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let rows = ag.nodes[x_id].rows
+    let cols = ag.nodes[x_id].cols
+    if rows != 1u64 {
+        fail bml.core.Error.DimensionMismatch { lhs: 1u64, rhs: rows }
+    }
+    let out_sh = bml.torch.TensorShape.d2(repeats, cols)?
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_repeat_rows(mut s, rx, repeats)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, repeats, cols, out_sh, false, .RepeatRows(x_id), slot, .None, .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let out = std.Vec.with_capacity<f32>(repeats * cols)
+        for _ in 0..repeats {
+            for c in 0..cols {
+                out.push(xv[c])
+            }
+        }
+        let arr = bml.array.Array.from_vec_f32(repeats, cols, move out)?
+        push_cpu_node_nd(mut ag, out_sh, false, .RepeatRows(x_id), move arr, .None, .None, .None)
+    }
+}
+
+/// Concatenate 2D `(R, Ca)` and `(R, Cb)` along columns into `(R, Ca + Cb)` (0 PCIe on GPU).
+@overflow(wrap)
+pub fn Autograd.concat_cols(
+    mut ag: Autograd,
+    a_id: u64,
+    b_id: u64,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_valid_node(ag, a_id)?
+    ensure_valid_node(ag, b_id)?
+    if ag.nodes[a_id].shape.ndim() != 2u64 || ag.nodes[b_id].shape.ndim() != 2u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let rows = ag.nodes[a_id].rows
+    if ag.nodes[b_id].rows != rows {
+        fail bml.core.Error.DimensionMismatch { lhs: rows, rhs: ag.nodes[b_id].rows }
+    }
+    let ca = ag.nodes[a_id].cols
+    let cb = ag.nodes[b_id].cols
+    let out_cols = ca + cb
+    let out_sh = bml.torch.TensorShape.d2(rows, out_cols)?
+    if ag.use_cuda {
+        let ra = node_dev_val(ag, a_id)?
+        let rb = node_dev_val(ag, b_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_concat_cols(mut s, ra, rb)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, rows, out_cols, out_sh, false, .ConcatCols(a_id, b_id), slot, .None, .None)
+    } else {
+        let av = node_cpu_val(ag, a_id)?.to_f32_vec()
+        let bv = node_cpu_val(ag, b_id)?.to_f32_vec()
+        let out = std.Vec.with_capacity<f32>(rows * out_cols)
+        for r in 0..rows {
+            let ab = r * ca
+            let bb = r * cb
+            for c in 0..ca { out.push(av[ab + c]) }
+            for c in 0..cb { out.push(bv[bb + c]) }
+        }
+        let arr = bml.array.Array.from_vec_f32(rows, out_cols, move out)?
+        push_cpu_node_nd(mut ag, out_sh, false, .ConcatCols(a_id, b_id), move arr, .None, .None, .None)
+    }
+}
+
+/// Apply IEEE-754 mixed-precision rounding (`Bf16` or `Fp16`) with straight-through backward (0 PCIe on GPU).
+@overflow(wrap)
+pub fn Autograd.round_precision(
+    mut ag: Autograd,
+    x_id: u64,
+    mode: bml.torch.PrecisionMode,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_valid_node(ag, x_id)?
+    if mode == .Fp32 {
+        return x_id
+    }
+    let rows = ag.nodes[x_id].rows
+    let cols = ag.nodes[x_id].cols
+    let sh = ag.nodes[x_id].shape.clone()
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_round_precision(mut s, rx, mode)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, rows, cols, sh, false, .RoundPrecision(x_id), slot, .None, .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let out = std.Vec.with_capacity<f32>(xv.len())
+        for i in 0..xv.len() {
+            let rv = match mode {
+                .Fp32 => xv[i],
+                .Bf16 => bml.torch.round_f32_to_bf16(xv[i]),
+                .Fp16 => bml.torch.round_f32_to_f16(xv[i]),
+            }
+            out.push(rv)
+        }
+        let arr = bml.array.Array.from_vec_f32(rows, cols, move out)?
+        push_cpu_node_nd(mut ag, sh, false, .RoundPrecision(x_id), move arr, .None, .None, .None)
+    }
+}
+
+/// Scale accumulated gradients of `params` in-place by `factor` (0 PCIe transfers on GPU).
+@overflow(wrap)
+pub fn Autograd.scale_grads(
+    mut ag: Autograd,
+    params: [u64],
+    factor: f32,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    if !factor.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0u64 }
+    }
+    validate_unique_param_ids(ag, params)?
+    if factor == 1.0f32 {
+        return
+    }
+    if ag.use_cuda {
+        let s = take_session(mut ag)?
+        let res: Result<(), bml.core.Error> = try {
+            for k in 0..params.len() {
+                let id = params[k]
+                if ag.nodes[id].grad_dev is .Some(rg) {
+                    managed_scale_in_place(mut s, rg, factor)?
+                }
+            }
+            Result.Ok(())
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        match res {
+            .Ok(_) => {}
+            .Err(e) => fail e,
+        }
+    } else {
+        for k in 0..params.len() {
+            let id = params[k]
+            if ag.nodes[id].grad_cpu is .Some(g) {
+                let gv = g.to_f32_vec()
+                let scaled = std.Vec.with_capacity<f32>(gv.len())
+                for i in 0..gv.len() {
+                    scaled.push(gv[i] * factor)
+                }
+                ag.nodes[id].grad_cpu = .Some(bml.array.Array.from_vec_f32(g.rows(), g.cols(), move scaled)?)
+            }
+        }
+    }
+}
+
+/// Unscale accumulated parameter gradients by `inv_scale` (applying `mode` precision
+/// rounding so `Fp16` gradient overflow `|g| >= 65520` maps to `+-Inf`), returning
+/// `true` iff all unscaled parameter gradients are finite.
+@overflow(wrap)
+pub fn Autograd.unscale_and_check_grads(
+    mut ag: Autograd,
+    params: [u64],
+    inv_scale: f32,
+    mode: bml.torch.PrecisionMode,
+) -> bool needs { CudaDriver } fails { bml.core.Error } {
+    if !inv_scale.is_finite() || inv_scale <= 0.0f32 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    validate_unique_param_ids(ag, params)?
+
+    if ag.use_cuda {
+        let s = take_session(mut ag)?
+        let res: Result<bool, bml.core.Error> = try {
+            let bad_flag = managed_alloc_zeros_f32(mut s, 1u64, 1u64)?
+            let run_res: Result<bool, bml.core.Error> = try {
+                let bfm = managed_meta(s, bad_flag)?
+                for k in 0..params.len() {
+                    let id = params[k]
+                    if ag.nodes[id].grad_dev is .Some(rg) {
+                        let gm = managed_meta(s, rg)?
+                        match mode {
+                            .Fp32 => {}
+                            .Bf16 => raw_round_bf16_f32(mut s, gm, gm)?,
+                            .Fp16 => raw_round_fp16_f32(mut s, gm, gm)?,
+                        }
+                        raw_unscale_check_finite_f32(mut s, gm, bfm, inv_scale)?
+                    }
+                }
+                let flag_arr = managed_download(mut s, bad_flag)?
+                let bad_v = flag_arr.to_f32_vec()[0]
+                Result.Ok(bad_v == 0.0f32)
+            } catch {
+                e => Result.Err(e),
+            }
+            free_managed(mut s, bad_flag)
+            run_res
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        match res {
+            .Ok(finite) => finite,
+            .Err(e) => fail e,
+        }
+    } else {
+        let all_finite = true
+        for k in 0..params.len() {
+            let id = params[k]
+            if ag.nodes[id].grad_cpu is .Some(g) {
+                let gv = g.to_f32_vec()
+                let unscaled = std.Vec.with_capacity<f32>(gv.len())
+                for i in 0..gv.len() {
+                    let rounded = match mode {
+                        .Fp32 => gv[i],
+                        .Bf16 => bml.torch.round_f32_to_bf16(gv[i]),
+                        .Fp16 => bml.torch.round_f32_to_f16(gv[i]),
+                    }
+                    let u = rounded * inv_scale
+                    if !u.is_finite() {
+                        all_finite = false
+                    }
+                    unscaled.push(u)
+                }
+                ag.nodes[id].grad_cpu = .Some(bml.array.Array.from_vec_f32(g.rows(), g.cols(), move unscaled)?)
+            }
+        }
+        all_finite
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reverse-mode backward helpers (CUDA & CPU fallback)
+// ---------------------------------------------------------------------------
+
+priv fn backward_cuda_scale_const(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    alpha_bits: u32,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let alpha = std.f32.from_bits(alpha_bits)
+    let dx = managed_scale_const(mut s, g_slot, alpha)?
+    accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
+}
+
+priv fn backward_cuda_sigmoid(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    idx: u64,
+    x: u64,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let .Some(ry) = nodes[idx].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let dx = managed_sigmoid_bwd(mut s, ry, g_slot)?
+    accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
+}
+
+priv fn backward_cuda_mean_cols(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let dx = managed_mean_cols_bwd(mut s, g_slot, nodes[x].rows, nodes[x].cols)?
+    accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
+}
+
+priv fn backward_cuda_split_heads(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    idx: u64,
+    x: u64,
+    num_heads: u32,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let yd = nodes[idx].shape.dims.view_of()
+    let dx = managed_permute_0213(
+        mut s, g_slot, nodes[x].rows, nodes[x].cols,
+        yd[0], num_heads.to_u64(), yd[2], yd[3],
+    )?
+    accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
+}
+
+priv fn backward_cuda_merge_heads(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let xd = nodes[x].shape.dims.view_of()
+    let dx = managed_permute_0213(
+        mut s, g_slot, nodes[x].rows, nodes[x].cols,
+        xd[0], xd[2], xd[1], xd[3],
+    )?
+    accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
+}
+
+priv fn backward_cuda_slice_cols(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    start: u32,
+    width: u32,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let dx = managed_slice_cols_bwd(mut s, g_slot, nodes[x].cols, start.to_u64(), width.to_u64())?
+    accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
+}
+
+priv fn backward_cuda_repeat_rows(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let dx = managed_sum_rows(mut s, g_slot)?
+    accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
+}
+
+priv fn backward_cuda_concat_cols(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    a: u64,
+    b: u64,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let (da, db) = managed_concat_cols_bwd(mut s, g_slot, nodes[a].cols, nodes[b].cols)?
+    let res_a: Result<(), bml.core.Error> = try {
+        accum_dev_grad(mut s, mut nodes, a, da, epoch)?
+        Result.Ok(())
+    } catch {
+        e => { free_managed(mut s, db); Result.Err(e) }
+    }
+    match res_a { .Ok(_) => {}, .Err(e) => fail e }
+    accum_dev_grad(mut s, mut nodes, b, db, epoch)?
+}
+
+priv fn backward_cuda_round_precision(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let dx = managed_clone(mut s, g_slot)?
+    accum_dev_grad(mut s, mut nodes, x, dx, epoch)?
+}
+
+@overflow(wrap)
+priv fn backward_cpu_scale_const(
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    alpha_bits: u32,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let alpha = std.f32.from_bits(alpha_bits)
+    let gv = g.to_f32_vec()
+    let out = std.Vec.with_capacity<f32>(gv.len())
+    for i in 0..gv.len() { out.push(gv[i] * alpha) }
+    let dx = bml.array.Array.from_vec_f32(nodes[x].rows, nodes[x].cols, move out)?
+    accum_cpu_grad(mut nodes, x, move dx, epoch)?
+}
+
+@overflow(wrap)
+priv fn backward_cpu_sigmoid(
+    mut nodes: Vec<GpuNode>,
+    idx: u64,
+    x: u64,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let .Some(y_arr) = nodes[idx].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let yv = y_arr.to_f32_vec()
+    let gv = g.to_f32_vec()
+    let out = std.Vec.with_capacity<f32>(yv.len())
+    for i in 0..yv.len() {
+        let y = yv[i].to_f64()
+        out.push((gv[i].to_f64() * y * (1.0 - y)).to_f32())
+    }
+    let dx = bml.array.Array.from_vec_f32(nodes[x].rows, nodes[x].cols, move out)?
+    accum_cpu_grad(mut nodes, x, move dx, epoch)?
+}
+
+@overflow(wrap)
+priv fn backward_cpu_mean_cols(
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let rows = nodes[x].rows
+    let cols = nodes[x].cols
+    let gv = g.to_f32_vec()
+    let inv = 1.0 / cols.to_f64()
+    let out = std.Vec.with_capacity<f32>(rows * cols)
+    for r in 0..rows {
+        let v = (gv[r].to_f64() * inv).to_f32()
+        for _ in 0..cols { out.push(v) }
+    }
+    let dx = bml.array.Array.from_vec_f32(rows, cols, move out)?
+    accum_cpu_grad(mut nodes, x, move dx, epoch)?
+}
+
+priv fn backward_cpu_split_heads(
+    mut nodes: Vec<GpuNode>,
+    idx: u64,
+    x: u64,
+    num_heads: u32,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let yd = nodes[idx].shape.dims.view_of()
+    let ov = cpu_permute_0213_f32(g.to_f32_vec(), yd[0], num_heads.to_u64(), yd[2], yd[3])
+    let dx = bml.array.Array.from_vec_f32(nodes[x].rows, nodes[x].cols, move ov)?
+    accum_cpu_grad(mut nodes, x, move dx, epoch)?
+}
+
+priv fn backward_cpu_merge_heads(
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let xd = nodes[x].shape.dims.view_of()
+    let ov = cpu_permute_0213_f32(g.to_f32_vec(), xd[0], xd[2], xd[1], xd[3])
+    let dx = bml.array.Array.from_vec_f32(nodes[x].rows, nodes[x].cols, move ov)?
+    accum_cpu_grad(mut nodes, x, move dx, epoch)?
+}
+
+@overflow(wrap)
+priv fn backward_cpu_slice_cols(
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    start: u32,
+    width: u32,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let rows = nodes[x].rows
+    let cols = nodes[x].cols
+    let st = start.to_u64()
+    let w = width.to_u64()
+    let gv = g.to_f32_vec()
+    let out = std.Vec.filled<f32>(rows * cols, 0.0f32)
+    for r in 0..rows {
+        let sb = r * w
+        let db = r * cols + st
+        for c in 0..w { out[db + c] = gv[sb + c] }
+    }
+    let dx = bml.array.Array.from_vec_f32(rows, cols, move out)?
+    accum_cpu_grad(mut nodes, x, move dx, epoch)?
+}
+
+priv fn backward_cpu_repeat_rows(
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let dx = cpu_sum_rows_f32(g)?
+    accum_cpu_grad(mut nodes, x, move dx, epoch)?
+}
+
+@overflow(wrap)
+priv fn backward_cpu_concat_cols(
+    mut nodes: Vec<GpuNode>,
+    a: u64,
+    b: u64,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let rows = nodes[a].rows
+    let ca = nodes[a].cols
+    let cb = nodes[b].cols
+    let total_c = ca + cb
+    let gv = g.to_f32_vec()
+    let av = std.Vec.with_capacity<f32>(rows * ca)
+    let bv = std.Vec.with_capacity<f32>(rows * cb)
+    for r in 0..rows {
+        let base = r * total_c
+        for c in 0..ca { av.push(gv[base + c]) }
+        for c in 0..cb { bv.push(gv[base + ca + c]) }
+    }
+    let da = bml.array.Array.from_vec_f32(rows, ca, move av)?
+    let db = bml.array.Array.from_vec_f32(rows, cb, move bv)?
+    accum_cpu_grad(mut nodes, a, move da, epoch)?
+    accum_cpu_grad(mut nodes, b, move db, epoch)?
+}
+
+priv fn backward_cpu_round_precision(
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let dx = bml.array.Array.from_vec_f32(nodes[x].rows, nodes[x].cols, g.to_f32_vec())?
+    accum_cpu_grad(mut nodes, x, move dx, epoch)?
+}

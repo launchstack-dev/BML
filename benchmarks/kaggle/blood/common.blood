@@ -36,8 +36,8 @@ pub fn compute_stats(warmup: u64, mut times_ns: Vec<u64>, checksum_val: f64) -> 
     }
 }
 
-pub fn push_timing_json(mut out: str, first: bool, case_name: str, stage: str, st: BenchStats) -> bool {
-    if !first {
+pub fn push_timing_json(mut out: str, case_name: str, stage: str, st: BenchStats) {
+    if !out.is_empty() {
         out.push(",\n")
     }
     out.push("    {\"case\":\"")
@@ -53,11 +53,10 @@ pub fn push_timing_json(mut out: str, first: bool, case_name: str, stage: str, s
     out.push(",\"max_ms\":")
     std.text.push_f64_shortest(mut out, st.max_ms)
     out.push(",\"checksum_bits\":${st.checksum_bits}}")
-    false
 }
 
-pub fn push_metric_json(mut out: str, first: bool, case_name: str, key: str, value: f64) -> bool {
-    if !first {
+pub fn push_metric_json(mut out: str, case_name: str, key: str, value: f64) {
+    if !out.is_empty() {
         out.push(",\n")
     }
     out.push("    {\"case\":\"")
@@ -67,11 +66,10 @@ pub fn push_metric_json(mut out: str, first: bool, case_name: str, key: str, val
     out.push("\",\"value\":")
     std.text.push_f64_shortest(mut out, value)
     out.push("}")
-    false
 }
 
-pub fn push_meta_str_json(mut out: str, first: bool, case_name: str, key: str, value: str) -> bool {
-    if !first {
+pub fn push_meta_str_json(mut out: str, case_name: str, key: str, value: str) {
+    if !out.is_empty() {
         out.push(",\n")
     }
     out.push("    {\"case\":\"")
@@ -81,26 +79,34 @@ pub fn push_meta_str_json(mut out: str, first: bool, case_name: str, key: str, v
     out.push("\",\"value\":\"")
     out.push(value)
     out.push("\"}")
-    false
+}
+
+pub fn write_f64_le_file(path: str, vals: [f64]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.Vec.with_capacity<u8>(vals.len() * 8)
+    for v in vals {
+        let bits = std.f64.to_bits(v)
+        bml.core.push_u64_le(mut raw, bits)
+    }
+    std.sys.Fs.write(path, raw)?
 }
 
 pub fn gather_rows(x: bml.array.Array, idxs: [u64]) -> bml.array.Array fails { bml.core.Error } {
     let cols = x.cols()
-    let data: Vec<f64> = []
+    let data = std.Vec.with_capacity<f64>(idxs.len() * cols)
     for r in idxs {
         for c in 0..cols {
             data.push(x.get(r, c)?)
         }
     }
-    bml.array.Array.from_f64(idxs.len(), cols, data)?
+    bml.array.Array.from_vec_f64(idxs.len(), cols, move data)?
 }
 
 pub fn gather_vec(y: bml.array.Vector, idxs: [u64]) -> bml.array.Vector fails { bml.core.Error } {
-    let data: Vec<f64> = []
+    let data = std.Vec.with_capacity<f64>(idxs.len())
     for r in idxs {
         data.push(y.get(r)?)
     }
-    bml.array.Vector.from_f64(data)
+    bml.array.Vector.from_vec_f64(move data)
 }
 
 pub fn sigmoid(z: f64) -> f64 {
@@ -113,10 +119,10 @@ pub fn sigmoid(z: f64) -> f64 {
 }
 
 pub fn clip_prob(p: f64) -> f64 {
-    if p < 1.0e-6 {
-        1.0e-6
-    } else if p > 1.0 - 1.0e-6 {
-        1.0 - 1.0e-6
+    if p < 1.0e-12 {
+        1.0e-12
+    } else if p > 1.0 - 1.0e-12 {
+        1.0 - 1.0e-12
     } else {
         p
     }
@@ -155,11 +161,11 @@ pub fn brier_score(y_true: [f64], y_prob: [f64]) -> f64 {
 }
 
 /// Predict from `bml.statsmodels` `OlsResults.params()` or `GlmResults.params()`
-/// where index 0 is the intercept (when `add_intercept: true`).
+/// where index 0 is the intercept (`add_intercept: true`).
 pub fn linear_predict_with_intercept(x: bml.array.Array, params: bml.array.Vector) -> Vec<f64> fails { bml.core.Error } {
     let n = x.rows()
     let p = x.cols()
-    let out: Vec<f64> = []
+    let out = std.Vec.with_capacity<f64>(n)
     let b0 = params.get(0)?
     for i in 0..n {
         let acc = b0
@@ -173,15 +179,14 @@ pub fn linear_predict_with_intercept(x: bml.array.Array, params: bml.array.Vecto
 
 pub fn logit_predict_proba(x: bml.array.Array, params: bml.array.Vector) -> Vec<f64> fails { bml.core.Error } {
     let lin = linear_predict_with_intercept(x, params)?
-    let out: Vec<f64> = []
+    let out = std.Vec.with_capacity<f64>(lin.len())
     for z in lin {
         out.push(sigmoid(z))
     }
     out
 }
 
-/// Read cell as optional f64, treating both validity-mask nulls and literal
-/// `"NA"` / `""` strings as missing (`.None`).
+/// Read cell as optional f64, treating validity-mask nulls and `"NA"` / `""` strings as `.None`.
 pub fn column_as_f64_opt(col: bml.frame.Column, row: u64) -> Option<f64> fails { bml.core.Error } {
     if col.is_null(row)? {
         return .None
@@ -225,10 +230,7 @@ pub fn median_f64(vals: [f64]) -> f64 {
     if n == 0 {
         return 0.0
     }
-    let copy: Vec<f64> = []
-    for v in vals {
-        copy.push(v)
-    }
+    let copy = vals.to_vec()
     copy.sort_by { a, b =>
         if a < b { .Less } else if a > b { .Greater } else { .Equal }
     }
@@ -239,16 +241,22 @@ pub fn median_f64(vals: [f64]) -> f64 {
     }
 }
 
-pub fn vec_bits_equal(a: [f64], b: [f64]) -> bool {
+/// Bitwise IEEE-754 delta count across two slices (returns number of differing elements).
+pub fn count_bit_diffs(a: [f64], b: [f64]) -> u64 {
     if a.len() != b.len() {
-        return false
+        return a.len() + b.len() + 1
     }
+    let diffs: u64 = 0
     for i in 0..a.len() {
         if std.f64.to_bits(a[i]) != std.f64.to_bits(b[i]) {
-            return false
+            diffs += 1
         }
     }
-    true
+    diffs
+}
+
+pub fn vec_bits_equal(a: [f64], b: [f64]) -> bool {
+    count_bit_diffs(a, b) == 0
 }
 
 pub fn arr_vec_bits_equal(a: bml.array.Vector, b: bml.array.Vector) -> bool fails { bml.core.Error } {
@@ -264,7 +272,10 @@ pub fn arr_vec_bits_equal(a: bml.array.Vector, b: bml.array.Vector) -> bool fail
 }
 
 pub fn array_sum(a: bml.array.Array) -> f64 {
-    let xs = a.to_f64_vec()
+    a.sum()
+}
+
+pub fn slice_sum(xs: [f64]) -> f64 {
     let acc: f64 = 0.0
     for v in xs {
         acc += v
@@ -290,7 +301,6 @@ pub fn bytes_to_str(raw: [u8]) -> str fails { bml.core.Error } {
     out
 }
 
-/// Binary decision accuracy given probability vector and {0,1} labels.
 pub fn binary_accuracy(y_true: [f64], y_prob: [f64]) -> f64 {
     let ok: u64 = 0
     for i in 0..y_true.len() {
@@ -303,25 +313,19 @@ pub fn binary_accuracy(y_true: [f64], y_prob: [f64]) -> f64 {
 }
 
 pub fn binary_preds_vec(y_prob: [f64]) -> bml.array.Vector {
-    let out: Vec<f64> = []
+    let out = std.Vec.with_capacity<f64>(y_prob.len())
     for p in y_prob {
         out.push(if p >= 0.5 { 1.0 } else { 0.0 })
     }
-    bml.array.Vector.from_f64(out)
+    bml.array.Vector.from_vec_f64(move out)
 }
 
 pub fn clipped_probs_vec(y_prob: [f64]) -> bml.array.Vector {
-    let out: Vec<f64> = []
+    let out = std.Vec.with_capacity<f64>(y_prob.len())
     for p in y_prob {
         out.push(clip_prob(p))
     }
-    bml.array.Vector.from_f64(out)
-}
-
-pub fn push_str_if_match(mut row: Vec<f64>, val: str, vocab: [str]) {
-    for tok in vocab {
-        row.push(if val == tok { 1.0 } else { 0.0 })
-    }
+    bml.array.Vector.from_vec_f64(move out)
 }
 
 pub fn str_find_index(xs: [str], target: str) -> Option<u64> {
@@ -333,9 +337,38 @@ pub fn str_find_index(xs: [str], target: str) -> Option<u64> {
     .None
 }
 
-/// Deterministic Fisher-Yates shuffle matching `bml.torch.BatchSampler.shuffled`.
+/// Deterministic row-local 53-bit FNV-1a string hash converted to exact `f64`.
+/// Encodes categorical strings without any cross-row vocabulary scan so held-out
+/// row perturbations have 0-bit impact on training or sibling validation encodings.
+@overflow(wrap)
+pub fn fnv1a_cat_f64(s: str) -> f64 {
+    let bytes = std.bytes.of_str(s.trim())
+    let h: u64 = 14695981039346656037u64
+    for b in bytes {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    (h & 0x1FFFFFFFFFFFFFu64).to_f64()
+}
+
+pub fn sorted_unique_strs(xs: [str]) -> Vec<str> {
+    let copy: Vec<str> = []
+    for s in xs {
+        copy.push(s.clone())
+    }
+    copy.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let uniq: Vec<str> = []
+    for s in move copy {
+        if uniq.is_empty() || uniq[uniq.len() - 1] != s {
+            uniq.push(move s)
+        }
+    }
+    uniq
+}
+
 pub fn shuffle_u64(n: u64, seed: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
+    let out = std.Vec.with_capacity<u64>(n)
     for i in 0..n {
         out.push(i)
     }
@@ -351,7 +384,6 @@ pub fn shuffle_u64(n: u64, seed: u64) -> Vec<u64> {
     out
 }
 
-/// Parse positive ASCII integer from a string slice (fails InvalidFormat on non-digits).
 pub fn parse_u64_ascii(s: str) -> u64 fails { bml.core.Error } {
     let out = try {
         std.num.parse_u64(s.trim())?
@@ -362,7 +394,6 @@ pub fn parse_u64_ascii(s: str) -> u64 fails { bml.core.Error } {
     out
 }
 
-/// Parse signed ASCII integer from a string slice.
 pub fn parse_i64_ascii(s: str) -> i64 fails { bml.core.Error } {
     let out = try {
         std.num.parse_i64(s.trim())?
@@ -382,7 +413,6 @@ pub fn civil_dayofweek(year: i64, month: i64, day: i64) -> i64 {
     let doy = (153 * m_adj + 2) / 5 + day - 1
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
     let z = era * 146097 + doe - 719468
-    // 1970-01-01 (z=0) was Thursday (3 in 0=Mon..6=Sun).
     let rem = (z + 3) % 7
     if rem < 0 { rem + 7 } else { rem }
 }

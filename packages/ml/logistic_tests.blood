@@ -5,12 +5,18 @@ test "LogisticRegression converges on symmetric binary data" {
     let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
     let model = LogisticRegression { C: 1.0, max_iter: 100, tol: 1e-10 }
     let fit = model.fit(x, y)?
+    assert fit.converged()
+    assert fit.n_iter() >= 1
     let coef = fit.coefficients()
     assert coef.dtype() == .F64
     assert coef.len() == 1
-    assert coef.get(0)? > 0.9 && coef.get(0)? < 1.1
     assert (coef.get(0)? - 1.0066).abs() < 0.02
     assert fit.intercept().abs() < 1e-9
+    let cm = fit.coef_matrix()?
+    assert cm.shape() == (1, 1)
+    assert std.f64.to_bits(cm.get(0, 0)?) == std.f64.to_bits(coef.get(0)?)
+    assert fit.intercept_vec().len() == 1
+
     let classes = fit.classes()
     assert classes.dtype() == .F64
     assert classes.len() == 2
@@ -51,6 +57,11 @@ test "LogisticRegression converges on symmetric binary data" {
     let extreme_pred = fit.predict(extreme)?
     assert extreme_pred.get(0)? == 1.0
     assert extreme_pred.get(1)? == 0.0
+
+    // Binary L-BFGS matches Newton-Cholesky on the exact same objective
+    let fit_lbfgs = (LogisticRegression { C: 1.0, max_iter: 200, tol: 1e-11, solver: .Lbfgs }).fit(x, y)?
+    assert (fit_lbfgs.coefficients().get(0)? - fit.coefficients().get(0)?).abs() < 1e-7
+    assert (fit_lbfgs.intercept() - fit.intercept()).abs() < 1e-7
 }
 
 test "LogisticRegression sorts labels and predicts larger label as positive" {
@@ -75,7 +86,7 @@ test "LogisticRegression sorts labels and predicts larger label as positive" {
     assert (fit.score(x, y)? - 1.0).abs() < 1e-15
 }
 
-test "LogisticRegression converges on non-separable 2D data" {
+test "LogisticRegression converges on non-separable 2D data and without intercept" {
     let x = bml.array.Array.from_f64(8, 2, [
         0.0, 2.0,
         0.0, 1.0,
@@ -90,25 +101,13 @@ test "LogisticRegression converges on non-separable 2D data" {
     let fit = (LogisticRegression { C: 1.0, tol: 1e-9, max_iter: 200 }).fit(x, y)?
     assert fit.coefficients().get(0)? > 0.0
     assert fit.coefficients().get(1)? < 0.0
-    let pred = fit.predict(x)?
-    for i in 0..8 {
-        assert pred.get(i)? == y.get(i)?
-    }
     assert (fit.score(x, y)? - 1.0).abs() < 1e-15
-    let proba = fit.predict_proba(x)?
-    for i in 0..8 {
-        assert (proba.get(i, 0)? + proba.get(i, 1)? - 1.0).abs() < 1e-15
-    }
-}
 
-test "LogisticRegression without intercept" {
-    let x = bml.array.Array.from_f64(4, 1, [-2.0, -1.0, 1.0, 2.0])?
-    let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
-    let fit = (LogisticRegression { C: 1.0, fit_intercept: false, tol: 1e-10 }).fit(x, y)?
-    assert fit.intercept() == 0.0
-    assert fit.coefficients().get(0)? > 0.9
-    assert fit.coefficients().get(0)? < 1.1
-    assert (fit.score(x, y)? - 1.0).abs() < 1e-15
+    let x1 = bml.array.Array.from_f64(4, 1, [-2.0, -1.0, 1.0, 2.0])?
+    let y1 = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    let fit_noint = (LogisticRegression { C: 1.0, fit_intercept: false, tol: 1e-10 }).fit(x1, y1)?
+    assert fit_noint.intercept() == 0.0
+    assert fit_noint.coefficients().get(0)? > 0.9 && fit_noint.coefficients().get(0)? < 1.1
 }
 
 test "LogisticRegression decision tie picks classes[0]" {
@@ -118,16 +117,121 @@ test "LogisticRegression decision tie picks classes[0]" {
     assert fit.coefficients().get(0)? == 0.0
     assert fit.intercept() == 0.0
     let test_x = bml.array.Array.from_f64(1, 1, [3.0])?
-    let decisions = fit.decision_function(test_x)?
-    assert decisions.get(0)? == 0.0
-    let pred = fit.predict(test_x)?
-    assert pred.get(0)? == 0.0
+    assert fit.decision_function(test_x)?.get(0)? == 0.0
+    assert fit.predict(test_x)?.get(0)? == 0.0
     let proba = fit.predict_proba(test_x)?
-    assert proba.get(0, 0)? == 0.5
-    assert proba.get(0, 1)? == 0.5
+    assert proba.get(0, 0)? == 0.5 && proba.get(0, 1)? == 0.5
 }
 
-test "LogisticRegression label and config errors" {
+test "LogisticRegression joint multinomial softmax cross-entropy matches scikit-learn 1.10.0" {
+    // Exact 18x3 3-class dataset verified against sklearn.linear_model.LogisticRegression(C=2.0, solver='lbfgs', tol=1e-12)
+    let x_m = bml.array.Array.from_f64(18, 3, [
+        -0.7033, -0.1383,  0.6477,
+         1.5230,  1.0658, -0.2341,
+         1.5792,  0.7674,  0.6305,
+        -0.6574, -0.4634, -0.4657,
+         0.2420, -0.6133, -1.7249,
+        -0.5623, -1.0128,  1.4142,
+        -2.1080, -1.4123,  1.4656,
+        -0.2258,  1.3675, -1.4247,
+        -0.5444,  0.1109, -0.0510,
+        -0.8243, -0.6006, -0.2917,
+        -0.6017,  3.1523, -0.0135,
+        -1.0577,  0.8225, -0.1208,
+        -0.9911, -1.9597, -1.3282,
+         0.1969,  2.0385,  0.1714,
+        -0.1156, -0.3011, -0.3785,
+        -1.9198, -0.4606,  1.0571,
+         0.3436, -0.4630,  0.3241,
+        -0.3851, -0.6769,  1.7117,
+    ])?
+    let y_m = bml.array.Vector.from_f64([
+        0.0, 1.0, 2.0, 0.0, 1.0, 2.0,
+        0.0, 1.0, 2.0, 0.0, 1.0, 2.0,
+        0.0, 1.0, 2.0, 0.0, 1.0, 2.0,
+    ])
+
+    // 1. With intercept (`fit_intercept = true`)
+    let fit_fi = (LogisticRegression { C: 2.0, fit_intercept: true, max_iter: 500, tol: 1e-11 }).fit(x_m, y_m)?
+    assert fit_fi.converged()
+    assert fit_fi.classes().to_f64_vec() == [0.0, 1.0, 2.0]
+    let cm = fit_fi.coef_matrix()?
+    assert cm.shape() == (3, 3)
+    assert (cm.get(0, 0)? - (-1.47526854)).abs() < 1e-5
+    assert (cm.get(0, 1)? - (-0.91032138)).abs() < 1e-5
+    assert (cm.get(0, 2)? - (-0.07048079)).abs() < 1e-5
+    assert (cm.get(1, 0)? - 1.01564180).abs() < 1e-5
+    assert (cm.get(1, 1)? - 0.87142700).abs() < 1e-5
+    assert (cm.get(1, 2)? - (-0.78104446)).abs() < 1e-5
+    assert (cm.get(2, 0)? - 0.45962674).abs() < 1e-5
+    assert (cm.get(2, 1)? - 0.03889438).abs() < 1e-5
+    assert (cm.get(2, 2)? - 0.85152525).abs() < 1e-5
+
+    let iv = fit_fi.intercept_vec()
+    assert iv.len() == 3
+    assert (iv.get(0)? - (-0.76717378)).abs() < 1e-5
+    assert (iv.get(1)? - 0.12142351).abs() < 1e-5
+    assert (iv.get(2)? - 0.64575027).abs() < 1e-5
+    assert (iv.get(0)? + iv.get(1)? + iv.get(2)?).abs() < 1e-12
+
+    let proba = fit_fi.predict_proba(x_m)?
+    assert proba.shape() == (18, 3)
+    assert (proba.get(0, 0)? - 0.34640875).abs() < 1e-5
+    assert (proba.get(0, 1)? - 0.07207531).abs() < 1e-5
+    assert (proba.get(0, 2)? - 0.58151594).abs() < 1e-5
+    assert (proba.get(1, 0)? - 0.00097428).abs() < 1e-5
+    assert (proba.get(1, 1)? - 0.83008525).abs() < 1e-5
+    assert (proba.get(1, 2)? - 0.16894047).abs() < 1e-5
+    for i in 0..18 {
+        let s = proba.get(i, 0)? + proba.get(i, 1)? + proba.get(i, 2)?
+        assert (s - 1.0).abs() < 1e-14
+    }
+
+    // BMML codec round-trip on multinomial model is bit-identical
+    let fit_fi_rt = FittedLogistic.from_bytes(fit_fi.to_bytes())?
+    let proba_rt = fit_fi_rt.predict_proba(x_m)?
+    let pred_fi = fit_fi.predict(x_m)?
+    let pred_rt = fit_fi_rt.predict(x_m)?
+    for i in 0..18 {
+        assert std.f64.to_bits(pred_fi.get(i)?) == std.f64.to_bits(pred_rt.get(i)?)
+        for c in 0..3 {
+            assert std.f64.to_bits(proba.get(i, c)?) == std.f64.to_bits(proba_rt.get(i, c)?)
+        }
+    }
+
+    // 2. Without intercept (`fit_intercept = false`)
+    let fit_noint = (LogisticRegression { C: 2.0, fit_intercept: false, max_iter: 500, tol: 1e-11 }).fit(x_m, y_m)?
+    let cm_no = fit_noint.coef_matrix()?
+    assert (cm_no.get(0, 0)? - (-0.94961606)).abs() < 1e-5
+    assert (cm_no.get(1, 2)? - (-0.92755728)).abs() < 1e-5
+    assert (cm_no.get(2, 2)? - 0.99642940).abs() < 1e-5
+    let proba_no = fit_noint.predict_proba(x_m)?
+    assert (proba_no.get(0, 0)? - 0.51251763).abs() < 1e-5
+    assert (proba_no.get(0, 1)? - 0.07253042).abs() < 1e-5
+    assert (proba_no.get(0, 2)? - 0.41495195).abs() < 1e-5
+
+    // 3. Explicit binary-only `.NewtonCholesky` rejects `K >= 3`, and scalar `decision_function` rejects `K >= 3`
+    let nc_err = try {
+        let _ = (LogisticRegression { solver: .NewtonCholesky }).fit(x_m, y_m)?
+        false
+    } catch {
+        bml.core.Error.UnsupportedMulticlass => true,
+        err => fail err,
+    }
+    assert nc_err
+
+    let df_err = try {
+        let _ = fit_fi.decision_function(x_m)?
+        false
+    } catch {
+        bml.core.Error.UnsupportedMulticlass => true,
+        err => fail err,
+    }
+    assert df_err
+    assert fit_fi.decision_matrix(x_m)?.shape() == (18, 3)
+}
+
+test "LogisticRegression label, config, and honest non-convergence errors" {
     let x = bml.array.Array.from_f64(3, 1, [-1.0, 0.0, 1.0])?
     let one_class = try {
         let fit = (LogisticRegression {}).fit(x, bml.array.Vector.from_f64([1.0, 1.0, 1.0]))?
@@ -138,15 +242,7 @@ test "LogisticRegression label and config errors" {
         err => fail err,
     }
     assert one_class
-    let three_class = try {
-        let fit = (LogisticRegression {}).fit(x, bml.array.Vector.from_f64([0.0, 1.0, 2.0]))?
-        let _ = fit.intercept()
-        false
-    } catch {
-        bml.core.Error.UnsupportedMulticlass => true,
-        err => fail err,
-    }
-    assert three_class
+
     let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0])
     let bad_c_zero = try {
         let fit = (LogisticRegression { C: 0.0 }).fit(x, y)?
@@ -212,13 +308,12 @@ test "LogisticRegression label and config errors" {
         err => fail err,
     }
     assert bad_y
-}
 
-test "LogisticRegression reports non-convergence" {
-    let x = bml.array.Array.from_f64(4, 1, [-2.0, -1.0, 1.0, 2.0])?
-    let y = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
+    // Honest non-convergence across binary Newton, binary L-BFGS, and multinomial L-BFGS
+    let x4 = bml.array.Array.from_f64(4, 1, [-2.0, -1.0, 1.0, 2.0])?
+    let y4 = bml.array.Vector.from_f64([0.0, 0.0, 1.0, 1.0])
     let zero_iters = try {
-        let fit = (LogisticRegression { max_iter: 0 }).fit(x, y)?
+        let fit = (LogisticRegression { max_iter: 0 }).fit(x4, y4)?
         let _ = fit.intercept()
         false
     } catch {
@@ -226,8 +321,9 @@ test "LogisticRegression reports non-convergence" {
         err => fail err,
     }
     assert zero_iters
+
     let one_iter = try {
-        let fit = (LogisticRegression { max_iter: 1, tol: 0.0 }).fit(x, y)?
+        let fit = (LogisticRegression { max_iter: 1, tol: 0.0 }).fit(x4, y4)?
         let _ = fit.intercept()
         false
     } catch {
@@ -235,6 +331,25 @@ test "LogisticRegression reports non-convergence" {
         err => fail err,
     }
     assert one_iter
+
+    let lbfgs_noconv = try {
+        let _ = (LogisticRegression { max_iter: 1, tol: 0.0, solver: .Lbfgs }).fit(x4, y4)?
+        false
+    } catch {
+        bml.core.Error.NoConvergence { iterations: _ } => true,
+        err => fail err,
+    }
+    assert lbfgs_noconv
+
+    let y3 = bml.array.Vector.from_f64([0.0, 1.0, 2.0, 1.0])
+    let multi_noconv = try {
+        let _ = (LogisticRegression { max_iter: 1, tol: 1e-12 }).fit(x4, y3)?
+        false
+    } catch {
+        bml.core.Error.NoConvergence { iterations: _ } => true,
+        err => fail err,
+    }
+    assert multi_noconv
 }
 
 test "FittedLogistic method validation" {

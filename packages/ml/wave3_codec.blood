@@ -227,16 +227,16 @@ priv fn w3c_decode_array(bytes: [u8], start: u64) -> (bml.array.Array, u64) fail
     }
 }
 
-priv fn w3c_encode_tree_nodes(mut out: Vec<u8>, nodes: [TreeNode]) {
-    bml.core.push_u64_le(mut out, nodes.len())
-    for i in 0..nodes.len() {
-        let nd = nodes[i]
-        out.push(if nd.is_leaf { 1 } else { 0 })
-        bml.core.push_u64_le(mut out, nd.feature)
-        w3c_push_f64(mut out, nd.threshold)
-        bml.core.push_u64_le(mut out, nd.left)
-        bml.core.push_u64_le(mut out, nd.right)
-        w3c_push_f64(mut out, nd.value)
+priv fn w3c_encode_tree_nodes(mut out: Vec<u8>, nodes: TreeNode.SoA.View) {
+    let n_nodes = nodes.is_leaf.len()
+    bml.core.push_u64_le(mut out, n_nodes)
+    for i in 0..n_nodes {
+        out.push(if nodes.is_leaf[i] { 1 } else { 0 })
+        bml.core.push_u64_le(mut out, nodes.feature[i])
+        w3c_push_f64(mut out, nodes.threshold[i])
+        bml.core.push_u64_le(mut out, nodes.left[i])
+        bml.core.push_u64_le(mut out, nodes.right[i])
+        w3c_push_f64(mut out, nodes.value[i])
     }
 }
 
@@ -246,7 +246,7 @@ priv fn w3c_decode_tree_nodes(
     n_features: u64,
     check_classes: bool,
     classes: [f64]
-) -> (Vec<TreeNode>, u64) fails { bml.core.Error } {
+) -> (TreeNode.SoA, u64) fails { bml.core.Error } {
     let at = start
     let count = w3c_read_u64(bytes, at)?
     at += 8
@@ -254,7 +254,7 @@ priv fn w3c_decode_tree_nodes(
     if count == 0 || count > remaining / 41 {
         fail bml.core.Error.InvalidFormat
     }
-    let nodes: Vec<TreeNode> = []
+    let nodes = TreeNode.SoA.with_capacity(count)
     for idx in 0..count {
         let is_leaf = w3c_read_bool(bytes, at)?
         at += 1
@@ -310,13 +310,14 @@ priv fn w3c_check_importances(importances: [f64], n_features: u64) -> () fails {
     }
 }
 
-priv fn w3c_check_node_probs(node_probs: [f64], nodes: [TreeNode], classes: [f64]) -> () fails { bml.core.Error } {
+priv fn w3c_check_node_probs(node_probs: [f64], nodes: TreeNode.SoA.View, classes: [f64]) -> () fails { bml.core.Error } {
     let nc = classes.len()
-    let expected = nodes.len().checked_mul(nc) ?? 0
+    let n_nodes = nodes.is_leaf.len()
+    let expected = n_nodes.checked_mul(nc) ?? 0
     if expected == 0 || node_probs.len() != expected || !w3c_all_finite(node_probs) {
         fail bml.core.Error.InvalidFormat
     }
-    for idx in 0..nodes.len() {
+    for idx in 0..n_nodes {
         let base = idx * nc
         let sum: f64 = 0.0
         for c in 0..nc {
@@ -329,19 +330,19 @@ priv fn w3c_check_node_probs(node_probs: [f64], nodes: [TreeNode], classes: [f64
         if (sum - 1.0).abs() > 1e-9 {
             fail bml.core.Error.InvalidFormat
         }
-        if nodes[idx].is_leaf {
+        if nodes.is_leaf[idx] {
             let best = tree_argmax_proba(node_probs, base, nc)
-            if classes[best] != nodes[idx].value {
+            if classes[best] != nodes.value[idx] {
                 fail bml.core.Error.InvalidFormat
             }
         }
     }
 }
 
-priv fn w3c_encode_forest(mut out: Vec<u8>, trees: [Vec<TreeNode>]) {
+priv fn w3c_encode_forest(mut out: Vec<u8>, trees: [TreeNode.SoA]) {
     bml.core.push_u64_le(mut out, trees.len())
     for t in 0..trees.len() {
-        w3c_encode_tree_nodes(mut out, trees[t])
+        w3c_encode_tree_nodes(mut out, trees[t].view_of())
     }
 }
 
@@ -351,7 +352,7 @@ priv fn w3c_decode_forest(
     n_features: u64,
     check_classes: bool,
     classes: [f64]
-) -> (Vec<Vec<TreeNode>>, u64) fails { bml.core.Error } {
+) -> (Vec<TreeNode.SoA>, u64) fails { bml.core.Error } {
     let at = start
     let n_trees = w3c_read_u64(bytes, at)?
     at += 8
@@ -359,7 +360,7 @@ priv fn w3c_decode_forest(
     if n_trees == 0 || n_trees > remaining / 49 {
         fail bml.core.Error.InvalidFormat
     }
-    let trees: Vec<Vec<TreeNode>> = []
+    let trees: Vec<TreeNode.SoA> = []
     for _ in 0..n_trees {
         let (nodes, next_at) = w3c_decode_tree_nodes(bytes, at, n_features, check_classes, classes)?
         at = next_at
@@ -371,11 +372,30 @@ priv fn w3c_decode_forest(
 // ===========================================================================
 // 1. KNN (FittedKNeighborsClassifier & FittedKNeighborsRegressor)
 
+priv fn w3c_encode_weights(mut out: Vec<u8>, w: Weights) {
+    match w {
+        .Uniform => out.push(0),
+        .Distance => out.push(1),
+    }
+}
+
+priv fn w3c_decode_weights(bytes: [u8], at: u64) -> Weights fails { bml.core.Error } {
+    let b = w3c_read_u8(bytes, at)?
+    if b == 0 {
+        .Uniform
+    } else if b == 1 {
+        .Distance
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
 pub fn FittedKNeighborsClassifier.to_bytes(f: FittedKNeighborsClassifier) -> Vec<u8> {
     let payload: Vec<u8> = []
     w3c_write_header(mut payload, W3C_TAG_KNN_CLF)
     bml.core.push_u64_le(mut payload, f.k)
     bml.core.push_u64_le(mut payload, f.n_features)
+    w3c_encode_weights(mut payload, f.weights_v)
     w3c_encode_array(mut payload, f.x_train)
     w3c_encode_f64_vec(mut payload, f.y_train)
     w3c_encode_f64_vec(mut payload, f.classes)
@@ -389,6 +409,8 @@ pub fn FittedKNeighborsClassifier.from_bytes(bytes: [u8]) -> FittedKNeighborsCla
     at += 8
     let n_features = w3c_read_u64(payload, at)?
     at += 8
+    let weights_v = w3c_decode_weights(payload, at)?
+    at += 1
     let (x_train, next1) = w3c_decode_array(payload, at)?
     at = next1
     let (y_train, next2) = w3c_decode_f64_vec(payload, at)?
@@ -402,17 +424,24 @@ pub fn FittedKNeighborsClassifier.from_bytes(bytes: [u8]) -> FittedKNeighborsCla
         fail bml.core.Error.InvalidFormat
     }
     w3c_check_sorted_classes(classes, 1)?
+    let y_class_idx = std.Vec.with_capacity<u64>(y_train.len())
     for i in 0..y_train.len() {
         match s4_class_index(classes, y_train[i]) {
-            .Some(_) => {}
+            .Some(ci) => y_class_idx.push(ci),
             .None => fail bml.core.Error.InvalidFormat,
         }
     }
+    let x_f64 = knn_normalize_f64(x_train)?
+    let xs = x_f64.as_f64_slice() ?? []
+    let tree = ml_build_spatial_index_slices(xs, x_f64.rows(), n_features)
     FittedKNeighborsClassifier {
-        x_train
+        x_train: x_f64
         y_train
+        y_class_idx
         classes
+        tree
         k
+        weights_v
         n_features
     }
 }
@@ -422,6 +451,7 @@ pub fn FittedKNeighborsRegressor.to_bytes(f: FittedKNeighborsRegressor) -> Vec<u
     w3c_write_header(mut payload, W3C_TAG_KNN_REG)
     bml.core.push_u64_le(mut payload, f.k)
     bml.core.push_u64_le(mut payload, f.n_features)
+    w3c_encode_weights(mut payload, f.weights_v)
     w3c_encode_array(mut payload, f.x_train)
     w3c_encode_f64_vec(mut payload, f.y_train)
     w3c_seal_payload(payload)
@@ -434,6 +464,8 @@ pub fn FittedKNeighborsRegressor.from_bytes(bytes: [u8]) -> FittedKNeighborsRegr
     at += 8
     let n_features = w3c_read_u64(payload, at)?
     at += 8
+    let weights_v = w3c_decode_weights(payload, at)?
+    at += 1
     let (x_train, next1) = w3c_decode_array(payload, at)?
     at = next1
     let (y_train, next2) = w3c_decode_f64_vec(payload, at)?
@@ -444,10 +476,15 @@ pub fn FittedKNeighborsRegressor.from_bytes(bytes: [u8]) -> FittedKNeighborsRegr
     if k == 0 || n_features == 0 || x_train.cols() != n_features || x_train.rows() < k || y_train.len() != x_train.rows() {
         fail bml.core.Error.InvalidFormat
     }
+    let x_f64 = knn_normalize_f64(x_train)?
+    let xs = x_f64.as_f64_slice() ?? []
+    let tree = ml_build_spatial_index_slices(xs, x_f64.rows(), n_features)
     FittedKNeighborsRegressor {
-        x_train
+        x_train: x_f64
         y_train
+        tree
         k
+        weights_v
         n_features
     }
 }
@@ -463,7 +500,7 @@ pub fn FittedDecisionTreeClassifier.to_bytes(f: FittedDecisionTreeClassifier) ->
     bml.core.push_u64_le(mut payload, f.n_leaves)
     w3c_encode_f64_vec(mut payload, f.classes)
     w3c_encode_f64_vec(mut payload, f.importances)
-    w3c_encode_tree_nodes(mut payload, f.nodes)
+    w3c_encode_tree_nodes(mut payload, f.nodes.view_of())
     w3c_encode_f64_vec(mut payload, f.node_probs)
     w3c_seal_payload(payload)
 }
@@ -493,7 +530,7 @@ pub fn FittedDecisionTreeClassifier.from_bytes(bytes: [u8]) -> FittedDecisionTre
     if at != payload.len() {
         fail bml.core.Error.InvalidFormat
     }
-    w3c_check_node_probs(node_probs, nodes, classes)?
+    w3c_check_node_probs(node_probs, nodes.view_of(), classes)?
     FittedDecisionTreeClassifier {
         nodes
         node_probs
@@ -512,7 +549,7 @@ pub fn FittedDecisionTreeRegressor.to_bytes(f: FittedDecisionTreeRegressor) -> V
     bml.core.push_u64_le(mut payload, f.depth)
     bml.core.push_u64_le(mut payload, f.n_leaves)
     w3c_encode_f64_vec(mut payload, f.importances)
-    w3c_encode_tree_nodes(mut payload, f.nodes)
+    w3c_encode_tree_nodes(mut payload, f.nodes.view_of())
     w3c_seal_payload(payload)
 }
 
@@ -717,6 +754,8 @@ pub fn FittedSvmClassifier.to_bytes(f: FittedSvmClassifier) -> Vec<u8> {
     w3c_encode_f64_vec(mut payload, f.sv_alphas)
     w3c_encode_f64_vec(mut payload, f.sv_signs)
     w3c_encode_u64_vec(mut payload, f.sv_indices)
+    w3c_push_f64(mut payload, f.platt_a)
+    w3c_push_f64(mut payload, f.platt_b)
     w3c_seal_payload(payload)
 }
 
@@ -739,7 +778,19 @@ pub fn FittedSvmClassifier.from_bytes(bytes: [u8]) -> FittedSvmClassifier fails 
     at = next5
     let (sv_indices, next6) = w3c_decode_u64_vec(payload, at)?
     at = next6
-    if at != payload.len() || n_features == 0 || !intercept_b.is_finite() {
+    let (platt_a, platt_b): (f64, f64) = if at == payload.len() {
+        (-1.0, 0.0)
+    } else if at + 16 == payload.len() {
+        let pa = w3c_read_f64(payload, at)?
+        let pb = w3c_read_f64(payload, at + 8)?
+        if !pa.is_finite() || !pb.is_finite() {
+            fail bml.core.Error.InvalidFormat
+        }
+        (pa, pb)
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+    if n_features == 0 || !intercept_b.is_finite() {
         fail bml.core.Error.InvalidFormat
     }
     if classes.len() != 2 {
@@ -765,6 +816,8 @@ pub fn FittedSvmClassifier.from_bytes(bytes: [u8]) -> FittedSvmClassifier fails 
         sv_signs
         sv_indices
         intercept_b
+        platt_a
+        platt_b
         classes
         kernel
         n_features
@@ -778,6 +831,10 @@ pub fn FittedSvmRegressor.to_bytes(f: FittedSvmRegressor) -> Vec<u8> {
     bml.core.push_u64_le(mut payload, f.n_iter_v)
     w3c_push_f64(mut payload, f.intercept_v)
     w3c_encode_f64_vec(mut payload, f.coefficients.to_f64_vec())
+    w3c_encode_kernel(mut payload, f.kernel)
+    w3c_encode_f64_vec(mut payload, f.sv_x)
+    w3c_encode_f64_vec(mut payload, f.sv_dual_coef)
+    w3c_encode_u64_vec(mut payload, f.sv_indices)
     w3c_seal_payload(payload)
 }
 
@@ -792,12 +849,54 @@ pub fn FittedSvmRegressor.from_bytes(bytes: [u8]) -> FittedSvmRegressor fails { 
     at += 8
     let (coef_vec, next1) = w3c_decode_f64_vec(payload, at)?
     at = next1
-    if at != payload.len() || n_features == 0 || n_iter_v == 0 || !intercept_v.is_finite() || coef_vec.len() != n_features {
+    if n_features == 0 || n_iter_v == 0 || !intercept_v.is_finite() {
+        fail bml.core.Error.InvalidFormat
+    }
+    if at == payload.len() {
+        if coef_vec.len() != n_features {
+            fail bml.core.Error.InvalidFormat
+        }
+        return FittedSvmRegressor {
+            sv_x: []
+            sv_dual_coef: []
+            sv_indices: []
+            coefficients: bml.array.Vector.from_f64(coef_vec)
+            intercept_v
+            kernel: .Linear
+            n_iter_v
+            n_features
+        }
+    }
+    let (kernel, next2) = w3c_decode_kernel(payload, at)?
+    at = next2
+    let (sv_x, next3) = w3c_decode_f64_vec(payload, at)?
+    at = next3
+    let (sv_dual_coef, next4) = w3c_decode_f64_vec(payload, at)?
+    at = next4
+    let (sv_indices, next5) = w3c_decode_u64_vec(payload, at)?
+    at = next5
+    if at != payload.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let expected_coef: u64 = match kernel {
+        .Linear => n_features,
+        _ => 0,
+    }
+    if coef_vec.len() != expected_coef {
+        fail bml.core.Error.InvalidFormat
+    }
+    let n_sv = sv_dual_coef.len()
+    let expected_x = n_sv.checked_mul(n_features) ?? 0
+    if (n_sv > 0 && expected_x == 0) || sv_x.len() != expected_x || sv_indices.len() != n_sv {
         fail bml.core.Error.InvalidFormat
     }
     FittedSvmRegressor {
+        sv_x
+        sv_dual_coef
+        sv_indices
         coefficients: bml.array.Vector.from_f64(coef_vec)
         intercept_v
+        kernel
         n_iter_v
         n_features
     }
@@ -806,7 +905,7 @@ pub fn FittedSvmRegressor.from_bytes(bytes: [u8]) -> FittedSvmRegressor fails { 
 // ===========================================================================
 // 5. Ensembles (Bagging, RandomForest, AdaBoost, GradientBoosting)
 
-priv fn w3c_encode_forest_clf_body(mut out: Vec<u8>, trees: [Vec<TreeNode>], tree_probs: [Vec<f64>], classes: [f64], n_features: u64, importances: [f64]) {
+priv fn w3c_encode_forest_clf_body(mut out: Vec<u8>, trees: [TreeNode.SoA], tree_probs: [Vec<f64>], classes: [f64], n_features: u64, importances: [f64]) {
     bml.core.push_u64_le(mut out, n_features)
     w3c_encode_f64_vec(mut out, classes)
     w3c_encode_f64_vec(mut out, importances)
@@ -816,7 +915,7 @@ priv fn w3c_encode_forest_clf_body(mut out: Vec<u8>, trees: [Vec<TreeNode>], tre
     }
 }
 
-priv fn w3c_decode_forest_clf_body(payload: [u8], start: u64) -> (Vec<Vec<TreeNode>>, Vec<Vec<f64>>, Vec<f64>, u64, Vec<f64>) fails { bml.core.Error } {
+priv fn w3c_decode_forest_clf_body(payload: [u8], start: u64) -> (Vec<TreeNode.SoA>, Vec<Vec<f64>>, Vec<f64>, u64, Vec<f64>) fails { bml.core.Error } {
     let at = start
     let n_features = w3c_read_u64(payload, at)?
     at += 8
@@ -835,7 +934,7 @@ priv fn w3c_decode_forest_clf_body(payload: [u8], start: u64) -> (Vec<Vec<TreeNo
     for t in 0..trees.len() {
         let (tp, next_tp) = w3c_decode_f64_vec(payload, at)?
         at = next_tp
-        w3c_check_node_probs(tp, trees[t], classes)?
+        w3c_check_node_probs(tp, trees[t].view_of(), classes)?
         tree_probs.push(tp)
     }
     if at != payload.len() {
@@ -844,13 +943,13 @@ priv fn w3c_decode_forest_clf_body(payload: [u8], start: u64) -> (Vec<Vec<TreeNo
     (trees, tree_probs, classes, n_features, importances)
 }
 
-priv fn w3c_encode_forest_reg_body(mut out: Vec<u8>, trees: [Vec<TreeNode>], n_features: u64, importances: [f64]) {
+priv fn w3c_encode_forest_reg_body(mut out: Vec<u8>, trees: [TreeNode.SoA], n_features: u64, importances: [f64]) {
     bml.core.push_u64_le(mut out, n_features)
     w3c_encode_f64_vec(mut out, importances)
     w3c_encode_forest(mut out, trees)
 }
 
-priv fn w3c_decode_forest_reg_body(payload: [u8], start: u64) -> (Vec<Vec<TreeNode>>, u64, Vec<f64>) fails { bml.core.Error } {
+priv fn w3c_decode_forest_reg_body(payload: [u8], start: u64) -> (Vec<TreeNode.SoA>, u64, Vec<f64>) fails { bml.core.Error } {
     let at = start
     let n_features = w3c_read_u64(payload, at)?
     at += 8
@@ -908,7 +1007,7 @@ pub fn FittedRandomForestClassifier.from_bytes(bytes: [u8]) -> FittedRandomFores
     let payload = bml.core.unseal(bytes)?
     let at = w3c_check_header(payload, W3C_TAG_RF_CLF)?
     let (trees, tree_probs, classes, n_features, importances) = w3c_decode_forest_clf_body(payload, at)?
-    FittedRandomForestClassifier { trees, tree_probs, classes, n_features, importances }
+    FittedRandomForestClassifier { trees, tree_probs, classes, n_features, importances, oob_score_v: .None }
 }
 
 pub fn FittedRandomForestRegressor.to_bytes(f: FittedRandomForestRegressor) -> Vec<u8> {
@@ -922,7 +1021,7 @@ pub fn FittedRandomForestRegressor.from_bytes(bytes: [u8]) -> FittedRandomForest
     let payload = bml.core.unseal(bytes)?
     let at = w3c_check_header(payload, W3C_TAG_RF_REG)?
     let (trees, n_features, importances) = w3c_decode_forest_reg_body(payload, at)?
-    FittedRandomForestRegressor { trees, n_features, importances }
+    FittedRandomForestRegressor { trees, n_features, importances, oob_score_v: .None }
 }
 
 pub fn FittedAdaBoostClassifier.to_bytes(f: FittedAdaBoostClassifier) -> Vec<u8> {
@@ -1039,7 +1138,9 @@ pub fn FittedGaussianProcessRegressor.to_bytes(f: FittedGaussianProcessRegressor
     bml.core.push_u64_le(mut payload, f.n_samples)
     bml.core.push_u64_le(mut payload, f.n_features)
     w3c_push_f64(mut payload, f.y_mean)
+    w3c_push_f64(mut payload, f.y_std)
     w3c_push_f64(mut payload, f.length_scale)
+    w3c_push_f64(mut payload, f.signal_variance)
     w3c_push_f64(mut payload, f.alpha)
     w3c_push_f64(mut payload, f.log_marginal_likelihood_v)
     w3c_encode_f64_vec(mut payload, f.x_train)
@@ -1057,7 +1158,11 @@ pub fn FittedGaussianProcessRegressor.from_bytes(bytes: [u8]) -> FittedGaussianP
     at += 8
     let y_mean = w3c_read_f64(payload, at)?
     at += 8
+    let y_std = w3c_read_f64(payload, at)?
+    at += 8
     let length_scale = w3c_read_f64(payload, at)?
+    at += 8
+    let signal_variance = w3c_read_f64(payload, at)?
     at += 8
     let alpha = w3c_read_f64(payload, at)?
     at += 8
@@ -1072,7 +1177,7 @@ pub fn FittedGaussianProcessRegressor.from_bytes(bytes: [u8]) -> FittedGaussianP
     if at != payload.len() || n_samples == 0 || n_features == 0 {
         fail bml.core.Error.InvalidFormat
     }
-    if !y_mean.is_finite() || !length_scale.is_finite() || length_scale <= 0.0 || !alpha.is_finite() || alpha < 0.0 || !log_marginal_likelihood_v.is_finite() {
+    if !y_mean.is_finite() || !y_std.is_finite() || y_std <= 0.0 || !length_scale.is_finite() || length_scale <= 0.0 || !signal_variance.is_finite() || signal_variance <= 0.0 || !alpha.is_finite() || alpha < 0.0 || !log_marginal_likelihood_v.is_finite() {
         fail bml.core.Error.InvalidFormat
     }
     let exp_x = n_samples.checked_mul(n_features) ?? 0
@@ -1090,7 +1195,9 @@ pub fn FittedGaussianProcessRegressor.from_bytes(bytes: [u8]) -> FittedGaussianP
         chol_l
         dual_alpha
         y_mean
+        y_std
         length_scale
+        signal_variance
         alpha
         log_marginal_likelihood_v
         n_samples

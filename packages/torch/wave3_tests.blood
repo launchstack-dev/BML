@@ -446,7 +446,7 @@ test "scaled_dot_product_attention finite difference gradients for none causal a
         let q = Session.param_3d(mut s, 2, 3, 2, w3_nonuniform_vec(12, 0.1, 0.18))?
         let k = Session.param_3d(mut s, 2, 3, 2, w3_nonuniform_vec(12, -0.1, 0.16))?
         let v = Session.param_3d(mut s, 2, 3, 3, w3_nonuniform_vec(18, 0.05, 0.15))?
-        let mask = if causal { AttentionMask.Causal } else { AttentionMask.None }
+        let mask = if causal { AttentionMask.Causal } else { AttentionMask.Unmasked }
         let out = scaled_dot_product_attention(mut s, q, k, v, mask)?
         assert s.shape_3d(out)? == (2, 3, 3)
 
@@ -542,7 +542,7 @@ test "MultiHeadAttention and TransformerEncoderLayer finite difference gradients
     let t2_vals = w3_nonuniform_vec(24, -0.15, 0.12)
     let t2_arr = bml.array.Array.from_f64(2, 12, t2_vals)?
 
-    let y2 = TransformerEncoderLayer.forward(enc, mut s2, x2, .None)?
+    let y2 = TransformerEncoderLayer.forward(enc, mut s2, x2, .Unmasked)?
     assert s2.shape_3d(y2)? == (2, 3, 4)
     let t2_init = Session.leaf(mut s2, t2_arr)?
     let l2 = mse(mut s2, y2, t2_init)?
@@ -562,12 +562,12 @@ test "MultiHeadAttention and TransformerEncoderLayer finite difference gradients
             s2.compact_tape()
             s2.set_param(pid, w3_perturb_linear(orig, idx, W3_FD_H)?)?
             let tp = Session.leaf(mut s2, t2_arr)?
-            let yp = TransformerEncoderLayer.forward(enc, mut s2, x2, .None)?
+            let yp = TransformerEncoderLayer.forward(enc, mut s2, x2, .Unmasked)?
             let lp = w3_mse_scalar(mut s2, yp, tp)?
             s2.compact_tape()
             s2.set_param(pid, w3_perturb_linear(orig, idx, -W3_FD_H)?)?
             let tm = Session.leaf(mut s2, t2_arr)?
-            let ym = TransformerEncoderLayer.forward(enc, mut s2, x2, .None)?
+            let ym = TransformerEncoderLayer.forward(enc, mut s2, x2, .Unmasked)?
             let lm = w3_mse_scalar(mut s2, ym, tm)?
             assert (grad[idx] - (lp - lm) / (2.0 * W3_FD_H)).abs() <= W3_FD_TOL
         }

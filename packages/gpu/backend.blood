@@ -1,0 +1,469 @@
+/// `GpuTensorBackend` implementation of `bml.torch.TensorBackend` backed by linear
+/// `bml.gpu.Autograd` (resident VRAM execution on `sm_70+` GPUs with automatic
+/// pure-Blood CPU fallback under `BML_CUDA_DISABLE=1` or `CudaDriver.Disabled`).
+namespace bml.gpu
+
+priv struct GpuBackendState {
+    priv ag: Autograd
+    priv mp: bml.torch.MixedPrecisionConfig
+    priv drop_counter: u64
+}
+
+priv fn validate_mp_config(mp: bml.torch.MixedPrecisionConfig) -> () fails { bml.core.Error } {
+    let sc = mp.scaler
+    if sc.is_enabled() {
+        let s = sc.scale()
+        if !s.is_finite() || s <= 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+        }
+    }
+}
+
+priv fn f64_slice_to_f32_vec(values: [f64]) -> Vec<f32> fails { bml.core.Error } {
+    let out = std.Vec.with_capacity<f32>(values.len())
+    for i in 0..values.len() {
+        let v = values[i]
+        if !v.is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        let fv = v.to_f32()
+        if !fv.is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+        out.push(fv)
+    }
+    out
+}
+
+priv fn make_gpu_backend_store(
+    mp: bml.torch.MixedPrecisionConfig,
+) -> std.sync.Shared<std.sync.Mutex<GpuBackendState>> needs { CudaDriver } fails { bml.core.Error } {
+    validate_mp_config(mp)?
+    let ag = Autograd.new()?
+    std.sync.Shared.new_mutex(GpuBackendState {
+        ag: move ag,
+        mp,
+        drop_counter: 0u64,
+    })
+}
+
+priv fn close_gpu_backend_state(move st: GpuBackendState) needs { CudaDriver } {
+    let GpuBackendState { ag, mp: _, drop_counter: _ } = move st
+    Autograd.close(move ag)
+}
+
+priv fn release_gpu_backend_store(
+    move store: std.sync.Shared<std.sync.Mutex<GpuBackendState>>,
+) needs { CudaDriver } {
+    std.sync.Shared.release_mutex_with(move store) { move st =>
+        close_gpu_backend_state(move st)
+    }
+}
+
+/// Resident CUDA `sm_70+` (and automatic CPU-fallback) `bml.torch.TensorBackend` layer
+/// wrapping compile-time linear `bml.gpu.Autograd` with `MixedPrecisionConfig`,
+/// topological VRAM scratch-lifetime buffer aliasing, and `pci_step_transfers() == 0`
+/// multi-step training across `SmallConvNet`, `ResNet`, `Transformer`, `Classifier`,
+/// and `ConformerEncoder`.
+pub layer GpuTensorBackend(mp: bml.torch.MixedPrecisionConfig): bml.torch.TensorBackend needs { CudaDriver } fails { bml.core.Error } {
+    let store: std.sync.Shared<std.sync.Mutex<GpuBackendState>> = make_gpu_backend_store(mp)?
+    defer release_gpu_backend_store(move store)
+
+    fn is_gpu() -> bool {
+        std.sync.Shared.with_mutex(store) { st => st.ag.is_cuda() }
+    }
+
+    fn mixed_precision() -> bml.torch.MixedPrecisionConfig {
+        std.sync.Shared.with_mutex(store) { st => st.mp }
+    }
+
+    fn set_mixed_precision(config: bml.torch.MixedPrecisionConfig) -> () fails { bml.core.Error } {
+        validate_mp_config(config)?
+        std.sync.Shared.with_mutex(store) { st =>
+            st.mp = config
+        }
+    }
+
+    fn node_count() -> u64 {
+        std.sync.Shared.with_mutex(store) { st => st.ag.node_count() }
+    }
+
+    fn mark_tape() -> u64 {
+        std.sync.Shared.with_mutex(store) { st => st.ag.mark_tape() }
+    }
+
+    fn truncate_tape(mark: u64) {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.truncate_tape(mark)
+        }
+    }
+
+    fn zero_grad() {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.zero_grad()
+        }
+    }
+
+    fn reset_pci_counters() {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.reset_pci_counters()
+        }
+    }
+
+    fn h2d_transfers() -> u64 {
+        std.sync.Shared.with_mutex(store) { st => st.ag.h2d_count() }
+    }
+
+    fn d2h_transfers() -> u64 {
+        std.sync.Shared.with_mutex(store) { st => st.ag.d2h_count() }
+    }
+
+    fn pci_step_transfers() -> u64 {
+        std.sync.Shared.with_mutex(store) { st => st.ag.pci_transfer_count() }
+    }
+
+    fn shape_nd(id: u64) -> bml.torch.TensorShape fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.shape(id)?
+        }
+    }
+
+    fn param_nd(shape: bml.torch.TensorShape, values: [f64]) -> u64 fails { bml.core.Error } {
+        let fvals = f64_slice_to_f32_vec(values)?
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.param_nd(shape, fvals.view_of())?
+        }
+    }
+
+    fn input_nd(shape: bml.torch.TensorShape, values: [f64]) -> u64 fails { bml.core.Error } {
+        let fvals = f64_slice_to_f32_vec(values)?
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.input_nd(shape, fvals.view_of())?
+        }
+    }
+
+    fn indices_1d(ids: [u64]) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.indices(ids)?
+        }
+    }
+
+    fn read_f64_vec(id: u64) -> Vec<f64> fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.value(id)?.to_f64_vec()
+        }
+    }
+
+    fn grad_f64_vec(id: u64) -> Vec<f64> fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.grad(id)?.to_f64_vec()
+        }
+    }
+
+    fn set_param_nd(id: u64, shape: bml.torch.TensorShape, values: [f64]) -> () fails { bml.core.Error } {
+        let fvals = f64_slice_to_f32_vec(values)?
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.set_param_nd(id, shape, fvals.view_of())?
+        }
+    }
+
+    fn reshape_nd(x_id: u64, shape: bml.torch.TensorShape) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.reshape(x_id, shape)?
+        }
+    }
+
+    fn flatten(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.flatten(x_id)?
+        }
+    }
+
+    fn add(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.add(a_id, b_id)?
+        }
+    }
+
+    fn mul(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.mul(a_id, b_id)?
+        }
+    }
+
+    fn scale_const(x_id: u64, alpha: f64) -> u64 fails { bml.core.Error } {
+        if !alpha.is_finite() {
+            fail bml.core.Error.NonFinite { index: 0u64 }
+        }
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.scale_const(x_id, alpha.to_f32())?
+        }
+    }
+
+    fn matmul(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let out_id = st.ag.matmul(a_id, b_id)?
+            st.ag.round_precision(out_id, st.mp.mode)?
+        }
+    }
+
+    fn linear(x_id: u64, w_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let out_id = st.ag.linear(x_id, w_id, b_id)?
+            st.ag.round_precision(out_id, st.mp.mode)?
+        }
+    }
+
+    fn relu(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.relu(x_id)?
+        }
+    }
+
+    fn gelu(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.gelu(x_id)?
+        }
+    }
+
+    fn silu(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.silu(x_id)?
+        }
+    }
+
+    fn sigmoid(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.sigmoid(x_id)?
+        }
+    }
+
+    fn softmax_rows(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.softmax_rows(x_id)?
+        }
+    }
+
+    fn layer_norm(x_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.layer_norm(x_id, eps.to_f32())?
+        }
+    }
+
+    fn layer_norm_affine(x_id: u64, gamma_id: u64, beta_id: u64, eps: f64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.layer_norm_affine(x_id, gamma_id, beta_id, eps.to_f32())?
+        }
+    }
+
+    fn conv1d(
+        x_id: u64,
+        w_id: u64,
+        bias_id: Option<u64>,
+        stride: u64,
+        pad: u64,
+        dilation: u64,
+        groups: u64,
+    ) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let out_id = st.ag.conv1d(x_id, w_id, bias_id, stride, pad, dilation, groups)?
+            st.ag.round_precision(out_id, st.mp.mode)?
+        }
+    }
+
+    fn conv2d(
+        x_id: u64,
+        w_id: u64,
+        bias_id: Option<u64>,
+        stride_h: u64,
+        stride_w: u64,
+        pad_h: u64,
+        pad_w: u64,
+        dilation_h: u64,
+        dilation_w: u64,
+        groups: u64,
+    ) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let out_id = st.ag.conv2d(
+                x_id, w_id, bias_id,
+                stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w, groups,
+            )?
+            st.ag.round_precision(out_id, st.mp.mode)?
+        }
+    }
+
+    fn batch_norm2d_train_running(
+        x_id: u64,
+        gamma_id: u64,
+        beta_id: u64,
+        run_mean_id: u64,
+        run_var_id: u64,
+        eps: f64,
+        momentum: f64,
+    ) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.batch_norm2d_train_running(
+                x_id, gamma_id, beta_id, run_mean_id, run_var_id,
+                eps.to_f32(), momentum.to_f32(),
+            )?
+        }
+    }
+
+    fn batch_norm2d_infer(
+        x_id: u64,
+        gamma_id: u64,
+        beta_id: u64,
+        run_mean_id: u64,
+        run_var_id: u64,
+        eps: f64,
+    ) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.batch_norm2d_infer(
+                x_id, gamma_id, beta_id, run_mean_id, run_var_id, eps.to_f32(),
+            )?
+        }
+    }
+
+    fn max_pool2d(
+        x_id: u64,
+        kh: u64,
+        kw: u64,
+        stride_h: u64,
+        stride_w: u64,
+        pad_h: u64,
+        pad_w: u64,
+    ) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.max_pool2d(x_id, kh, kw, stride_h, stride_w, pad_h, pad_w)?
+        }
+    }
+
+    fn adaptive_avg_pool2d_1x1(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.adaptive_avg_pool2d_1x1(x_id)?
+        }
+    }
+
+    fn mean_cols(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.mean_cols(x_id)?
+        }
+    }
+
+    fn split_heads(x_id: u64, num_heads: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.split_heads(x_id, num_heads)?
+        }
+    }
+
+    fn merge_heads(x_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.merge_heads(x_id)?
+        }
+    }
+
+    fn sdpa(q_id: u64, k_id: u64, v_id: u64, causal: bool) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let out_id = st.ag.scaled_dot_product_attention(q_id, k_id, v_id, causal)?
+            st.ag.round_precision(out_id, st.mp.mode)?
+        }
+    }
+
+    fn slice_cols(x_id: u64, start: u64, end: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.slice_cols(x_id, start, end)?
+        }
+    }
+
+    fn repeat_rows(x_id: u64, repeats: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.repeat_rows(x_id, repeats)?
+        }
+    }
+
+    fn concat_cols(a_id: u64, b_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.concat_cols(a_id, b_id)?
+        }
+    }
+
+    fn dropout(x_id: u64, drop_prob: f64, mode: bml.torch.TrainMode, seed: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            let off = st.drop_counter
+            st.drop_counter += 1u64
+            st.ag.dropout(x_id, drop_prob.to_f32(), mode, seed, off)?
+        }
+    }
+
+    fn embedding(weight_id: u64, indices_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.embedding(weight_id, indices_id)?
+        }
+    }
+
+    fn mse(pred_id: u64, target_id: u64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.mse(pred_id, target_id)?
+        }
+    }
+
+    fn cross_entropy_logits(logits_id: u64, targets_id: u64, label_smoothing: f64) -> u64 fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.cross_entropy_logits_smooth(logits_id, targets_id, label_smoothing.to_f32())?
+        }
+    }
+
+    fn backward(loss_id: u64) -> () fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.backward(loss_id)?
+        }
+    }
+
+    fn scale_grads(param_ids: [u64], factor: f64) -> () fails { bml.core.Error } {
+        if !factor.is_finite() {
+            fail bml.core.Error.NonFinite { index: 0u64 }
+        }
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.scale_grads(param_ids, factor.to_f32())?
+        }
+    }
+
+    fn unscale_and_check_grads(param_ids: [u64], inv_scale: f64) -> bool fails { bml.core.Error } {
+        if !inv_scale.is_finite() || inv_scale <= 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+        }
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.unscale_and_check_grads(param_ids, inv_scale.to_f32(), st.mp.mode)?
+        }
+    }
+
+    fn clip_grad_norm(param_ids: [u64], max_norm: f64) -> f64 fails { bml.core.Error } {
+        if !max_norm.is_finite() || max_norm < 0.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+        }
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.clip_grad_norm(param_ids, max_norm.to_f32())?
+            0.0
+        }
+    }
+
+    fn adamw_step_group(
+        param_ids: [u64],
+        lr: f64,
+        beta1: f64,
+        beta2: f64,
+        eps: f64,
+        weight_decay: f64,
+    ) -> () fails { bml.core.Error } {
+        std.sync.Shared.with_mutex(store) { st =>
+            st.ag.adamw_step(
+                param_ids,
+                lr.to_f32(),
+                beta1.to_f32(),
+                beta2.to_f32(),
+                eps.to_f32(),
+                weight_decay.to_f32(),
+            )?
+        }
+    }
+}

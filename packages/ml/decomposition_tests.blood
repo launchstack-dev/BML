@@ -314,3 +314,78 @@ test "decomposition: PCA f32 input and validation errors" {
     }
     assert score_bad
 }
+
+test "decomposition: TruncatedSVD Randomized and Exact match on dense and sparse Csr matrices" {
+    // Low-rank 30 x 18 matrix with clear spectral decay + sparse representation
+    let n: u64 = 30
+    let p: u64 = 18
+    let rng = bml.core.SplitMix64.new(31415)
+    let u_lat = std.Vec.with_capacity<f64>(n * 3)
+    for _ in 0..(n * 3) { u_lat.push(rng.next_f64() * 2.0 - 1.0) }
+    let v_lat = std.Vec.with_capacity<f64>(3 * p)
+    for _ in 0..(3 * p) { v_lat.push(rng.next_f64() * 2.0 - 1.0) }
+    let scales: [f64; 3] = [12.0, 5.0, 2.0]
+
+    let xv = std.Vec.filled<f64>(n * p, 0.0)
+    for i in 0..n {
+        for j in 0..p {
+            let acc: f64 = 0.0
+            for r in 0..3 {
+                acc += scales[r] * u_lat[i * 3 + r] * v_lat[r * p + j]
+            }
+            // Zero out small entries to create genuine sparsity (~45% zeros)
+            xv[i * p + j] = if acc.abs() < 1.2 { 0.0 } else { acc }
+        }
+    }
+    let x_dense = bml.array.Array.from_f64(n, p, xv)?
+    let x_csr = bml.sci.Csr.from_dense(x_dense)
+    assert x_csr.nnz() < n * p
+
+    let fit_exact = (TruncatedSVD { n_components: 3, algorithm: .Exact }).fit(x_dense)?
+    let fit_rand_dense = (TruncatedSVD { n_components: 3, algorithm: .Randomized, n_iter: 7, n_oversamples: 8, seed: 42 }).fit(x_dense)?
+    let fit_rand_csr = (TruncatedSVD { n_components: 3, algorithm: .Randomized, n_iter: 7, n_oversamples: 8, seed: 42 }).fit_csr(x_csr)?
+
+    let sv_e = fit_exact.singular_values()
+    let sv_d = fit_rand_dense.singular_values()
+    let sv_c = fit_rand_csr.singular_values()
+    let evr_e = fit_exact.explained_variance_ratio()
+    let evr_d = fit_rand_dense.explained_variance_ratio()
+    let evr_c = fit_rand_csr.explained_variance_ratio()
+    let comp_e = fit_exact.components()?
+    let comp_d = fit_rand_dense.components()?
+    let comp_c = fit_rand_csr.components()?
+
+    for c in 0..3 {
+        assert (sv_e.get(c)? - sv_d.get(c)?).abs() < 1e-8
+        assert (sv_d.get(c)? - sv_c.get(c)?).abs() < 1e-11
+        assert (evr_e.get(c)? - evr_d.get(c)?).abs() < 1e-8
+        assert (evr_d.get(c)? - evr_c.get(c)?).abs() < 1e-11
+        for j in 0..p {
+            assert (comp_e.get(c, j)? - comp_d.get(c, j)?).abs() < 1e-7
+            assert (comp_d.get(c, j)? - comp_c.get(c, j)?).abs() < 1e-11
+        }
+    }
+
+    let zd = fit_rand_dense.transform(x_dense)?
+    let zc = fit_rand_csr.transform_csr(x_csr)?
+    let zft = (TruncatedSVD { n_components: 3, algorithm: .Randomized, n_iter: 7, n_oversamples: 8, seed: 42 }).fit_transform_csr(x_csr)?
+    assert zd.shape() == (n, 3) && zc.shape() == (n, 3) && zft.shape() == (n, 3)
+    for i in 0..n {
+        for c in 0..3 {
+            assert (zd.get(i, c)? - zc.get(i, c)?).abs() < 1e-11
+            assert (zc.get(i, c)? - zft.get(i, c)?).abs() < 1e-12
+        }
+    }
+
+    let recon = fit_exact.inverse_transform(fit_exact.transform(x_dense)?)?
+    assert recon.shape() == (n, p)
+
+    let bad_k = try {
+        let _ = (TruncatedSVD { n_components: 0 }).fit(x_dense)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 10 } => true,
+        err => fail err,
+    }
+    assert bad_k
+}

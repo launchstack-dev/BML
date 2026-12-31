@@ -1,0 +1,58 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "linalg/error_schur_nonsquare",
+  "module": "linalg",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.linalg.schur"
+  },
+  "operation": "error_schur_nonsquare",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        3
+      ],
+      "data": [
+        [
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "error",
+    "error_category": "InvalidShape"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "schur(4x3) non-square matrix fails with InvalidShape.",
+    "notes": "Adversarial shape check for bml.linalg.schur.",
+    "generated_on": "2026-12-30"
+  }
+}

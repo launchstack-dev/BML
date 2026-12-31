@@ -119,3 +119,96 @@ test "eig edge cases and typed errors" {
     let bad_nan = try { eig(nan_m)?; false } catch { bml.core.Error.NonFinite { index: 2 } => true, err => fail err }
     assert bad_nan
 }
+
+/// Complex Frobenius residual `||A V - V diag(lambda)||_F` and verify unit complex column norms.
+priv fn eig_t_complex_residual_fro(a: bml.array.Array, ge: GeneralEigen) -> f64 fails { bml.core.Error } {
+    let n = a.rows()
+    assert ge.values.len() == n
+    assert ge.values_re.len() == n && ge.values_im.len() == n
+    assert ge.vectors_re.shape() == (n, n) && ge.vectors_im.shape() == (n, n)
+
+    let ax_re = a.matmul(ge.vectors_re)?
+    let ax_im = a.matmul(ge.vectors_im)?
+    let ssq: f64 = 0.0
+    for j in 0..n {
+        let lr = ge.values_re.get(j)?
+        let li = ge.values_im.get(j)?
+        assert (lr - ge.values[j].0).abs() <= 1e-15
+        assert (li - ge.values[j].1).abs() <= 1e-15
+        let col_norm_sq: f64 = 0.0
+        for i in 0..n {
+            let vr = ge.vectors_re.get(i, j)?
+            let vi = ge.vectors_im.get(i, j)?
+            col_norm_sq += vr * vr + vi * vi
+            // (lambda_j * v_j) = (lr*vr - li*vi) + i*(lr*vi + li*vr)
+            let rhs_re = lr * vr - li * vi
+            let rhs_im = lr * vi + li * vr
+            let dr = ax_re.get(i, j)? - rhs_re
+            let di = ax_im.get(i, j)? - rhs_im
+            ssq += dr * dr + di * di
+        }
+        assert (col_norm_sq.sqrt() - 1.0).abs() <= 1e-12
+    }
+    ssq.sqrt()
+}
+
+test "DGEBAL balance + eig_vectors satisfy ||A V - V diag(lambda)||_F <= 1e-10 on real, complex-conjugate, and badly-scaled matrices" {
+    // 1. Real-eigenvalue non-symmetric 4x4 matrix
+    let a_real = bml.array.Array.from_f64(4, 4, [
+        -129.75,   94.0,  -32.75,  23.5,
+         -90.0,    64.5,  -22.5,   15.0,
+         187.0,  -136.0,   48.0,  -34.0,
+         -80.0,    60.0,  -20.0,   19.5,
+    ])?
+    let ge_real = eig_vectors(a_real)?
+    assert eig_t_complex_residual_fro(a_real, ge_real)? <= 1e-10
+    for j in 0..4 {
+        assert ge_real.values_im.get(j)?.abs() <= 1e-12
+    }
+
+    // 2. Complex-conjugate-eigenvalue non-symmetric 4x4 matrix
+    let a_cplx = bml.array.Array.from_f64(4, 4, [
+        -288.0,   209.5,  -72.5,   52.0,
+        -341.5,   248.0,  -85.0,   61.5,
+         148.0,  -108.0,   39.0,  -25.5,
+          -4.0,     4.0,   -2.5,    3.0,
+    ])?
+    let ge_cplx = eig_vectors(a_cplx)?
+    assert eig_t_complex_residual_fro(a_cplx, ge_cplx)? <= 1e-10
+
+    // 3. Random non-symmetric matrices from 2x2 up to 20x20 (mixed real + complex conjugate pairs)
+    let sizes: [u64; 6] = [2, 3, 5, 8, 13, 20]
+    for si in 0..6 {
+        let n = sizes[si]
+        let a = eig_t_random(n, 7700 + n * 41)?
+        let ge = eig_vectors(a)?
+        assert eig_t_complex_residual_fro(a, ge)? <= 1e-10
+    }
+
+    // 4. Severely unbalanced matrix D^{-1} A_0 D with D = diag(1, 1e3, 1e6, 1e-3) (1e9 row/col ratio!)
+    // Proves DGEBAL recovers exact eigenvalues and ||A V - V diag(lambda)||_F <= 1e-10!
+    let a0 = bml.array.Array.from_f64(4, 4, [
+         2.5, -1.8,  0.7,  0.4,
+         1.8,  2.5, -0.5,  0.9,
+        -0.3,  0.6, -1.5,  1.2,
+         0.5, -0.4,  0.8,  4.0,
+    ])?
+    let d_scales: [f64; 4] = [1.0, 1024.0, 1048576.0, 0.0009765625]
+    let unbal_v = std.Vec.with_capacity<f64>(16)
+    for i in 0..4 {
+        for j in 0..4 {
+            unbal_v.push(a0.get(i, j)? * d_scales[j] / d_scales[i])
+        }
+    }
+    let a_unbal = bml.array.Array.from_vec_f64(4, 4, move unbal_v)?
+    let bal = balance(a_unbal)?
+    assert matrix_1_norm(bal.balanced)? < 100.0
+    let ev0 = eig(a0)?
+    let ev_unbal = eig(a_unbal)?
+    for i in 0..4 {
+        assert (ev0[i].0 - ev_unbal[i].0).abs() <= 1e-12
+        assert (ev0[i].1 - ev_unbal[i].1).abs() <= 1e-12
+    }
+    let ge_unbal = eig_vectors(a_unbal)?
+    assert eig_t_complex_residual_fro(a_unbal, ge_unbal)? <= 1e-10
+}

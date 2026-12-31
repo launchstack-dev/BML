@@ -1,0 +1,557 @@
+namespace bml.ml
+
+// Internal pure-Blood box-constrained L-BFGS-B / unconstrained L-BFGS optimizer
+// (`caps: []`, zero FFI, reverse-communication stepper).
+// Used by `GaussianProcessRegressor` (LML optimization), `LogisticRegression`
+// (binary and joint multinomial softmax L-BFGS), and `HuberRegressor`
+// (`fit_mad` / `fit_sklearn_parity` joint `(w, b, sigma)` Owen loss).
+
+@derive(Copy, Eq, Show)
+priv enum LbfgsbStep {
+    EvalNext
+    Converged
+    Stopped
+}
+
+@derive(Copy)
+priv enum LbfgsbPhase {
+    Init
+    LineSearch {
+        step: f64
+        ls_tries: u64
+        is_steepest: bool
+    }
+}
+
+priv struct Lbfgsb {
+    n: u64
+    m: u64
+    x_cur: Vec<f64>
+    lo: Vec<f64>
+    hi: Vec<f64>
+    has_lo: Vec<bool>
+    has_hi: Vec<bool>
+    x_base: Vec<f64>
+    g_base: Vec<f64>
+    f_base: f64
+    dir: Vec<f64>
+    s_hist: Vec<f64>
+    y_hist: Vec<f64>
+    rho_hist: Vec<f64>
+    alpha_buf: Vec<f64>
+    q_buf: Vec<f64>
+    active_buf: Vec<bool>
+    hist_len: u64
+    hist_head: u64
+    max_iter: u64
+    iter_count: u64
+    pgtol: f64
+    phase: LbfgsbPhase
+    converged_v: bool
+}
+
+@overflow(wrap)
+priv fn ml_lbfgsb_clamp_into(
+    x_base: [f64],
+    dir: [f64],
+    step: f64,
+    lo: [f64],
+    hi: [f64],
+    has_lo: [bool],
+    has_hi: [bool],
+    mut out: [f64],
+) {
+    let n = x_base.len()
+    for j in 0..n {
+        let v = x_base[j] + step * dir[j]
+        if has_lo[j] && v < lo[j] {
+            v = lo[j]
+        }
+        if has_hi[j] && v > hi[j] {
+            v = hi[j]
+        }
+        out[j] = v
+    }
+}
+
+/// Cancellation-free projected gradient infinity norm `||P_{[lo, hi]}(x - g) - x||_inf`.
+priv fn ml_lbfgsb_proj_grad_inf(
+    x: [f64],
+    g: [f64],
+    lo: [f64],
+    hi: [f64],
+    has_lo: [bool],
+    has_hi: [bool],
+) -> f64 {
+    let best: f64 = 0.0
+    for j in 0..x.len() {
+        let step_j = -g[j]
+        if has_lo[j] && x[j] + step_j < lo[j] {
+            step_j = lo[j] - x[j]
+        }
+        if has_hi[j] && x[j] + step_j > hi[j] {
+            step_j = hi[j] - x[j]
+        }
+        let a = step_j.abs()
+        if a > best {
+            best = a
+        }
+    }
+    best
+}
+
+/// Cancellation-free projected gradient L2 norm `||P_{[lo, hi]}(x - g) - x||_2`.
+priv fn ml_lbfgsb_proj_grad_l2(
+    x: [f64],
+    g: [f64],
+    lo: [f64],
+    hi: [f64],
+    has_lo: [bool],
+    has_hi: [bool],
+) -> f64 {
+    let sum2: f64 = 0.0
+    for j in 0..x.len() {
+        let step_j = -g[j]
+        if has_lo[j] && x[j] + step_j < lo[j] {
+            step_j = lo[j] - x[j]
+        }
+        if has_hi[j] && x[j] + step_j > hi[j] {
+            step_j = hi[j] - x[j]
+        }
+        sum2 += step_j * step_j
+    }
+    sum2.sqrt()
+}
+
+priv fn ml_lbfgsb_all_finite(xs: [f64]) -> bool {
+    for j in 0..xs.len() {
+        if !xs[j].is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ml_lbfgsb_new_unconstrained(x0: [f64], max_iter: u64, pgtol: f64) -> Lbfgsb {
+    let n = x0.len()
+    let lo = std.Vec.filled<f64>(n, 0.0)
+    let hi = std.Vec.filled<f64>(n, 0.0)
+    let has_lo = std.Vec.filled<bool>(n, false)
+    let has_hi = std.Vec.filled<bool>(n, false)
+    ml_lbfgsb_new_bounded(x0, lo.view_of(), hi.view_of(), has_lo.view_of(), has_hi.view_of(), max_iter, pgtol)
+}
+
+@overflow(wrap)
+priv fn ml_lbfgsb_new_bounded(
+    x0: [f64],
+    lo: [f64],
+    hi: [f64],
+    has_lo: [bool],
+    has_hi: [bool],
+    max_iter: u64,
+    pgtol: f64,
+) -> Lbfgsb {
+    let n = x0.len()
+    let m: u64 = 10
+    let x_init = std.Vec.filled<f64>(n, 0.0)
+    {
+        let xm = x_init.view_of_mut()
+        for j in 0..n {
+            let v = x0[j]
+            if has_lo[j] && v < lo[j] {
+                v = lo[j]
+            }
+            if has_hi[j] && v > hi[j] {
+                v = hi[j]
+            }
+            xm[j] = v
+        }
+    }
+    Lbfgsb {
+        n
+        m
+        x_cur: x_init.clone()
+        lo: lo.to_vec()
+        hi: hi.to_vec()
+        has_lo: has_lo.to_vec()
+        has_hi: has_hi.to_vec()
+        x_base: x_init
+        g_base: std.Vec.filled<f64>(n, 0.0)
+        f_base: 0.0
+        dir: std.Vec.filled<f64>(n, 0.0)
+        s_hist: std.Vec.filled<f64>(m * n, 0.0)
+        y_hist: std.Vec.filled<f64>(m * n, 0.0)
+        rho_hist: std.Vec.filled<f64>(m, 0.0)
+        alpha_buf: std.Vec.filled<f64>(m, 0.0)
+        q_buf: std.Vec.filled<f64>(n, 0.0)
+        active_buf: std.Vec.filled<bool>(n, false)
+        hist_len: 0
+        hist_head: 0
+        max_iter
+        iter_count: 0
+        pgtol
+        phase: .Init
+        converged_v: false
+    }
+}
+
+priv fn ml_lbfgsb_x(opt: Lbfgsb) -> [f64] {
+    opt.x_cur.view_of()
+}
+
+priv fn ml_lbfgsb_best_x(opt: Lbfgsb) -> [f64] {
+    opt.x_base.view_of()
+}
+
+priv fn ml_lbfgsb_best_f(opt: Lbfgsb) -> f64 {
+    opt.f_base
+}
+
+priv fn ml_lbfgsb_iters(opt: Lbfgsb) -> u64 {
+    opt.iter_count
+}
+
+priv fn ml_lbfgsb_converged(opt: Lbfgsb) -> bool {
+    opt.converged_v
+}
+
+/// Compute free-subspace projected steepest descent direction into `opt.dir`.
+priv fn ml_lbfgsb_set_steepest_dir(mut opt: Lbfgsb) {
+    let n = opt.n
+    let norm2: f64 = 0.0
+    for j in 0..n {
+        if !opt.active_buf[j] {
+            let gj = opt.g_base[j]
+            norm2 += gj * gj
+        }
+    }
+    let norm_g = norm2.sqrt()
+    let scale = if norm_g > 1.0 { 1.0 / norm_g } else { 1.0 }
+    let dm = opt.dir.view_of_mut()
+    for j in 0..n {
+        dm[j] = if opt.active_buf[j] { 0.0 } else { -opt.g_base[j] * scale }
+    }
+}
+
+/// Compute free-subspace L-BFGS search direction `d = -Z Z^T H_k Z Z^T g`.
+/// Returns `true` if `d` had to fall back to projected steepest descent.
+@overflow(wrap)
+priv fn ml_lbfgsb_compute_direction(mut opt: Lbfgsb) -> bool {
+    let n = opt.n
+    let m = opt.m
+    {
+        let am = opt.active_buf.view_of_mut()
+        let qm = opt.q_buf.view_of_mut()
+        for j in 0..n {
+            let on_lo = opt.has_lo[j] && opt.x_base[j] <= opt.lo[j] + 1e-15 && opt.g_base[j] >= 0.0
+            let on_hi = opt.has_hi[j] && opt.x_base[j] >= opt.hi[j] - 1e-15 && opt.g_base[j] <= 0.0
+            let act = on_lo || on_hi
+            am[j] = act
+            qm[j] = if act { 0.0 } else { opt.g_base[j] }
+        }
+    }
+
+    if opt.hist_len == 0 {
+        ml_lbfgsb_set_steepest_dir(mut opt)
+        return true
+    }
+
+    let hlen = opt.hist_len
+    let oldest = if hlen < m { 0u64 } else { opt.hist_head }
+
+    // Loop 1: newest to oldest
+    {
+        let qm = opt.q_buf.view_of_mut()
+        let alm = opt.alpha_buf.view_of_mut()
+        let sh = opt.s_hist.view_of()
+        let yh = opt.y_hist.view_of()
+        for rev in 0..hlen {
+            let k_ord = hlen - 1 - rev
+            let slot = (oldest + k_ord) % m
+            let off = slot * n
+            let a_k = opt.rho_hist[slot] * bml.array.dot_f64_offset(sh, off, qm, 0, n)
+            alm[slot] = a_k
+            bml.array.axpy_f64_offset(mut qm, 0, yh, off, -a_k, n)
+        }
+    }
+
+    // Initial Hessian scaling gamma = (s^T y) / (y^T y) from newest pair
+    let newest_slot = (oldest + hlen - 1) % m
+    let newest_off = newest_slot * n
+    let sy_last = bml.array.dot_f64_offset(opt.s_hist.view_of(), newest_off, opt.y_hist.view_of(), newest_off, n)
+    let yy_last = bml.array.dot_f64_offset(opt.y_hist.view_of(), newest_off, opt.y_hist.view_of(), newest_off, n)
+    let gamma = if yy_last > 1e-30 && sy_last > 0.0 { sy_last / yy_last } else { 1.0 }
+
+    {
+        let qm = opt.q_buf.view_of_mut()
+        for j in 0..n {
+            qm[j] *= gamma
+        }
+        // Loop 2: oldest to newest
+        let sh = opt.s_hist.view_of()
+        let yh = opt.y_hist.view_of()
+        for k_ord in 0..hlen {
+            let slot = (oldest + k_ord) % m
+            let off = slot * n
+            let beta = opt.rho_hist[slot] * bml.array.dot_f64_offset(yh, off, qm, 0, n)
+            bml.array.axpy_f64_offset(mut qm, 0, sh, off, opt.alpha_buf[slot] - beta, n)
+        }
+    }
+
+    let gd: f64 = 0.0
+    let d_norm2: f64 = 0.0
+    let g_norm2: f64 = 0.0
+    {
+        let dm = opt.dir.view_of_mut()
+        for j in 0..n {
+            if opt.active_buf[j] {
+                dm[j] = 0.0
+            } else {
+                let dj = -opt.q_buf[j]
+                dm[j] = dj
+                let gj = opt.g_base[j]
+                gd += gj * dj
+                d_norm2 += dj * dj
+                g_norm2 += gj * gj
+            }
+        }
+    }
+
+    if !gd.is_finite() || !d_norm2.is_finite() || d_norm2 <= 0.0 || gd >= -1e-20 * g_norm2.sqrt() * d_norm2.sqrt() {
+        opt.hist_len = 0
+        opt.hist_head = 0
+        ml_lbfgsb_set_steepest_dir(mut opt)
+        return true
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn ml_lbfgsb_push_history(mut opt: Lbfgsb, g_new: [f64]) {
+    let n = opt.n
+    let m = opt.m
+    let slot = if opt.hist_len < m { opt.hist_len } else { opt.hist_head }
+    let off = slot * n
+    let sy: f64 = 0.0
+    let ss: f64 = 0.0
+    let yy: f64 = 0.0
+    for j in 0..n {
+        let sj = opt.x_cur[j] - opt.x_base[j]
+        let yj = g_new[j] - opt.g_base[j]
+        sy += sj * yj
+        ss += sj * sj
+        yy += yj * yj
+    }
+    if sy.is_finite() && ss > 0.0 && yy > 0.0 && sy > 1e-12 * (ss * yy).sqrt() {
+        let shm = opt.s_hist.view_of_mut()
+        let yhm = opt.y_hist.view_of_mut()
+        for j in 0..n {
+            shm[off + j] = opt.x_cur[j] - opt.x_base[j]
+            yhm[off + j] = g_new[j] - opt.g_base[j]
+        }
+        opt.rho_hist[slot] = 1.0 / sy
+        if opt.hist_len < m {
+            opt.hist_len += 1
+        } else {
+            opt.hist_head = (opt.hist_head + 1) % m
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn ml_lbfgsb_tell_and_ask(mut opt: Lbfgsb, f_val: f64, g: [f64]) -> LbfgsbStep {
+    let n = opt.n
+    match opt.phase {
+        .Init => {
+            if !f_val.is_finite() || !ml_lbfgsb_all_finite(g) {
+                return .Stopped
+            }
+            opt.f_base = f_val
+            {
+                let xbm = opt.x_base.view_of_mut()
+                let gbm = opt.g_base.view_of_mut()
+                let _ = std.slice.copy_from<f64>(mut xbm, opt.x_cur.view_of())
+                let _ = std.slice.copy_from<f64>(mut gbm, g)
+            }
+            let pg = ml_lbfgsb_proj_grad_inf(
+                opt.x_base.view_of(),
+                opt.g_base.view_of(),
+                opt.lo.view_of(),
+                opt.hi.view_of(),
+                opt.has_lo.view_of(),
+                opt.has_hi.view_of(),
+            )
+            if pg <= opt.pgtol {
+                opt.converged_v = true
+                return .Converged
+            }
+            if opt.max_iter == 0 {
+                return .Stopped
+            }
+            let is_steep = ml_lbfgsb_compute_direction(mut opt)
+            ml_lbfgsb_clamp_into(
+                opt.x_base.view_of(),
+                opt.dir.view_of(),
+                1.0,
+                opt.lo.view_of(),
+                opt.hi.view_of(),
+                opt.has_lo.view_of(),
+                opt.has_hi.view_of(),
+                mut opt.x_cur.view_of_mut(),
+            )
+            opt.phase = .LineSearch { step: 1.0, ls_tries: 1, is_steepest: is_steep }
+            .EvalNext
+        }
+        .LineSearch { step, ls_tries, is_steepest } => {
+            let finite_ok = f_val.is_finite() && ml_lbfgsb_all_finite(g)
+            let gdx: f64 = 0.0
+            let max_dx: f64 = 0.0
+            for j in 0..n {
+                let dxj = opt.x_cur[j] - opt.x_base[j]
+                gdx += opt.g_base[j] * dxj
+                let adx = dxj.abs()
+                if adx > max_dx {
+                    max_dx = adx
+                }
+            }
+            let armijo_ok = finite_ok && max_dx > 0.0 && gdx < 0.0 && f_val <= opt.f_base + 1e-4 * gdx
+            let f_scale = 1.0 + opt.f_base.abs()
+            let ulp_grad_ok = if !armijo_ok && finite_ok && max_dx > 0.0 && gdx < 0.0 &&
+                (-gdx) <= 1e-7 * f_scale && f_val <= opt.f_base + 1e-8 * f_scale
+            {
+                let pg_cur = ml_lbfgsb_proj_grad_inf(
+                    opt.x_cur.view_of(),
+                    g,
+                    opt.lo.view_of(),
+                    opt.hi.view_of(),
+                    opt.has_lo.view_of(),
+                    opt.has_hi.view_of(),
+                )
+                let pg_l2_base = ml_lbfgsb_proj_grad_l2(
+                    opt.x_base.view_of(),
+                    opt.g_base.view_of(),
+                    opt.lo.view_of(),
+                    opt.hi.view_of(),
+                    opt.has_lo.view_of(),
+                    opt.has_hi.view_of(),
+                )
+                let pg_l2_cur = ml_lbfgsb_proj_grad_l2(
+                    opt.x_cur.view_of(),
+                    g,
+                    opt.lo.view_of(),
+                    opt.hi.view_of(),
+                    opt.has_lo.view_of(),
+                    opt.has_hi.view_of(),
+                )
+                pg_cur <= opt.pgtol || pg_l2_cur < (1.0 - 1e-7) * pg_l2_base
+            } else {
+                false
+            }
+            if armijo_ok || ulp_grad_ok {
+                opt.iter_count += 1
+                ml_lbfgsb_push_history(mut opt, g)
+                opt.f_base = f_val
+                {
+                    let xbm = opt.x_base.view_of_mut()
+                    let gbm = opt.g_base.view_of_mut()
+                    let _ = std.slice.copy_from<f64>(mut xbm, opt.x_cur.view_of())
+                    let _ = std.slice.copy_from<f64>(mut gbm, g)
+                }
+                let pg = ml_lbfgsb_proj_grad_inf(
+                    opt.x_base.view_of(),
+                    opt.g_base.view_of(),
+                    opt.lo.view_of(),
+                    opt.hi.view_of(),
+                    opt.has_lo.view_of(),
+                    opt.has_hi.view_of(),
+                )
+                if pg <= opt.pgtol {
+                    opt.converged_v = true
+                    return .Converged
+                }
+                if opt.iter_count >= opt.max_iter {
+                    return .Stopped
+                }
+                let next_steep = ml_lbfgsb_compute_direction(mut opt)
+                ml_lbfgsb_clamp_into(
+                    opt.x_base.view_of(),
+                    opt.dir.view_of(),
+                    1.0,
+                    opt.lo.view_of(),
+                    opt.hi.view_of(),
+                    opt.has_lo.view_of(),
+                    opt.has_hi.view_of(),
+                    mut opt.x_cur.view_of_mut(),
+                )
+                opt.phase = .LineSearch { step: 1.0, ls_tries: 1, is_steepest: next_steep }
+                return .EvalNext
+            }
+
+            if ls_tries < 55 && max_dx > 0.0 {
+                let next_step = step * 0.5
+                ml_lbfgsb_clamp_into(
+                    opt.x_base.view_of(),
+                    opt.dir.view_of(),
+                    next_step,
+                    opt.lo.view_of(),
+                    opt.hi.view_of(),
+                    opt.has_lo.view_of(),
+                    opt.has_hi.view_of(),
+                    mut opt.x_cur.view_of_mut(),
+                )
+                let moved = for j in 0..n {
+                    if opt.x_cur[j] != opt.x_base[j] {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if moved {
+                    opt.phase = .LineSearch { step: next_step, ls_tries: ls_tries + 1, is_steepest }
+                    return .EvalNext
+                }
+            }
+
+            if !is_steepest {
+                opt.hist_len = 0
+                opt.hist_head = 0
+                {
+                    let am = opt.active_buf.view_of_mut()
+                    for j in 0..n {
+                        let on_lo = opt.has_lo[j] && opt.x_base[j] <= opt.lo[j] + 1e-15 && opt.g_base[j] >= 0.0
+                        let on_hi = opt.has_hi[j] && opt.x_base[j] >= opt.hi[j] - 1e-15 && opt.g_base[j] <= 0.0
+                        am[j] = on_lo || on_hi
+                    }
+                }
+                ml_lbfgsb_set_steepest_dir(mut opt)
+                ml_lbfgsb_clamp_into(
+                    opt.x_base.view_of(),
+                    opt.dir.view_of(),
+                    1.0,
+                    opt.lo.view_of(),
+                    opt.hi.view_of(),
+                    opt.has_lo.view_of(),
+                    opt.has_hi.view_of(),
+                    mut opt.x_cur.view_of_mut(),
+                )
+                let moved = for j in 0..n {
+                    if opt.x_cur[j] != opt.x_base[j] {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if moved {
+                    opt.phase = .LineSearch { step: 1.0, ls_tries: 1, is_steepest: true }
+                    return .EvalNext
+                }
+            }
+
+            {
+                let xcm = opt.x_cur.view_of_mut()
+                let _ = std.slice.copy_from<f64>(mut xcm, opt.x_base.view_of())
+            }
+            .Stopped
+        }
+    }
+}

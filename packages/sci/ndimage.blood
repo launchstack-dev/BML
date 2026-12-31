@@ -200,6 +200,7 @@ pub fn gaussian_filter_2d(
 }
 
 /// 2-D separable box/uniform filter matching `scipy.ndimage.uniform_filter(input, size=(size_r, size_c), mode=...)`.
+/// Runs in `O(1)` per element via separable sliding-box sums.
 pub fn uniform_filter_2d(
     input: bml.array.Array,
     size_r: u64,
@@ -213,12 +214,10 @@ pub fn uniform_filter_2d(
     let (rows, cols, data) = ndimage_priv_validate_input(input)?
     let cur = data
     if size_r > 1 {
-        let wr = std.Vec.filled<f64>(size_r, 1.0 / size_r.to_f64())
-        cur = ndimage_priv_correlate_axis0(cur, rows, cols, wr, mode)
+        cur = ndimage_priv_uniform_axis_nd(cur, 1, rows, cols, size_r, mode)
     }
     if size_c > 1 {
-        let wc = std.Vec.filled<f64>(size_c, 1.0 / size_c.to_f64())
-        cur = ndimage_priv_correlate_axis1(cur, rows, cols, wc, mode)
+        cur = ndimage_priv_uniform_axis_nd(cur, rows, cols, 1, size_c, mode)
     }
     bml.array.Array.from_vec_f64(rows, cols, move cur)?
 }
@@ -305,4 +304,680 @@ pub fn median_filter_2d(
         }
     }
     bml.array.Array.from_vec_f64(rows, cols, move out)?
+}
+
+// ---------------------------------------------------------------------------
+// Arbitrary-rank N-D separable filters, O(1) vHGW morphology, and O(N) EDT
+// ---------------------------------------------------------------------------
+
+priv fn ndimage_priv_validate_ndarray(arr: bml.array.NdArray) -> (Vec<u64>, Vec<f64>) fails { bml.core.Error } {
+    if arr.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    arr.require_finite()?
+    (arr.shape(), arr.to_f64_vec())
+}
+
+priv fn ndimage_priv_axis_extents(shape: [u64], axis: u64) -> (u64, u64, u64) {
+    let ndim = shape.len()
+    let outer: u64 = 1
+    for i in 0..axis {
+        outer *= shape[i]
+    }
+    let axis_len = shape[axis]
+    let inner: u64 = 1
+    for i in (axis + 1)..ndim {
+        inner *= shape[i]
+    }
+    (outer, axis_len, inner)
+}
+
+/// Separable `O(1)`-per-element sliding-box 1-D uniform filter along an arbitrary axis
+/// with layout `(outer, axis_len, inner)`.
+priv fn ndimage_priv_uniform_axis_nd(
+    data: [f64],
+    outer: u64,
+    axis_len: u64,
+    inner: u64,
+    window: u64,
+    mode: BorderMode,
+) -> Vec<f64> {
+    let total = outer * axis_len * inner
+    if window <= 1 {
+        return data.to_vec()
+    }
+    let before = (window / 2).to_i64()
+    let inv_w = 1.0 / window.to_f64()
+    let cval = ndimage_priv_cval(mode)
+    let out = std.Vec.filled<f64>(total, 0.0)
+
+    if inner == 1 {
+        let pad_len = axis_len + window - 1
+        let pad = std.Vec.filled<f64>(pad_len, 0.0)
+        let n_i = axis_len.to_i64()
+        for o in 0..outer {
+            let base = o * axis_len
+            for k in 0..pad_len {
+                let src = k.to_i64() - before
+                if src >= 0 && src < n_i {
+                    pad[k] = data[base + src.to_u64()]
+                } else {
+                    pad[k] = match ndimage_priv_map_coord(src, axis_len, mode) {
+                        .Some(rr) => data[base + rr],
+                        .None => cval,
+                    }
+                }
+            }
+            let acc: f64 = 0.0
+            for k in 0..window {
+                acc += pad[k]
+            }
+            for i in 0..axis_len {
+                out[base + i] = acc * inv_w
+                if i + 1 < axis_len {
+                    acc = acc + pad[i + window] - pad[i]
+                }
+            }
+        }
+        return out
+    }
+
+    let running = std.Vec.filled<f64>(inner, 0.0)
+    let w_i = window.to_i64()
+    for o in 0..outer {
+        let base = o * axis_len * inner
+        for c in 0..inner {
+            running[c] = 0.0
+        }
+        for k in 0..window {
+            let src = k.to_i64() - before
+            match ndimage_priv_map_coord(src, axis_len, mode) {
+                .Some(rr) => {
+                    let row_off = base + rr * inner
+                    for c in 0..inner {
+                        running[c] = running[c] + data[row_off + c]
+                    }
+                }
+                .None => {
+                    for c in 0..inner {
+                        running[c] = running[c] + cval
+                    }
+                }
+            }
+        }
+        for i in 0..axis_len {
+            let out_off = base + i * inner
+            for c in 0..inner {
+                out[out_off + c] = running[c] * inv_w
+            }
+            if i + 1 < axis_len {
+                let sub_idx = i.to_i64() - before
+                let add_idx = i.to_i64() + w_i - before
+                let sub_opt = ndimage_priv_map_coord(sub_idx, axis_len, mode)
+                let add_opt = ndimage_priv_map_coord(add_idx, axis_len, mode)
+                match sub_opt {
+                    .Some(sr) => {
+                        let s_off = base + sr * inner
+                        match add_opt {
+                            .Some(ar) => {
+                                let a_off = base + ar * inner
+                                for c in 0..inner {
+                                    running[c] = running[c] + data[a_off + c] - data[s_off + c]
+                                }
+                            }
+                            .None => {
+                                for c in 0..inner {
+                                    running[c] = running[c] + cval - data[s_off + c]
+                                }
+                            }
+                        }
+                    }
+                    .None => {
+                        match add_opt {
+                            .Some(ar) => {
+                                let a_off = base + ar * inner
+                                for c in 0..inner {
+                                    running[c] = running[c] + data[a_off + c] - cval
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Separable 1-D correlation along an arbitrary axis with layout `(outer, axis_len, inner)`
+/// and `origin = 0` (`before = weights.len() / 2`).
+priv fn ndimage_priv_correlate_axis_nd(
+    data: [f64],
+    outer: u64,
+    axis_len: u64,
+    inner: u64,
+    weights: [f64],
+    mode: BorderMode,
+) -> Vec<f64> {
+    let klen = weights.len()
+    let before = (klen / 2).to_i64()
+    let cval = ndimage_priv_cval(mode)
+    let out = std.Vec.filled<f64>(outer * axis_len * inner, 0.0)
+
+    if inner == 1 {
+        let n_i = axis_len.to_i64()
+        let pad_len = axis_len + klen - 1
+        let pad = std.Vec.filled<f64>(pad_len, 0.0)
+        for o in 0..outer {
+            let base = o * axis_len
+            for k in 0..pad_len {
+                let src = k.to_i64() - before
+                if src >= 0 && src < n_i {
+                    pad[k] = data[base + src.to_u64()]
+                } else {
+                    pad[k] = match ndimage_priv_map_coord(src, axis_len, mode) {
+                        .Some(rr) => data[base + rr],
+                        .None => cval,
+                    }
+                }
+            }
+            for i in 0..axis_len {
+                let acc: f64 = 0.0
+                for k in 0..klen {
+                    acc += weights[k] * pad[i + k]
+                }
+                out[base + i] = acc
+            }
+        }
+        return out
+    }
+
+    for o in 0..outer {
+        let base = o * axis_len * inner
+        for i in 0..axis_len {
+            let i_i = i.to_i64()
+            let out_off = base + i * inner
+            for k in 0..klen {
+                let w = weights[k]
+                if w == 0.0 {
+                    continue
+                }
+                let src = i_i + k.to_i64() - before
+                match ndimage_priv_map_coord(src, axis_len, mode) {
+                    .Some(rr) => {
+                        let src_off = base + rr * inner
+                        for c in 0..inner {
+                            out[out_off + c] = out[out_off + c] + w * data[src_off + c]
+                        }
+                    }
+                    .None => {
+                        let wc = w * cval
+                        for c in 0..inner {
+                            out[out_off + c] = out[out_off + c] + wc
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Arbitrary-rank N-D separable `O(1)`-per-element sliding-box uniform filter
+/// matching `scipy.ndimage.uniform_filter(arr, size=size, mode=mode)`.
+pub fn uniform_filter_nd(
+    arr: bml.array.NdArray,
+    size: [u64],
+    mode: BorderMode = .Reflect,
+) -> bml.array.NdArray fails { bml.core.Error } {
+    ndimage_priv_validate_mode(mode)?
+    let (shape, data) = ndimage_priv_validate_ndarray(arr)?
+    let ndim = shape.len()
+    if size.len() != ndim {
+        fail bml.core.Error.DimensionMismatch { lhs: ndim, rhs: size.len() }
+    }
+    for ax in 0..ndim {
+        if size[ax] == 0 {
+            fail bml.core.Error.InvalidConfig { code: 932 }
+        }
+    }
+    let cur = data
+    for ax in 0..ndim {
+        let w = size[ax]
+        if w > 1 {
+            let (outer, axis_len, inner) = ndimage_priv_axis_extents(shape, ax)
+            cur = ndimage_priv_uniform_axis_nd(cur, outer, axis_len, inner, w, mode)
+        }
+    }
+    bml.array.NdArray.from_vec_f64(shape, move cur)?
+}
+
+/// Arbitrary-rank N-D separable Gaussian filter
+/// matching `scipy.ndimage.gaussian_filter(arr, sigma=sigmas, truncate=truncate, mode=mode)`.
+/// Passing `sigmas[ax] == 0.0` leaves axis `ax` unfiltered.
+pub fn gaussian_filter_nd(
+    arr: bml.array.NdArray,
+    sigmas: [f64],
+    truncate: f64 = 4.0,
+    mode: BorderMode = .Reflect,
+) -> bml.array.NdArray fails { bml.core.Error } {
+    ndimage_priv_validate_mode(mode)?
+    if !std.f64.is_finite(truncate) || truncate < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 931 }
+    }
+    let (shape, data) = ndimage_priv_validate_ndarray(arr)?
+    let ndim = shape.len()
+    if sigmas.len() != ndim {
+        fail bml.core.Error.DimensionMismatch { lhs: ndim, rhs: sigmas.len() }
+    }
+    for ax in 0..ndim {
+        if !std.f64.is_finite(sigmas[ax]) || sigmas[ax] < 0.0 {
+            fail bml.core.Error.InvalidConfig { code: 931 }
+        }
+    }
+    let cur = data
+    for ax in 0..ndim {
+        let sig = sigmas[ax]
+        if sig > 0.0 {
+            let kernel = ndimage_priv_gaussian_kernel1d(sig, truncate)
+            if kernel.len() > 1 {
+                let (outer, axis_len, inner) = ndimage_priv_axis_extents(shape, ax)
+                cur = ndimage_priv_correlate_axis_nd(cur, outer, axis_len, inner, kernel, mode)
+            }
+        }
+    }
+    bml.array.NdArray.from_vec_f64(shape, move cur)?
+}
+
+/// `O(1)`-per-element (3 comparisons/element) van Herk-Gil-Werman 1-D sliding min (`is_max == false`)
+/// or sliding max (`is_max == true`) along an arbitrary axis `(outer, axis_len, inner)` with `before` left offset.
+priv fn ndimage_priv_vhgw_axis_nd(
+    data: [f64],
+    outer: u64,
+    axis_len: u64,
+    inner: u64,
+    window: u64,
+    before: i64,
+    is_max: bool,
+    mode: BorderMode,
+) -> Vec<f64> {
+    let total = outer * axis_len * inner
+    if window <= 1 {
+        return data.to_vec()
+    }
+    let cval = ndimage_priv_cval(mode)
+    let out = std.Vec.filled<f64>(total, 0.0)
+    let pad_len = axis_len + window - 1
+    let pad = std.Vec.filled<f64>(pad_len, 0.0)
+    let pref = std.Vec.filled<f64>(pad_len, 0.0)
+    let suff = std.Vec.filled<f64>(pad_len, 0.0)
+    let n_i = axis_len.to_i64()
+
+    for o in 0..outer {
+        let base_o = o * axis_len * inner
+        for c in 0..inner {
+            for k in 0..pad_len {
+                let src = k.to_i64() - before
+                if src >= 0 && src < n_i {
+                    pad[k] = data[base_o + src.to_u64() * inner + c]
+                } else {
+                    pad[k] = match ndimage_priv_map_coord(src, axis_len, mode) {
+                        .Some(rr) => data[base_o + rr * inner + c],
+                        .None => cval,
+                    }
+                }
+            }
+
+            if is_max {
+                for k in 0..pad_len {
+                    if k % window == 0 {
+                        pref[k] = pad[k]
+                    } else {
+                        let prev = pref[k - 1]
+                        let cur_v = pad[k]
+                        pref[k] = if cur_v > prev { cur_v } else { prev }
+                    }
+                }
+                let step: u64 = 0
+                while step < pad_len {
+                    let k = pad_len - 1 - step
+                    if k == pad_len - 1 || (k + 1) % window == 0 {
+                        suff[k] = pad[k]
+                    } else {
+                        let next = suff[k + 1]
+                        let cur_v = pad[k]
+                        suff[k] = if cur_v > next { cur_v } else { next }
+                    }
+                    step += 1
+                }
+                for i in 0..axis_len {
+                    let a = suff[i]
+                    let b = pref[i + window - 1]
+                    out[base_o + i * inner + c] = if a > b { a } else { b }
+                }
+            } else {
+                for k in 0..pad_len {
+                    if k % window == 0 {
+                        pref[k] = pad[k]
+                    } else {
+                        let prev = pref[k - 1]
+                        let cur_v = pad[k]
+                        pref[k] = if cur_v < prev { cur_v } else { prev }
+                    }
+                }
+                let step: u64 = 0
+                while step < pad_len {
+                    let k = pad_len - 1 - step
+                    if k == pad_len - 1 || (k + 1) % window == 0 {
+                        suff[k] = pad[k]
+                    } else {
+                        let next = suff[k + 1]
+                        let cur_v = pad[k]
+                        suff[k] = if cur_v < next { cur_v } else { next }
+                    }
+                    step += 1
+                }
+                for i in 0..axis_len {
+                    let a = suff[i]
+                    let b = pref[i + window - 1]
+                    out[base_o + i * inner + c] = if a < b { a } else { b }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn ndimage_priv_morph_nd(
+    shape: [u64],
+    data: [f64],
+    size: [u64],
+    is_dilation: bool,
+    mode: BorderMode,
+) -> Vec<f64> fails { bml.core.Error } {
+    let ndim = shape.len()
+    if size.len() != ndim {
+        fail bml.core.Error.DimensionMismatch { lhs: ndim, rhs: size.len() }
+    }
+    for ax in 0..ndim {
+        if size[ax] == 0 {
+            fail bml.core.Error.InvalidConfig { code: 935 }
+        }
+    }
+    let cur = data.to_vec()
+    for ax in 0..ndim {
+        let w = size[ax]
+        if w > 1 {
+            // SciPy grey_erosion uses before = w / 2; grey_dilation reflects the structuring element
+            // so before = (w - 1) / 2, making even-size opening/closing zero-shift.
+            let before = if is_dilation { ((w - 1) / 2).to_i64() } else { (w / 2).to_i64() }
+            let (outer, axis_len, inner) = ndimage_priv_axis_extents(shape, ax)
+            cur = ndimage_priv_vhgw_axis_nd(cur, outer, axis_len, inner, w, before, is_dilation, mode)
+        }
+    }
+    cur
+}
+
+priv fn ndimage_priv_binarize(data: [f64]) -> Vec<f64> {
+    let out = std.Vec.with_capacity<f64>(data.len())
+    for v in data {
+        out.push(if v != 0.0 { 1.0 } else { 0.0 })
+    }
+    out
+}
+
+priv fn ndimage_priv_binary_mode(mode: BorderMode) -> BorderMode {
+    match mode {
+        .Constant { cval } => BorderMode.Constant { cval: if cval != 0.0 { 1.0 } else { 0.0 } },
+        other => other,
+    }
+}
+
+/// Arbitrary-rank N-D grayscale erosion with a box structuring element `size`
+/// via separable `O(1)`-per-element van Herk-Gil-Werman sweeps (`scipy.ndimage.grey_erosion`).
+pub fn grey_erosion_nd(
+    arr: bml.array.NdArray,
+    size: [u64],
+    mode: BorderMode = .Reflect,
+) -> bml.array.NdArray fails { bml.core.Error } {
+    ndimage_priv_validate_mode(mode)?
+    let (shape, data) = ndimage_priv_validate_ndarray(arr)?
+    let out = ndimage_priv_morph_nd(shape, data, size, false, mode)?
+    bml.array.NdArray.from_vec_f64(shape, move out)?
+}
+
+/// Arbitrary-rank N-D grayscale dilation with a box structuring element `size`
+/// via separable `O(1)`-per-element van Herk-Gil-Werman sweeps (`scipy.ndimage.grey_dilation`).
+pub fn grey_dilation_nd(
+    arr: bml.array.NdArray,
+    size: [u64],
+    mode: BorderMode = .Reflect,
+) -> bml.array.NdArray fails { bml.core.Error } {
+    ndimage_priv_validate_mode(mode)?
+    let (shape, data) = ndimage_priv_validate_ndarray(arr)?
+    let out = ndimage_priv_morph_nd(shape, data, size, true, mode)?
+    bml.array.NdArray.from_vec_f64(shape, move out)?
+}
+
+/// Arbitrary-rank N-D binary erosion with a box structuring element `size`.
+/// Non-zero inputs are treated as foreground (`1.0`); outputs are `{0.0, 1.0}`.
+pub fn binary_erosion_nd(
+    mask: bml.array.NdArray,
+    size: [u64],
+    mode: BorderMode = .Constant { cval: 0.0 },
+) -> bml.array.NdArray fails { bml.core.Error } {
+    ndimage_priv_validate_mode(mode)?
+    let (shape, data) = ndimage_priv_validate_ndarray(mask)?
+    let bin = ndimage_priv_binarize(data)
+    let bmode = ndimage_priv_binary_mode(mode)
+    let out = ndimage_priv_morph_nd(shape, bin, size, false, bmode)?
+    bml.array.NdArray.from_vec_f64(shape, move out)?
+}
+
+/// Arbitrary-rank N-D binary dilation with a box structuring element `size`.
+/// Non-zero inputs are treated as foreground (`1.0`); outputs are `{0.0, 1.0}`.
+pub fn binary_dilation_nd(
+    mask: bml.array.NdArray,
+    size: [u64],
+    mode: BorderMode = .Constant { cval: 0.0 },
+) -> bml.array.NdArray fails { bml.core.Error } {
+    ndimage_priv_validate_mode(mode)?
+    let (shape, data) = ndimage_priv_validate_ndarray(mask)?
+    let bin = ndimage_priv_binarize(data)
+    let bmode = ndimage_priv_binary_mode(mode)
+    let out = ndimage_priv_morph_nd(shape, bin, size, true, bmode)?
+    bml.array.NdArray.from_vec_f64(shape, move out)?
+}
+
+/// Arbitrary-rank N-D binary opening (`binary_dilation_nd(binary_erosion_nd(mask, size, mode), size, mode)`).
+pub fn binary_opening_nd(
+    mask: bml.array.NdArray,
+    size: [u64],
+    mode: BorderMode = .Constant { cval: 0.0 },
+) -> bml.array.NdArray fails { bml.core.Error } {
+    ndimage_priv_validate_mode(mode)?
+    let (shape, data) = ndimage_priv_validate_ndarray(mask)?
+    let bin = ndimage_priv_binarize(data)
+    let bmode = ndimage_priv_binary_mode(mode)
+    let eroded = ndimage_priv_morph_nd(shape, bin, size, false, bmode)?
+    let opened = ndimage_priv_morph_nd(shape, eroded, size, true, bmode)?
+    bml.array.NdArray.from_vec_f64(shape, move opened)?
+}
+
+/// Arbitrary-rank N-D binary closing (`binary_erosion_nd(binary_dilation_nd(mask, size, mode), size, mode)`).
+pub fn binary_closing_nd(
+    mask: bml.array.NdArray,
+    size: [u64],
+    mode: BorderMode = .Constant { cval: 0.0 },
+) -> bml.array.NdArray fails { bml.core.Error } {
+    ndimage_priv_validate_mode(mode)?
+    let (shape, data) = ndimage_priv_validate_ndarray(mask)?
+    let bin = ndimage_priv_binarize(data)
+    let bmode = ndimage_priv_binary_mode(mode)
+    let dilated = ndimage_priv_morph_nd(shape, bin, size, true, bmode)?
+    let closed = ndimage_priv_morph_nd(shape, dilated, size, false, bmode)?
+    bml.array.NdArray.from_vec_f64(shape, move closed)?
+}
+
+/// 1-D exact `O(n)` Felzenszwalb-Huttenlocher (2012) squared-parabola lower envelope:
+/// `out[q] = min_{p in 0..n} (f[p] + s2 * (q - p)^2)`.
+priv fn ndimage_priv_edt_1d(
+    f: [f64],
+    s2: f64,
+    mut v: Vec<u64>,
+    mut z: Vec<f64>,
+    mut out: Vec<f64>,
+) {
+    let n = f.len()
+    let pos_inf = std.f64.INFINITY
+    let neg_inf = std.f64.NEG_INFINITY
+    let inv_2s2 = 0.5 / s2
+
+    let k: i64 = -1
+    for q in 0..n {
+        let fq = f[q]
+        if !std.f64.is_finite(fq) {
+            continue
+        }
+        if k < 0 {
+            k = 0
+            v[0] = q
+            z[0] = neg_inf
+            z[1] = pos_inf
+            continue
+        }
+        loop {
+            let ku = k.to_u64()
+            let r = v[ku]
+            let s_int = (fq - f[r]) * inv_2s2 / (q - r).to_f64() + 0.5 * (q + r).to_f64()
+            if s_int <= z[ku] {
+                k -= 1
+                if k < 0 {
+                    k = 0
+                    v[0] = q
+                    z[0] = neg_inf
+                    z[1] = pos_inf
+                    break
+                }
+            } else {
+                let next_k = (k + 1).to_u64()
+                k += 1
+                v[next_k] = q
+                z[next_k] = s_int
+                z[next_k + 1] = pos_inf
+                break
+            }
+        }
+    }
+
+    if k < 0 {
+        for q in 0..n {
+            out[q] = pos_inf
+        }
+        return
+    }
+
+    let idx: u64 = 0
+    for q in 0..n {
+        let qf = q.to_f64()
+        while z[idx + 1] < qf {
+            idx += 1
+        }
+        let p = v[idx]
+        let dq = qf - p.to_f64()
+        out[q] = f[p] + s2 * dq * dq
+    }
+}
+
+/// Core exact `O(ndim * N)` N-D Felzenszwalb-Huttenlocher Euclidean distance transform.
+priv fn ndimage_priv_edt_core(
+    shape: [u64],
+    mask_data: [f64],
+    spacing: [f64],
+) -> Vec<f64> {
+    let total = mask_data.len()
+    let pos_inf = std.f64.INFINITY
+    let cur = std.Vec.with_capacity<f64>(total)
+    for i in 0..total {
+        cur.push(if mask_data[i] == 0.0 { 0.0 } else { pos_inf })
+    }
+
+    let ndim = shape.len()
+    for ax in 0..ndim {
+        let (outer, axis_len, inner) = ndimage_priv_axis_extents(shape, ax)
+        if axis_len <= 1 {
+            continue
+        }
+        let s = spacing[ax]
+        let s2 = s * s
+        let next = std.Vec.filled<f64>(total, 0.0)
+        let line_in = std.Vec.filled<f64>(axis_len, 0.0)
+        let line_out = std.Vec.filled<f64>(axis_len, 0.0)
+        let v_buf = std.Vec.filled<u64>(axis_len, 0)
+        let z_buf = std.Vec.filled<f64>(axis_len + 1, 0.0)
+
+        for o in 0..outer {
+            let base_o = o * axis_len * inner
+            for c in 0..inner {
+                for i in 0..axis_len {
+                    line_in[i] = cur[base_o + i * inner + c]
+                }
+                ndimage_priv_edt_1d(line_in, s2, mut v_buf, mut z_buf, mut line_out)
+                for i in 0..axis_len {
+                    next[base_o + i * inner + c] = line_out[i]
+                }
+            }
+        }
+        cur = next
+    }
+
+    for i in 0..total {
+        let d2 = cur[i]
+        cur[i] = if std.f64.is_finite(d2) {
+            if d2 <= 0.0 { 0.0 } else { d2.sqrt() }
+        } else {
+            pos_inf
+        }
+    }
+    cur
+}
+
+/// Exact `O(N)` Felzenszwalb-Huttenlocher Euclidean distance transform on a 2-D `Array` mask.
+/// Zero entries are background (distance `0.0`); non-zero entries receive the exact Euclidean
+/// distance to the nearest zero pixel (matching `scipy.ndimage.distance_transform_edt`).
+pub fn distance_transform_edt_2d(mask: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let (rows, cols, data) = ndimage_priv_validate_input(mask)?
+    let shape: Vec<u64> = [rows, cols]
+    let spacing: Vec<f64> = [1.0, 1.0]
+    let out = ndimage_priv_edt_core(shape, data, spacing)
+    bml.array.Array.from_vec_f64(rows, cols, move out)?
+}
+
+/// Exact `O(N)` Felzenszwalb-Huttenlocher Euclidean distance transform on an arbitrary-rank `NdArray`
+/// with optional anisotropic per-axis grid `sampling` (default `1.0` along every axis),
+/// matching `scipy.ndimage.distance_transform_edt(mask, sampling=...)`.
+pub fn distance_transform_edt(
+    mask: bml.array.NdArray,
+    sampling: Option<[f64]> = .None,
+) -> bml.array.NdArray fails { bml.core.Error } {
+    let (shape, data) = ndimage_priv_validate_ndarray(mask)?
+    let ndim = shape.len()
+    let spacing = std.Vec.filled<f64>(ndim, 1.0)
+    match sampling {
+        .None => {}
+        .Some(sp) => {
+            if sp.len() != ndim {
+                fail bml.core.Error.DimensionMismatch { lhs: ndim, rhs: sp.len() }
+            }
+            for ax in 0..ndim {
+                if !std.f64.is_finite(sp[ax]) || sp[ax] <= 0.0 {
+                    fail bml.core.Error.InvalidConfig { code: 936 }
+                }
+                spacing[ax] = sp[ax]
+            }
+        }
+    }
+    let out = ndimage_priv_edt_core(shape, data, spacing)
+    bml.array.NdArray.from_vec_f64(shape, move out)?
 }

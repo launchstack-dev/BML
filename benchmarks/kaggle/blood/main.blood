@@ -8,14 +8,39 @@ priv fn run_case_enabled(selected: str, name: str) -> bool {
     selected == "all" || selected == name
 }
 
+priv fn write_zero_leakage_json(
+    out_path: str,
+    hp: (bool, u64, u64),
+    ti: (bool, u64, u64),
+    bk: (bool, u64, u64),
+    mm: (bool, u64, u64),
+) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all_pass = hp.0 && ti.0 && bk.0 && mm.0
+    let pass_s = if all_pass { "true" } else { "false" }
+    let hp_s = if hp.0 { "true" } else { "false" }
+    let ti_s = if ti.0 { "true" } else { "false" }
+    let bk_s = if bk.0 { "true" } else { "false" }
+    let mm_s = if mm.0 { "true" } else { "false" }
+    let json = "{\n  \"pass\": ${pass_s},\n  \"cases\": {\n"
+    json.push("    \"house_prices\": {\"pass\": ${hp_s}, \"weight_bit_diffs\": ${hp.1}, \"val_tail_bit_diffs\": ${hp.2}},\n")
+    json.push("    \"titanic\": {\"pass\": ${ti_s}, \"weight_bit_diffs\": ${ti.1}, \"val_tail_bit_diffs\": ${ti.2}},\n")
+    json.push("    \"bike_sharing\": {\"pass\": ${bk_s}, \"weight_bit_diffs\": ${bk.1}, \"val_tail_bit_diffs\": ${bk.2}},\n")
+    json.push("    \"march_mania\": {\"pass\": ${mm_s}, \"weight_bit_diffs\": ${mm.1}, \"val_tail_bit_diffs\": ${mm.2}}\n")
+    json.push("  }\n}\n")
+    std.sys.Fs.write(out_path, std.bytes.of_str(json))?
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let rc = try {
             let args = std.os.args()
             let case_name = "all"
             let data_dir = "data"
             let out_path = "bml-kaggle-raw.json"
+            let preds_dir: Option<str> = .None
             let inv_only = false
+            let verify_leakage = false
+            let out_given = false
             let warmup: u64 = 1
             let samples: u64 = 5
 
@@ -25,6 +50,9 @@ pub fn main() -> u8 {
                 if flag_eq(a, "--invariance-only") {
                     inv_only = true
                     i += 1
+                } else if flag_eq(a, "--verify-zero-leakage") {
+                    verify_leakage = true
+                    i += 1
                 } else if flag_eq(a, "--case") && i + 1 < args.len() {
                     case_name = args[i + 1].clone()
                     i += 2
@@ -33,6 +61,10 @@ pub fn main() -> u8 {
                     i += 2
                 } else if flag_eq(a, "--out") && i + 1 < args.len() {
                     out_path = args[i + 1].clone()
+                    out_given = true
+                    i += 2
+                } else if flag_eq(a, "--preds-dir") && i + 1 < args.len() {
+                    preds_dir = .Some(args[i + 1].clone())
                     i += 2
                 } else if flag_eq(a, "--warmup") && i + 1 < args.len() {
                     warmup = parse_u64_ascii(args[i + 1])?
@@ -45,14 +77,36 @@ pub fn main() -> u8 {
                 }
             }
 
+            if verify_leakage {
+                std.sys.Stdio.write_out(std.bytes.of_str("[zero-leakage] verifying perturbation invariance across 4 tabular/CV pipelines...\n"))?
+                let hp = verify_house_prices_zero_leakage(data_dir)?
+                std.sys.Stdio.write_out(std.bytes.of_str("  house_prices: pass=${hp.0} weight_bit_diffs=${hp.1} val_tail_bit_diffs=${hp.2}\n"))?
+                let ti = verify_titanic_zero_leakage(data_dir)?
+                std.sys.Stdio.write_out(std.bytes.of_str("  titanic     : pass=${ti.0} weight_bit_diffs=${ti.1} val_tail_bit_diffs=${ti.2}\n"))?
+                let bk = verify_bike_sharing_zero_leakage(data_dir)?
+                std.sys.Stdio.write_out(std.bytes.of_str("  bike_sharing: pass=${bk.0} weight_bit_diffs=${bk.1} val_tail_bit_diffs=${bk.2}\n"))?
+                let mm = verify_march_mania_zero_leakage(data_dir)?
+                std.sys.Stdio.write_out(std.bytes.of_str("  march_mania : pass=${mm.0} weight_bit_diffs=${mm.1} val_tail_bit_diffs=${mm.2}\n"))?
+                if out_given {
+                    write_zero_leakage_json(out_path, hp, ti, bk, mm)?
+                }
+                if hp.0 && ti.0 && bk.0 && mm.0 {
+                    return 0u8
+                } else {
+                    return 1u8
+                }
+            }
+
             if inv_only {
                 let hp = house_prices_invariance_sig(data_dir)?
                 let mm = march_mania_invariance_sig(data_dir)?
                 let ti = titanic_invariance_sig(data_dir)?
+                let bk = bike_sharing_invariance_sig(data_dir)?
                 let b0 = std.f64.to_bits(hp)
                 let b1 = std.f64.to_bits(mm)
                 let b2 = std.f64.to_bits(ti)
-                let line = "hp_ridge_bits=${b0},mm_qual_bits=${b1},ti_rf_bits=${b2}\n"
+                let b3 = std.f64.to_bits(bk)
+                let line = "hp_bits=${b0},mm_bits=${b1},ti_bits=${b2},bk_bits=${b3}\n"
                 std.sys.Stdio.write_out(std.bytes.of_str(line))?
                 return 0u8
             }
@@ -60,135 +114,149 @@ pub fn main() -> u8 {
             let timings_json = ""
             let metrics_json = ""
             let meta_json = ""
-            let first_t = true
-            let first_m = true
-            let first_k = true
 
             if run_case_enabled(case_name, "house_prices") {
                 std.sys.Stdio.write_out(std.bytes.of_str("[bml] house_prices...\n"))?
                 let r = run_house_prices_bench(data_dir, warmup, samples)?
-                first_t = push_timing_json(mut timings_json, first_t, "house_prices", "parse_and_fe", r.st_fe)
-                first_t = push_timing_json(mut timings_json, first_t, "house_prices", "cv5_linear_stack", r.st_linear)
-                first_t = push_timing_json(mut timings_json, first_t, "house_prices", "cv5_gbr", r.st_gbr)
-                first_m = push_metric_json(mut metrics_json, first_m, "house_prices", "rows", r.rows.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "house_prices", "cols", r.cols.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "house_prices", "feature_sum", r.feature_sum)
-                first_m = push_metric_json(mut metrics_json, first_m, "house_prices", "ridge_rmsle", r.ridge_rmsle)
-                first_m = push_metric_json(mut metrics_json, first_m, "house_prices", "lasso_rmsle", r.lasso_rmsle)
-                first_m = push_metric_json(mut metrics_json, first_m, "house_prices", "enet_rmsle", r.enet_rmsle)
-                first_m = push_metric_json(mut metrics_json, first_m, "house_prices", "huber_rmsle", r.huber_rmsle)
-                first_m = push_metric_json(mut metrics_json, first_m, "house_prices", "gbr_rmsle", r.gbr_rmsle)
-                first_m = push_metric_json(mut metrics_json, first_m, "house_prices", "blend_rmsle", r.blend_rmsle)
-                first_k = push_meta_str_json(mut meta_json, first_k, "house_prices", "bmml_identical", if r.bmml_identical { "true" } else { "false" })
-                first_k = push_meta_str_json(mut meta_json, first_k, "house_prices", "bmw3_identical", if r.bmw3_identical { "true" } else { "false" })
+                push_timing_json(mut timings_json, "house_prices", "parse_and_fe", r.st_fe)
+                push_timing_json(mut timings_json, "house_prices", "cv5_linear_stack", r.st_linear)
+                push_timing_json(mut timings_json, "house_prices", "cv5_gbr", r.st_gbr)
+                push_metric_json(mut metrics_json, "house_prices", "rows", r.rows.to_f64())
+                push_metric_json(mut metrics_json, "house_prices", "cols", r.cols.to_f64())
+                push_metric_json(mut metrics_json, "house_prices", "feature_sum", r.feature_sum)
+                push_metric_json(mut metrics_json, "house_prices", "ridge_rmsle", r.ridge_rmsle)
+                push_metric_json(mut metrics_json, "house_prices", "lasso_rmsle", r.lasso_rmsle)
+                push_metric_json(mut metrics_json, "house_prices", "enet_rmsle", r.enet_rmsle)
+                push_metric_json(mut metrics_json, "house_prices", "huber_rmsle", r.huber_rmsle)
+                push_metric_json(mut metrics_json, "house_prices", "gbr_rmsle", r.gbr_rmsle)
+                push_metric_json(mut metrics_json, "house_prices", "blend_rmsle", r.blend_rmsle)
+                push_meta_str_json(mut meta_json, "house_prices", "bmml_identical", if r.bmml_identical { "true" } else { "false" })
+                push_meta_str_json(mut meta_json, "house_prices", "bmw3_identical", if r.bmw3_identical { "true" } else { "false" })
+                if preds_dir is .Some(pd) {
+                    write_f64_le_file(join_path(pd, "bml_house_prices.f64"), r.oof_blend_preds)?
+                }
             }
 
             if run_case_enabled(case_name, "titanic") {
                 std.sys.Stdio.write_out(std.bytes.of_str("[bml] titanic...\n"))?
                 let r = run_titanic_bench(data_dir, warmup, samples)?
-                first_t = push_timing_json(mut timings_json, first_t, "titanic", "parse_and_fe", r.st_fe)
-                first_t = push_timing_json(mut timings_json, first_t, "titanic", "cv5_lr_rf_ada", r.st_lr_rf_ada)
-                first_t = push_timing_json(mut timings_json, first_t, "titanic", "cv5_svm_rbf", r.st_svm)
-                first_t = push_timing_json(mut timings_json, first_t, "titanic", "cv5_torch_mlp", r.st_mlp)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "rows", r.rows.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "cols", r.cols.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "feature_sum", r.feature_sum)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "lr_acc", r.lr_acc)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "lr_auc", r.lr_auc)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "lr_logloss", r.lr_logloss)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "lr_f1", r.lr_f1)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "svm_acc", r.svm_acc)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "svm_auc", r.svm_auc)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "rf_acc", r.rf_acc)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "rf_auc", r.rf_auc)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "ada_acc", r.ada_acc)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "ada_auc", r.ada_auc)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "mlp_acc", r.mlp_acc)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "mlp_auc", r.mlp_auc)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "blend_acc", r.blend_acc)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "blend_auc", r.blend_auc)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "blend_logloss", r.blend_logloss)
-                first_m = push_metric_json(mut metrics_json, first_m, "titanic", "blend_f1", r.blend_f1)
-                first_k = push_meta_str_json(mut meta_json, first_k, "titanic", "bmw3_identical", if r.bmw3_identical { "true" } else { "false" })
+                push_timing_json(mut timings_json, "titanic", "parse_and_fe", r.st_fe)
+                push_timing_json(mut timings_json, "titanic", "cv5_lr_rf_hgb", r.st_lr_rf_hgb)
+                push_timing_json(mut timings_json, "titanic", "cv5_svm_rbf", r.st_svm)
+                push_timing_json(mut timings_json, "titanic", "cv5_torch_mlp", r.st_mlp)
+                push_metric_json(mut metrics_json, "titanic", "rows", r.rows.to_f64())
+                push_metric_json(mut metrics_json, "titanic", "cols", r.cols.to_f64())
+                push_metric_json(mut metrics_json, "titanic", "feature_sum", r.feature_sum)
+                push_metric_json(mut metrics_json, "titanic", "lr_acc", r.lr_acc)
+                push_metric_json(mut metrics_json, "titanic", "lr_auc", r.lr_auc)
+                push_metric_json(mut metrics_json, "titanic", "lr_logloss", r.lr_logloss)
+                push_metric_json(mut metrics_json, "titanic", "lr_f1", r.lr_f1)
+                push_metric_json(mut metrics_json, "titanic", "svm_acc", r.svm_acc)
+                push_metric_json(mut metrics_json, "titanic", "svm_auc", r.svm_auc)
+                push_metric_json(mut metrics_json, "titanic", "rf_acc", r.rf_acc)
+                push_metric_json(mut metrics_json, "titanic", "rf_auc", r.rf_auc)
+                push_metric_json(mut metrics_json, "titanic", "hgb_acc", r.hgb_acc)
+                push_metric_json(mut metrics_json, "titanic", "hgb_auc", r.hgb_auc)
+                push_metric_json(mut metrics_json, "titanic", "mlp_acc", r.mlp_acc)
+                push_metric_json(mut metrics_json, "titanic", "mlp_auc", r.mlp_auc)
+                push_metric_json(mut metrics_json, "titanic", "blend_acc", r.blend_acc)
+                push_metric_json(mut metrics_json, "titanic", "blend_auc", r.blend_auc)
+                push_metric_json(mut metrics_json, "titanic", "blend_logloss", r.blend_logloss)
+                push_metric_json(mut metrics_json, "titanic", "blend_f1", r.blend_f1)
+                push_meta_str_json(mut meta_json, "titanic", "bmw3_identical", if r.bmw3_identical { "true" } else { "false" })
+                if preds_dir is .Some(pd) {
+                    write_f64_le_file(join_path(pd, "bml_titanic.f64"), r.oof_blend_preds)?
+                }
             }
 
             if run_case_enabled(case_name, "bike_sharing") {
                 std.sys.Stdio.write_out(std.bytes.of_str("[bml] bike_sharing...\n"))?
                 let r = run_bike_sharing_bench(data_dir, warmup, samples)?
-                first_t = push_timing_json(mut timings_json, first_t, "bike_sharing", "parse_and_fe", r.st_fe)
-                first_t = push_timing_json(mut timings_json, first_t, "bike_sharing", "statsmodels_ols", r.st_ols)
-                first_t = push_timing_json(mut timings_json, first_t, "bike_sharing", "rf_decomposed", r.st_rf)
-                first_t = push_timing_json(mut timings_json, first_t, "bike_sharing", "gbr_decomposed", r.st_gbr)
-                first_t = push_timing_json(mut timings_json, first_t, "bike_sharing", "torch_mlp_adamw", r.st_mlp)
-                first_m = push_metric_json(mut metrics_json, first_m, "bike_sharing", "train_rows", r.train_rows.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "bike_sharing", "val_rows", r.val_rows.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "bike_sharing", "cols", r.cols.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "bike_sharing", "feature_sum", r.feature_sum)
-                first_m = push_metric_json(mut metrics_json, first_m, "bike_sharing", "ols_rmsle", r.ols_rmsle)
-                first_m = push_metric_json(mut metrics_json, first_m, "bike_sharing", "rf_rmsle", r.rf_rmsle)
-                first_m = push_metric_json(mut metrics_json, first_m, "bike_sharing", "gbr_rmsle", r.gbr_rmsle)
-                first_m = push_metric_json(mut metrics_json, first_m, "bike_sharing", "mlp_rmsle", r.mlp_rmsle)
-                first_m = push_metric_json(mut metrics_json, first_m, "bike_sharing", "blend_rmsle", r.blend_rmsle)
+                push_timing_json(mut timings_json, "bike_sharing", "parse_and_fe", r.st_fe)
+                push_timing_json(mut timings_json, "bike_sharing", "statsmodels_ols", r.st_ols)
+                push_timing_json(mut timings_json, "bike_sharing", "rf_decomposed", r.st_rf)
+                push_timing_json(mut timings_json, "bike_sharing", "gbr_decomposed", r.st_gbr)
+                push_timing_json(mut timings_json, "bike_sharing", "torch_mlp_adamw", r.st_mlp)
+                push_metric_json(mut metrics_json, "bike_sharing", "train_rows", r.train_rows.to_f64())
+                push_metric_json(mut metrics_json, "bike_sharing", "val_rows", r.val_rows.to_f64())
+                push_metric_json(mut metrics_json, "bike_sharing", "cols", r.cols.to_f64())
+                push_metric_json(mut metrics_json, "bike_sharing", "feature_sum", r.feature_sum)
+                push_metric_json(mut metrics_json, "bike_sharing", "ols_rmsle", r.ols_rmsle)
+                push_metric_json(mut metrics_json, "bike_sharing", "rf_rmsle", r.rf_rmsle)
+                push_metric_json(mut metrics_json, "bike_sharing", "gbr_rmsle", r.gbr_rmsle)
+                push_metric_json(mut metrics_json, "bike_sharing", "mlp_rmsle", r.mlp_rmsle)
+                push_metric_json(mut metrics_json, "bike_sharing", "blend_rmsle", r.blend_rmsle)
+                if preds_dir is .Some(pd) {
+                    write_f64_le_file(join_path(pd, "bml_bike_sharing.f64"), r.val_blend_preds)?
+                }
             }
 
             if run_case_enabled(case_name, "march_mania") {
                 std.sys.Stdio.write_out(std.bytes.of_str("[bml] march_mania...\n"))?
                 let r = run_march_mania_bench(data_dir, warmup, samples)?
-                first_t = push_timing_json(mut timings_json, first_t, "march_mania", "parse_elo_sparse_cg_fe", r.st_fe)
-                first_t = push_timing_json(mut timings_json, first_t, "march_mania", "statsmodels_logit", r.st_logit)
-                first_t = push_timing_json(mut timings_json, first_t, "march_mania", "ml_lr_iso_rf", r.st_ml)
-                first_t = push_timing_json(mut timings_json, first_t, "march_mania", "torch_mlp", r.st_mlp)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "train_rows", r.train_rows.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "val_rows", r.val_rows.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "cols", r.cols.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "feature_sum", r.feature_sum)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "quality_sum", r.quality_sum)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "cg_iters_total", r.cg_iters_total.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "seed_lr_brier", r.seed_lr_brier)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "sm_logit_brier", r.sm_logit_brier)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "sm_logit_aic", r.sm_logit_aic)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "lr_brier", r.lr_brier)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "lr_iso_brier", r.lr_iso_brier)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "rf_brier", r.rf_brier)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "mlp_brier", r.mlp_brier)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "blend_brier", r.blend_brier)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "blend_logloss", r.blend_logloss)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "blend_auc", r.blend_auc)
-                first_m = push_metric_json(mut metrics_json, first_m, "march_mania", "blend_acc", r.blend_acc)
-                first_k = push_meta_str_json(mut meta_json, first_k, "march_mania", "sm_logit_converged", if r.sm_logit_converged { "true" } else { "false" })
+                push_timing_json(mut timings_json, "march_mania", "parse_elo_sparse_cg_fe", r.st_fe)
+                push_timing_json(mut timings_json, "march_mania", "statsmodels_logit", r.st_logit)
+                push_timing_json(mut timings_json, "march_mania", "ml_lr_hgb", r.st_ml)
+                push_timing_json(mut timings_json, "march_mania", "torch_mlp", r.st_mlp)
+                push_metric_json(mut metrics_json, "march_mania", "train_rows", r.train_rows.to_f64())
+                push_metric_json(mut metrics_json, "march_mania", "val_rows", r.val_rows.to_f64())
+                push_metric_json(mut metrics_json, "march_mania", "cols", r.cols.to_f64())
+                push_metric_json(mut metrics_json, "march_mania", "feature_sum", r.feature_sum)
+                push_metric_json(mut metrics_json, "march_mania", "quality_sum", r.quality_sum)
+                push_metric_json(mut metrics_json, "march_mania", "cg_iters_total", r.cg_iters_total.to_f64())
+                push_metric_json(mut metrics_json, "march_mania", "seed_lr_brier", r.seed_lr_brier)
+                push_metric_json(mut metrics_json, "march_mania", "sm_logit_brier", r.sm_logit_brier)
+                push_metric_json(mut metrics_json, "march_mania", "sm_logit_aic", r.sm_logit_aic)
+                push_metric_json(mut metrics_json, "march_mania", "lr_brier", r.lr_brier)
+                push_metric_json(mut metrics_json, "march_mania", "hgb_brier", r.hgb_brier)
+                push_metric_json(mut metrics_json, "march_mania", "mlp_brier", r.mlp_brier)
+                push_metric_json(mut metrics_json, "march_mania", "blend_brier", r.blend_brier)
+                push_metric_json(mut metrics_json, "march_mania", "blend_logloss", r.blend_logloss)
+                push_metric_json(mut metrics_json, "march_mania", "blend_auc", r.blend_auc)
+                push_metric_json(mut metrics_json, "march_mania", "blend_acc", r.blend_acc)
+                push_meta_str_json(mut meta_json, "march_mania", "sm_logit_converged", if r.sm_logit_converged { "true" } else { "false" })
+                if preds_dir is .Some(pd) {
+                    write_f64_le_file(join_path(pd, "bml_march_mania.f64"), r.val_blend_preds)?
+                }
             }
 
             if run_case_enabled(case_name, "vision_digits") {
                 std.sys.Stdio.write_out(std.bytes.of_str("[bml] vision_digits...\n"))?
                 let r = run_vision_digits_bench(data_dir, warmup, samples)?
-                first_t = push_timing_json(mut timings_json, first_t, "vision_digits", "parse_and_normalize", r.st_parse)
-                first_t = push_timing_json(mut timings_json, first_t, "vision_digits", "cnn_train_8epochs", r.st_train)
-                first_t = push_timing_json(mut timings_json, first_t, "vision_digits", "cnn_infer_200", r.st_infer)
-                first_m = push_metric_json(mut metrics_json, first_m, "vision_digits", "train_rows", r.train_rows.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "vision_digits", "val_rows", r.val_rows.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "vision_digits", "initial_loss", r.initial_loss)
-                first_m = push_metric_json(mut metrics_json, first_m, "vision_digits", "final_loss", r.final_loss)
-                first_m = push_metric_json(mut metrics_json, first_m, "vision_digits", "val_accuracy", r.val_accuracy)
-                first_m = push_metric_json(mut metrics_json, first_m, "vision_digits", "bmv1_bytes", r.bmv1_bytes.to_f64())
-                first_k = push_meta_str_json(mut meta_json, first_k, "vision_digits", "bmv1_identical", if r.bmv1_identical { "true" } else { "false" })
+                push_timing_json(mut timings_json, "vision_digits", "parse_and_normalize", r.st_parse)
+                push_timing_json(mut timings_json, "vision_digits", "cnn_train", r.st_train)
+                push_timing_json(mut timings_json, "vision_digits", "cnn_infer", r.st_infer)
+                push_metric_json(mut metrics_json, "vision_digits", "train_rows", r.train_rows.to_f64())
+                push_metric_json(mut metrics_json, "vision_digits", "val_rows", r.val_rows.to_f64())
+                push_metric_json(mut metrics_json, "vision_digits", "initial_loss", r.initial_loss)
+                push_metric_json(mut metrics_json, "vision_digits", "final_loss", r.final_loss)
+                push_metric_json(mut metrics_json, "vision_digits", "val_accuracy", r.val_accuracy)
+                push_metric_json(mut metrics_json, "vision_digits", "bmv1_bytes", r.bmv1_bytes.to_f64())
+                push_meta_str_json(mut meta_json, "vision_digits", "bmv1_identical", if r.bmv1_identical { "true" } else { "false" })
+                if preds_dir is .Some(pd) {
+                    write_f64_le_file(join_path(pd, "bml_vision_digits.f64"), r.val_preds_f64)?
+                }
             }
 
             if run_case_enabled(case_name, "audio_fsdd") {
                 std.sys.Stdio.write_out(std.bytes.of_str("[bml] audio_fsdd...\n"))?
                 let r = run_audio_fsdd_bench(data_dir, warmup, samples)?
-                first_t = push_timing_json(mut timings_json, first_t, "audio_fsdd", "wav_decode_and_mfcc", r.st_dsp)
-                first_t = push_timing_json(mut timings_json, first_t, "audio_fsdd", "rf_only", r.st_rf)
-                first_t = push_timing_json(mut timings_json, first_t, "audio_fsdd", "audio_mlp_only", r.st_mlp)
-                first_t = push_timing_json(mut timings_json, first_t, "audio_fsdd", "conv1d_adamw_train_infer", r.st_conv1d)
-                first_m = push_metric_json(mut metrics_json, first_m, "audio_fsdd", "train_clips", r.train_clips.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "audio_fsdd", "test_clips", r.test_clips.to_f64())
-                first_m = push_metric_json(mut metrics_json, first_m, "audio_fsdd", "mfcc_sum", r.mfcc_sum)
-                first_m = push_metric_json(mut metrics_json, first_m, "audio_fsdd", "rf_acc", r.rf_acc)
-                first_m = push_metric_json(mut metrics_json, first_m, "audio_fsdd", "mlp_acc", r.mlp_acc)
-                first_m = push_metric_json(mut metrics_json, first_m, "audio_fsdd", "conv1d_acc", r.conv1d_acc)
-                first_m = push_metric_json(mut metrics_json, first_m, "audio_fsdd", "conv1d_init_loss", r.conv1d_init_loss)
-                first_m = push_metric_json(mut metrics_json, first_m, "audio_fsdd", "conv1d_final_loss", r.conv1d_final_loss)
-                first_k = push_meta_str_json(mut meta_json, first_k, "audio_fsdd", "bma1_identical", if r.bma1_identical { "true" } else { "false" })
+                push_timing_json(mut timings_json, "audio_fsdd", "wav_decode_and_logmel_cmvn", r.st_dsp)
+                push_timing_json(mut timings_json, "audio_fsdd", "loso6_hgb", r.st_hgb)
+                push_timing_json(mut timings_json, "audio_fsdd", "loso6_conv1d_trainer", r.st_conv1d)
+                push_metric_json(mut metrics_json, "audio_fsdd", "train_clips", r.train_clips.to_f64())
+                push_metric_json(mut metrics_json, "audio_fsdd", "test_clips", r.test_clips.to_f64())
+                push_metric_json(mut metrics_json, "audio_fsdd", "mfcc_sum", r.mfcc_sum)
+                push_metric_json(mut metrics_json, "audio_fsdd", "lr_acc", r.lr_acc)
+                push_metric_json(mut metrics_json, "audio_fsdd", "hgb_acc", r.hgb_acc)
+                push_metric_json(mut metrics_json, "audio_fsdd", "conv1d_acc", r.conv1d_acc)
+                push_metric_json(mut metrics_json, "audio_fsdd", "blend_acc", r.blend_acc)
+                push_metric_json(mut metrics_json, "audio_fsdd", "conv1d_init_loss", r.conv1d_init_loss)
+                push_metric_json(mut metrics_json, "audio_fsdd", "conv1d_final_loss", r.conv1d_final_loss)
+                push_meta_str_json(mut meta_json, "audio_fsdd", "bma1_identical", if r.bma1_identical { "true" } else { "false" })
+                if preds_dir is .Some(pd) {
+                    write_f64_le_file(join_path(pd, "bml_audio_fsdd.f64"), r.oof_blend_preds)?
+                }
             }
 
             let json = "{\n  \"schema\": \"bml.kaggle_bench.v1\",\n  \"runtime\": \"bml-pure\",\n  \"timings\": [\n"

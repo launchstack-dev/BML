@@ -1,0 +1,40 @@
+namespace bml.micro
+
+// Freestanding `wasm32-unknown-unknown` core smoke entry covering pure-Blood
+// `bml.core`, `bml.array`, `bml.linalg`, `bml.sci`, `bml.ml`, and `bml.torch`
+// with zero OS capabilities (`caps: []` reachable graph).
+
+priv fn run_wasm_core_numeric() -> u64 fails { bml.core.Error } {
+    let a = bml.array.Array.from_f64(2, 2, [4.0, 1.0, 1.0, 3.0])?
+    let l = bml.linalg.cholesky(a)?
+    let v = bml.array.Vector.from_f64([1.0, 0.0, -1.0, 0.0])
+    let f = bml.sci.fft(v)?
+    let x = bml.array.Array.from_f64(4, 2, [1.0, 2.0, 2.0, 1.0, 3.0, 4.0, 4.0, 3.0])?
+    let y = bml.array.Vector.from_f64([3.0, 3.0, 7.0, 7.0])
+    let fit = (bml.ml.Ridge { alpha: 0.1, fit_intercept: true }).fit(x, y)?
+    let pred = fit.predict(x)?
+    let s = bml.torch.Session.new()
+    let tx = bml.torch.Session.leaf(mut s, x)?
+    let ty = bml.torch.relu(mut s, tx)?
+    let tv = bml.torch.Session.tensor(s, ty)?.sum()
+    std.f64.to_bits(l.get(0, 0)? + f[0].re + pred.sum() + tv)
+}
+
+priv fn run_wasm_core_smoke() -> u64 {
+    let rng = bml.core.SplitMix64.new(42u64)
+    let crc = bml.core.crc32([1u8, 2u8, 3u8, 4u8])
+    let rc = try { run_wasm_core_numeric()? } catch { e => trap_core_error(e) }
+    rng.next_u64() ^ crc.to_u64() ^ rc
+}
+
+/// Exported freestanding WebAssembly symbol (`--target wasm32-unknown-unknown --emit cdylib`).
+@export("bml_wasm_core_smoke")
+pub fn bml_wasm_core_smoke() -> u64 {
+    run_wasm_core_smoke()
+}
+
+/// Freestanding WebAssembly LLVM IR entry (`--target wasm32-unknown-unknown --emit ir`).
+pub fn wasm_core_entry() -> u8 {
+    let v = run_wasm_core_smoke()
+    if v == 0u64 { 1u8 } else { 0u8 }
+}

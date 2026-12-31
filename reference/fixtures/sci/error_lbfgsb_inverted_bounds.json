@@ -1,0 +1,59 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "sci/error_lbfgsb_inverted_bounds",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.optimize.minimize"
+  },
+  "operation": "error_lbfgsb_bounds",
+  "inputs": {
+    "x0": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        0.0,
+        0.0
+      ]
+    },
+    "lb": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        2.0,
+        0.0
+      ]
+    },
+    "ub": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        1.0,
+        3.0
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "error",
+    "error_category": "InvalidConfig"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "minimize_lbfgsb with lower[0]=2.0 > upper[0]=1.0 fails with InvalidConfig.",
+    "notes": "Adversarial box-bound validation error cassette.",
+    "generated_on": "2026-12-30"
+  }
+}

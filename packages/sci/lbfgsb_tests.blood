@@ -1,0 +1,178 @@
+namespace bml.sci
+
+test "minimize_lbfgsb solves unconstrained and box-constrained 8D Rosenbrock" {
+    // Unconstrained 8D chained Rosenbrock: min at x = [1, 1, ..., 1], f = 0.
+    let x0 = bml.array.Vector.from_f64([-1.2, 1.0, -1.2, 1.0, -1.2, 1.0, -1.2, 1.0])
+    let res = minimize_lbfgsb(
+        { v =>
+            let xs = v.to_f64_vec()
+            let n = xs.len()
+            let f: f64 = 0.0
+            let g = std.Vec.filled<f64>(n, 0.0)
+            for i in 0..(n - 1) {
+                let r1 = xs[i + 1] - xs[i] * xs[i]
+                let r2 = 1.0 - xs[i]
+                f += 100.0 * r1 * r1 + r2 * r2
+                g[i] = g[i] - 400.0 * xs[i] * r1 - 2.0 * r2
+                g[i + 1] = g[i + 1] + 200.0 * r1
+            }
+            (f, bml.array.Vector.from_vec_f64(move g))
+        },
+        x0,
+        .None,
+        .None,
+        1.0e-8,
+        400,
+        10,
+    )?
+    assert res.converged
+    assert res.fun < 1.0e-12
+    for i in 0..8 {
+        assert (res.x.get(i)? - 1.0).abs() < 1.0e-6
+    }
+
+    // Box-constrained 2D Rosenbrock on [-1.0, 0.5] x [-1.0, 0.5]:
+    // Unconstrained min (1, 1) is infeasible; active upper bound x0 = 0.5 -> optimal x1 = x0^2 = 0.25, f = 0.25.
+    let lb = bml.array.Vector.from_f64([-1.0, -1.0])
+    let ub = bml.array.Vector.from_f64([0.5, 0.5])
+    let r_box = minimize_lbfgsb(
+        { v =>
+            let x = v.get(0) ?? 0.0
+            let y = v.get(1) ?? 0.0
+            let r1 = y - x * x
+            let r2 = 1.0 - x
+            let f = 100.0 * r1 * r1 + r2 * r2
+            let gx = -400.0 * x * r1 - 2.0 * r2
+            let gy = 200.0 * r1
+            (f, bml.array.Vector.from_f64([gx, gy]))
+        },
+        bml.array.Vector.from_f64([-0.8, 0.4]),
+        .Some(lb),
+        .Some(ub),
+        1.0e-9,
+        200,
+        8,
+    )?
+    assert r_box.converged
+    assert (r_box.x.get(0)? - 0.5).abs() < 1.0e-8
+    assert (r_box.x.get(1)? - 0.25).abs() < 1.0e-7
+    assert (r_box.fun - 0.25).abs() < 1.0e-12
+}
+
+test "minimize_lbfgsb satisfies exact KKT conditions on active-set coupled quadratic and Huber/logistic losses" {
+    // Coupled SPD quadratic f(x) = 0.5 * x^T Q x - b^T x with multiple active lower, upper, and fixed bounds:
+    // Q = [[4, 1, 0, -1], [1, 3, 1, 0], [0, 1, 5, 1], [-1, 0, 1, 2]]
+    let q_flat: Vec<f64> = [
+        4.0, 1.0, 0.0, -1.0,
+        1.0, 3.0, 1.0,  0.0,
+        0.0, 1.0, 5.0,  1.0,
+       -1.0, 0.0, 1.0,  2.0,
+    ]
+    let b_vec: Vec<f64> = [10.0, -8.0, 3.0, 1.5]
+    let lb = bml.array.Vector.from_f64([0.0, -1.0, -2.0, 0.5])
+    let ub = bml.array.Vector.from_f64([1.5,  2.0,  2.0, 0.5])
+
+    let res = minimize_lbfgsb(
+        { v =>
+            let xs = v.to_f64_vec()
+            let g = std.Vec.filled<f64>(4, 0.0)
+            let qx_x: f64 = 0.0
+            let bx: f64 = 0.0
+            for i in 0..4 {
+                let acc: f64 = 0.0
+                for j in 0..4 {
+                    acc += q_flat[i * 4 + j] * xs[j]
+                }
+                g[i] = acc - b_vec[i]
+                qx_x += xs[i] * acc
+                bx += b_vec[i] * xs[i]
+            }
+            (0.5 * qx_x - bx, bml.array.Vector.from_vec_f64(move g))
+        },
+        bml.array.Vector.from_f64([0.2, 0.5, 0.0, 0.5]),
+        .Some(lb.clone()),
+        .Some(ub.clone()),
+        1.0e-11,
+        200,
+        10,
+    )?
+    assert res.converged
+    // Verify KKT complementarity on all 4 coordinates:
+    // - x_3 is fixed at 0.5
+    // - at x_i == lb_i: grad_i >= -1e-9
+    // - at x_i == ub_i: grad_i <= +1e-9
+    // - strictly interior lb_i < x_i < ub_i: |grad_i| <= 1e-9
+    assert (res.x.get(3)? - 0.5).abs() < 1.0e-14
+    for i in 0..3 {
+        let xi = res.x.get(i)?
+        let gi = res.jac.get(i)?
+        let li = lb.get(i)?
+        let ui = ub.get(i)?
+        assert xi >= li - 1.0e-12 && xi <= ui + 1.0e-12
+        if xi <= li + 1.0e-8 {
+            assert gi >= -1.0e-8
+        } else if xi >= ui - 1.0e-8 {
+            assert gi <= 1.0e-8
+        } else {
+            assert gi.abs() <= 1.0e-8
+        }
+    }
+
+    // Cross-check minimize_lbfgsb_fd matches analytical-gradient solution to 1e-6.
+    let res_fd = minimize_lbfgsb_fd(
+        { v =>
+            let xs = v.to_f64_vec()
+            let qx_x: f64 = 0.0
+            let bx: f64 = 0.0
+            for i in 0..4 {
+                let acc: f64 = 0.0
+                for j in 0..4 {
+                    acc += q_flat[i * 4 + j] * xs[j]
+                }
+                qx_x += xs[i] * acc
+                bx += b_vec[i] * xs[i]
+            }
+            0.5 * qx_x - bx
+        },
+        bml.array.Vector.from_f64([0.2, 0.5, 0.0, 0.5]),
+        .Some(lb),
+        .Some(ub),
+        1.0e-8,
+        200,
+        10,
+    )?
+    assert res_fd.converged
+    for i in 0..4 {
+        assert (res.x.get(i)? - res_fd.x.get(i)?).abs() < 1.0e-6
+    }
+}
+
+test "minimize_lbfgsb rejects invalid bounds and non-finite initial states" {
+    let bad_bounds = try {
+        let _ = minimize_lbfgsb(
+            { v => (0.0, v.clone()) },
+            bml.array.Vector.from_f64([0.0, 0.0]),
+            .Some(bml.array.Vector.from_f64([2.0, 0.0])),
+            .Some(bml.array.Vector.from_f64([1.0, 1.0])),
+        )?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 812 } => true,
+        err => fail err
+    }
+    assert bad_bounds
+
+    let bad_dim = try {
+        let _ = minimize_lbfgsb(
+            { v => (0.0, v.clone()) },
+            bml.array.Vector.from_f64([0.0, 0.0]),
+            .Some(bml.array.Vector.from_f64([0.0])),
+            .None,
+        )?
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 1, rhs: 2 } => true,
+        err => fail err
+    }
+    assert bad_dim
+}

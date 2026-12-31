@@ -1,0 +1,59 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "ml/error_kmeans_clusters_exceed_rows",
+  "module": "ml",
+  "upstream": {
+    "package": "scikit-learn",
+    "version": "1.10.0",
+    "function": "sklearn.cluster.KMeans"
+  },
+  "operation": "error_kmeans_k_gt_n",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        4,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "options": {
+    "n_clusters": 8
+  },
+  "expected": {
+    "status": "error",
+    "error_category": [
+      "InvalidConfig",
+      "InvalidShape"
+    ]
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "KMeans(n_clusters=8).fit on 4 samples fails cleanly.",
+    "notes": "Adversarial sample-size validation error cassette.",
+    "generated_on": "2026-12-30"
+  }
+}

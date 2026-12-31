@@ -1,0 +1,682 @@
+namespace bml.vision
+
+// Unified `bml.torch.TensorBackend` adapters for all three `bml.vision`
+// architectures (`SmallConvNet`, `ResNet` / `BackendResNet`, and `Transformer`),
+// enabling identical zero-PCIe training on `CpuTensorBackend` and live CUDA
+// `bml.gpu.GpuTensorBackend` (`caps: []`, zero GPU dependency, zero FFI).
+
+/// Upload an `ImageBatch` onto the active `bml.torch.TensorBackend` as
+/// `(x_4d_id, one_hot_targets_2d_id)`.
+pub fn ImageBatch.to_backend_leaves(
+    batch: ImageBatch,
+) -> (u64, u64) needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let x_sh = bml.torch.TensorShape.d4(batch.batch_size, batch.channels, batch.height, batch.width)?
+    let x_id = bml.torch.TensorBackend.input_nd(x_sh, batch.nchw_values.view_of())?
+    let y_sh = bml.torch.TensorShape.d2(batch.batch_size, batch.num_classes)?
+    let y_vals = batch.one_hot_targets.to_f64_vec()
+    let y_id = bml.torch.TensorBackend.input_nd(y_sh, y_vals.view_of())?
+    (x_id, y_id)
+}
+
+// ============================================================================
+// 1. SmallConvNet over `bml.torch.TensorBackend`
+// ============================================================================
+
+/// Construct a `SmallConvNet` on the active `bml.torch.TensorBackend` using
+/// PyTorch-parity fan-in Kaiming uniform initialization from `SplitMix64(seed)`.
+pub fn SmallConvNet.new_backend(
+    seed: u64,
+    in_channels: u64,
+    in_height: u64,
+    in_width: u64,
+    conv_channels: u64,
+    kernel_size: u64,
+    stride: u64,
+    padding: u64,
+    pool_size: u64,
+    num_classes: u64,
+) -> SmallConvNet needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let flat_features = checked_conv_pool_features(
+        in_channels,
+        in_height,
+        in_width,
+        conv_channels,
+        kernel_size,
+        stride,
+        padding,
+        pool_size,
+        num_classes,
+    )?
+    let rng = bml.core.SplitMix64.new(seed)
+    let conv_seed = rng.next_u64()
+    let head_seed = rng.next_u64()
+    let bconv = bml.torch.BackendConv2d.new_kaiming(
+        conv_seed,
+        in_channels,
+        conv_channels,
+        kernel_size,
+        stride,
+        padding,
+        true,
+    )?
+    let bhead = bml.torch.BackendLinear.new_kaiming(head_seed, flat_features, num_classes)?
+    let conv = bml.torch.Conv2d {
+        weight: bconv.weight,
+        bias: bconv.bias,
+        in_channels,
+        out_channels: conv_channels,
+        kernel_h: kernel_size,
+        kernel_w: kernel_size,
+        stride_h: stride,
+        stride_w: stride,
+        pad_h: padding,
+        pad_w: padding,
+        dilation_h: 1,
+        dilation_w: 1,
+        groups: 1,
+    }
+    let head = bml.torch.Linear {
+        weight: bhead.weight,
+        bias: bhead.bias,
+        in_features: flat_features,
+        out_features: num_classes,
+    }
+    SmallConvNet {
+        conv,
+        pool: bml.torch.MaxPool2d.new(pool_size, pool_size, 0)?,
+        flat: bml.torch.Flatten.new(),
+        head,
+        in_channels,
+        conv_channels,
+        kernel_size,
+        stride,
+        padding,
+        pool_size,
+        in_height,
+        in_width,
+        num_classes,
+    }
+}
+
+/// Mode-aware `SmallConvNet` forward pass over `bml.torch.TensorBackend` (`0` PCIe on GPU).
+pub fn SmallConvNet.forward_backend(
+    net: SmallConvNet,
+    x_id: u64,
+    mode: bml.torch.TrainMode,
+    seed: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let x_sh = bml.torch.TensorBackend.shape_nd(x_id)?.as_nchw()?
+    if x_sh.1 != net.in_channels || x_sh.2 != net.in_height || x_sh.3 != net.in_width {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let c_id = bml.torch.TensorBackend.conv2d(
+        x_id,
+        net.conv.weight,
+        net.conv.bias,
+        net.conv.stride_h,
+        net.conv.stride_w,
+        net.conv.pad_h,
+        net.conv.pad_w,
+        net.conv.dilation_h,
+        net.conv.dilation_w,
+        net.conv.groups,
+    )?
+    let r_id = bml.torch.TensorBackend.relu(c_id)?
+    let p_id = bml.torch.TensorBackend.max_pool2d(
+        r_id,
+        net.pool.kernel_h,
+        net.pool.kernel_w,
+        net.pool.stride_h,
+        net.pool.stride_w,
+        net.pool.pad_h,
+        net.pool.pad_w,
+    )?
+    let f_id = bml.torch.TensorBackend.flatten(p_id)?
+    let h_id = if net.drop_prob_ppm > 0 && mode.is_train() {
+        let p = net.drop_prob_ppm.to_f64() * 1.0e-6
+        bml.torch.TensorBackend.dropout(f_id, p, mode, seed)?
+    } else {
+        f_id
+    }
+    bml.torch.TensorBackend.linear(h_id, net.head.weight, net.head.bias)?
+}
+
+// ============================================================================
+// 2. ResNet (`BackendResidualBlock` & `BackendResNet`) over `TensorBackend`
+// ============================================================================
+
+/// Residual BasicBlock backed by resident `bml.torch.TensorBackend` buffers
+/// (including device-resident BatchNorm2d running statistics for zero-PCIe training).
+pub struct BackendResidualBlock {
+    pub conv1: bml.torch.BackendConv2d
+    pub bn1: bml.torch.BackendBatchNorm2d
+    pub conv2: bml.torch.BackendConv2d
+    pub bn2: bml.torch.BackendBatchNorm2d
+    pub downsample_conv: Option<bml.torch.BackendConv2d>
+    pub downsample_bn: Option<bml.torch.BackendBatchNorm2d>
+    pub in_channels: u64
+    pub out_channels: u64
+    pub stride: u64
+}
+
+pub fn BackendResidualBlock.new(
+    seed: u64,
+    in_channels: u64,
+    out_channels: u64,
+    stride: u64,
+) -> BackendResidualBlock needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    if in_channels == 0 || out_channels == 0 || stride == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+    let rng = bml.core.SplitMix64.new(seed)
+    let s1 = rng.next_u64()
+    let s2 = rng.next_u64()
+    let s_ds = rng.next_u64()
+
+    let conv1 = bml.torch.BackendConv2d.new_kaiming(s1, in_channels, out_channels, 3, stride, 1, false)?
+    let bn1 = bml.torch.BackendBatchNorm2d.new(out_channels)?
+    let conv2 = bml.torch.BackendConv2d.new_kaiming(s2, out_channels, out_channels, 3, 1, 1, false)?
+    let bn2 = bml.torch.BackendBatchNorm2d.new(out_channels)?
+
+    let needs_proj = stride != 1 || in_channels != out_channels
+    let downsample_conv: Option<bml.torch.BackendConv2d> = if needs_proj {
+        .Some(bml.torch.BackendConv2d.new_kaiming(s_ds, in_channels, out_channels, 1, stride, 0, false)?)
+    } else {
+        .None
+    }
+    let downsample_bn: Option<bml.torch.BackendBatchNorm2d> = if needs_proj {
+        .Some(bml.torch.BackendBatchNorm2d.new(out_channels)?)
+    } else {
+        .None
+    }
+
+    BackendResidualBlock {
+        conv1,
+        bn1,
+        conv2,
+        bn2,
+        downsample_conv,
+        downsample_bn,
+        in_channels,
+        out_channels,
+        stride,
+    }
+}
+
+pub fn BackendResidualBlock.parameters(blk: BackendResidualBlock) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for id in bml.torch.BackendConv2d.parameters(blk.conv1) { ids.push(id) }
+    for id in bml.torch.BackendBatchNorm2d.parameters(blk.bn1) { ids.push(id) }
+    for id in bml.torch.BackendConv2d.parameters(blk.conv2) { ids.push(id) }
+    for id in bml.torch.BackendBatchNorm2d.parameters(blk.bn2) { ids.push(id) }
+    if blk.downsample_conv is .Some(dc) {
+        for id in bml.torch.BackendConv2d.parameters(dc) { ids.push(id) }
+    }
+    if blk.downsample_bn is .Some(dbn) {
+        for id in bml.torch.BackendBatchNorm2d.parameters(dbn) { ids.push(id) }
+    }
+    ids
+}
+
+pub fn BackendResidualBlock.forward_mode(
+    blk: BackendResidualBlock,
+    x_id: u64,
+    mode: bml.torch.TrainMode,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let x_sh = bml.torch.TensorBackend.shape_nd(x_id)?.as_nchw()?
+    if x_sh.1 != blk.in_channels {
+        fail bml.core.Error.DimensionMismatch { lhs: x_sh.1, rhs: blk.in_channels }
+    }
+    let h1 = bml.torch.BackendConv2d.forward(blk.conv1, x_id)?
+    let h2 = bml.torch.BackendBatchNorm2d.forward_mode(blk.bn1, h1, mode)?
+    let h3 = bml.torch.TensorBackend.relu(h2)?
+    let h4 = bml.torch.BackendConv2d.forward(blk.conv2, h3)?
+    let h5 = bml.torch.BackendBatchNorm2d.forward_mode(blk.bn2, h4, mode)?
+
+    let skip = match blk.downsample_conv {
+        .Some(dc) => {
+            let sc1 = bml.torch.BackendConv2d.forward(dc, x_id)?
+            match blk.downsample_bn {
+                .Some(dbn) => bml.torch.BackendBatchNorm2d.forward_mode(dbn, sc1, mode)?,
+                .None => fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG },
+            }
+        }
+        .None => x_id,
+    }
+    let summed = bml.torch.TensorBackend.add(h5, skip)?
+    bml.torch.TensorBackend.relu(summed)?
+}
+
+/// ResNet image classifier backed by `bml.torch.TensorBackend` (`0` PCIe on GPU).
+pub struct BackendResNet {
+    pub stem_conv: bml.torch.BackendConv2d
+    pub stem_bn: bml.torch.BackendBatchNorm2d
+    pub stem_pool: Option<bml.torch.MaxPool2d>
+    pub blocks: Vec<BackendResidualBlock>
+    pub head: bml.torch.BackendLinear
+    pub in_channels: u64
+    pub final_channels: u64
+    pub num_classes: u64
+}
+
+/// Construct a `BackendResNet` on the active `bml.torch.TensorBackend`.
+pub fn ResNet.new_backend(
+    seed: u64,
+    config: ResNetConfig,
+) -> BackendResNet needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    BackendResNet.new(seed, config)?
+}
+
+pub fn BackendResNet.new(
+    seed: u64,
+    config: ResNetConfig,
+) -> BackendResNet needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    validate_resnet_config(config)?
+    let rng = bml.core.SplitMix64.new(seed)
+    let stem_seed = rng.next_u64()
+    let stem_conv = bml.torch.BackendConv2d.new_kaiming(
+        stem_seed,
+        config.in_channels,
+        config.stem_channels,
+        config.stem_kernel,
+        config.stem_stride,
+        config.stem_padding,
+        false,
+    )?
+    let stem_bn = bml.torch.BackendBatchNorm2d.new(config.stem_channels)?
+    let stem_pool: Option<bml.torch.MaxPool2d> = if config.use_stem_maxpool {
+        .Some(bml.torch.MaxPool2d.new(3, 2, 1)?)
+    } else {
+        .None
+    }
+    let blocks: Vec<BackendResidualBlock> = []
+    let cur_c = config.stem_channels
+    for st in 0..config.stage_channels.len() {
+        let out_c = config.stage_channels[st]
+        let n_blk = config.stage_blocks[st]
+        let first_stride = config.stage_strides[st]
+        for bi in 0..n_blk {
+            let stride = if bi == 0 { first_stride } else { 1 }
+            let blk_seed = rng.next_u64()
+            blocks.push(BackendResidualBlock.new(blk_seed, cur_c, out_c, stride)?)
+            cur_c = out_c
+        }
+    }
+    let head_seed = rng.next_u64()
+    let head = bml.torch.BackendLinear.new_kaiming(head_seed, cur_c, config.num_classes)?
+    BackendResNet {
+        stem_conv,
+        stem_bn,
+        stem_pool,
+        blocks,
+        head,
+        in_channels: config.in_channels,
+        final_channels: cur_c,
+        num_classes: config.num_classes,
+    }
+}
+
+pub fn BackendResNet.parameters(net: BackendResNet) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for id in bml.torch.BackendConv2d.parameters(net.stem_conv) { ids.push(id) }
+    for id in bml.torch.BackendBatchNorm2d.parameters(net.stem_bn) { ids.push(id) }
+    for i in 0..net.blocks.len() {
+        for id in BackendResidualBlock.parameters(net.blocks[i]) {
+            ids.push(id)
+        }
+    }
+    ids.push(net.head.weight)
+    ids.push(net.head.bias)
+    ids
+}
+
+pub fn BackendResNet.param_names(net: BackendResNet) -> Vec<str> {
+    let names: Vec<str> = ["stem.conv.weight"]
+    append_bn2d_param_names(mut names, "stem.bn")
+    for i in 0..net.blocks.len() {
+        let prefix = indexed_prefix("blocks", i)
+        names.push(named_key(prefix, "conv1.weight"))
+        append_bn2d_param_names(mut names, named_key(prefix, "bn1"))
+        names.push(named_key(prefix, "conv2.weight"))
+        append_bn2d_param_names(mut names, named_key(prefix, "bn2"))
+        if net.blocks[i].downsample_conv.is_some() {
+            names.push(named_key(prefix, "downsample.conv.weight"))
+            append_bn2d_param_names(mut names, named_key(prefix, "downsample.bn"))
+        }
+    }
+    names.push("head.weight")
+    names.push("head.bias")
+    names
+}
+
+pub fn BackendResNet.forward_mode(
+    net: BackendResNet,
+    x_id: u64,
+    mode: bml.torch.TrainMode,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let x_sh = bml.torch.TensorBackend.shape_nd(x_id)?.as_nchw()?
+    if x_sh.1 != net.in_channels {
+        fail bml.core.Error.DimensionMismatch { lhs: x_sh.1, rhs: net.in_channels }
+    }
+    let h = bml.torch.BackendConv2d.forward(net.stem_conv, x_id)?
+    h = bml.torch.BackendBatchNorm2d.forward_mode(net.stem_bn, h, mode)?
+    h = bml.torch.TensorBackend.relu(h)?
+    if net.stem_pool is .Some(pool) {
+        h = bml.torch.TensorBackend.max_pool2d(
+            h,
+            pool.kernel_h,
+            pool.kernel_w,
+            pool.stride_h,
+            pool.stride_w,
+            pool.pad_h,
+            pool.pad_w,
+        )?
+    }
+    for i in 0..net.blocks.len() {
+        h = BackendResidualBlock.forward_mode(net.blocks[i], h, mode)?
+    }
+    h = bml.torch.TensorBackend.adaptive_avg_pool2d_1x1(h)?
+    h = bml.torch.TensorBackend.flatten(h)?
+    bml.torch.BackendLinear.forward(net.head, h)?
+}
+
+// ============================================================================
+// 3. Vision Transformer (`bml.vision.Transformer`) over `TensorBackend`
+// ============================================================================
+
+priv fn encoder_layer_to_torch_struct(
+    b: bml.torch.BackendTransformerEncoderLayer,
+) -> bml.torch.TransformerEncoderLayer {
+    let mha = bml.torch.MultiHeadAttention {
+        q_proj: bml.torch.Linear {
+            weight: b.self_attn.q_proj.weight,
+            bias: b.self_attn.q_proj.bias,
+            in_features: b.d_model,
+            out_features: b.d_model,
+        },
+        k_proj: bml.torch.Linear {
+            weight: b.self_attn.k_proj.weight,
+            bias: b.self_attn.k_proj.bias,
+            in_features: b.d_model,
+            out_features: b.d_model,
+        },
+        v_proj: bml.torch.Linear {
+            weight: b.self_attn.v_proj.weight,
+            bias: b.self_attn.v_proj.bias,
+            in_features: b.d_model,
+            out_features: b.d_model,
+        },
+        out_proj: bml.torch.Linear {
+            weight: b.self_attn.out_proj.weight,
+            bias: b.self_attn.out_proj.bias,
+            in_features: b.d_model,
+            out_features: b.d_model,
+        },
+        embed_dim: b.d_model,
+        num_heads: b.num_heads,
+        head_dim: b.d_model / b.num_heads,
+    }
+    bml.torch.TransformerEncoderLayer {
+        self_attn: mha,
+        norm1_gamma: b.norm1_gamma,
+        norm1_beta: b.norm1_beta,
+        ffn1: bml.torch.Linear {
+            weight: b.ffn1.weight,
+            bias: b.ffn1.bias,
+            in_features: b.d_model,
+            out_features: b.dim_feedforward,
+        },
+        ffn2: bml.torch.Linear {
+            weight: b.ffn2.weight,
+            bias: b.ffn2.bias,
+            in_features: b.dim_feedforward,
+            out_features: b.d_model,
+        },
+        norm2_gamma: b.norm2_gamma,
+        norm2_beta: b.norm2_beta,
+        d_model: b.d_model,
+        num_heads: b.num_heads,
+        dim_feedforward: b.dim_feedforward,
+        eps: b.eps,
+        dropout_p: b.dropout_p,
+    }
+}
+
+priv fn torch_encoder_layer_to_backend(
+    layer: bml.torch.TransformerEncoderLayer,
+) -> bml.torch.BackendTransformerEncoderLayer {
+    let mha = bml.torch.BackendMultiHeadAttention {
+        q_proj: bml.torch.BackendLinear {
+            weight: layer.self_attn.q_proj.weight,
+            bias: layer.self_attn.q_proj.bias,
+            in_features: layer.d_model,
+            out_features: layer.d_model,
+        },
+        k_proj: bml.torch.BackendLinear {
+            weight: layer.self_attn.k_proj.weight,
+            bias: layer.self_attn.k_proj.bias,
+            in_features: layer.d_model,
+            out_features: layer.d_model,
+        },
+        v_proj: bml.torch.BackendLinear {
+            weight: layer.self_attn.v_proj.weight,
+            bias: layer.self_attn.v_proj.bias,
+            in_features: layer.d_model,
+            out_features: layer.d_model,
+        },
+        out_proj: bml.torch.BackendLinear {
+            weight: layer.self_attn.out_proj.weight,
+            bias: layer.self_attn.out_proj.bias,
+            in_features: layer.d_model,
+            out_features: layer.d_model,
+        },
+        embed_dim: layer.d_model,
+        num_heads: layer.num_heads,
+        head_dim: layer.d_model / layer.num_heads,
+    }
+    bml.torch.BackendTransformerEncoderLayer {
+        self_attn: mha,
+        norm1_gamma: layer.norm1_gamma,
+        norm1_beta: layer.norm1_beta,
+        ffn1: bml.torch.BackendLinear {
+            weight: layer.ffn1.weight,
+            bias: layer.ffn1.bias,
+            in_features: layer.d_model,
+            out_features: layer.dim_feedforward,
+        },
+        ffn2: bml.torch.BackendLinear {
+            weight: layer.ffn2.weight,
+            bias: layer.ffn2.bias,
+            in_features: layer.dim_feedforward,
+            out_features: layer.d_model,
+        },
+        norm2_gamma: layer.norm2_gamma,
+        norm2_beta: layer.norm2_beta,
+        d_model: layer.d_model,
+        num_heads: layer.num_heads,
+        dim_feedforward: layer.dim_feedforward,
+        eps: layer.eps,
+        dropout_p: layer.dropout_p,
+    }
+}
+
+/// Construct a `bml.vision.Transformer` (`ViT`) on the active `bml.torch.TensorBackend`.
+pub fn Transformer.new_backend(
+    seed: u64,
+    config: ViTConfig,
+) -> Transformer needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let num_patches = validate_vit_config(config)?
+    let seq_len = num_patches + 1
+    let rng = bml.core.SplitMix64.new(seed)
+
+    let patch_seed = rng.next_u64()
+    let bpatch = bml.torch.BackendConv2d.new(
+        patch_seed,
+        config.in_channels,
+        config.embed_dim,
+        config.patch_size,
+        config.patch_size,
+        0,
+        true,
+    )?
+    let patch_embed = bml.torch.Conv2d {
+        weight: bpatch.weight,
+        bias: bpatch.bias,
+        in_channels: config.in_channels,
+        out_channels: config.embed_dim,
+        kernel_h: config.patch_size,
+        kernel_w: config.patch_size,
+        stride_h: config.patch_size,
+        stride_w: config.patch_size,
+        pad_h: 0,
+        pad_w: 0,
+        dilation_h: 1,
+        dilation_w: 1,
+        groups: 1,
+    }
+
+    let cls_vals = std.Vec.with_capacity<f64>(config.embed_dim)
+    for _ in 0..config.embed_dim {
+        cls_vals.push((2.0 * rng.next_f64() - 1.0) * 0.02)
+    }
+    let cls_token = bml.torch.TensorBackend.param_nd(
+        bml.torch.TensorShape.d2(1, config.embed_dim)?,
+        cls_vals,
+    )?
+
+    let pos_count = seq_len * config.embed_dim
+    let pos_vals = std.Vec.with_capacity<f64>(pos_count)
+    for _ in 0..pos_count {
+        pos_vals.push((2.0 * rng.next_f64() - 1.0) * 0.02)
+    }
+    let pos_embed = bml.torch.TensorBackend.param_nd(
+        bml.torch.TensorShape.d2(seq_len, config.embed_dim)?,
+        pos_vals,
+    )?
+
+    let blocks: Vec<bml.torch.TransformerEncoderLayer> = []
+    for _ in 0..config.depth {
+        let blk_seed = rng.next_u64()
+        let b_blk = bml.torch.BackendTransformerEncoderLayer.new(
+            blk_seed,
+            config.embed_dim,
+            config.num_heads,
+            config.mlp_dim,
+        )?
+        let b_blk_d = if config.drop_prob > 0.0 {
+            bml.torch.BackendTransformerEncoderLayer.with_dropout(b_blk, config.drop_prob)?
+        } else {
+            b_blk
+        }
+        blocks.push(encoder_layer_to_torch_struct(b_blk_d))
+    }
+
+    let row_sh = bml.torch.TensorShape.d2(1, config.embed_dim)?
+    let norm_gamma = bml.torch.TensorBackend.param_nd(row_sh, std.Vec.filled<f64>(config.embed_dim, 1.0))?
+    let norm_beta = bml.torch.TensorBackend.param_nd(row_sh, std.Vec.filled<f64>(config.embed_dim, 0.0))?
+
+    let head_seed = rng.next_u64()
+    let bhead = bml.torch.BackendLinear.new(head_seed, config.embed_dim, config.num_classes)?
+    let head = bml.torch.Linear {
+        weight: bhead.weight,
+        bias: bhead.bias,
+        in_features: config.embed_dim,
+        out_features: config.num_classes,
+    }
+
+    Transformer {
+        patch_embed,
+        cls_token,
+        pos_embed,
+        blocks,
+        norm_gamma,
+        norm_beta,
+        norm_eps: 1.0e-5,
+        head,
+        in_channels: config.in_channels,
+        image_height: config.image_height,
+        image_width: config.image_width,
+        patch_size: config.patch_size,
+        num_patches,
+        embed_dim: config.embed_dim,
+        depth: config.depth,
+        num_heads: config.num_heads,
+        mlp_dim: config.mlp_dim,
+        num_classes: config.num_classes,
+        drop_prob: config.drop_prob,
+    }
+}
+
+/// Mode-aware `bml.vision.Transformer` forward pass over `bml.torch.TensorBackend` (`0` PCIe on GPU).
+@overflow(wrap)
+pub fn Transformer.forward_backend(
+    vit: Transformer,
+    x_id: u64,
+    mode: bml.torch.TrainMode,
+    seed: u64,
+) -> u64 needs { bml.torch.TensorBackend } fails { bml.core.Error } {
+    let x_sh = bml.torch.TensorBackend.shape_nd(x_id)?.as_nchw()?
+    let n_batch = x_sh.0
+    if x_sh.1 != vit.in_channels || x_sh.2 != vit.image_height || x_sh.3 != vit.image_width {
+        fail bml.core.Error.InvalidConfig { code: ERR_VISION_MODEL_CONFIG }
+    }
+
+    let p4 = bml.torch.TensorBackend.conv2d(
+        x_id,
+        vit.patch_embed.weight,
+        vit.patch_embed.bias,
+        vit.patch_embed.stride_h,
+        vit.patch_embed.stride_w,
+        vit.patch_embed.pad_h,
+        vit.patch_embed.pad_w,
+        vit.patch_embed.dilation_h,
+        vit.patch_embed.dilation_w,
+        vit.patch_embed.groups,
+    )?
+    let p_flat4 = bml.torch.TensorBackend.reshape_nd(
+        p4,
+        bml.torch.TensorShape.d4(n_batch, vit.embed_dim, vit.num_patches, 1)?,
+    )?
+    let patches_3d = bml.torch.TensorBackend.merge_heads(p_flat4)?
+    let patches_2d = bml.torch.TensorBackend.reshape_nd(
+        patches_3d,
+        bml.torch.TensorShape.d2(n_batch, vit.num_patches * vit.embed_dim)?,
+    )?
+
+    let seq_len = vit.num_patches + 1
+    let cls_batch = bml.torch.TensorBackend.repeat_rows(vit.cls_token, n_batch)?
+    let with_cls_2d = bml.torch.TensorBackend.concat_cols(cls_batch, patches_2d)?
+    let pos_row = bml.torch.TensorBackend.reshape_nd(
+        vit.pos_embed,
+        bml.torch.TensorShape.d2(1, seq_len * vit.embed_dim)?,
+    )?
+    let with_pos_2d = bml.torch.TensorBackend.add(with_cls_2d, pos_row)?
+    let emb_2d = if vit.drop_prob > 0.0 && mode.is_train() {
+        bml.torch.TensorBackend.dropout(with_pos_2d, vit.drop_prob, mode, seed)?
+    } else {
+        with_pos_2d
+    }
+
+    let h = bml.torch.TensorBackend.reshape_nd(
+        emb_2d,
+        bml.torch.TensorShape.d3(n_batch, seq_len, vit.embed_dim)?,
+    )?
+    for i in 0..vit.blocks.len() {
+        let blk_seed = seed ^ ((i + 1) * 0x9E3779B97F4A7C15u64)
+        let b_layer = torch_encoder_layer_to_backend(vit.blocks[i])
+        h = bml.torch.BackendTransformerEncoderLayer.forward_mode(b_layer, h, false, mode, blk_seed)?
+    }
+
+    let h_flat = bml.torch.TensorBackend.reshape_nd(
+        h,
+        bml.torch.TensorShape.d2(n_batch, seq_len * vit.embed_dim)?,
+    )?
+    let cls_out = bml.torch.TensorBackend.slice_cols(h_flat, 0, vit.embed_dim)?
+    let norm_cls = bml.torch.TensorBackend.layer_norm_affine(
+        cls_out,
+        vit.norm_gamma,
+        vit.norm_beta,
+        vit.norm_eps,
+    )?
+    bml.torch.TensorBackend.linear(norm_cls, vit.head.weight, vit.head.bias)?
+}

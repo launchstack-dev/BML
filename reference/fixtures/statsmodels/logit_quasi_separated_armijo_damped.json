@@ -1,0 +1,165 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "statsmodels/logit_quasi_separated_armijo_damped",
+  "module": "statsmodels",
+  "upstream": {
+    "package": "statsmodels",
+    "version": "0.15.0",
+    "function": "statsmodels.discrete.discrete_model.Logit"
+  },
+  "operation": "logit_quasi_separated",
+  "inputs": {
+    "X": {
+      "dtype": "f64",
+      "shape": [
+        16,
+        1
+      ],
+      "data": [
+        [
+          -4.0
+        ],
+        [
+          -3.0
+        ],
+        [
+          -2.5
+        ],
+        [
+          -1.8
+        ],
+        [
+          -1.2
+        ],
+        [
+          -0.6
+        ],
+        [
+          -0.2
+        ],
+        [
+          0.0
+        ],
+        [
+          0.0
+        ],
+        [
+          0.2
+        ],
+        [
+          0.6
+        ],
+        [
+          1.2
+        ],
+        [
+          1.8
+        ],
+        [
+          2.5
+        ],
+        [
+          3.0
+        ],
+        [
+          4.0
+        ]
+      ]
+    },
+    "y": {
+      "dtype": "f64",
+      "shape": [
+        16
+      ],
+      "data": [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    }
+  },
+  "options": {
+    "add_intercept": true
+  },
+  "expected": {
+    "status": "ok",
+    "outputs": {
+      "intercept": -5.096007462209582e-17,
+      "slope_positive_finite": 1,
+      "fitted": {
+        "dtype": "f64",
+        "shape": [
+          16
+        ],
+        "data": [
+          1.3698499214143311e-199,
+          7.120405743987931e-150,
+          5.133583355913624e-125,
+          3.247153694110921e-90,
+          2.1928145122609352e-60,
+          1.4808154889320057e-30,
+          1.1398131140309844e-10,
+          0.5,
+          0.5,
+          0.9999999998860187,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      },
+      "llf": -1.386294361347853,
+      "deviance": 2.772588722695706
+    }
+  },
+  "comparators": {
+    "intercept": {
+      "kind": "close",
+      "rtol": 0.0001,
+      "atol": 0.0001
+    },
+    "slope_positive_finite": {
+      "kind": "int_exact"
+    },
+    "fitted": {
+      "kind": "close",
+      "rtol": 0.0001,
+      "atol": 0.0001
+    },
+    "llf": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    },
+    "deviance": {
+      "kind": "close",
+      "rtol": 1e-05,
+      "atol": 1e-05
+    }
+  },
+  "tolerance": {
+    "rtol": 0.0001,
+    "atol": 0.0001
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "Quasi-separated binary Logit with boundary tie at x=0 (y=0 and y=1) converged via Armijo step-halving.",
+    "notes": "Adversarial quasi-separated GLM cassette verifying finite MLE without NaN overflow.",
+    "generated_on": "2026-12-30"
+  }
+}

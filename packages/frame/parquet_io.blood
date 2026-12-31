@@ -1,0 +1,1023 @@
+namespace bml.frame
+
+// Pure-Blood row-level Apache Parquet reader (`DataFrame.from_parquet`,
+// `DataFrame.from_parquet_columns`) built on locked `parquet` metadata validation
+// and locked `snappy` page decompression.
+//
+// Supports:
+// - Multi-row-group files, empty row groups, and column projection (`from_parquet_columns`)
+// - `DATA_PAGE` (v1), `DATA_PAGE_V2` (v2), `DICTIONARY_PAGE`, and `INDEX_PAGE` skipping
+// - `UNCOMPRESSED` and `SNAPPY` codecs
+// - `PLAIN`, `PLAIN_DICTIONARY`, `RLE_DICTIONARY`, and `RLE` (BOOLEAN) encodings
+// - Hybrid `RLE` / LSB-first bit-packed definition levels (0..=32 bit widths)
+// - All 5 `bml.frame` dtypes: `F64` (DOUBLE), `F32` (FLOAT), `I64` (INT64 / widened INT32),
+//   `Bool` (BOOLEAN), and `Str` (UTF-8 BYTE_ARRAY).
+
+priv const PQ_CT_STOP: u8 = 0
+priv const PQ_CT_BOOL_TRUE: u8 = 1
+priv const PQ_CT_BOOL_FALSE: u8 = 2
+priv const PQ_CT_BYTE: u8 = 3
+priv const PQ_CT_I16: u8 = 4
+priv const PQ_CT_I32: u8 = 5
+priv const PQ_CT_I64: u8 = 6
+priv const PQ_CT_DOUBLE: u8 = 7
+priv const PQ_CT_BINARY: u8 = 8
+priv const PQ_CT_LIST: u8 = 9
+priv const PQ_CT_SET: u8 = 10
+priv const PQ_CT_MAP: u8 = 11
+priv const PQ_CT_STRUCT: u8 = 12
+priv const PQ_CT_UUID: u8 = 13
+
+priv const PQ_MAX_DECOMP_BYTES: u64 = 67_108_864
+
+@inline(always)
+@overflow(wrap)
+priv fn pq_load_u32_le(src: [u8], pos: u64) -> u32 {
+    src[pos].to_u32()
+        | (src[pos + 1].to_u32() << 8)
+        | (src[pos + 2].to_u32() << 16)
+        | (src[pos + 3].to_u32() << 24)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pq_load_u64_le(src: [u8], pos: u64) -> u64 {
+    pq_load_u32_le(src, pos).to_u64() | (pq_load_u32_le(src, pos + 4).to_u64() << 32)
+}
+
+priv fn pq_bytes_to_utf8(slice: [u8]) -> str fails { bml.core.Error } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(slice)
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => fail bml.core.Error.InvalidFormat
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal TCompactProtocol page-header decoder
+
+@derive(Copy)
+priv struct PqPageHdr {
+    page_type: i32
+    uncomp_size: u64
+    comp_size: u64
+    // DataPage v1 / v2 / Dictionary fields
+    num_values: u64
+    encoding: i32
+    def_encoding: i32
+    is_v2: bool
+    def_byte_len: u64
+    rep_byte_len: u64
+    v2_is_compressed: bool
+}
+
+@overflow(wrap)
+priv fn pq_read_uvarint(data: [u8], mut pos: u64) -> u64 fails { bml.core.Error } {
+    let acc: u64 = 0
+    let shift: u64 = 0
+    for _ in 0..10 {
+        if pos >= data.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+        let b = data[pos]
+        pos += 1
+        acc |= (b & 0x7fu8).to_u64() << shift
+        if (b & 0x80u8) == 0 {
+            return acc
+        }
+        shift += 7
+    }
+    fail bml.core.Error.InvalidFormat
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pq_unzigzag_i32(raw: u64) -> i32 fails { bml.core.Error } {
+    if raw > 0xffff_ffffu64 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let u = raw.to_u32()
+    let half = (u >> 1).to_i32()
+    if (u & 1u32) != 0 {
+        -(half + 1)
+    } else {
+        half
+    }
+}
+
+priv fn pq_read_field_hdr(data: [u8], mut pos: u64, mut last_id: i32) -> (u8, i32) fails { bml.core.Error } {
+    if pos >= data.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let b = data[pos]
+    pos += 1
+    if b == PQ_CT_STOP {
+        return (PQ_CT_STOP, last_id)
+    }
+    let wire = b & 0x0fu8
+    let delta = (b >> 4).to_i32()
+    let fid = if delta != 0 {
+        last_id + delta
+    } else {
+        let raw = pq_read_uvarint(data, mut pos)?
+        pq_unzigzag_i32(raw)?
+    }
+    last_id = fid
+    (wire, fid)
+}
+
+priv fn pq_skip_thrift(data: [u8], mut pos: u64, wire: u8, depth: u64) -> () fails { bml.core.Error } {
+    if depth > 32 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if wire == PQ_CT_BOOL_TRUE || wire == PQ_CT_BOOL_FALSE {
+        return
+    }
+    if wire == PQ_CT_BYTE {
+        if pos >= data.len() { fail bml.core.Error.InvalidFormat }
+        pos += 1
+        return
+    }
+    if wire == PQ_CT_I16 || wire == PQ_CT_I32 || wire == PQ_CT_I64 {
+        let _ = pq_read_uvarint(data, mut pos)?
+        return
+    }
+    if wire == PQ_CT_DOUBLE {
+        if pos + 8 > data.len() { fail bml.core.Error.InvalidFormat }
+        pos += 8
+        return
+    }
+    if wire == PQ_CT_UUID {
+        if pos + 16 > data.len() { fail bml.core.Error.InvalidFormat }
+        pos += 16
+        return
+    }
+    if wire == PQ_CT_BINARY {
+        let blen = pq_read_uvarint(data, mut pos)?
+        if blen > data.len() - pos { fail bml.core.Error.InvalidFormat }
+        pos += blen
+        return
+    }
+    if wire == PQ_CT_LIST || wire == PQ_CT_SET {
+        if pos >= data.len() { fail bml.core.Error.InvalidFormat }
+        let hb = data[pos]
+        pos += 1
+        let elem_w = hb & 0x0fu8
+        let cnt_hi = (hb >> 4).to_u64()
+        let cnt = if cnt_hi < 15 { cnt_hi } else { pq_read_uvarint(data, mut pos)? }
+        if cnt > 16_777_216 { fail bml.core.Error.InvalidFormat }
+        for _ in 0..cnt {
+            pq_skip_thrift(data, mut pos, elem_w, depth + 1)?
+        }
+        return
+    }
+    if wire == PQ_CT_MAP {
+        let cnt = pq_read_uvarint(data, mut pos)?
+        if cnt > 16_777_216 { fail bml.core.Error.InvalidFormat }
+        if cnt > 0 {
+            if pos >= data.len() { fail bml.core.Error.InvalidFormat }
+            let kv = data[pos]
+            pos += 1
+            let kw = (kv >> 4) & 0x0fu8
+            let vw = kv & 0x0fu8
+            for _ in 0..cnt {
+                pq_skip_thrift(data, mut pos, kw, depth + 1)?
+                pq_skip_thrift(data, mut pos, vw, depth + 1)?
+            }
+        }
+        return
+    }
+    if wire == PQ_CT_STRUCT {
+        let lid: i32 = 0
+        loop {
+            let (fw, _) = pq_read_field_hdr(data, mut pos, mut lid)?
+            if fw == PQ_CT_STOP {
+                break
+            }
+            pq_skip_thrift(data, mut pos, fw, depth + 1)?
+        }
+        return
+    }
+    fail bml.core.Error.InvalidFormat
+}
+
+priv fn pq_parse_page_header(chunk: [u8], mut pos: u64) -> (PqPageHdr, u64) fails { bml.core.Error } {
+    if pos >= chunk.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let has_pt = false
+    let has_uncomp = false
+    let has_comp = false
+    let page_type: i32 = 0
+    let uncomp_i: i32 = 0
+    let comp_i: i32 = 0
+    let num_values: u64 = 0
+    let has_nv = false
+    let encoding: i32 = 0
+    let def_encoding: i32 = 3
+    let is_v2 = false
+    let def_byte_len: u64 = 0
+    let rep_byte_len: u64 = 0
+    let v2_is_compressed = true
+
+    let last_id: i32 = 0
+    loop {
+        let (wire, fid) = pq_read_field_hdr(chunk, mut pos, mut last_id)?
+        if wire == PQ_CT_STOP {
+            break
+        }
+        if fid == 1 && wire == PQ_CT_I32 {
+            page_type = pq_unzigzag_i32(pq_read_uvarint(chunk, mut pos)?)?
+            has_pt = true
+        } else if fid == 2 && wire == PQ_CT_I32 {
+            uncomp_i = pq_unzigzag_i32(pq_read_uvarint(chunk, mut pos)?)?
+            has_uncomp = true
+        } else if fid == 3 && wire == PQ_CT_I32 {
+            comp_i = pq_unzigzag_i32(pq_read_uvarint(chunk, mut pos)?)?
+            has_comp = true
+        } else if fid == 5 && wire == PQ_CT_STRUCT {
+            // DataPageHeader v1
+            let sub_id: i32 = 0
+            loop {
+                let (sw, sf) = pq_read_field_hdr(chunk, mut pos, mut sub_id)?
+                if sw == PQ_CT_STOP { break }
+                if sf == 1 && sw == PQ_CT_I32 {
+                    let nv = pq_unzigzag_i32(pq_read_uvarint(chunk, mut pos)?)?
+                    if nv < 0 { fail bml.core.Error.InvalidFormat }
+                    num_values = nv.to_u64()
+                    has_nv = true
+                } else if sf == 2 && sw == PQ_CT_I32 {
+                    encoding = pq_unzigzag_i32(pq_read_uvarint(chunk, mut pos)?)?
+                } else if sf == 3 && sw == PQ_CT_I32 {
+                    def_encoding = pq_unzigzag_i32(pq_read_uvarint(chunk, mut pos)?)?
+                } else {
+                    pq_skip_thrift(chunk, mut pos, sw, 1)?
+                }
+            }
+        } else if fid == 7 && wire == PQ_CT_STRUCT {
+            // DictionaryPageHeader
+            let sub_id: i32 = 0
+            loop {
+                let (sw, sf) = pq_read_field_hdr(chunk, mut pos, mut sub_id)?
+                if sw == PQ_CT_STOP { break }
+                if sf == 1 && sw == PQ_CT_I32 {
+                    let nv = pq_unzigzag_i32(pq_read_uvarint(chunk, mut pos)?)?
+                    if nv < 0 { fail bml.core.Error.InvalidFormat }
+                    num_values = nv.to_u64()
+                    has_nv = true
+                } else if sf == 2 && sw == PQ_CT_I32 {
+                    encoding = pq_unzigzag_i32(pq_read_uvarint(chunk, mut pos)?)?
+                } else {
+                    pq_skip_thrift(chunk, mut pos, sw, 1)?
+                }
+            }
+        } else if fid == 8 && wire == PQ_CT_STRUCT {
+            // DataPageHeaderV2
+            is_v2 = true
+            let sub_id: i32 = 0
+            loop {
+                let (sw, sf) = pq_read_field_hdr(chunk, mut pos, mut sub_id)?
+                if sw == PQ_CT_STOP { break }
+                if sf == 1 && sw == PQ_CT_I32 {
+                    let nv = pq_unzigzag_i32(pq_read_uvarint(chunk, mut pos)?)?
+                    if nv < 0 { fail bml.core.Error.InvalidFormat }
+                    num_values = nv.to_u64()
+                    has_nv = true
+                } else if sf == 4 && sw == PQ_CT_I32 {
+                    encoding = pq_unzigzag_i32(pq_read_uvarint(chunk, mut pos)?)?
+                } else if sf == 5 && sw == PQ_CT_I32 {
+                    let dl = pq_unzigzag_i32(pq_read_uvarint(chunk, mut pos)?)?
+                    if dl < 0 { fail bml.core.Error.InvalidFormat }
+                    def_byte_len = dl.to_u64()
+                } else if sf == 6 && sw == PQ_CT_I32 {
+                    let rl = pq_unzigzag_i32(pq_read_uvarint(chunk, mut pos)?)?
+                    if rl < 0 { fail bml.core.Error.InvalidFormat }
+                    rep_byte_len = rl.to_u64()
+                } else if sf == 7 && (sw == PQ_CT_BOOL_TRUE || sw == PQ_CT_BOOL_FALSE) {
+                    v2_is_compressed = sw == PQ_CT_BOOL_TRUE
+                } else {
+                    pq_skip_thrift(chunk, mut pos, sw, 1)?
+                }
+            }
+        } else {
+            pq_skip_thrift(chunk, mut pos, wire, 1)?
+        }
+    }
+
+    if !has_pt || !has_uncomp || !has_comp || uncomp_i < 0 || comp_i < 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if (page_type == 0 || page_type == 2 || page_type == 3) && !has_nv {
+        fail bml.core.Error.InvalidFormat
+    }
+    let uncomp_u = uncomp_i.to_u64()
+    let comp_u = comp_i.to_u64()
+    if uncomp_u > PQ_MAX_DECOMP_BYTES || comp_u > PQ_MAX_DECOMP_BYTES || comp_u > chunk.len() - pos {
+        fail bml.core.Error.InvalidFormat
+    }
+    (
+        PqPageHdr {
+            page_type,
+            uncomp_size: uncomp_u,
+            comp_size: comp_u,
+            num_values,
+            encoding,
+            def_encoding,
+            is_v2,
+            def_byte_len,
+            rep_byte_len,
+            v2_is_compressed,
+        },
+        pos,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid RLE / LSB-first Bit-Packed Decoder (bit_width 0..=32)
+
+@overflow(wrap)
+priv fn pq_decode_rle_hybrid(src: [u8], bit_width: u64, count: u64) -> Vec<u32> fails { bml.core.Error } {
+    if count == 0 {
+        return []
+    }
+    if bit_width > 32 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bit_width == 0 {
+        return std.Vec.filled<u32>(count, 0u32)
+    }
+
+    let out = std.Vec.with_capacity<u32>(count)
+    let pos: u64 = 0
+    let byte_width = (bit_width + 7) / 8
+    let mask64: u64 = if bit_width == 32 { 0xffff_ffffu64 } else { (1u64 << bit_width) - 1u64 }
+
+    while out.len() < count {
+        let hdr = pq_read_uvarint(src, mut pos)?
+        if (hdr & 1u64) == 0 {
+            let run_len = hdr >> 1
+            if run_len == 0 || pos + byte_width > src.len() {
+                fail bml.core.Error.InvalidFormat
+            }
+            let val64: u64 = 0
+            for b in 0..byte_width {
+                val64 |= src[pos + b].to_u64() << (b * 8)
+            }
+            pos += byte_width
+            let val32 = (val64 & mask64).to_u32()
+            let take = if run_len < count - out.len() { run_len } else { count - out.len() }
+            for _ in 0..take {
+                out.push(val32)
+            }
+        } else {
+            let num_groups = hdr >> 1
+            let pack_bytes = num_groups * bit_width
+            if num_groups == 0 || pack_bytes > src.len() - pos {
+                fail bml.core.Error.InvalidFormat
+            }
+            let total_vals = num_groups * 8
+            let take = if total_vals < count - out.len() { total_vals } else { count - out.len() }
+            let bit_off: u64 = 0
+            for _ in 0..take {
+                let byte_idx = pos + (bit_off >> 3)
+                let shift = bit_off & 7
+                // Assemble up to 5 bytes around byte_idx safely
+                let w64: u64 = 0
+                let rem_b = src.len() - byte_idx
+                let lim_b = if rem_b < 8 { rem_b } else { 8 }
+                for k in 0..lim_b {
+                    w64 |= src[byte_idx + k].to_u64() << (k * 8)
+                }
+                let v = ((w64 >> shift) & mask64).to_u32()
+                out.push(v)
+                bit_off += bit_width
+            }
+            pos += pack_bytes
+        }
+    }
+    out
+}
+
+priv fn pq_decompress_bytes(
+    codec: parquet.CompressionCodec,
+    raw: [u8],
+    expected_uncomp: u64,
+) -> Vec<u8> fails { bml.core.Error } {
+    match codec {
+        .Uncompressed => {
+            if raw.len() != expected_uncomp {
+                fail bml.core.Error.InvalidFormat
+            }
+            raw.to_vec()
+        }
+        .Snappy => {
+            if expected_uncomp == 0 && raw.is_empty() {
+                return []
+            }
+            let dec = try {
+                snappy.decompress(raw, expected_uncomp)?
+            } catch {
+                _ => fail bml.core.Error.InvalidFormat
+            }
+            if dec.len() != expected_uncomp {
+                fail bml.core.Error.InvalidFormat
+            }
+            dec
+        }
+        _ => fail bml.core.Error.InvalidFormat,
+    }
+}
+
+priv fn pq_leaf_to_dtype(pt: parquet.PhysicalType) -> DType fails { bml.core.Error } {
+    match pt {
+        .Double => .F64
+        .Float => .F32
+        .Int64 => .I64
+        .Int32 => .I64
+        .Boolean => .Bool
+        .ByteArray => .Str
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-column multi-row-group decoder
+
+priv struct PqDictStore {
+    has_dict: bool
+    dict_f64: Vec<f64>
+    dict_f32: Vec<f32>
+    dict_i64: Vec<i64>
+    dict_bool: Vec<bool>
+    dict_str: Vec<str>
+}
+
+priv fn pq_load_dict(
+    mut ds: PqDictStore,
+    pt: parquet.PhysicalType,
+    is_unsigned: bool,
+    payload: [u8],
+    count: u64,
+) -> () fails { bml.core.Error } {
+    ds.has_dict = true
+    match pt {
+        .Double => {
+            if payload.len() != count * 8 { fail bml.core.Error.InvalidFormat }
+            ds.dict_f64.clear()
+            for i in 0..count {
+                ds.dict_f64.push(std.f64.from_bits(pq_load_u64_le(payload, i * 8)))
+            }
+        }
+        .Float => {
+            if payload.len() != count * 4 { fail bml.core.Error.InvalidFormat }
+            ds.dict_f32.clear()
+            for i in 0..count {
+                ds.dict_f32.push(std.f32.from_bits(pq_load_u32_le(payload, i * 4)))
+            }
+        }
+        .Int64 => {
+            if payload.len() != count * 8 { fail bml.core.Error.InvalidFormat }
+            ds.dict_i64.clear()
+            for i in 0..count {
+                ds.dict_i64.push(pq_load_u64_le(payload, i * 8).to_i64())
+            }
+        }
+        .Int32 => {
+            if payload.len() != count * 4 { fail bml.core.Error.InvalidFormat }
+            ds.dict_i64.clear()
+            for i in 0..count {
+                let raw32 = pq_load_u32_le(payload, i * 4)
+                let v64 = if is_unsigned { raw32.to_i64() } else { raw32.to_i32().to_i64() }
+                ds.dict_i64.push(v64)
+            }
+        }
+        .Boolean => {
+            if payload.len() != (count + 7) / 8 { fail bml.core.Error.InvalidFormat }
+            ds.dict_bool.clear()
+            for i in 0..count {
+                ds.dict_bool.push(((payload[i >> 3] >> (i & 7).to_u8()) & 1u8) != 0)
+            }
+        }
+        .ByteArray => {
+            ds.dict_str.clear()
+            let pos: u64 = 0
+            for _ in 0..count {
+                if pos + 4 > payload.len() { fail bml.core.Error.InvalidFormat }
+                let slen = pq_load_u32_le(payload, pos).to_u64()
+                pos += 4
+                if slen > payload.len() - pos { fail bml.core.Error.InvalidFormat }
+                ds.dict_str.push(pq_bytes_to_utf8(payload[pos..(pos + slen)])?)
+                pos += slen
+            }
+            if pos != payload.len() { fail bml.core.Error.InvalidFormat }
+        }
+        _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+    }
+}
+
+priv fn pq_decode_def_levels(
+    hdr: PqPageHdr,
+    is_optional: bool,
+    page_bytes: [u8],
+) -> (Vec<bool>, u64, u64) fails { bml.core.Error } {
+    let nv = hdr.num_values
+    if !is_optional {
+        return (std.Vec.filled<bool>(nv, true), nv, 0)
+    }
+    if hdr.is_v2 {
+        let rep_end = hdr.rep_byte_len
+        let def_end = rep_end + hdr.def_byte_len
+        if def_end > page_bytes.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+        let levels = if hdr.def_byte_len == 0 && nv == 0 {
+            []
+        } else {
+            pq_decode_rle_hybrid(page_bytes[rep_end..def_end], 1, nv)?
+        }
+        let valid = std.Vec.with_capacity<bool>(nv)
+        let nn: u64 = 0
+        for lv in levels {
+            if lv > 1 { fail bml.core.Error.InvalidFormat }
+            let ok = lv == 1
+            if ok { nn += 1 }
+            valid.push(ok)
+        }
+        return (valid, nn, def_end)
+    }
+
+    // DataPage v1: Encoding.Rle (3) has 4-byte LE byte length prefix; Encoding.BitPacked (4) is legacy raw bits.
+    if hdr.def_encoding == 3 {
+        if nv == 0 {
+            let skip: u64 = if page_bytes.len() >= 4 && pq_load_u32_le(page_bytes, 0) == 0 { 4 } else { 0 }
+            return ([], 0, skip)
+        }
+        if page_bytes.len() < 4 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let rle_len = pq_load_u32_le(page_bytes, 0).to_u64()
+        if rle_len > page_bytes.len() - 4 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let levels = pq_decode_rle_hybrid(page_bytes[4..(4 + rle_len)], 1, nv)?
+        let valid = std.Vec.with_capacity<bool>(nv)
+        let nn: u64 = 0
+        for lv in levels {
+            if lv > 1 { fail bml.core.Error.InvalidFormat }
+            let ok = lv == 1
+            if ok { nn += 1 }
+            valid.push(ok)
+        }
+        return (valid, nn, 4 + rle_len)
+    }
+    if hdr.def_encoding == 4 {
+        let blen = (nv + 7) / 8
+        if blen > page_bytes.len() {
+            fail bml.core.Error.InvalidFormat
+        }
+        let valid = std.Vec.with_capacity<bool>(nv)
+        let nn: u64 = 0
+        for i in 0..nv {
+            let ok = ((page_bytes[i >> 3] >> (i & 7).to_u8()) & 1u8) != 0
+            if ok { nn += 1 }
+            valid.push(ok)
+        }
+        return (valid, nn, blen)
+    }
+    fail bml.core.Error.InvalidFormat
+}
+
+priv fn pq_decode_column(
+    file: [u8],
+    meta: parquet.FileMetaData,
+    col_idx: u64,
+) -> Column fails { bml.core.Error } {
+    let leaf = meta.leaves[col_idx]
+    let out_dt = pq_leaf_to_dtype(leaf.phys_type)?
+    let total_rows = meta.num_rows.to_u64()
+    if total_rows == 0 {
+        return Column.empty(leaf.name, out_dt)
+    }
+
+    let is_optional = leaf.repetition == .Optional
+    let valid_all = std.Vec.with_capacity<bool>(total_rows)
+    let vals_f64: Vec<f64> = []
+    let vals_f32: Vec<f32> = []
+    let vals_i64: Vec<i64> = []
+    let vals_bool: Vec<bool> = []
+    let vals_str: Vec<str> = []
+
+    for rg_idx in 0..meta.row_groups.len() {
+        let rg = meta.row_groups[rg_idx]
+        if rg.num_rows < 0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let rg_rows = rg.num_rows.to_u64()
+        if rg_rows == 0 {
+            continue
+        }
+        let cm = match rg.columns[col_idx].meta_data {
+            .Some(m) => m,
+            .None => fail bml.core.Error.InvalidFormat,
+        }
+        if cm.phys_type != leaf.phys_type || cm.num_values < 0 || cm.total_compressed_size < 0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let start_i: i64 = match cm.dictionary_page_offset {
+            .Some(d_off) => {
+                if d_off < 0 { fail bml.core.Error.InvalidFormat }
+                if d_off > 0 && d_off < cm.data_page_offset { d_off } else { cm.data_page_offset }
+            }
+            .None => cm.data_page_offset,
+        }
+        if start_i < 4 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let start_u = start_i.to_u64()
+        let span_u = cm.total_compressed_size.to_u64()
+        if start_u > file.len() || span_u > file.len() - start_u {
+            fail bml.core.Error.InvalidFormat
+        }
+        let chunk = file[start_u..(start_u + span_u)]
+
+        let ds = PqDictStore {
+            has_dict: false,
+            dict_f64: [],
+            dict_f32: [],
+            dict_i64: [],
+            dict_bool: [],
+            dict_str: [],
+        }
+        let scan_pos: u64 = 0
+        let rg_decoded: u64 = 0
+
+        while rg_decoded < rg_rows {
+            let (hdr, body_off) = pq_parse_page_header(chunk, mut scan_pos)?
+            let body_end = body_off + hdr.comp_size
+            let body = chunk[body_off..body_end]
+            scan_pos = body_end
+
+            if hdr.page_type == 1 {
+                // IndexPage: skip
+                continue
+            }
+            if hdr.page_type == 2 {
+                // DictionaryPage (PLAIN=0 or PLAIN_DICTIONARY=2)
+                if hdr.encoding != 0 && hdr.encoding != 2 {
+                    fail bml.core.Error.InvalidFormat
+                }
+                let dict_payload = pq_decompress_bytes(cm.codec, body, hdr.uncomp_size)?
+                pq_load_dict(mut ds, leaf.phys_type, leaf.is_unsigned, dict_payload, hdr.num_values)?
+                continue
+            }
+            if hdr.page_type != 0 && hdr.page_type != 3 {
+                fail bml.core.Error.InvalidFormat
+            }
+            if hdr.num_values > rg_rows - rg_decoded {
+                fail bml.core.Error.InvalidFormat
+            }
+
+            // Prepare page validity mask and uncompressed value payload slice
+            let page_valid: Vec<bool> = []
+            let non_null: u64 = 0
+            let val_vec: Vec<u8> = []
+
+            if hdr.is_v2 {
+                let (pv, nn, lv_end) = pq_decode_def_levels(hdr, is_optional, body)?
+                page_valid = pv
+                non_null = nn
+                if hdr.uncomp_size < lv_end {
+                    fail bml.core.Error.InvalidFormat
+                }
+                let expected_val_uncomp = hdr.uncomp_size - lv_end
+                let raw_vals = body[lv_end..body.len()]
+                val_vec = if hdr.v2_is_compressed && cm.codec != .Uncompressed && expected_val_uncomp > 0 {
+                    pq_decompress_bytes(cm.codec, raw_vals, expected_val_uncomp)?
+                } else {
+                    if raw_vals.len() != expected_val_uncomp {
+                        fail bml.core.Error.InvalidFormat
+                    }
+                    raw_vals.to_vec()
+                }
+            } else {
+                let full_page = pq_decompress_bytes(cm.codec, body, hdr.uncomp_size)?
+                let (pv, nn, val_off) = pq_decode_def_levels(hdr, is_optional, full_page)?
+                page_valid = pv
+                non_null = nn
+                val_vec = full_page[val_off..full_page.len()].to_vec()
+            }
+
+            let val_bytes = val_vec.view_of()
+            let nv = hdr.num_values
+
+            if hdr.encoding == 0 {
+                // PLAIN encoding
+                match leaf.phys_type {
+                    .Double => {
+                        if val_bytes.len() != non_null * 8 { fail bml.core.Error.InvalidFormat }
+                        let vp: u64 = 0
+                        for i in 0..nv {
+                            valid_all.push(page_valid[i])
+                            if page_valid[i] {
+                                vals_f64.push(std.f64.from_bits(pq_load_u64_le(val_bytes, vp)))
+                                vp += 8
+                            } else {
+                                vals_f64.push(0.0)
+                            }
+                        }
+                    }
+                    .Float => {
+                        if val_bytes.len() != non_null * 4 { fail bml.core.Error.InvalidFormat }
+                        let vp: u64 = 0
+                        for i in 0..nv {
+                            valid_all.push(page_valid[i])
+                            if page_valid[i] {
+                                vals_f32.push(std.f32.from_bits(pq_load_u32_le(val_bytes, vp)))
+                                vp += 4
+                            } else {
+                                vals_f32.push(0.0f32)
+                            }
+                        }
+                    }
+                    .Int64 => {
+                        if val_bytes.len() != non_null * 8 { fail bml.core.Error.InvalidFormat }
+                        let vp: u64 = 0
+                        for i in 0..nv {
+                            valid_all.push(page_valid[i])
+                            if page_valid[i] {
+                                vals_i64.push(pq_load_u64_le(val_bytes, vp).to_i64())
+                                vp += 8
+                            } else {
+                                vals_i64.push(0)
+                            }
+                        }
+                    }
+                    .Int32 => {
+                        if val_bytes.len() != non_null * 4 { fail bml.core.Error.InvalidFormat }
+                        let vp: u64 = 0
+                        for i in 0..nv {
+                            valid_all.push(page_valid[i])
+                            if page_valid[i] {
+                                let raw32 = pq_load_u32_le(val_bytes, vp)
+                                let v64 = if leaf.is_unsigned { raw32.to_i64() } else { raw32.to_i32().to_i64() }
+                                vals_i64.push(v64)
+                                vp += 4
+                            } else {
+                                vals_i64.push(0)
+                            }
+                        }
+                    }
+                    .Boolean => {
+                        if val_bytes.len() != (non_null + 7) / 8 { fail bml.core.Error.InvalidFormat }
+                        let bp: u64 = 0
+                        for i in 0..nv {
+                            valid_all.push(page_valid[i])
+                            if page_valid[i] {
+                                vals_bool.push(((val_bytes[bp >> 3] >> (bp & 7).to_u8()) & 1u8) != 0)
+                                bp += 1
+                            } else {
+                                vals_bool.push(false)
+                            }
+                        }
+                    }
+                    .ByteArray => {
+                        let vp: u64 = 0
+                        for i in 0..nv {
+                            valid_all.push(page_valid[i])
+                            if page_valid[i] {
+                                if vp + 4 > val_bytes.len() { fail bml.core.Error.InvalidFormat }
+                                let slen = pq_load_u32_le(val_bytes, vp).to_u64()
+                                vp += 4
+                                if slen > val_bytes.len() - vp { fail bml.core.Error.InvalidFormat }
+                                vals_str.push(pq_bytes_to_utf8(val_bytes[vp..(vp + slen)])?)
+                                vp += slen
+                            } else {
+                                vals_str.push("")
+                            }
+                        }
+                        if vp != val_bytes.len() { fail bml.core.Error.InvalidFormat }
+                    }
+                    _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+                }
+            } else if hdr.encoding == 3 && leaf.phys_type == .Boolean {
+                // RLE boolean encoding (4-byte LE byte length + width-1 hybrid RLE/bit-packed stream)
+                let b_codes: Vec<u32> = if non_null == 0 {
+                    []
+                } else {
+                    if val_bytes.len() < 4 { fail bml.core.Error.InvalidFormat }
+                    let rlen = pq_load_u32_le(val_bytes, 0).to_u64()
+                    if rlen > val_bytes.len() - 4 { fail bml.core.Error.InvalidFormat }
+                    pq_decode_rle_hybrid(val_bytes[4..(4 + rlen)], 1, non_null)?
+                }
+                let cp: u64 = 0
+                for i in 0..nv {
+                    valid_all.push(page_valid[i])
+                    if page_valid[i] {
+                        let cv = b_codes[cp]
+                        if cv > 1 { fail bml.core.Error.InvalidFormat }
+                        vals_bool.push(cv == 1)
+                        cp += 1
+                    } else {
+                        vals_bool.push(false)
+                    }
+                }
+            } else if hdr.encoding == 2 || hdr.encoding == 8 {
+                // PLAIN_DICTIONARY (2) or RLE_DICTIONARY (8)
+                if !ds.has_dict {
+                    fail bml.core.Error.InvalidFormat
+                }
+                let codes: Vec<u32> = if non_null == 0 {
+                    []
+                } else {
+                    if val_bytes.is_empty() { fail bml.core.Error.InvalidFormat }
+                    let bw = val_bytes[0].to_u64()
+                    pq_decode_rle_hybrid(val_bytes[1..val_bytes.len()], bw, non_null)?
+                }
+                let cp: u64 = 0
+                match leaf.phys_type {
+                    .Double => {
+                        let dlen = ds.dict_f64.len()
+                        for i in 0..nv {
+                            valid_all.push(page_valid[i])
+                            if page_valid[i] {
+                                let idx = codes[cp].to_u64()
+                                if idx >= dlen { fail bml.core.Error.InvalidFormat }
+                                vals_f64.push(ds.dict_f64[idx])
+                                cp += 1
+                            } else {
+                                vals_f64.push(0.0)
+                            }
+                        }
+                    }
+                    .Float => {
+                        let dlen = ds.dict_f32.len()
+                        for i in 0..nv {
+                            valid_all.push(page_valid[i])
+                            if page_valid[i] {
+                                let idx = codes[cp].to_u64()
+                                if idx >= dlen { fail bml.core.Error.InvalidFormat }
+                                vals_f32.push(ds.dict_f32[idx])
+                                cp += 1
+                            } else {
+                                vals_f32.push(0.0f32)
+                            }
+                        }
+                    }
+                    .Int64 | .Int32 => {
+                        let dlen = ds.dict_i64.len()
+                        for i in 0..nv {
+                            valid_all.push(page_valid[i])
+                            if page_valid[i] {
+                                let idx = codes[cp].to_u64()
+                                if idx >= dlen { fail bml.core.Error.InvalidFormat }
+                                vals_i64.push(ds.dict_i64[idx])
+                                cp += 1
+                            } else {
+                                vals_i64.push(0)
+                            }
+                        }
+                    }
+                    .Boolean => {
+                        let dlen = ds.dict_bool.len()
+                        for i in 0..nv {
+                            valid_all.push(page_valid[i])
+                            if page_valid[i] {
+                                let idx = codes[cp].to_u64()
+                                if idx >= dlen { fail bml.core.Error.InvalidFormat }
+                                vals_bool.push(ds.dict_bool[idx])
+                                cp += 1
+                            } else {
+                                vals_bool.push(false)
+                            }
+                        }
+                    }
+                    .ByteArray => {
+                        let dlen = ds.dict_str.len()
+                        for i in 0..nv {
+                            valid_all.push(page_valid[i])
+                            if page_valid[i] {
+                                let idx = codes[cp].to_u64()
+                                if idx >= dlen { fail bml.core.Error.InvalidFormat }
+                                vals_str.push(ds.dict_str[idx].clone())
+                                cp += 1
+                            } else {
+                                vals_str.push("")
+                            }
+                        }
+                    }
+                    _ => fail bml.core.Error.InvalidConfig { code: ERR_DTYPE },
+                }
+            } else {
+                fail bml.core.Error.InvalidFormat
+            }
+
+            rg_decoded += nv
+        }
+    }
+
+    match out_dt {
+        .F64 => Column.from_f64_masked_vecs(leaf.name, move vals_f64, move valid_all)?
+        .F32 => Column.from_f32_masked_vecs(leaf.name, move vals_f32, move valid_all)?
+        .I64 => Column.from_i64_masked_vecs(leaf.name, move vals_i64, move valid_all)?
+        .Bool => Column.from_bool_masked_vecs(leaf.name, move vals_bool, move valid_all)?
+        .Str => Column.from_str_masked_vecs(leaf.name, move vals_str, move valid_all)?
+    }
+}
+
+/// Decode all columns of an Apache Parquet byte slice into a typed `DataFrame`.
+pub fn DataFrame.from_parquet(bytes: [u8]) -> DataFrame fails { bml.core.Error } {
+    let meta = try {
+        parquet.read_metadata_slice(bytes)?
+    } catch {
+        e => fail parquet_err(e)
+    }
+    if meta.num_rows < 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let rg_sum: i64 = 0
+    for rg in meta.row_groups {
+        if rg.num_rows < 0 { fail bml.core.Error.InvalidFormat }
+        rg_sum += rg.num_rows
+    }
+    if !meta.row_groups.is_empty() && rg_sum != meta.num_rows {
+        fail bml.core.Error.InvalidFormat
+    }
+    if meta.row_groups.is_empty() && meta.num_rows > 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let ncols = meta.leaves.len()
+    let cols = std.Vec.with_capacity<Column>(ncols)
+    for j in 0..ncols {
+        cols.push(pq_decode_column(bytes, meta, j)?)
+    }
+    DataFrame.new(cols)?
+}
+
+/// Decode a projected subset of named columns from an Apache Parquet byte slice in the requested order.
+/// Fails `ERR_DUPLICATE_COLUMN` on repeated names and `ERR_COLUMN_NOT_FOUND` on absent names.
+pub fn DataFrame.from_parquet_columns(bytes: [u8], columns: [str]) -> DataFrame fails { bml.core.Error } {
+    for i in 0..columns.len() {
+        for j in 0..i {
+            if columns[i] == columns[j] {
+                fail bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN }
+            }
+        }
+    }
+    let meta = try {
+        parquet.read_metadata_slice(bytes)?
+    } catch {
+        e => fail parquet_err(e)
+    }
+    if meta.num_rows < 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let rg_sum: i64 = 0
+    for rg in meta.row_groups {
+        if rg.num_rows < 0 { fail bml.core.Error.InvalidFormat }
+        rg_sum += rg.num_rows
+    }
+    if !meta.row_groups.is_empty() && rg_sum != meta.num_rows {
+        fail bml.core.Error.InvalidFormat
+    }
+    if meta.row_groups.is_empty() && meta.num_rows > 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    if columns.is_empty() {
+        return df_owned([], meta.num_rows.to_u64())
+    }
+
+    let col_idxs = std.Vec.with_capacity<u64>(columns.len())
+    for name in columns {
+        let found: Option<u64> = .None
+        for k in 0..meta.leaves.len() {
+            if meta.leaves[k].name == name {
+                found = .Some(k)
+                break
+            }
+        }
+        match found {
+            .Some(idx) => col_idxs.push(idx),
+            .None => fail bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND },
+        }
+    }
+
+    let cols = std.Vec.with_capacity<Column>(col_idxs.len())
+    for idx in col_idxs {
+        cols.push(pq_decode_column(bytes, meta, idx)?)
+    }
+    DataFrame.new(cols)?
+}
+
+/// Free-function alias of `DataFrame.from_parquet`.
+pub fn from_parquet(bytes: [u8]) -> DataFrame fails { bml.core.Error } {
+    DataFrame.from_parquet(bytes)?
+}
+
+/// Free-function alias of `DataFrame.from_parquet_columns`.
+pub fn from_parquet_columns(bytes: [u8], columns: [str]) -> DataFrame fails { bml.core.Error } {
+    DataFrame.from_parquet_columns(bytes, columns)?
+}

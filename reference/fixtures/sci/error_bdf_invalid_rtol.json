@@ -1,0 +1,70 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "sci/error_bdf_invalid_rtol",
+  "module": "sci",
+  "upstream": {
+    "package": "scipy",
+    "version": "1.18.1",
+    "function": "scipy.integrate.solve_ivp"
+  },
+  "operation": "error_bdf_rtol",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        2,
+        2
+      ],
+      "data": [
+        [
+          -1.0,
+          0.0
+        ],
+        [
+          0.0,
+          -2.0
+        ]
+      ]
+    },
+    "y0": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        1.0,
+        1.0
+      ]
+    },
+    "t_eval": {
+      "dtype": "f64",
+      "shape": [
+        2
+      ],
+      "data": [
+        0.1,
+        0.2
+      ]
+    }
+  },
+  "options": {
+    "rtol": -1e-05,
+    "atol": 1e-08,
+    "max_steps": 100
+  },
+  "expected": {
+    "status": "error",
+    "error_category": "InvalidConfig"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "solve_ivp_bdf_eval with negative rtol=-1e-5 fails with InvalidConfig.",
+    "notes": "Adversarial BDF tolerance validation error cassette.",
+    "generated_on": "2026-12-30"
+  }
+}

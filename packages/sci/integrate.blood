@@ -173,36 +173,13 @@ pub fn interp_linear(x: bml.array.Vector, y: bml.array.Vector, x_new: bml.array.
     bml.array.Vector.from_f64(out)
 }
 
-/// Polynomial least-squares fit evaluated at x_new. degree must be < len(x).
+/// Centered and scaled polynomial least-squares fit evaluated at `x_new` via Horner's method.
+/// Centers and scales `u = (x - mean_x) / scale_x` into `[-1, 1]` before reduced SVD solve
+/// (delegating to `polyfit_centered`) so high-degree fits on shifted domains stay well-conditioned.
+/// `degree` must be `< len(x)`.
 pub fn polyfit_eval(x: bml.array.Vector, y: bml.array.Vector, degree: u64, x_new: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
-    validate_xy(x, y)?
-    x_new.require_finite()?
-    let n = x.len()
-    if degree >= n { fail bml.core.Error.InvalidConfig { code: 704 } }
-    let p = degree + 1
-    let design_vals: Vec<f64> = []
-    for i in 0..n {
-        let xv = x.get(i)?
-        let power: f64 = 1.0
-        for _ in 0..p {
-            design_vals.push(power)
-            power *= xv
-        }
-    }
-    let design = bml.array.Array.from_f64(n, p, design_vals)?
-    let coef = least_squares(design, y)?
-    let out: Vec<f64> = []
-    for q in 0..x_new.len() {
-        let xv = x_new.get(q)?
-        let power: f64 = 1.0
-        let acc: f64 = 0.0
-        for j in 0..p {
-            acc += coef.get(j)? * power
-            power *= xv
-        }
-        out.push(acc)
-    }
-    bml.array.Vector.from_f64(out)
+    let fit = polyfit_centered(x, y, degree)?
+    fit.eval(x_new)?
 }
 
 /// Iterative Adaptive Simpson quadrature of `f` over `[a, b]` with Lyness-Richardson extrapolation.
@@ -367,6 +344,564 @@ pub fn solve_ivp_rk4(
     }
 }
 
+priv enum Rk45RhsOut {
+    Val(bml.array.Vector)
+    Fail(bml.core.Error)
+}
+
+priv struct Rk45StepRecord {
+    t_old: f64
+    h: f64
+    y_old: Vec<f64>
+    // Flattened 4 x dim Shampine 4th-order dense output coefficients (already scaled by h):
+    // Q(theta) = y_old + theta * (q1 + theta * (q2 + theta * (q3 + theta * q4))) for theta = (t - t_old) / h.
+    q_flat: Vec<f64>
+}
+
+priv fn rk45_all_finite(xs: [f64]) -> bool {
+    for i in 0..xs.len() {
+        if !std.f64.is_finite(xs[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rk45_wrms(vals: [f64], sc: [f64]) -> f64 {
+    let n = vals.len()
+    let acc: f64 = 0.0
+    for i in 0..n {
+        let r = vals[i] / sc[i]
+        acc += r * r
+    }
+    (acc / n.to_f64()).sqrt()
+}
+
+/// Evaluate the 4th-order Shampine / Dormand-Prince dense-output polynomial at `t_eval`.
+priv fn rk45_interp_step(rec: Rk45StepRecord, dim: u64, t_eval: f64) -> Vec<f64> {
+    if rec.h == 0.0 {
+        return rec.y_old.clone()
+    }
+    let theta = (t_eval - rec.t_old) / rec.h
+    let out = std.Vec.with_capacity<f64>(dim)
+    for j in 0..dim {
+        let q1 = rec.q_flat[j]
+        let q2 = rec.q_flat[dim + j]
+        let q3 = rec.q_flat[2 * dim + j]
+        let q4 = rec.q_flat[3 * dim + j]
+        out.push(rec.y_old[j] + theta * (q1 + theta * (q2 + theta * (q3 + theta * q4))))
+    }
+    out
+}
+
+/// Shared 7-stage FSAL Dormand-Prince 5(4) adaptive core with Hairer PI step-size controller,
+/// Shampine 4th-order dense output recording, and direct typed error propagation.
+priv fn rk45_solve_core(
+    rhs: (f64, bml.array.Vector) -> Rk45RhsOut,
+    t0: f64,
+    t1: f64,
+    y0: bml.array.Vector,
+    rtol: f64,
+    atol: f64,
+    max_steps: u64,
+    record_dense: bool,
+) -> (OdeSolution, Vec<Rk45StepRecord>) fails { bml.core.Error } {
+    let dim = y0.len()
+    if dim == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if !std.f64.is_finite(t0) || !std.f64.is_finite(t1)
+        || !std.f64.is_finite(rtol) || rtol <= 0.0
+        || !std.f64.is_finite(atol) || atol <= 0.0
+        || max_steps == 0 {
+        fail bml.core.Error.InvalidConfig { code: 707 }
+    }
+    y0.require_finite()?
+
+    let eps_mach: f64 = 2.220446049250313e-16
+    let rtol_eff = if rtol < 100.0 * eps_mach { 100.0 * eps_mach } else { rtol }
+    let y_cur = y0.to_f64_vec()
+    if t1 == t0 {
+        let sol0 = OdeSolution {
+            t: bml.array.Vector.from_f64([t0]),
+            y: bml.array.Array.from_vec_f64(1, dim, move y_cur)?,
+        }
+        return (sol0, [])
+    }
+
+    let dir: f64 = if t1 >= t0 { 1.0 } else { -1.0 }
+    let span = (t1 - t0).abs()
+
+    let f0_vec = match rhs(t0, y0.clone()) { .Val(v) => v, .Fail(e) => fail e }
+    if f0_vec.len() != dim {
+        fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: f0_vec.len() }
+    }
+    f0_vec.require_finite()?
+    let k1 = f0_vec.to_f64_vec()
+
+    // Hairer-Norsett-Wanner initial step size selection (DOPRI5 / SciPy RK45)
+    let sc0 = std.Vec.with_capacity<f64>(dim)
+    for j in 0..dim {
+        sc0.push(atol + rtol_eff * y_cur[j].abs())
+    }
+    let d0 = rk45_wrms(y_cur, sc0)
+    let d1 = rk45_wrms(k1, sc0)
+    let h0 = if d0 < 1.0e-5 || d1 < 1.0e-5 {
+        1.0e-6
+    } else {
+        0.01 * (d0 / d1)
+    }
+    if h0 > span {
+        h0 = span
+    }
+    let y1_trial = std.Vec.with_capacity<f64>(dim)
+    for j in 0..dim {
+        y1_trial.push(y_cur[j] + dir * h0 * k1[j])
+    }
+    let f1_vec = match rhs(t0 + dir * h0, bml.array.Vector.from_vec_f64(move y1_trial)) {
+        .Val(v) => v
+        .Fail(e) => fail e
+    }
+    if f1_vec.len() != dim {
+        fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: f1_vec.len() }
+    }
+    let f1 = f1_vec.to_f64_vec()
+    let h_abs = if rk45_all_finite(f1) {
+        let df = std.Vec.with_capacity<f64>(dim)
+        for j in 0..dim {
+            df.push(f1[j] - k1[j])
+        }
+        let d2 = rk45_wrms(df, sc0) / h0
+        let d_max = if d1 > d2 { d1 } else { d2 }
+        let h1 = if d_max <= 1.0e-15 {
+            let cand = h0 * 1.0e-3
+            if cand > 1.0e-6 { cand } else { 1.0e-6 }
+        } else {
+            (0.01 / d_max).pow(0.2)
+        }
+        let cap100 = 100.0 * h0
+        let best = if cap100 < h1 { cap100 } else { h1 }
+        if best > span { span } else { best }
+    } else {
+        let fallback = 0.1 * h0
+        if fallback > span { span } else { fallback }
+    }
+
+    // Dormand-Prince 5(4) tableau coefficients
+    let c2: f64 = 0.2
+    let c3: f64 = 0.3
+    let c4: f64 = 0.8
+    let c5: f64 = 8.0 / 9.0
+
+    let a21: f64 = 0.2
+    let a31: f64 = 3.0 / 40.0
+    let a32: f64 = 9.0 / 40.0
+    let a41: f64 = 44.0 / 45.0
+    let a42: f64 = -56.0 / 15.0
+    let a43: f64 = 32.0 / 9.0
+    let a51: f64 = 19372.0 / 6561.0
+    let a52: f64 = -25360.0 / 2187.0
+    let a53: f64 = 64448.0 / 6561.0
+    let a54: f64 = -212.0 / 729.0
+    let a61: f64 = 9017.0 / 3168.0
+    let a62: f64 = -355.0 / 33.0
+    let a63: f64 = 46732.0 / 5247.0
+    let a64: f64 = 49.0 / 176.0
+    let a65: f64 = -5103.0 / 18656.0
+    let b1: f64 = 35.0 / 384.0
+    let b3: f64 = 500.0 / 1113.0
+    let b4: f64 = 125.0 / 192.0
+    let b5: f64 = -2187.0 / 6784.0
+    let b6: f64 = 11.0 / 84.0
+
+    // Embedded 5th - 4th error weights
+    let e1: f64 = 71.0 / 57600.0
+    let e3: f64 = -71.0 / 16695.0
+    let e4: f64 = 71.0 / 1920.0
+    let e5: f64 = -17253.0 / 339200.0
+    let e6: f64 = 22.0 / 525.0
+    let e7: f64 = -1.0 / 40.0
+
+    // Shampine 4th-order dense output matrix P (matching SciPy RK45.P)
+    let p12: f64 = -8048581381.0 / 2820520608.0
+    let p13: f64 = 8663915743.0 / 2820520608.0
+    let p14: f64 = -12715105075.0 / 11282082432.0
+    let p32: f64 = 131558114200.0 / 32700410799.0
+    let p33: f64 = -68118460800.0 / 10900136933.0
+    let p34: f64 = 87487479700.0 / 32700410799.0
+    let p42: f64 = -1754552775.0 / 470086768.0
+    let p43: f64 = 14199869525.0 / 1410260304.0
+    let p44: f64 = -10690763975.0 / 1880347072.0
+    let p52: f64 = 127303824393.0 / 49829197408.0
+    let p53: f64 = -318862633887.0 / 49829197408.0
+    let p54: f64 = 701980252875.0 / 199316789632.0
+    let p62: f64 = -282668133.0 / 205662961.0
+    let p63: f64 = 2019193451.0 / 616988883.0
+    let p64: f64 = -1453857185.0 / 822651844.0
+    let p72: f64 = 40617522.0 / 29380423.0
+    let p73: f64 = -110615467.0 / 29380423.0
+    let p74: f64 = 69997945.0 / 29380423.0
+
+    // Hairer DOPRI5 PI controller exponents: beta = 0.04, alpha = 0.2 - 0.75 * beta = 0.17
+    let pi_alpha: f64 = 0.17
+    let pi_beta: f64 = 0.04
+    let safety: f64 = 0.9
+    let err_prev: f64 = 1.0e-4
+    let prev_rejected = false
+
+    let t_cur = t0
+    let accepted: u64 = 0
+    let t_hist: Vec<f64> = [t0]
+    let y_hist: Vec<Vec<f64>> = [y_cur.clone()]
+    let step_records: Vec<Rk45StepRecord> = []
+
+    while dir * (t1 - t_cur) > 0.0 {
+        if accepted >= max_steps {
+            fail bml.core.Error.NoConvergence { iterations: max_steps }
+        }
+        let rem = (t1 - t_cur).abs()
+        let h_min = 16.0 * eps_mach * (1.0 + t_cur.abs())
+        if h_abs > rem {
+            h_abs = rem
+        }
+        if h_abs < h_min && rem > h_min {
+            fail bml.core.Error.NoConvergence { iterations: accepted }
+        }
+
+        let is_final = h_abs == rem
+        let h = dir * h_abs
+        let t_new = if is_final { t1 } else { t_cur + h }
+
+        // Stage 2
+        let y2 = std.Vec.with_capacity<f64>(dim)
+        for j in 0..dim { y2.push(y_cur[j] + h * a21 * k1[j]) }
+        let k2_vec = match rhs(t_cur + c2 * h, bml.array.Vector.from_vec_f64(move y2)) { .Val(v) => v, .Fail(e) => fail e }
+        if k2_vec.len() != dim { fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: k2_vec.len() } }
+        let k2 = k2_vec.to_f64_vec()
+        if !rk45_all_finite(k2) {
+            if h_abs <= h_min * 4.0 { k2_vec.require_finite()? }
+            h_abs *= 0.25
+            prev_rejected = true
+            continue
+        }
+
+        // Stage 3
+        let y3 = std.Vec.with_capacity<f64>(dim)
+        for j in 0..dim { y3.push(y_cur[j] + h * (a31 * k1[j] + a32 * k2[j])) }
+        let k3_vec = match rhs(t_cur + c3 * h, bml.array.Vector.from_vec_f64(move y3)) { .Val(v) => v, .Fail(e) => fail e }
+        if k3_vec.len() != dim { fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: k3_vec.len() } }
+        let k3 = k3_vec.to_f64_vec()
+        if !rk45_all_finite(k3) {
+            if h_abs <= h_min * 4.0 { k3_vec.require_finite()? }
+            h_abs *= 0.25
+            prev_rejected = true
+            continue
+        }
+
+        // Stage 4
+        let y4 = std.Vec.with_capacity<f64>(dim)
+        for j in 0..dim { y4.push(y_cur[j] + h * (a41 * k1[j] + a42 * k2[j] + a43 * k3[j])) }
+        let k4_vec = match rhs(t_cur + c4 * h, bml.array.Vector.from_vec_f64(move y4)) { .Val(v) => v, .Fail(e) => fail e }
+        if k4_vec.len() != dim { fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: k4_vec.len() } }
+        let k4 = k4_vec.to_f64_vec()
+        if !rk45_all_finite(k4) {
+            if h_abs <= h_min * 4.0 { k4_vec.require_finite()? }
+            h_abs *= 0.25
+            prev_rejected = true
+            continue
+        }
+
+        // Stage 5
+        let y5 = std.Vec.with_capacity<f64>(dim)
+        for j in 0..dim { y5.push(y_cur[j] + h * (a51 * k1[j] + a52 * k2[j] + a53 * k3[j] + a54 * k4[j])) }
+        let k5_vec = match rhs(t_cur + c5 * h, bml.array.Vector.from_vec_f64(move y5)) { .Val(v) => v, .Fail(e) => fail e }
+        if k5_vec.len() != dim { fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: k5_vec.len() } }
+        let k5 = k5_vec.to_f64_vec()
+        if !rk45_all_finite(k5) {
+            if h_abs <= h_min * 4.0 { k5_vec.require_finite()? }
+            h_abs *= 0.25
+            prev_rejected = true
+            continue
+        }
+
+        // Stage 6
+        let y6 = std.Vec.with_capacity<f64>(dim)
+        for j in 0..dim {
+            y6.push(y_cur[j] + h * (a61 * k1[j] + a62 * k2[j] + a63 * k3[j] + a64 * k4[j] + a65 * k5[j]))
+        }
+        let k6_vec = match rhs(t_new, bml.array.Vector.from_vec_f64(move y6)) { .Val(v) => v, .Fail(e) => fail e }
+        if k6_vec.len() != dim { fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: k6_vec.len() } }
+        let k6 = k6_vec.to_f64_vec()
+        if !rk45_all_finite(k6) {
+            if h_abs <= h_min * 4.0 { k6_vec.require_finite()? }
+            h_abs *= 0.25
+            prev_rejected = true
+            continue
+        }
+
+        // Stage 7 (5th-order candidate y_new + FSAL evaluation k7 = rhs(t_new, y_new))
+        let y_new = std.Vec.with_capacity<f64>(dim)
+        for j in 0..dim {
+            y_new.push(y_cur[j] + h * (b1 * k1[j] + b3 * k3[j] + b4 * k4[j] + b5 * k5[j] + b6 * k6[j]))
+        }
+        if !rk45_all_finite(y_new) {
+            if h_abs <= h_min * 4.0 { fail bml.core.Error.NonFinite { index: accepted } }
+            h_abs *= 0.25
+            prev_rejected = true
+            continue
+        }
+        let k7_vec = match rhs(t_new, bml.array.Vector.from_f64(y_new.clone())) { .Val(v) => v, .Fail(e) => fail e }
+        if k7_vec.len() != dim { fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: k7_vec.len() } }
+        let k7 = k7_vec.to_f64_vec()
+        if !rk45_all_finite(k7) {
+            if h_abs <= h_min * 4.0 { k7_vec.require_finite()? }
+            h_abs *= 0.25
+            prev_rejected = true
+            continue
+        }
+
+        // Embedded 4th-order error norm
+        let err_sq: f64 = 0.0
+        for j in 0..dim {
+            let ay = y_cur[j].abs()
+            let ayn = y_new[j].abs()
+            let ref_y = if ay > ayn { ay } else { ayn }
+            let sc = atol + rtol_eff * ref_y
+            let ej = h * (e1 * k1[j] + e3 * k3[j] + e4 * k4[j] + e5 * k5[j] + e6 * k6[j] + e7 * k7[j])
+            let ratio = ej / sc
+            err_sq += ratio * ratio
+        }
+        let err_norm = (err_sq / dim.to_f64()).sqrt()
+
+        if err_norm <= 1.0 {
+            if record_dense {
+                let q_flat = std.Vec.filled<f64>(4 * dim, 0.0)
+                for j in 0..dim {
+                    q_flat[j] = h * k1[j]
+                    q_flat[dim + j] = h * (p12 * k1[j] + p32 * k3[j] + p42 * k4[j] + p52 * k5[j] + p62 * k6[j] + p72 * k7[j])
+                    q_flat[2 * dim + j] = h * (p13 * k1[j] + p33 * k3[j] + p43 * k4[j] + p53 * k5[j] + p63 * k6[j] + p73 * k7[j])
+                    q_flat[3 * dim + j] = h * (p14 * k1[j] + p34 * k3[j] + p44 * k4[j] + p54 * k5[j] + p64 * k6[j] + p74 * k7[j])
+                }
+                step_records.push(Rk45StepRecord {
+                    t_old: t_cur,
+                    h,
+                    y_old: y_cur.clone(),
+                    q_flat: move q_flat,
+                })
+            }
+
+            // Accept step and reuse FSAL derivative k1 = k7
+            t_cur = t_new
+            y_cur = y_new
+            k1 = k7
+            accepted += 1
+            t_hist.push(t_cur)
+            y_hist.push(y_cur.clone())
+
+            if is_final {
+                break
+            }
+
+            // Hairer PI step-size controller
+            let err_safe = if err_norm < 1.0e-16 { 1.0e-16 } else { err_norm }
+            let fac_raw = safety * err_safe.pow(-pi_alpha) * err_prev.pow(pi_beta)
+            let fac = if fac_raw < 0.2 { 0.2 } else if fac_raw > 10.0 { 10.0 } else { fac_raw }
+            if prev_rejected && fac > 1.0 {
+                fac = 1.0
+            }
+            h_abs *= fac
+            err_prev = if err_norm > 1.0e-4 { err_norm } else { 1.0e-4 }
+            prev_rejected = false
+        } else {
+            let fac_raw = safety * err_norm.pow(-0.2)
+            let fac = if fac_raw < 0.2 { 0.2 } else if fac_raw > 0.5 { 0.5 } else { fac_raw }
+            h_abs *= fac
+            prev_rejected = true
+        }
+    }
+
+    let n_pts = t_hist.len()
+    let y_flat = std.Vec.with_capacity<f64>(n_pts * dim)
+    for i in 0..n_pts {
+        for j in 0..dim {
+            y_flat.push(y_hist[i][j])
+        }
+    }
+    let sol = OdeSolution {
+        t: bml.array.Vector.from_vec_f64(move t_hist),
+        y: bml.array.Array.from_vec_f64(n_pts, dim, move y_flat)?,
+    }
+    (sol, step_records)
+}
+
+/// Adaptive explicit 7-stage FSAL Dormand-Prince 5(4) (`RK45`) IVP solver with Hairer PI
+/// step-size control for a call-site closure `rhs(t, y) -> y'`.
+pub fn solve_ivp_rk45_rhs(
+    rhs: (f64, bml.array.Vector) -> bml.array.Vector,
+    t0: f64,
+    t1: f64,
+    y0: bml.array.Vector,
+    rtol: f64 = 1.0e-6,
+    atol: f64 = 1.0e-9,
+    max_steps: u64 = 10000,
+) -> OdeSolution fails { bml.core.Error } {
+    let (sol, _) = rk45_solve_core({ t, y => Rk45RhsOut.Val(rhs(t, y)) }, t0, t1, y0, rtol, atol, max_steps, false)?
+    sol
+}
+
+/// Adaptive explicit 7-stage FSAL Dormand-Prince 5(4) (`RK45`) IVP solver for a fallible call-site
+/// closure returning `Result<Vector, bml.core.Error>`. Propagates typed errors directly without swallowing into `NaN`.
+pub fn solve_ivp_rk45_try_rhs(
+    rhs: (f64, bml.array.Vector) -> Result<bml.array.Vector, bml.core.Error>,
+    t0: f64,
+    t1: f64,
+    y0: bml.array.Vector,
+    rtol: f64 = 1.0e-6,
+    atol: f64 = 1.0e-9,
+    max_steps: u64 = 10000,
+) -> OdeSolution fails { bml.core.Error } {
+    let (sol, _) = rk45_solve_core(
+        { t, y =>
+            match rhs(t, y) {
+                .Ok(v) => Rk45RhsOut.Val(v)
+                .Err(e) => Rk45RhsOut.Fail(e)
+            }
+        },
+        t0, t1, y0, rtol, atol, max_steps, false,
+    )?
+    sol
+}
+
+/// Adaptive explicit 7-stage FSAL Dormand-Prince 5(4) (`RK45`) IVP solver for a closed `OdeSystem`.
+pub fn solve_ivp_rk45(
+    sys: OdeSystem,
+    t0: f64,
+    t1: f64,
+    y0: bml.array.Vector,
+    rtol: f64 = 1.0e-6,
+    atol: f64 = 1.0e-9,
+    max_steps: u64 = 10000,
+) -> OdeSolution fails { bml.core.Error } {
+    let (sol, _) = rk45_solve_core(
+        { t, y =>
+            try {
+                Rk45RhsOut.Val(sys.eval(t, y)?)
+            } catch {
+                err => Rk45RhsOut.Fail(err)
+            }
+        },
+        t0, t1, y0, rtol, atol, max_steps, false,
+    )?
+    sol
+}
+
+priv fn rk45_eval_records(
+    t0: f64,
+    tq: [f64],
+    sol: OdeSolution,
+    recs: [Rk45StepRecord],
+) -> OdeSolution fails { bml.core.Error } {
+    let n_q = tq.len()
+    let n_mesh = sol.t.len()
+    let dim = sol.y.cols()
+    let ym = sol.y.to_f64_vec()
+    let t_end = tq[n_q - 1]
+    let dir: f64 = if t_end >= t0 { 1.0 } else { -1.0 }
+    let out_flat = std.Vec.with_capacity<f64>(n_q * dim)
+    let rec_idx: u64 = 0
+    let n_recs = recs.len()
+    for q in 0..n_q {
+        let tv = tq[q]
+        if n_recs == 0 || dir * (tv - t0) <= 0.0 {
+            for j in 0..dim { out_flat.push(ym[j]) }
+            continue
+        }
+        let last_end = recs[n_recs - 1].t_old + recs[n_recs - 1].h
+        if dir * (tv - last_end) >= 0.0 {
+            let base = (n_mesh - 1) * dim
+            for j in 0..dim { out_flat.push(ym[base + j]) }
+            continue
+        }
+        while rec_idx + 1 < n_recs && dir * ((recs[rec_idx].t_old + recs[rec_idx].h) - tv) < 0.0 {
+            rec_idx += 1
+        }
+        let interp = rk45_interp_step(recs[rec_idx], dim, tv)
+        for j in 0..dim { out_flat.push(interp[j]) }
+    }
+    let t_copy = std.Vec.with_capacity<f64>(n_q)
+    for q in 0..n_q { t_copy.push(tq[q]) }
+    OdeSolution {
+        t: bml.array.Vector.from_vec_f64(move t_copy),
+        y: bml.array.Array.from_vec_f64(n_q, dim, move out_flat)?,
+    }
+}
+
+priv fn rk45_validate_teval(t0: f64, t_eval: bml.array.Vector) -> Vec<f64> fails { bml.core.Error } {
+    let n_q = t_eval.len()
+    if n_q == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if !std.f64.is_finite(t0) {
+        fail bml.core.Error.InvalidConfig { code: 707 }
+    }
+    t_eval.require_finite()?
+    let tq = t_eval.to_f64_vec()
+    let t_end = tq[n_q - 1]
+    if t_end >= t0 {
+        if tq[0] < t0 { fail bml.core.Error.InvalidConfig { code: 708 } }
+        for k in 1..n_q {
+            if tq[k] < tq[k - 1] { fail bml.core.Error.InvalidConfig { code: 709 } }
+        }
+    } else {
+        if tq[0] > t0 { fail bml.core.Error.InvalidConfig { code: 708 } }
+        for k in 1..n_q {
+            if tq[k] > tq[k - 1] { fail bml.core.Error.InvalidConfig { code: 709 } }
+        }
+    }
+    tq
+}
+
+/// Solve an ODE with Dormand-Prince `RK45` and evaluate the exact 4th-order Shampine dense-output
+/// interpolating polynomial at each monotonic timestamp in `t_eval`.
+pub fn solve_ivp_rk45_eval(
+    rhs: (f64, bml.array.Vector) -> bml.array.Vector,
+    t0: f64,
+    t_eval: bml.array.Vector,
+    y0: bml.array.Vector,
+    rtol: f64 = 1.0e-6,
+    atol: f64 = 1.0e-9,
+    max_steps: u64 = 10000,
+) -> OdeSolution fails { bml.core.Error } {
+    let tq = rk45_validate_teval(t0, t_eval)?
+    let t_end = tq[tq.len() - 1]
+    let (sol, recs) = rk45_solve_core({ t, y => Rk45RhsOut.Val(rhs(t, y)) }, t0, t_end, y0, rtol, atol, max_steps, true)?
+    rk45_eval_records(t0, tq, sol, recs)?
+}
+
+/// Fallible closure variant of `solve_ivp_rk45_eval` propagating typed `bml.core.Error` directly.
+pub fn solve_ivp_rk45_try_eval(
+    rhs: (f64, bml.array.Vector) -> Result<bml.array.Vector, bml.core.Error>,
+    t0: f64,
+    t_eval: bml.array.Vector,
+    y0: bml.array.Vector,
+    rtol: f64 = 1.0e-6,
+    atol: f64 = 1.0e-9,
+    max_steps: u64 = 10000,
+) -> OdeSolution fails { bml.core.Error } {
+    let tq = rk45_validate_teval(t0, t_eval)?
+    let t_end = tq[tq.len() - 1]
+    let (sol, recs) = rk45_solve_core(
+        { t, y =>
+            match rhs(t, y) {
+                .Ok(v) => Rk45RhsOut.Val(v)
+                .Err(e) => Rk45RhsOut.Fail(e)
+            }
+        },
+        t0, t_end, y0, rtol, atol, max_steps, true,
+    )?
+    rk45_eval_records(t0, tq, sol, recs)?
+}
+
 test "trapezoid, cumulative, and Simpson integrals" {
     let x = bml.array.Vector.from_f64([0.0, 0.5, 1.0, 1.5, 2.0])
     let y = bml.array.Vector.from_f64([0.0, 0.25, 1.0, 2.25, 4.0])
@@ -413,4 +948,92 @@ test "adaptive quad and solve_ivp_rk4 match analytical integrals and ODE traject
     assert sol.t.len() == 151 && sol.y.shape() == (151, 2)
     assert (sol.y.get(150, 0)? - (3.0f64).cos()).abs() < 1e-7
     assert (sol.y.get(150, 1)? + 2.0 * (3.0f64).sin()).abs() < 1e-7
+}
+
+test "solve_ivp_rk45_rhs, dense eval, and try_rhs match harmonic oscillator, Lotka-Volterra, Van der Pol, and typed errors" {
+    // 1. Harmonic oscillator x'' + 4x = 0 with dense Shampine 4th-order output
+    let t_osc = bml.array.Vector.from_f64([0.0, 0.37, 1.15, 2.4, 4.0])
+    let sol_osc = solve_ivp_rk45_eval(
+        { _t, y =>
+            let x = y.get(0) ?? 0.0
+            let v = y.get(1) ?? 0.0
+            bml.array.Vector.from_f64([v, -4.0 * x])
+        },
+        0.0,
+        t_osc,
+        bml.array.Vector.from_f64([1.0, 0.0]),
+        1.0e-8,
+        1.0e-11,
+        10000,
+    )?
+    assert sol_osc.t.len() == 5 && sol_osc.y.shape() == (5, 2)
+    for k in 0..5 {
+        let tk = sol_osc.t.get(k)?
+        assert (sol_osc.y.get(k, 0)? - (2.0 * tk).cos()).abs() < 1e-7
+        assert (sol_osc.y.get(k, 1)? + 2.0 * (2.0 * tk).sin()).abs() < 2e-7
+    }
+
+    // 2. Lotka-Volterra invariant H(u, v) = delta*u - gamma*ln(u) + beta*v - alpha*ln(v) is conserved
+    let alpha: f64 = 1.5
+    let beta: f64 = 1.0
+    let delta: f64 = 1.0
+    let gamma: f64 = 3.0
+    let sol_lv = solve_ivp_rk45_rhs(
+        { _t, y =>
+            let u = y.get(0) ?? 0.0
+            let v = y.get(1) ?? 0.0
+            bml.array.Vector.from_f64([alpha * u - beta * u * v, delta * u * v - gamma * v])
+        },
+        0.0,
+        5.0,
+        bml.array.Vector.from_f64([10.0, 5.0]),
+        1.0e-8,
+        1.0e-11,
+        10000,
+    )?
+    let h0 = delta * 10.0 - gamma * (10.0f64).ln() + beta * 5.0 - alpha * (5.0f64).ln()
+    let last_lv = sol_lv.t.len() - 1
+    let uf = sol_lv.y.get(last_lv, 0)?
+    let vf = sol_lv.y.get(last_lv, 1)?
+    let hf = delta * uf - gamma * uf.ln() + beta * vf - alpha * vf.ln()
+    assert (sol_lv.t.get(last_lv)? - 5.0).abs() < 1e-14
+    assert (hf - h0).abs() < 1e-6
+
+    // 3. Non-stiff Van der Pol (mu = 2.0) over [0, 5.0] matches BDF tight-tol reference (and exercises default rtol/atol/max_steps)
+    let sol_vdp = solve_ivp_rk45_rhs(
+        { _t, y =>
+            let x = y.get(0) ?? 0.0
+            let v = y.get(1) ?? 0.0
+            bml.array.Vector.from_f64([v, 2.0 * (1.0 - x * x) * v - x])
+        },
+        0.0,
+        5.0,
+        bml.array.Vector.from_f64([2.0, 0.0]),
+    )?
+    let ref_vdp = solve_ivp_bdf(OdeSystem.VanDerPol { mu: 2.0 }, 0.0, 5.0, bml.array.Vector.from_f64([2.0, 0.0]), 1.0e-8, 1.0e-11, 10000)?
+    let lv_end = sol_vdp.t.len() - 1
+    let rv_end = ref_vdp.t.len() - 1
+    assert (sol_vdp.y.get(lv_end, 0)? - ref_vdp.y.get(rv_end, 0)?).abs() < 1e-4
+    assert (sol_vdp.y.get(lv_end, 1)? - ref_vdp.y.get(rv_end, 1)?).abs() < 1e-4
+
+    // 4. Typed error propagation in solve_ivp_rk45_try_rhs (never swallowed into NaN)
+    let caught = try {
+        let _ = solve_ivp_rk45_try_rhs(
+            { t, y =>
+                if t > 0.3 {
+                    Result.Err(bml.core.Error.InvalidConfig { code: 777 })
+                } else {
+                    Result.Ok(bml.array.Vector.from_f64([-(y.get(0) ?? 0.0)]))
+                }
+            },
+            0.0,
+            1.0,
+            bml.array.Vector.from_f64([1.0]),
+        )?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 777 } => true,
+        err => fail err
+    }
+    assert caught
 }

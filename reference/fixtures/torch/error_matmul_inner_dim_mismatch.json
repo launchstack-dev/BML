@@ -1,0 +1,85 @@
+{
+  "schema": "bml.conformance.v2",
+  "id": "torch/error_matmul_inner_dim_mismatch",
+  "module": "torch",
+  "upstream": {
+    "package": "torch",
+    "version": "2.16.0+cpu",
+    "function": "torch.matmul"
+  },
+  "operation": "matmul",
+  "inputs": {
+    "a": {
+      "dtype": "f64",
+      "shape": [
+        3,
+        4
+      ],
+      "data": [
+        [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0,
+          1.0,
+          1.0
+        ]
+      ]
+    },
+    "b": {
+      "dtype": "f64",
+      "shape": [
+        5,
+        2
+      ],
+      "data": [
+        [
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0
+        ],
+        [
+          1.0,
+          1.0
+        ]
+      ]
+    }
+  },
+  "options": {},
+  "expected": {
+    "status": "error",
+    "error_category": "DimensionMismatch"
+  },
+  "comparators": {},
+  "tolerance": {
+    "rtol": 0.0,
+    "atol": 0.0
+  },
+  "provenance": {
+    "generator": "reference/oracles/gen_p1_v2.py",
+    "recipe": "bml.torch.matmul((3, 4), (5, 2)) fails with DimensionMismatch.",
+    "notes": "Adversarial autograd shape check.",
+    "generated_on": "2026-12-30"
+  }
+}
