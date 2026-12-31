@@ -1,0 +1,40 @@
+namespace bml.sci
+
+test "quantile matches sorted ranks without changing the input" {
+    for n in 1u64..65 {
+        let data: Vec<f64> = []
+        for i in 0..n { data.push(((i * 23 + n) % 17).to_f64()) }
+        let v = bml.array.Vector.from_f64(data)
+        let xs = sorted_f64(v)
+        for j in 0u64..41 {
+            let q = j.to_f64() / 40.0
+            let pos = q * (n - 1).to_f64()
+            let lo = pos.floor().to_u64()
+            let hi = pos.ceil().to_u64()
+            let expected = xs[lo] + (pos - lo.to_f64()) * (xs[hi] - xs[lo])
+            assert quantile(v, q)? == expected
+        }
+        assert v.to_f64_vec() == data
+    }
+}
+
+test "quantile handles ties, reverse order, signed zero and errors" {
+    assert median(bml.array.Vector.from_f32([4.0f32, 3.0f32, 2.0f32, 1.0f32]))? == 2.5
+    assert median(bml.array.Vector.from_f64([2.0, 2.0, 2.0]))? == 2.0
+    let v = bml.array.Vector.from_f64([0.0, -0.0, 1.0])
+    assert median(v)?.to_bits() == sorted_f64(v)[1].to_bits()
+    let empty = try { quantile(bml.array.Vector.from_f64([]), 0.5)?; false } catch { bml.core.Error.EmptyInput => true, err => fail err }
+    assert empty
+    let bad = try { quantile(v, 1.1)?; false } catch { bml.core.Error.InvalidConfig { code: 301 } => true, err => fail err }
+    assert bad
+}
+
+test "quantile preserves sorted ranks for nonfinite samples" {
+    let nan = std.f64.from_bits(0x7ff8_0000_0000_0000u64)
+    let inf = std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    let v = bml.array.Vector.from_f64([3.0, nan, 1.0, -inf, inf])
+    let xs = sorted_f64(v)
+    for i in 0u64..5 {
+        assert quantile(v, i.to_f64() / 4.0)?.to_bits() == xs[i].to_bits()
+    }
+}
