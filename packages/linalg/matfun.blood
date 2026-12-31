@@ -168,7 +168,7 @@ priv fn mf_schur_core(av: [f64], n: u64) -> (Vec<f64>, Vec<f64>) fails { bml.cor
         // Deflate negligible subdiagonal entries in 1..hi
         for i in 1..hi {
             let diag_scale = h[(i - 1) * n + (i - 1)].abs() + h[i * n + i].abs()
-            let ref_scale = if diag_scale > 0.0 { diag_scale } else { 1.0 }
+            let ref_scale = if diag_scale > 1e-14 { diag_scale } else { 1e-14 }
             if h[i * n + (i - 1)].abs() <= eps * ref_scale {
                 h[i * n + (i - 1)] = 0.0
             }
@@ -319,7 +319,7 @@ priv fn mf_schur_core(av: [f64], n: u64) -> (Vec<f64>, Vec<f64>) fails { bml.cor
             let c = h[(bi + 1) * n + bi]
             let d = h[(bi + 1) * n + (bi + 1)]
             let diag_scale = a.abs() + d.abs()
-            let ref_scale = if diag_scale > 0.0 { diag_scale } else { 1.0 }
+            let ref_scale = if diag_scale > 1e-14 { diag_scale } else { 1e-14 }
             if c.abs() <= eps * ref_scale {
                 h[(bi + 1) * n + bi] = 0.0
                 bi += 1
@@ -461,11 +461,18 @@ priv fn mf_solve_small_sylvester(
     solve_core_slices(mat.view_of(), rhs_blk, d, 1)?
 }
 
-/// Principal real square root of an `n x n` real quasi-triangular Schur matrix `t`.
-/// Fails `InvalidConfig { code: 2001 }` if `t` has a negative real eigenvalue.
-priv fn mf_sqrtm_quasi_tri(t: [f64], n: u64) -> Vec<f64> fails { bml.core.Error } {
+/// Core real quasi-triangular square root `U` (`U^2 = T`).
+/// When `clamp_near_zero` is `true` (used by `sqrtm`), tiny noise `|lam| <= zero_tol` around
+/// semi-simple zero eigenvalues clamps to `0.0`. When `clamp_near_zero` is `false` (used by
+/// `logm` on strictly nonsingular matrices), positive eigenvalues `lam > 0.0` are never clamped,
+/// preserving full accuracy on near-singular matrices (`lam ~ 1e-12..1e-30`).
+priv fn mf_sqrtm_quasi_tri_mode(
+    t: [f64],
+    n: u64,
+    clamp_near_zero: bool,
+) -> Vec<f64> fails { bml.core.Error } {
     let tnorm = max_abs(t)
-    let zero_tol = 128.0 * 2.220446049250313e-16 * tnorm
+    let zero_tol = if clamp_near_zero { 128.0 * 2.220446049250313e-16 * tnorm } else { 0.0 }
     let (starts, sizes) = mf_schur_blocks(t, n)
     let nb = starts.len()
     let u = std.Vec.filled<f64>(n * n, 0.0)
@@ -476,10 +483,17 @@ priv fn mf_sqrtm_quasi_tri(t: [f64], n: u64) -> Vec<f64> fails { bml.core.Error 
         let sz = sizes[p]
         if sz == 1 {
             let lam = t[i * n + i]
-            if lam < -zero_tol {
-                fail bml.core.Error.InvalidConfig { code: 2001 }
+            if clamp_near_zero {
+                if lam < -zero_tol {
+                    fail bml.core.Error.InvalidConfig { code: 2001 }
+                }
+                u[i * n + i] = if lam > zero_tol { lam.sqrt() } else { 0.0 }
+            } else {
+                if lam <= 0.0 {
+                    fail bml.core.Error.InvalidConfig { code: 2001 }
+                }
+                u[i * n + i] = lam.sqrt()
             }
-            u[i * n + i] = if lam > zero_tol { lam.sqrt() } else { 0.0 }
         } else {
             let alpha = 0.5 * (t[i * n + i] + t[(i + 1) * n + (i + 1)])
             let beta = t[i * n + (i + 1)]
@@ -506,13 +520,15 @@ priv fn mf_sqrtm_quasi_tri(t: [f64], n: u64) -> Vec<f64> fails { bml.core.Error 
 
     // 2. Superdiagonal blocks via Bjorck-Hammarling Sylvester recursion:
     // U_pp U_pq + U_pq U_qq = T_pq - sum_{k = pe..qs} U_{p, k} U_{k, q}
+    let u_qq_buf = std.Vec.filled<f64>(4, 0.0)
+    let u_pp_buf = std.Vec.filled<f64>(4, 0.0)
+    let rhs_buf = std.Vec.filled<f64>(4, 0.0)
     for q in 1..nb {
         let qs = starts[q]
         let qsz = sizes[q]
-        let u_qq: Vec<f64> = []
         for a in 0..qsz {
             for b in 0..qsz {
-                u_qq.push(u[(qs + a) * n + (qs + b)])
+                u_qq_buf[a * qsz + b] = u[(qs + a) * n + (qs + b)]
             }
         }
         for step in 0..q {
@@ -520,26 +536,30 @@ priv fn mf_sqrtm_quasi_tri(t: [f64], n: u64) -> Vec<f64> fails { bml.core.Error 
             let ps = starts[p]
             let psz = sizes[p]
             let pe = ps + psz
-            let u_pp: Vec<f64> = []
             for a in 0..psz {
                 for b in 0..psz {
-                    u_pp.push(u[(ps + a) * n + (ps + b)])
+                    u_pp_buf[a * psz + b] = u[(ps + a) * n + (ps + b)]
                 }
             }
-            let rhs: Vec<f64> = []
             for a in 0..psz {
                 for b in 0..qsz {
                     let val = t[(ps + a) * n + (qs + b)]
                     for k in pe..qs {
                         val -= u[(ps + a) * n + k] * u[k * n + (qs + b)]
                     }
-                    rhs.push(val)
+                    rhs_buf[a * qsz + b] = val
                 }
             }
-            if psz == 1 && qsz == 1 && u_pp[0] == 0.0 && u_qq[0] == 0.0 && rhs[0].abs() <= zero_tol {
-                rhs[0] = 0.0
+            if clamp_near_zero && psz == 1 && qsz == 1 && u_pp_buf[0] == 0.0 && u_qq_buf[0] == 0.0 && rhs_buf[0].abs() <= zero_tol {
+                rhs_buf[0] = 0.0
             }
-            let sol = mf_solve_small_sylvester(u_pp, psz, u_qq, qsz, rhs)?
+            let sol = mf_solve_small_sylvester(
+                u_pp_buf.view_of()[0..(psz * psz)],
+                psz,
+                u_qq_buf.view_of()[0..(qsz * qsz)],
+                qsz,
+                rhs_buf.view_of()[0..(psz * qsz)],
+            )?
             for a in 0..psz {
                 for b in 0..qsz {
                     u[(ps + a) * n + (qs + b)] = sol[a * qsz + b]
@@ -550,20 +570,8 @@ priv fn mf_sqrtm_quasi_tri(t: [f64], n: u64) -> Vec<f64> fails { bml.core.Error 
     u
 }
 
-/// Matrix 1-norm of `s - I` for an `n x n` row-major vector `s`.
-priv fn mf_norm1_minus_eye(s: [f64], n: u64) -> f64 {
-    let best: f64 = 0.0
-    for j in 0..n {
-        let col_sum: f64 = 0.0
-        for i in 0..n {
-            let v = s[i * n + j] - (if i == j { 1.0 } else { 0.0 })
-            col_sum += v.abs()
-        }
-        if col_sum > best {
-            best = col_sum
-        }
-    }
-    best
+priv fn mf_sqrtm_quasi_tri(t: [f64], n: u64) -> Vec<f64> fails { bml.core.Error } {
+    mf_sqrtm_quasi_tri_mode(t, n, true)?
 }
 
 /// Principal real matrix square root `X = sqrtm(A)` satisfying `X^2 = A`.
@@ -599,8 +607,8 @@ pub fn sqrtm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
         }
     }
     if is_sym {
-        let eig = eigh(a)?
-        let evals = eig.values.to_f64_vec()
+        let eig_res = eigh(a)?
+        let evals = eig_res.values.to_f64_vec()
         let zero_tol = 128.0 * 2.220446049250313e-16 * amax
         let sqrt_evals: Vec<f64> = []
         for i in 0..n {
@@ -610,7 +618,7 @@ pub fn sqrtm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
             }
             sqrt_evals.push(if lam > 0.0 { lam.sqrt() } else { 0.0 })
         }
-        let vv = eig.vectors.to_f64_vec()
+        let vv = eig_res.vectors.to_f64_vec()
         let vs = std.Vec.filled<f64>(n * n, 0.0)
         for i in 0..n {
             let row_base = i * n
@@ -619,7 +627,7 @@ pub fn sqrtm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
             }
         }
         let v_scaled = bml.array.Array.from_vec_f64(n, n, move vs)?
-        let raw = v_scaled.matmul_nt(eig.vectors)?
+        let raw = v_scaled.matmul_nt(eig_res.vectors)?
         let rv = raw.to_f64_vec()
         let sym_out = std.Vec.filled<f64>(n * n, 0.0)
         for i in 0..n {
@@ -638,24 +646,288 @@ pub fn sqrtm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
     zu.matmul(z.transpose())?
 }
 
-/// Principal real matrix logarithm `L = logm(A)` satisfying `expm(L) = A`, computed via
-/// real Schur decomposition, inverse scaling-and-squaring (repeated Schur square roots),
-/// and the exact `[8/8]` diagonal Pade approximant evaluated in Gauss-Legendre partial
-/// fraction form `sum_j w_j X (I + t_j X)^{-1}` with exact diagonal-block refresh.
-/// Fails `InvalidShape` for non-square `a`, `EmptyInput` for `0 x 0`, `NonFinite` for
-/// non-finite entries, `Singular` for a zero eigenvalue, and `InvalidConfig { code: 2002 }`
-/// when `a` has a negative real eigenvalue (where no real principal logarithm exists).
-pub fn logm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
-    let n = a.rows()
-    let acols = a.cols()
-    if acols != n {
-        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+// ===========================================================================
+// Al-Mohy & Higham (2012) inverse scaling-and-squaring + O(N^2)-per-column
+// quasi-triangular Gauss-Legendre Pade `logm`
+
+/// Cancellation-free `exp(x) - 1` using a 7-term Taylor polynomial for `|x| <= 0.25`
+/// and `x.exp() - 1.0` away from zero.
+@inline(always)
+priv fn mf_expm1(x: f64) -> f64 {
+    if x.abs() <= 0.25 {
+        let x2 = x * x
+        let x3 = x2 * x
+        let x4 = x2 * x2
+        let x5 = x4 * x
+        let x6 = x3 * x3
+        let x7 = x6 * x
+        x + 0.5 * x2 + (x3 / 6.0) + (x4 / 24.0) + (x5 / 120.0) + (x6 / 720.0) + (x7 / 5040.0)
+    } else {
+        x.exp() - 1.0
     }
-    if n == 0 {
-        fail bml.core.Error.EmptyInput
+}
+
+/// Matrix 1-norm of an `n x n` row-major matrix `x`.
+priv fn mf_norm1_raw(x: [f64], n: u64) -> f64 {
+    let best: f64 = 0.0
+    for j in 0..n {
+        let col_sum: f64 = 0.0
+        for i in 0..n {
+            col_sum += x[i * n + j].abs()
+        }
+        if col_sum > best {
+            best = col_sum
+        }
     }
-    let av = a.to_f64_vec()
-    let (tv, zv) = mf_schur_core(av, n)?
+    best
+}
+
+/// Upper quasi-triangular product `C = A * B` (zeroing entries below `(starts, sizes)` blocks).
+@overflow(wrap)
+priv fn mf_quasi_tri_mul(
+    a: [f64],
+    b: [f64],
+    starts: [u64],
+    sizes: [u64],
+    n: u64,
+    mut out: [f64],
+) {
+    for idx in 0..(n * n) {
+        out[idx] = 0.0
+    }
+    let nb = starts.len()
+    for p in 0..nb {
+        let ps = starts[p]
+        let pe = ps + sizes[p]
+        for q in p..nb {
+            let qs = starts[q]
+            let qe = qs + sizes[q]
+            for i in ps..pe {
+                let a_row = i * n
+                for j in qs..qe {
+                    let acc: f64 = 0.0
+                    for k in ps..qe {
+                        acc += a[a_row + k] * b[k * n + j]
+                    }
+                    out[a_row + j] = acc
+                }
+            }
+        }
+    }
+}
+
+/// Check whether all eigenvalues of `S` lie strictly inside the Al-Mohy/Higham disk
+/// `|lambda - 1| <= theta_max` and in the open right half-plane `Re(lambda) > 0`
+/// (well separated from the negative real branch cut).
+priv fn mf_spectrum_ready_for_pade(
+    s: [f64],
+    starts: [u64],
+    sizes: [u64],
+    n: u64,
+    theta_max: f64,
+) -> bool {
+    let nb = starts.len()
+    for p in 0..nb {
+        let i = starts[p]
+        if sizes[p] == 1 {
+            let lam = s[i * n + i]
+            if lam <= 0.0 || (lam - 1.0).abs() > theta_max {
+                return false
+            }
+        } else {
+            let alpha = 0.5 * (s[i * n + i] + s[(i + 1) * n + (i + 1)])
+            let beta = s[i * n + (i + 1)]
+            let gamma = s[(i + 1) * n + i]
+            let mu = (-(beta * gamma)).sqrt()
+            if alpha <= 0.0 {
+                return false
+            }
+            let dist = std.f64.hypot(alpha - 1.0, mu)
+            if dist > theta_max {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Build `X = S - I` from `S = T^{1/2^sqrts}`, refreshing every `1x1` and `2x2` diagonal
+/// block directly from the original Schur matrix `T` via cancellation-free `expm1`
+/// so large `sqrts` never suffer subtractive cancellation in `S_{ii} - 1`.
+priv fn mf_build_x_minus_eye_exact_diag(
+    tv: [f64],
+    s: [f64],
+    starts: [u64],
+    sizes: [u64],
+    n: u64,
+    sqrts: u64,
+) -> Vec<f64> {
+    let x = s.to_vec()
+    let xm = x.view_of_mut()
+    let inv_pow2 = 1.0 / (1u64 << sqrts).to_f64()
+    let nb = starts.len()
+    for p in 0..nb {
+        let i = starts[p]
+        if sizes[p] == 1 {
+            if sqrts == 0 {
+                xm[i * n + i] = tv[i * n + i] - 1.0
+            } else {
+                let u_s = tv[i * n + i].ln() * inv_pow2
+                xm[i * n + i] = mf_expm1(u_s)
+            }
+        } else {
+            if sqrts == 0 {
+                xm[i * n + i] = s[i * n + i] - 1.0
+                xm[(i + 1) * n + (i + 1)] = s[(i + 1) * n + (i + 1)] - 1.0
+            } else {
+                let alpha = 0.5 * (tv[i * n + i] + tv[(i + 1) * n + (i + 1)])
+                let beta = tv[i * n + (i + 1)]
+                let gamma = tv[(i + 1) * n + i]
+                let mu = (-(beta * gamma)).sqrt()
+                let u_s = std.f64.hypot(alpha, mu).ln() * inv_pow2
+                let v_s = std.f64.atan2(mu, alpha) * inv_pow2
+                let e_us = u_s.exp()
+                let half_sin = (0.5 * v_s).sin()
+                // exp(u_s) * cos(v_s) - 1 = expm1(u_s) * cos(v_s) - 2 * sin^2(v_s / 2)
+                let diag_m1 = mf_expm1(u_s) * v_s.cos() - 2.0 * half_sin * half_sin
+                let off_scale = e_us * v_s.sin() / mu
+                xm[i * n + i] = diag_m1
+                xm[i * n + (i + 1)] = off_scale * beta
+                xm[(i + 1) * n + i] = off_scale * gamma
+                xm[(i + 1) * n + (i + 1)] = diag_m1
+            }
+        }
+    }
+    x
+}
+
+/// Solve `2x2` linear system `[[a00, a01], [a10, a11]] [y0, y1]^T = [r0, r1]^T` with partial pivoting.
+@inline(always)
+priv fn mf_solve_2x2_reg(
+    a00: f64,
+    a01: f64,
+    a10: f64,
+    a11: f64,
+    r0: f64,
+    r1: f64,
+) -> (f64, f64) fails { bml.core.Error } {
+    if a00.abs() >= a10.abs() {
+        if a00 == 0.0 {
+            fail bml.core.Error.Singular { pivot: 0 }
+        }
+        let f = a10 / a00
+        let u11 = a11 - f * a01
+        if u11 == 0.0 {
+            fail bml.core.Error.Singular { pivot: 1 }
+        }
+        let y1 = (r1 - f * r0) / u11
+        let y0 = (r0 - a01 * y1) / a00
+        (y0, y1)
+    } else {
+        let f = a00 / a10
+        let u11 = a01 - f * a11
+        if u11 == 0.0 {
+            fail bml.core.Error.Singular { pivot: 1 }
+        }
+        let y1 = (r0 - f * r1) / u11
+        let y0 = (r1 - a11 * y1) / a10
+        (y0, y1)
+    }
+}
+
+/// Accumulate `acc += w_q * (I + t_q X)^{-1} X` in column-major `acc_col` using pure
+/// upper quasi-triangular block back-substitution (`O(N^2)` per column, zero dense GE).
+@overflow(wrap)
+priv fn mf_accum_quasi_tri_pade_term(
+    x: [f64],
+    starts: [u64],
+    sizes: [u64],
+    n: u64,
+    tq: f64,
+    wq: f64,
+    mut y_col: [f64],
+    mut acc_col: [f64],
+) -> () fails { bml.core.Error } {
+    let nb = starts.len()
+    for qb in 0..nb {
+        let qs = starts[qb]
+        let qsz = sizes[qb]
+        let c_end = qs + qsz
+        for c_off in 0..qsz {
+            let c = qs + c_off
+            let yc_base = c * n
+            for step in 0..(qb + 1) {
+                let p = qb - step
+                let ps = starts[p]
+                let psz = sizes[p]
+                let pe = ps + psz
+                let tail_len = c_end - pe
+                if psz == 1 {
+                    let tail_dot = if tail_len > 0 {
+                        bml.array.dot_f64_offset(x, ps * n + pe, y_col, yc_base + pe, tail_len)
+                    } else {
+                        0.0
+                    }
+                    let rhs = x[ps * n + c] - tq * tail_dot
+                    let denom = 1.0 + tq * x[ps * n + ps]
+                    if denom == 0.0 || !denom.is_finite() {
+                        fail bml.core.Error.Singular { pivot: ps }
+                    }
+                    y_col[yc_base + ps] = rhs / denom
+                } else {
+                    let dot0 = if tail_len > 0 {
+                        bml.array.dot_f64_offset(x, ps * n + pe, y_col, yc_base + pe, tail_len)
+                    } else {
+                        0.0
+                    }
+                    let dot1 = if tail_len > 0 {
+                        bml.array.dot_f64_offset(x, (ps + 1) * n + pe, y_col, yc_base + pe, tail_len)
+                    } else {
+                        0.0
+                    }
+                    let r0 = x[ps * n + c] - tq * dot0
+                    let r1 = x[(ps + 1) * n + c] - tq * dot1
+                    let a00 = 1.0 + tq * x[ps * n + ps]
+                    let a01 = tq * x[ps * n + (ps + 1)]
+                    let a10 = tq * x[(ps + 1) * n + ps]
+                    let a11 = 1.0 + tq * x[(ps + 1) * n + (ps + 1)]
+                    let (y0, y1) = mf_solve_2x2_reg(a00, a01, a10, a11, r0, r1)?
+                    y_col[yc_base + ps] = y0
+                    y_col[yc_base + ps + 1] = y1
+                }
+            }
+            bml.array.axpy_f64_offset(mut acc_col, yc_base, y_col, yc_base, wq, c_end)
+        }
+    }
+}
+
+/// Cancellation-free divided difference `log(l1, l2) = (ln(l2) - ln(l1)) / (l2 - l1)`
+/// for positive real eigenvalues `l1, l2 > 0` (Al-Mohy & Higham 2012, Eq. 4.3).
+@inline(always)
+priv fn mf_log_divided_diff(l1: f64, l2: f64) -> f64 {
+    if l1 == l2 {
+        return 1.0 / l1
+    }
+    let z = (l2 - l1) / (l2 + l1)
+    let az = z.abs()
+    if az < 1e-2 {
+        let z2 = z * z
+        let z4 = z2 * z2
+        let z6 = z4 * z2
+        let z8 = z4 * z4
+        let series = 1.0 + (z2 / 3.0) + (z4 / 5.0) + (z6 / 7.0) + (z8 / 9.0)
+        2.0 * series / (l1 + l2)
+    } else {
+        (l2.ln() - l1.ln()) / (l2 - l1)
+    }
+}
+
+/// Principal real matrix logarithm `L_T = logm(T)` of an `n x n` real quasi-triangular
+/// Schur factor `T` via Al-Mohy & Higham (2012) inverse scaling-and-squaring,
+/// adaptive `[8/8]` / `[16/16]` Gauss-Legendre partial-fraction Pade evaluation solved
+/// by `O(N^2)`-per-column quasi-triangular block back-substitution, and exact `1x1` / `2x2`
+/// diagonal + superdiagonal Parlett divided-difference refresh.
+priv fn mf_logm_quasi_tri(tv: [f64], n: u64) -> Vec<f64> fails { bml.core.Error } {
     let (starts, sizes) = mf_schur_blocks(tv, n)
     let nb = starts.len()
 
@@ -670,76 +942,184 @@ pub fn logm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
             if lam < 0.0 {
                 fail bml.core.Error.InvalidConfig { code: 2002 }
             }
+        } else {
+            let beta = tv[i * n + (i + 1)]
+            let gamma = tv[(i + 1) * n + i]
+            if -(beta * gamma) <= 0.0 {
+                fail bml.core.Error.InvalidConfig { code: 2002 }
+            }
         }
     }
 
-    // Inverse scaling: repeated quasi-triangular square roots until ||S - I||_1 <= 0.15
-    let s = tv.clone()
+    // Fast O(N^2) exact path when T is already block-diagonal (zero superdiagonal blocks,
+    // which holds for all symmetric, skew-symmetric, and normal Schur matrices!).
+    let has_superdiag = false
+    for p in 0..nb {
+        let ps = starts[p]
+        let pe = ps + sizes[p]
+        for i in ps..pe {
+            for j in pe..n {
+                if tv[i * n + j] != 0.0 {
+                    has_superdiag = true
+                }
+            }
+        }
+    }
+    if !has_superdiag {
+        let exact = std.Vec.filled<f64>(n * n, 0.0)
+        for p in 0..nb {
+            let i = starts[p]
+            if sizes[p] == 1 {
+                exact[i * n + i] = tv[i * n + i].ln()
+            } else {
+                let alpha = 0.5 * (tv[i * n + i] + tv[(i + 1) * n + (i + 1)])
+                let beta = tv[i * n + (i + 1)]
+                let gamma = tv[(i + 1) * n + i]
+                let mu = (-(beta * gamma)).sqrt()
+                let u = std.f64.hypot(alpha, mu).ln()
+                let v = std.f64.atan2(mu, alpha)
+                exact[i * n + i] = u
+                exact[i * n + (i + 1)] = v * beta / mu
+                exact[(i + 1) * n + i] = v * gamma / mu
+                exact[(i + 1) * n + (i + 1)] = u
+            }
+        }
+        return exact
+    }
+
+    // Al-Mohy & Higham (2012) Table 2.1 backward-error bounds theta_8 and theta_16
+    let theta_8: f64 = 0.3666532675959788
+    let theta_16: f64 = 0.7485977242539218
+
+    let s = tv.to_vec()
     let sqrts: u64 = 0
-    let theta = 0.15
-    while sqrts < 64 && mf_norm1_minus_eye(s, n) > theta {
-        s = mf_sqrtm_quasi_tri(s, n)?
+    while sqrts < 52 && !mf_spectrum_ready_for_pade(s.view_of(), starts.view_of(), sizes.view_of(), n, theta_8) {
+        s = mf_sqrtm_quasi_tri_mode(s.view_of(), n, false)?
         sqrts += 1
     }
 
-    // X = S - I
-    let x = std.Vec.filled<f64>(n * n, 0.0)
-    for i in 0..n {
-        for j in 0..n {
-            let idx = i * n + j
-            x[idx] = s[idx] - (if i == j { 1.0 } else { 0.0 })
+    // Refine with Al-Mohy & Higham ||X^2||_1^(1/2) / ||X^3||_1^(1/3) non-normal bound
+    let x = mf_build_x_minus_eye_exact_diag(tv, s.view_of(), starts.view_of(), sizes.view_of(), n, sqrts)
+    let x2 = std.Vec.filled<f64>(n * n, 0.0)
+    let x3 = std.Vec.filled<f64>(n * n, 0.0)
+    let extra_sqrts: u64 = 0
+    while sqrts < 52 && extra_sqrts < 12 {
+        mf_quasi_tri_mul(x.view_of(), x.view_of(), starts.view_of(), sizes.view_of(), n, mut x2.view_of_mut())
+        mf_quasi_tri_mul(x2.view_of(), x.view_of(), starts.view_of(), sizes.view_of(), n, mut x3.view_of_mut())
+        let d2 = mf_norm1_raw(x2.view_of(), n).sqrt()
+        let d3 = mf_norm1_raw(x3.view_of(), n).pow(1.0 / 3.0)
+        let alpha2 = if d2 > d3 { d2 } else { d3 }
+        let x_norm = mf_norm1_raw(x.view_of(), n)
+        if alpha2 <= theta_16 && x_norm <= theta_16 {
+            break
         }
+        s = mf_sqrtm_quasi_tri_mode(s.view_of(), n, false)?
+        sqrts += 1
+        extra_sqrts += 1
+        x = mf_build_x_minus_eye_exact_diag(tv, s.view_of(), starts.view_of(), sizes.view_of(), n, sqrts)
     }
 
-    // Exact [8/8] diagonal Pade approximant to log(I + X) via 8-point Gauss-Legendre on [0, 1]
-    let nodes: [f64; 8] = [
-        0.019855071751231912,
-        0.10166676129318664,
+    let use_deg8 = mf_norm1_raw(x.view_of(), n) <= theta_8
+
+    let nodes8: [f64; 8] = [
+        0.019855071751231884,
+        0.10166676129318663,
         0.2372337950418355,
         0.4082826787521751,
-        0.5917173212478248,
+        0.5917173212478249,
         0.7627662049581645,
         0.8983332387068134,
         0.9801449282487681,
     ]
-    let weights: [f64; 8] = [
-        0.05061426814518853,
-        0.11119051722668721,
-        0.15685332293894344,
-        0.18134189168918083,
-        0.18134189168918083,
-        0.15685332293894344,
-        0.11119051722668721,
-        0.05061426814518853,
+    let weights8: [f64; 8] = [
+        0.05061426814518813,
+        0.11119051722668723,
+        0.15685332293894364,
+        0.181341891689181,
+        0.181341891689181,
+        0.15685332293894364,
+        0.11119051722668723,
+        0.05061426814518813,
     ]
 
+    let nodes16: [f64; 16] = [
+        0.005299532504175034,
+        0.027712488463383712,
+        0.06718439880608413,
+        0.12229779582249848,
+        0.19106187779867812,
+        0.2709916111713863,
+        0.35919822461037054,
+        0.45249374508118127,
+        0.5475062549188187,
+        0.6408017753896295,
+        0.7290083888286137,
+        0.8089381222013219,
+        0.8777022041775015,
+        0.9328156011939159,
+        0.9722875115366163,
+        0.994700467495825,
+    ]
+    let weights16: [f64; 16] = [
+        0.013576229705877047,
+        0.031126761969323946,
+        0.04757925584124639,
+        0.062314485627766936,
+        0.07479799440828837,
+        0.08457825969750127,
+        0.09130170752246179,
+        0.09472530522753425,
+        0.09472530522753425,
+        0.09130170752246179,
+        0.08457825969750127,
+        0.07479799440828837,
+        0.062314485627766936,
+        0.04757925584124639,
+        0.031126761969323946,
+        0.013576229705877047,
+    ]
+
+    let y_col = std.Vec.filled<f64>(n * n, 0.0)
+    let acc_col = std.Vec.filled<f64>(n * n, 0.0)
+    if use_deg8 {
+        for q in 0..8 {
+            mf_accum_quasi_tri_pade_term(
+                x.view_of(),
+                starts.view_of(),
+                sizes.view_of(),
+                n,
+                nodes8[q],
+                weights8[q],
+                mut y_col.view_of_mut(),
+                mut acc_col.view_of_mut(),
+            )?
+        }
+    } else {
+        for q in 0..16 {
+            mf_accum_quasi_tri_pade_term(
+                x.view_of(),
+                starts.view_of(),
+                sizes.view_of(),
+                n,
+                nodes16[q],
+                weights16[q],
+                mut y_col.view_of_mut(),
+                mut acc_col.view_of_mut(),
+            )?
+        }
+    }
+
+    // Transpose column-major `acc_col` into row-major `acc` while scaling by 2^sqrts
+    let scale = (1u64 << sqrts).to_f64()
     let acc = std.Vec.filled<f64>(n * n, 0.0)
-    for q in 0..8 {
-        let tj = nodes[q]
-        let wj = weights[q]
-        let denom = std.Vec.filled<f64>(n * n, 0.0)
+    for j in 0..n {
+        let col_base = j * n
         for i in 0..n {
-            for j in 0..n {
-                let idx = i * n + j
-                denom[idx] = (if i == j { 1.0 } else { 0.0 }) + tj * x[idx]
-            }
-        }
-        let yj = solve_core_slices(denom.view_of(), x.view_of(), n, n)?
-        for idx in 0..(n * n) {
-            acc[idx] = acc[idx] + wj * yj[idx]
+            acc[i * n + j] = acc_col[col_base + i] * scale
         }
     }
 
-    // Rescale by 2^sqrts
-    let scale: f64 = 1.0
-    for _ in 0..sqrts {
-        scale *= 2.0
-    }
-    for idx in 0..(n * n) {
-        acc[idx] = acc[idx] * scale
-    }
-
-    // Refresh exact diagonal blocks directly from original Schur factor T
+    // Refresh exact 1x1 and 2x2 diagonal blocks directly from original Schur factor T
     for p in 0..nb {
         let i = starts[p]
         if sizes[p] == 1 {
@@ -758,6 +1138,43 @@ pub fn logm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
         }
     }
 
+    // Refresh exact (1x1, 1x1) adjacent first-superdiagonal entries via Parlett / atanh formula
+    if nb >= 2 {
+        for p in 0..(nb - 1) {
+            if sizes[p] == 1 && sizes[p + 1] == 1 {
+                let i = starts[p]
+                let j = starts[p + 1]
+                let l1 = tv[i * n + i]
+                let l2 = tv[j * n + j]
+                let t12 = tv[i * n + j]
+                acc[i * n + j] = t12 * mf_log_divided_diff(l1, l2)
+            }
+        }
+    }
+
+    acc
+}
+
+/// Principal real matrix logarithm `L = logm(A)` satisfying `expm(L) = A`, computed via
+/// real Schur decomposition, Al-Mohy & Higham (2012) inverse scaling-and-squaring with
+/// unclamped quasi-triangular square roots and cancellation-free diagonal `expm1` updates,
+/// and `O(N^2)`-per-column quasi-triangular Gauss-Legendre Pade back-substitution with
+/// exact `1x1`/`2x2` diagonal and superdiagonal divided-difference refresh.
+/// Fails `InvalidShape` for non-square `a`, `EmptyInput` for `0 x 0`, `NonFinite` for
+/// non-finite entries, `Singular` for a zero eigenvalue, and `InvalidConfig { code: 2002 }`
+/// when `a` has a negative real eigenvalue (where no real principal logarithm exists).
+pub fn logm(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    let (tv, zv) = mf_schur_core(av, n)?
+    let acc = mf_logm_quasi_tri(tv, n)?
     let z = bml.array.Array.from_vec_f64(n, n, move zv)?
     let lt = bml.array.Array.from_vec_f64(n, n, move acc)?
     let zl = z.matmul(lt)?

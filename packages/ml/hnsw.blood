@@ -1,0 +1,809 @@
+namespace bml.ml
+
+// Zero-alloc Hierarchical Navigable Small World (HNSW) approximate nearest
+// neighbor index (Malkov & Yashunin 2018):
+// - Pre-sampled deterministic SplitMix64 exponential level distribution
+// - Flat contiguous neighbor pools across layer 0 (capacity 2 * M) and upper
+//   layers 1..=max_level (capacity M), with zero nested Vec<Vec<u64>>
+// - Reusable preallocated HnswScratch (generation-stamped visited array, flat
+//   binary min/max heaps, and Algorithm 4 heuristic neighbor-pruning buffers)
+// - Strictly zero @overflow(wrap)
+
+/// HNSW index builder configuration.
+@derive(Copy)
+pub struct Hnsw {
+    pub m: u64 = 16
+    pub ef_construction: u64 = 100
+    pub ef_search: u64 = 64
+    pub seed: u64 = 42
+}
+
+/// Reusable preallocated workspace for zero-allocation HNSW beam searches.
+pub struct HnswScratch {
+    priv visited_stamp: Vec<u32>
+    priv cur_stamp: u32
+    priv cand_id: Vec<u64>
+    priv cand_dist: Vec<f64>
+    priv top_id: Vec<u64>
+    priv top_dist: Vec<f64>
+    priv sel_id: Vec<u64>
+    priv sel_dist: Vec<f64>
+    priv chosen_id: Vec<u64>
+    priv chosen_dist: Vec<f64>
+    priv discard_id: Vec<u64>
+    priv discard_dist: Vec<f64>
+}
+
+/// Fitted multi-layer HNSW index over Euclidean (L2) metric.
+pub struct HnswIndex {
+    priv data: Vec<f64>
+    priv n_samples: u64
+    priv n_features_v: u64
+    priv m_v: u64
+    priv m0_v: u64
+    priv ef_search_v: u64
+    priv node_levels: Vec<u64>
+    priv layer0_neighbors: Vec<u64>
+    priv layer0_counts: Vec<u64>
+    priv upper_base: Vec<u64>
+    priv upper_neighbors: Vec<u64>
+    priv upper_counts: Vec<u64>
+    priv entry_point: u64
+    priv max_level_v: u64
+}
+
+/// Batch k-NN query result from `HnswIndex.query` / `HnswIndex.query_ef`.
+pub struct HnswQueryResult {
+    pub indices: Vec<Vec<u64>>
+    pub distances: bml.array.Array
+}
+
+@inline(always)
+priv fn hnsw_pair_less(d_a: f64, id_a: u64, d_b: f64, id_b: u64) -> bool {
+    d_a < d_b || (d_a == d_b && id_a < id_b)
+}
+
+@inline(always)
+priv fn hnsw_pair_greater(d_a: f64, id_a: u64, d_b: f64, id_b: u64) -> bool {
+    d_a > d_b || (d_a == d_b && id_a > id_b)
+}
+
+priv fn hnsw_min_heap_push(
+    mut ids: [u64],
+    mut dists: [f64],
+    len: u64,
+    id: u64,
+    dist: f64,
+) -> u64 {
+    ids[len] = id
+    dists[len] = dist
+    let cur = len
+    while cur > 0 {
+        let parent = (cur - 1) / 2
+        if hnsw_pair_less(dists[cur], ids[cur], dists[parent], ids[parent]) {
+            let ti = ids[cur]
+            let td = dists[cur]
+            ids[cur] = ids[parent]
+            dists[cur] = dists[parent]
+            ids[parent] = ti
+            dists[parent] = td
+            cur = parent
+        } else {
+            break
+        }
+    }
+    len + 1
+}
+
+priv fn hnsw_min_heap_pop(
+    mut ids: [u64],
+    mut dists: [f64],
+    len: u64,
+) -> (u64, f64, u64) {
+    let out_id = ids[0]
+    let out_dist = dists[0]
+    let new_len = len - 1
+    if new_len > 0 {
+        ids[0] = ids[new_len]
+        dists[0] = dists[new_len]
+        let cur: u64 = 0
+        loop {
+            let left = cur * 2 + 1
+            if left >= new_len {
+                break
+            }
+            let right = left + 1
+            let best = if right < new_len && hnsw_pair_less(dists[right], ids[right], dists[left], ids[left]) {
+                right
+            } else {
+                left
+            }
+            if hnsw_pair_less(dists[best], ids[best], dists[cur], ids[cur]) {
+                let ti = ids[cur]
+                let td = dists[cur]
+                ids[cur] = ids[best]
+                dists[cur] = dists[best]
+                ids[best] = ti
+                dists[best] = td
+                cur = best
+            } else {
+                break
+            }
+        }
+    }
+    (out_id, out_dist, new_len)
+}
+
+priv fn hnsw_max_heap_push(
+    mut ids: [u64],
+    mut dists: [f64],
+    len: u64,
+    id: u64,
+    dist: f64,
+) -> u64 {
+    ids[len] = id
+    dists[len] = dist
+    let cur = len
+    while cur > 0 {
+        let parent = (cur - 1) / 2
+        if hnsw_pair_greater(dists[cur], ids[cur], dists[parent], ids[parent]) {
+            let ti = ids[cur]
+            let td = dists[cur]
+            ids[cur] = ids[parent]
+            dists[cur] = dists[parent]
+            ids[parent] = ti
+            dists[parent] = td
+            cur = parent
+        } else {
+            break
+        }
+    }
+    len + 1
+}
+
+priv fn hnsw_max_heap_replace_root(
+    mut ids: [u64],
+    mut dists: [f64],
+    len: u64,
+    id: u64,
+    dist: f64,
+) {
+    ids[0] = id
+    dists[0] = dist
+    let cur: u64 = 0
+    loop {
+        let left = cur * 2 + 1
+        if left >= len {
+            break
+        }
+        let right = left + 1
+        let worst = if right < len && hnsw_pair_greater(dists[right], ids[right], dists[left], ids[left]) {
+            right
+        } else {
+            left
+        }
+        if hnsw_pair_greater(dists[worst], ids[worst], dists[cur], ids[cur]) {
+            let ti = ids[cur]
+            let td = dists[cur]
+            ids[cur] = ids[worst]
+            dists[cur] = dists[worst]
+            ids[worst] = ti
+            dists[worst] = td
+            cur = worst
+        } else {
+            break
+        }
+    }
+}
+
+priv fn hnsw_next_stamp(mut scratch: HnswScratch) -> u32 {
+    if scratch.cur_stamp >= 0xFFFF_FFFEu32 {
+        let vm = scratch.visited_stamp.view_of_mut()
+        for i in 0..vm.len() {
+            vm[i] = 0u32
+        }
+        scratch.cur_stamp = 1u32
+    } else {
+        scratch.cur_stamp += 1u32
+    }
+    scratch.cur_stamp
+}
+
+priv fn hnsw_sort_pairs_asc(mut ids: [u64], mut dists: [f64], count: u64) {
+    let i: u64 = 1
+    while i < count {
+        let key_id = ids[i]
+        let key_dist = dists[i]
+        let j = i
+        while j > 0 && hnsw_pair_less(key_dist, key_id, dists[j - 1], ids[j - 1]) {
+            ids[j] = ids[j - 1]
+            dists[j] = dists[j - 1]
+            j -= 1
+        }
+        ids[j] = key_id
+        dists[j] = key_dist
+        i += 1
+    }
+}
+
+/// Greedy steepest-descent search on a single upper layer (`lc >= 1`).
+priv fn hnsw_greedy_upper(
+    data: [f64],
+    p: u64,
+    m: u64,
+    upper_base: [u64],
+    upper_neighbors: [u64],
+    upper_counts: [u64],
+    query: [f64],
+    q_off: u64,
+    start_id: u64,
+    start_dist: f64,
+    lc: u64,
+) -> (u64, f64) {
+    let cur_id = start_id
+    let cur_dist = start_dist
+    loop {
+        let slot = upper_base[cur_id] + (lc - 1)
+        let deg = upper_counts[slot]
+        let base = slot * m
+        let improved = false
+        let e: u64 = 0
+        while e < deg {
+            let nb = upper_neighbors[base + e]
+            let d = bml.array.sq_dist_f64_offset(query, q_off, data, nb * p, p)
+            if hnsw_pair_less(d, nb, cur_dist, cur_id) {
+                cur_id = nb
+                cur_dist = d
+                improved = true
+            }
+            e += 1
+        }
+        if !improved {
+            break
+        }
+    }
+    (cur_id, cur_dist)
+}
+
+/// Algorithm 2 (`SEARCH-LAYER`): zero-allocation beam search of width `ef`
+/// writing discovered candidates into `scratch.top_id[0..top_len]` and
+/// `scratch.top_dist[0..top_len]`.
+priv fn hnsw_search_layer(
+    data: [f64],
+    p: u64,
+    m: u64,
+    m0: u64,
+    layer0_neighbors: [u64],
+    layer0_counts: [u64],
+    upper_base: [u64],
+    upper_neighbors: [u64],
+    upper_counts: [u64],
+    query: [f64],
+    q_off: u64,
+    ep_id: u64,
+    lc: u64,
+    ef: u64,
+    mut scratch: HnswScratch,
+) -> u64 {
+    let stamp = hnsw_next_stamp(mut scratch)
+    let visited = scratch.visited_stamp.view_of_mut()
+    let cand_id = scratch.cand_id.view_of_mut()
+    let cand_dist = scratch.cand_dist.view_of_mut()
+    let top_id = scratch.top_id.view_of_mut()
+    let top_dist = scratch.top_dist.view_of_mut()
+
+    visited[ep_id] = stamp
+    let ep_dist = bml.array.sq_dist_f64_offset(query, q_off, data, ep_id * p, p)
+    let cand_len = hnsw_min_heap_push(mut cand_id, mut cand_dist, 0, ep_id, ep_dist)
+    let top_len = hnsw_max_heap_push(mut top_id, mut top_dist, 0, ep_id, ep_dist)
+
+    while cand_len > 0 {
+        let (c_id, c_dist, next_cand_len) = hnsw_min_heap_pop(mut cand_id, mut cand_dist, cand_len)
+        cand_len = next_cand_len
+        if top_len >= ef && c_dist > top_dist[0] {
+            break
+        }
+        if lc == 0 {
+            let deg = layer0_counts[c_id]
+            let base = c_id * m0
+            let e: u64 = 0
+            while e < deg {
+                let nb = layer0_neighbors[base + e]
+                if visited[nb] != stamp {
+                    visited[nb] = stamp
+                    let d = bml.array.sq_dist_f64_offset(query, q_off, data, nb * p, p)
+                    if top_len < ef || hnsw_pair_less(d, nb, top_dist[0], top_id[0]) {
+                        cand_len = hnsw_min_heap_push(mut cand_id, mut cand_dist, cand_len, nb, d)
+                        if top_len < ef {
+                            top_len = hnsw_max_heap_push(mut top_id, mut top_dist, top_len, nb, d)
+                        } else {
+                            hnsw_max_heap_replace_root(mut top_id, mut top_dist, top_len, nb, d)
+                        }
+                    }
+                }
+                e += 1
+            }
+        } else {
+            let slot = upper_base[c_id] + (lc - 1)
+            let deg = upper_counts[slot]
+            let base = slot * m
+            let e: u64 = 0
+            while e < deg {
+                let nb = upper_neighbors[base + e]
+                if visited[nb] != stamp {
+                    visited[nb] = stamp
+                    let d = bml.array.sq_dist_f64_offset(query, q_off, data, nb * p, p)
+                    if top_len < ef || hnsw_pair_less(d, nb, top_dist[0], top_id[0]) {
+                        cand_len = hnsw_min_heap_push(mut cand_id, mut cand_dist, cand_len, nb, d)
+                        if top_len < ef {
+                            top_len = hnsw_max_heap_push(mut top_id, mut top_dist, top_len, nb, d)
+                        } else {
+                            hnsw_max_heap_replace_root(mut top_id, mut top_dist, top_len, nb, d)
+                        }
+                    }
+                }
+                e += 1
+            }
+        }
+    }
+    top_len
+}
+
+/// Algorithm 4 (`SELECT-NEIGHBORS-HEURISTIC` with `keepPrunedConnections = true`):
+/// selects up to `max_m` diverse neighbors from `scratch.sel_id[0..cand_count]`
+/// into `scratch.chosen_id[0..chosen_len]`.
+priv fn hnsw_select_neighbors_heuristic(
+    data: [f64],
+    p: u64,
+    cand_count: u64,
+    max_m: u64,
+    mut scratch: HnswScratch,
+) -> u64 {
+    let sel_id = scratch.sel_id.view_of_mut()
+    let sel_dist = scratch.sel_dist.view_of_mut()
+    let chosen_id = scratch.chosen_id.view_of_mut()
+    let chosen_dist = scratch.chosen_dist.view_of_mut()
+    let discard_id = scratch.discard_id.view_of_mut()
+    let discard_dist = scratch.discard_dist.view_of_mut()
+
+    hnsw_sort_pairs_asc(mut sel_id, mut sel_dist, cand_count)
+
+    let chosen_len: u64 = 0
+    let discard_len: u64 = 0
+    let i: u64 = 0
+    while i < cand_count && chosen_len < max_m {
+        let u_id = sel_id[i]
+        let u_dist = sel_dist[i]
+        let diverse = true
+        let j: u64 = 0
+        while j < chosen_len {
+            let v_id = chosen_id[j]
+            let d_uv = bml.array.sq_dist_f64_offset(data, u_id * p, data, v_id * p, p)
+            if d_uv < u_dist {
+                diverse = false
+                break
+            }
+            j += 1
+        }
+        if diverse {
+            chosen_id[chosen_len] = u_id
+            chosen_dist[chosen_len] = u_dist
+            chosen_len += 1
+        } else {
+            discard_id[discard_len] = u_id
+            discard_dist[discard_len] = u_dist
+            discard_len += 1
+        }
+        i += 1
+    }
+
+    let d_idx: u64 = 0
+    while chosen_len < max_m && d_idx < discard_len {
+        chosen_id[chosen_len] = discard_id[d_idx]
+        chosen_dist[chosen_len] = discard_dist[d_idx]
+        chosen_len += 1
+        d_idx += 1
+    }
+    chosen_len
+}
+
+priv fn hnsw_make_scratch(n: u64, m0: u64) -> HnswScratch {
+    let cap_n = if n > 0 { n } else { 1 }
+    let cap_m = m0 + 2
+    HnswScratch {
+        visited_stamp: std.Vec.filled<u32>(cap_n, 0u32)
+        cur_stamp: 0u32
+        cand_id: std.Vec.filled<u64>(cap_n, 0)
+        cand_dist: std.Vec.filled<f64>(cap_n, 0.0)
+        top_id: std.Vec.filled<u64>(cap_n, 0)
+        top_dist: std.Vec.filled<f64>(cap_n, 0.0)
+        sel_id: std.Vec.filled<u64>(cap_n, 0)
+        sel_dist: std.Vec.filled<f64>(cap_n, 0.0)
+        chosen_id: std.Vec.filled<u64>(cap_m, 0)
+        chosen_dist: std.Vec.filled<f64>(cap_m, 0.0)
+        discard_id: std.Vec.filled<u64>(cap_n, 0)
+        discard_dist: std.Vec.filled<f64>(cap_n, 0.0)
+    }
+}
+
+/// Build a multi-layer HNSW index over row-major design matrix `data` (`n x p`).
+pub fn Hnsw.fit(config: Hnsw, data: bml.array.Array) -> HnswIndex fails { bml.core.Error } {
+    validate_design_matrix(data)?
+    if config.m < 2 || config.m > 256 {
+        fail bml.core.Error.InvalidConfig { code: 80 }
+    }
+    if config.ef_construction == 0 {
+        fail bml.core.Error.InvalidConfig { code: 81 }
+    }
+    if config.ef_search == 0 {
+        fail bml.core.Error.InvalidConfig { code: 82 }
+    }
+    let n = data.rows()
+    let p = data.cols()
+    let m = config.m
+    let m0 = m * 2
+    let ef_c = if config.ef_construction > m0 { config.ef_construction } else { m0 }
+    let ef_c_cap = if ef_c < n { ef_c } else { n }
+
+    let data_vec = data.to_f64_vec()
+    let xs = data_vec.view_of()
+
+    // Pre-sample all node levels deterministically via SplitMix64 so all
+    // multi-layer neighbor pools are preallocated in one contiguous block.
+    let rng = bml.core.SplitMix64.new(config.seed)
+    let inv_ln_m = 1.0 / m.to_f64().ln()
+    let node_levels = std.Vec.with_capacity<u64>(n)
+    let upper_base = std.Vec.with_capacity<u64>(n + 1)
+    upper_base.push(0)
+    let total_upper_slots: u64 = 0
+    for _ in 0..n {
+        let u_raw = rng.next_f64()
+        let u = if u_raw < 1.0e-15 { 1.0e-15 } else { u_raw }
+        let lvl_raw = (-u.ln() * inv_ln_m).floor().to_u64()
+        let lvl = if lvl_raw > 31 { 31 } else { lvl_raw }
+        node_levels.push(lvl)
+        total_upper_slots += lvl
+        upper_base.push(total_upper_slots)
+    }
+
+    let layer0_neighbors = std.Vec.filled<u64>(n * m0, 0)
+    let layer0_counts = std.Vec.filled<u64>(n, 0)
+    let upper_neighbors = std.Vec.filled<u64>(total_upper_slots * m, 0)
+    let upper_counts = std.Vec.filled<u64>(total_upper_slots, 0)
+
+    let scratch = hnsw_make_scratch(n, m0)
+    let entry_point: u64 = 0
+    let cur_max_level: u64 = node_levels[0]
+
+    let new_id: u64 = 1
+    while new_id < n {
+        let node_lvl = node_levels[new_id]
+        let q_off = new_id * p
+        let cur_ep = entry_point
+        let cur_dist = bml.array.sq_dist_f64_offset(xs, q_off, xs, cur_ep * p, p)
+
+        // Phase 1: greedy descent above `node_lvl`.
+        if cur_max_level > node_lvl {
+            let lc = cur_max_level
+            while lc > node_lvl {
+                let (next_ep, next_dist) = hnsw_greedy_upper(
+                    xs,
+                    p,
+                    m,
+                    upper_base.view_of(),
+                    upper_neighbors.view_of(),
+                    upper_counts.view_of(),
+                    xs,
+                    q_off,
+                    cur_ep,
+                    cur_dist,
+                    lc,
+                )
+                cur_ep = next_ep
+                cur_dist = next_dist
+                lc -= 1
+            }
+        }
+
+        // Phase 2: beam search + bidirectional heuristic connection on layers min(cur_max_level, node_lvl)..=0.
+        let top_connect = if cur_max_level < node_lvl { cur_max_level } else { node_lvl }
+        let lc_iter = top_connect + 1
+        while lc_iter > 0 {
+            let lc = lc_iter - 1
+            let top_len = hnsw_search_layer(
+                xs,
+                p,
+                m,
+                m0,
+                layer0_neighbors.view_of(),
+                layer0_counts.view_of(),
+                upper_base.view_of(),
+                upper_neighbors.view_of(),
+                upper_counts.view_of(),
+                xs,
+                q_off,
+                cur_ep,
+                lc,
+                ef_c_cap,
+                mut scratch,
+            )
+
+            // Closest candidate in `top` becomes entry point for `lc - 1` and seeds `sel`.
+            let best_ep = scratch.top_id[0]
+            let best_ep_dist = scratch.top_dist[0]
+            let cand_count: u64 = 0
+            for t in 0..top_len {
+                let tid = scratch.top_id[t]
+                let td = scratch.top_dist[t]
+                if hnsw_pair_less(td, tid, best_ep_dist, best_ep) {
+                    best_ep = tid
+                    best_ep_dist = td
+                }
+                if tid != new_id {
+                    scratch.sel_id[cand_count] = tid
+                    scratch.sel_dist[cand_count] = td
+                    cand_count += 1
+                }
+            }
+            cur_ep = best_ep
+
+            let max_m = if lc == 0 { m0 } else { m }
+            let chosen_len = hnsw_select_neighbors_heuristic(xs, p, cand_count, max_m, mut scratch)
+
+            if lc == 0 {
+                let new_base = new_id * m0
+                let l0n = layer0_neighbors.view_of_mut()
+                let l0c = layer0_counts.view_of_mut()
+                for e in 0..chosen_len {
+                    l0n[new_base + e] = scratch.chosen_id[e]
+                }
+                l0c[new_id] = chosen_len
+
+                for e in 0..chosen_len {
+                    let nb = l0n[new_base + e]
+                    let nb_base = nb * m0
+                    let nb_deg = l0c[nb]
+                    if nb_deg < m0 {
+                        l0n[nb_base + nb_deg] = new_id
+                        l0c[nb] = nb_deg + 1
+                    } else {
+                        for j in 0..m0 {
+                            let existing = l0n[nb_base + j]
+                            scratch.sel_id[j] = existing
+                            scratch.sel_dist[j] = bml.array.sq_dist_f64_offset(xs, nb * p, xs, existing * p, p)
+                        }
+                        scratch.sel_id[m0] = new_id
+                        scratch.sel_dist[m0] = bml.array.sq_dist_f64_offset(xs, nb * p, xs, q_off, p)
+                        let pruned_len = hnsw_select_neighbors_heuristic(xs, p, m0 + 1, m0, mut scratch)
+                        for j in 0..pruned_len {
+                            l0n[nb_base + j] = scratch.chosen_id[j]
+                        }
+                        l0c[nb] = pruned_len
+                    }
+                }
+            } else {
+                let new_slot = upper_base[new_id] + (lc - 1)
+                let new_base = new_slot * m
+                let un = upper_neighbors.view_of_mut()
+                let uc = upper_counts.view_of_mut()
+                for e in 0..chosen_len {
+                    un[new_base + e] = scratch.chosen_id[e]
+                }
+                uc[new_slot] = chosen_len
+
+                for e in 0..chosen_len {
+                    let nb = un[new_base + e]
+                    let nb_slot = upper_base[nb] + (lc - 1)
+                    let nb_base = nb_slot * m
+                    let nb_deg = uc[nb_slot]
+                    if nb_deg < m {
+                        un[nb_base + nb_deg] = new_id
+                        uc[nb_slot] = nb_deg + 1
+                    } else {
+                        for j in 0..m {
+                            let existing = un[nb_base + j]
+                            scratch.sel_id[j] = existing
+                            scratch.sel_dist[j] = bml.array.sq_dist_f64_offset(xs, nb * p, xs, existing * p, p)
+                        }
+                        scratch.sel_id[m] = new_id
+                        scratch.sel_dist[m] = bml.array.sq_dist_f64_offset(xs, nb * p, xs, q_off, p)
+                        let pruned_len = hnsw_select_neighbors_heuristic(xs, p, m + 1, m, mut scratch)
+                        for j in 0..pruned_len {
+                            un[nb_base + j] = scratch.chosen_id[j]
+                        }
+                        uc[nb_slot] = pruned_len
+                    }
+                }
+            }
+            lc_iter -= 1
+        }
+
+        if node_lvl > cur_max_level {
+            entry_point = new_id
+            cur_max_level = node_lvl
+        }
+        new_id += 1
+    }
+
+    HnswIndex {
+        data: move data_vec
+        n_samples: n
+        n_features_v: p
+        m_v: m
+        m0_v: m0
+        ef_search_v: config.ef_search
+        node_levels
+        layer0_neighbors
+        layer0_counts
+        upper_base
+        upper_neighbors
+        upper_counts
+        entry_point
+        max_level_v: cur_max_level
+    }
+}
+
+pub fn HnswIndex.len(idx: HnswIndex) -> u64 { idx.n_samples }
+pub fn HnswIndex.n_features(idx: HnswIndex) -> u64 { idx.n_features_v }
+pub fn HnswIndex.max_level(idx: HnswIndex) -> u64 { idx.max_level_v }
+pub fn HnswIndex.m(idx: HnswIndex) -> u64 { idx.m_v }
+pub fn HnswIndex.ef_search(idx: HnswIndex) -> u64 { idx.ef_search_v }
+
+/// Allocate a reusable `HnswScratch` sized for zero-allocation queries against `idx`.
+pub fn HnswIndex.new_scratch(idx: HnswIndex) -> HnswScratch {
+    hnsw_make_scratch(idx.n_samples, idx.m0_v)
+}
+
+priv fn hnsw_query_row_core(
+    idx: HnswIndex,
+    query_slice: [f64],
+    q_off: u64,
+    k: u64,
+    ef: u64,
+    mut scratch: HnswScratch,
+    mut out_indices: [u64],
+    mut out_distances: [f64],
+) {
+    let xs = idx.data.view_of()
+    let p = idx.n_features_v
+    let cur_ep = idx.entry_point
+    let cur_dist = bml.array.sq_dist_f64_offset(query_slice, q_off, xs, cur_ep * p, p)
+
+    let lc = idx.max_level_v
+    while lc > 0 {
+        let (next_ep, next_dist) = hnsw_greedy_upper(
+            xs,
+            p,
+            idx.m_v,
+            idx.upper_base.view_of(),
+            idx.upper_neighbors.view_of(),
+            idx.upper_counts.view_of(),
+            query_slice,
+            q_off,
+            cur_ep,
+            cur_dist,
+            lc,
+        )
+        cur_ep = next_ep
+        cur_dist = next_dist
+        lc -= 1
+    }
+
+    let eff = if ef > k { ef } else { k }
+    let eff_cap = if eff < idx.n_samples { eff } else { idx.n_samples }
+    let top_len = hnsw_search_layer(
+        xs,
+        p,
+        idx.m_v,
+        idx.m0_v,
+        idx.layer0_neighbors.view_of(),
+        idx.layer0_counts.view_of(),
+        idx.upper_base.view_of(),
+        idx.upper_neighbors.view_of(),
+        idx.upper_counts.view_of(),
+        query_slice,
+        q_off,
+        cur_ep,
+        0,
+        eff_cap,
+        mut scratch,
+    )
+
+    let sel_id = scratch.sel_id.view_of_mut()
+    let sel_dist = scratch.sel_dist.view_of_mut()
+    for t in 0..top_len {
+        sel_id[t] = scratch.top_id[t]
+        sel_dist[t] = scratch.top_dist[t]
+    }
+    hnsw_sort_pairs_asc(mut sel_id, mut sel_dist, top_len)
+    for j in 0..k {
+        out_indices[j] = sel_id[j]
+        let d2 = sel_dist[j]
+        out_distances[j] = if d2 > 0.0 { d2.sqrt() } else { 0.0 }
+    }
+}
+
+/// Zero-allocation single-row k-NN query writing sorted neighbor indices and
+/// Euclidean distances into caller-owned slices `out_indices[0..k]` and
+/// `out_distances[0..k]`.
+pub fn HnswIndex.query_one_into(
+    idx: HnswIndex,
+    query_row: [f64],
+    k: u64,
+    ef: u64,
+    mut scratch: HnswScratch,
+    mut out_indices: [u64],
+    mut out_distances: [f64],
+) -> () fails { bml.core.Error } {
+    if query_row.len() != idx.n_features_v {
+        fail bml.core.Error.DimensionMismatch { lhs: query_row.len(), rhs: idx.n_features_v }
+    }
+    if k == 0 || k > idx.n_samples || ef == 0 {
+        fail bml.core.Error.InvalidConfig { code: 83 }
+    }
+    if out_indices.len() < k || out_distances.len() < k {
+        fail bml.core.Error.DimensionMismatch { lhs: out_indices.len(), rhs: k }
+    }
+    if scratch.visited_stamp.len() < idx.n_samples {
+        fail bml.core.Error.InvalidConfig { code: 84 }
+    }
+    for j in 0..query_row.len() {
+        if !query_row[j].is_finite() {
+            fail bml.core.Error.NonFinite { index: j }
+        }
+    }
+    hnsw_query_row_core(idx, query_row, 0, k, ef, mut scratch, mut out_indices, mut out_distances)
+}
+
+/// Query top-`k` approximate nearest neighbors for each row of `queries` with explicit beam width `ef`.
+pub fn HnswIndex.query_ef(
+    idx: HnswIndex,
+    queries: bml.array.Array,
+    k: u64,
+    ef: u64,
+) -> HnswQueryResult fails { bml.core.Error } {
+    s4_check_predict_x(queries, idx.n_features_v)?
+    if k == 0 || k > idx.n_samples || ef == 0 {
+        fail bml.core.Error.InvalidConfig { code: 83 }
+    }
+    let n_q = queries.rows()
+    let p = idx.n_features_v
+    let q_owned = if queries.dtype() == .F64 { [] } else { queries.to_f64_vec() }
+    let qv = match queries.as_f64_slice() {
+        .Some(s) => s,
+        .None => q_owned.view_of(),
+    }
+    let scratch = idx.new_scratch()
+    let all_indices = std.Vec.with_capacity<Vec<u64>>(n_q)
+    let all_dists = std.Vec.filled<f64>(n_q * k, 0.0)
+    let dm = all_dists.view_of_mut()
+    for qi in 0..n_q {
+        let row_idx = std.Vec.filled<u64>(k, 0)
+        let d_lo = qi * k
+        let d_hi = d_lo + k
+        hnsw_query_row_core(
+            idx,
+            qv,
+            qi * p,
+            k,
+            ef,
+            mut scratch,
+            mut row_idx.view_of_mut(),
+            mut dm[d_lo..d_hi],
+        )
+        all_indices.push(move row_idx)
+    }
+    HnswQueryResult {
+        indices: move all_indices
+        distances: bml.array.Array.from_vec_f64(n_q, k, move all_dists)?
+    }
+}
+
+/// Query top-`k` approximate nearest neighbors using the index's configured `ef_search`.
+pub fn HnswIndex.query(
+    idx: HnswIndex,
+    queries: bml.array.Array,
+    k: u64,
+) -> HnswQueryResult fails { bml.core.Error } {
+    idx.query_ef(queries, k, idx.ef_search_v)?
+}

@@ -866,8 +866,8 @@ priv fn tsne_step_update_and_center(
     for k in 0..(n * d) {
         let gk = grad[k]
         let vk = vel[k]
-        let same_sign = (gk > 0.0 && vk > 0.0) || (gk < 0.0 && vk < 0.0)
-        let ng = if same_sign { gains[k] * 0.8 } else { gains[k] + 0.2 }
+        let inc = vk * gk < 0.0
+        let ng = if inc { gains[k] + 0.2 } else { gains[k] * 0.8 }
         let clamped_g = if ng < 0.01 { 0.01 } else { ng }
         gains[k] = clamped_g
         let nv = momentum * vk - learning_rate * clamped_g * gk
@@ -912,6 +912,14 @@ priv fn tsne_fit_barnes_hut_2d(
     let theta2 = model.angle * model.angle
 
     for iter in 0..model.max_iter {
+        if iter == model.early_exaggeration_iter {
+            let vm = vel.view_of_mut()
+            let gm_reset = gains.view_of_mut()
+            for k in 0..(n * 2) {
+                vm[k] = 0.0
+                gm_reset[k] = 1.0
+            }
+        }
         let exag = if iter < model.early_exaggeration_iter { model.early_exaggeration } else { 1.0 }
         let momentum = if iter < model.early_exaggeration_iter { 0.5 } else { 0.8 }
 
@@ -1052,6 +1060,14 @@ pub fn TSNE.fit(model: TSNE, x: bml.array.Array) -> FittedTsne fails { bml.core.
     let col_means = std.Vec.filled<f64>(d, 0.0)
 
     for iter in 0..model.max_iter {
+        if iter == model.early_exaggeration_iter {
+            let vm = vel.view_of_mut()
+            let gm_reset = gains.view_of_mut()
+            for k in 0..(n * d) {
+                vm[k] = 0.0
+                gm_reset[k] = 1.0
+            }
+        }
         let _ = tsne_compute_q_and_kl(y.view_of(), p_sym.view_of(), n, d, mut w_inv.view_of_mut(), mut q_mat.view_of_mut())
         let exag = if iter < model.early_exaggeration_iter { model.early_exaggeration } else { 1.0 }
         let momentum = if iter < model.early_exaggeration_iter { 0.5 } else { 0.8 }

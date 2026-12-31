@@ -1,21 +1,285 @@
 namespace bml.linalg
 
-/// Symmetric eigendecomposition A = V diag(values) V^T.
+/// Symmetric eigendecomposition `A = V diag(values) V^T`.
 /// `values` are sorted ascending and columns of `vectors` are orthonormal eigenvectors.
 pub struct Eigen {
     pub values: bml.array.Vector
     pub vectors: bml.array.Array
 }
 
-/// Symmetric eigendecomposition by cyclic Jacobi rotations in f64.
-/// `a` must be square and symmetric within SYMMETRY_TOL * max_abs(A) (1e-10
-/// relative), otherwise fails InvalidConfig { code: NOT_SYMMETRIC }. Also fails
-/// InvalidShape for non-square input, EmptyInput for 0 x 0, NonFinite for
-/// non-finite entries, and NoConvergence { iterations: 100 } if 100 sweeps do
-/// not reduce the largest off-diagonal magnitude to 1e-15 * max_abs(A).
-/// Returns Eigen { values, vectors } with values ascending; column j of
-/// `vectors` is the unit eigenvector for values[j], and A V = V diag(values).
-/// f32 inputs are promoted to f64 outputs.
+/// Reduce an `n x n` symmetric row-major matrix `s` (`O(1)` scaled) to real symmetric
+/// tridiagonal form `T = Q^T S Q` via `n - 2` Householder reflections (`DSYTRD`, Golub
+/// & Van Loan Alg. 8.3.1), returning `(diag_d, offdiag_e, q_row_major)`.
+@overflow(wrap)
+priv fn eigh_tridiagonalize(move s: Vec<f64>, n: u64) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let d = std.Vec.filled<f64>(n, 0.0)
+    let e = std.Vec.filled<f64>(n, 0.0)
+    let q = std.Vec.filled<f64>(n * n, 0.0)
+    for i in 0..n {
+        q[i * n + i] = 1.0
+    }
+    if n == 1 {
+        d[0] = s[0]
+        return (d, e, q)
+    }
+    if n == 2 {
+        d[0] = s[0]
+        d[1] = s[3]
+        e[0] = s[1]
+        return (d, e, q)
+    }
+
+    // Store unit Householder vectors `u_k` of length `m = n - k - 1` sequentially,
+    // with `has_reflector[k]` recording active reflections.
+    let n_steps = n - 2
+    let u_offsets = std.Vec.with_capacity<u64>(n_steps)
+    let u_pool: Vec<f64> = []
+    let has_ref = std.Vec.filled<bool>(n_steps, false)
+    let p_vec = std.Vec.filled<f64>(n, 0.0)
+    let w_vec = std.Vec.filled<f64>(n, 0.0)
+
+    let sm = s.view_of_mut()
+    for k in 0..n_steps {
+        u_offsets.push(u_pool.len())
+        let m = n - k - 1
+        let colmax: f64 = 0.0
+        for i in (k + 1)..n {
+            let ax = sm[i * n + k].abs()
+            if ax > colmax {
+                colmax = ax
+            }
+        }
+        if colmax == 0.0 {
+            e[k] = 0.0
+            for _ in 0..m {
+                u_pool.push(0.0)
+            }
+            continue
+        }
+        let ssq: f64 = 0.0
+        for i in (k + 1)..n {
+            let qv = sm[i * n + k] / colmax
+            ssq += qv * qv
+        }
+        let norm = colmax * ssq.sqrt()
+        let x0 = sm[(k + 1) * n + k]
+        let alpha = if x0 >= 0.0 { -norm } else { norm }
+        let u_start = u_pool.len()
+        u_pool.push(x0 - alpha)
+        for t in 1..m {
+            u_pool.push(sm[(k + 1 + t) * n + k])
+        }
+        let umax: f64 = 0.0
+        for t in 0..m {
+            let au = u_pool[u_start + t].abs()
+            if au > umax {
+                umax = au
+            }
+        }
+        if umax == 0.0 {
+            e[k] = alpha
+            continue
+        }
+        let ussq: f64 = 0.0
+        for t in 0..m {
+            let qu = u_pool[u_start + t] / umax
+            ussq += qu * qu
+        }
+        let unorm = umax * ussq.sqrt()
+        let inv_unorm = 1.0 / unorm
+        {
+            let um = u_pool.view_of_mut()
+            for t in 0..m {
+                um[u_start + t] *= inv_unorm
+            }
+        }
+        has_ref[k] = true
+        e[k] = alpha
+
+        // Symmetric rank-2 update on S[(k+1)..n, (k+1)..n]:
+        // p_vec = 2 * S_sub * u
+        // w_vec = p_vec - (u^T p_vec) * u
+        // S_sub <- S_sub - u w_vec^T - w_vec u^T
+        let us = u_pool.view_of()
+        let pm = p_vec.view_of_mut()
+        let wm = w_vec.view_of_mut()
+        for a in 0..m {
+            let row_off = (k + 1 + a) * n + (k + 1)
+            pm[a] = 2.0 * bml.array.dot_f64_offset(sm, row_off, us, u_start, m)
+        }
+        let ut_p = bml.array.dot_f64_offset(us, u_start, pm, 0, m)
+        for a in 0..m {
+            wm[a] = pm[a] - ut_p * us[u_start + a]
+        }
+        for a in 0..m {
+            let ua = us[u_start + a]
+            let wa = wm[a]
+            let row_a = (k + 1 + a) * n + (k + 1)
+            for b in a..m {
+                let val = sm[row_a + b] - ua * wm[b] - wa * us[u_start + b]
+                sm[row_a + b] = val
+                sm[(k + 1 + b) * n + (k + 1 + a)] = val
+            }
+        }
+    }
+
+    for i in 0..n {
+        d[i] = sm[i * n + i]
+    }
+    e[n - 2] = sm[(n - 1) * n + (n - 2)]
+    e[n - 1] = 0.0
+
+    // Accumulate orthogonal Q = P_0 P_1 ... P_{n-3} backward from k = n - 3 down to 0
+    let qm = q.view_of_mut()
+    let us = u_pool.view_of()
+    for rev in 0..n_steps {
+        let k = n_steps - 1 - rev
+        if !has_ref[k] {
+            continue
+        }
+        let m = n - k - 1
+        let u_start = u_offsets[k]
+        // Left-apply (I - 2 u u^T) to Q[(k+1)..n, (k+1)..n]
+        for j in (k + 1)..n {
+            let dot: f64 = 0.0
+            for a in 0..m {
+                dot += us[u_start + a] * qm[(k + 1 + a) * n + j]
+            }
+            let two_dot = 2.0 * dot
+            for a in 0..m {
+                let idx = (k + 1 + a) * n + j
+                qm[idx] -= two_dot * us[u_start + a]
+            }
+        }
+    }
+
+    (d, e, q)
+}
+
+/// Implicit Wilkinson-shifted QL tridiagonal eigensolver (`DSTEQR` / `tql2`)
+/// accumulating Givens rotations into row-major `q`.
+@overflow(wrap)
+priv fn eigh_tridiag_ql(
+    move d: Vec<f64>,
+    move e: Vec<f64>,
+    move q: Vec<f64>,
+    n: u64,
+) -> (Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    if n <= 1 {
+        return (d, q)
+    }
+    let eps = 2.220446049250313e-16
+    let max_iter_per_eig: u64 = 40
+    let dm = d.view_of_mut()
+    let em = e.view_of_mut()
+    let qm = q.view_of_mut()
+    em[n - 1] = 0.0
+
+    for l in 0..n {
+        let iter: u64 = 0
+        loop {
+            let m = l
+            while m + 1 < n {
+                let scale = dm[m].abs() + dm[m + 1].abs()
+                if em[m].abs() <= eps * scale {
+                    break
+                }
+                m += 1
+            }
+            if m == l {
+                break
+            }
+            if iter >= max_iter_per_eig {
+                fail bml.core.Error.NoConvergence { iterations: max_iter_per_eig * n }
+            }
+            iter += 1
+
+            // Wilkinson shift from 2x2 leading subblock (d[l], e[l], d[l+1])
+            let g0 = (dm[l + 1] - dm[l]) / (2.0 * em[l])
+            let r0 = std.f64.hypot(g0, 1.0)
+            let denom = if g0 >= 0.0 { g0 + r0 } else { g0 - r0 }
+            let g = dm[m] - dm[l] + em[l] / denom
+
+            let sn: f64 = 1.0
+            let cs: f64 = 1.0
+            let p: f64 = 0.0
+            let underflow_break = false
+            let span = m - l
+            for step in 0..span {
+                let i = m - 1 - step
+                let f = sn * em[i]
+                let b = cs * em[i]
+                let r = std.f64.hypot(f, g)
+                em[i + 1] = r
+                if r == 0.0 {
+                    dm[i + 1] -= p
+                    em[m] = 0.0
+                    underflow_break = true
+                    break
+                }
+                sn = f / r
+                cs = g / r
+                g = dm[i + 1] - p
+                let r_val = (dm[i] - g) * sn + 2.0 * cs * b
+                p = sn * r_val
+                dm[i + 1] = g + p
+                g = cs * r_val - b
+
+                // Right-apply Givens rotation to columns `i` and `i + 1` of Q
+                for row in 0..n {
+                    let base = row * n
+                    let qi = qm[base + i]
+                    let qi1 = qm[base + i + 1]
+                    qm[base + i + 1] = sn * qi + cs * qi1
+                    qm[base + i] = cs * qi - sn * qi1
+                }
+            }
+            if underflow_break {
+                continue
+            }
+            dm[l] -= p
+            em[l] = g
+            em[m] = 0.0
+        }
+    }
+
+    (d, q)
+}
+
+/// Canonicalize eigenvector column signs so the largest-magnitude component in
+/// each column (lowest row index on ties) is non-negative.
+@overflow(wrap)
+priv fn eigh_canonicalize_columns(mut v: [f64], n: u64) {
+    for j in 0..n {
+        let best_row: u64 = 0
+        let best_abs = v[j].abs()
+        for r in 1..n {
+            let mag = v[r * n + j].abs()
+            if mag > best_abs {
+                best_abs = mag
+                best_row = r
+            }
+        }
+        if v[best_row * n + j] < 0.0 {
+            for r in 0..n {
+                let idx = r * n + j
+                v[idx] = -v[idx]
+            }
+        }
+    }
+}
+
+/// Symmetric eigendecomposition in `f64` via Householder tridiagonalization (`DSYTRD`)
+/// followed by the implicit Wilkinson-shifted QL algorithm (`DSTEQR`).
+/// `a` must be square and symmetric within `SYMMETRY_TOL * max_abs(A)` (`1e-10`
+/// relative), otherwise fails `InvalidConfig { code: NOT_SYMMETRIC }`. Also fails
+/// `InvalidShape` for non-square input, `EmptyInput` for `0 x 0`, `NonFinite` for
+/// non-finite entries, and `NoConvergence` if QL fails to deflate within `40 * n` steps.
+/// Returns `Eigen { values, vectors }` with `values` sorted ascending; column `j` of
+/// `vectors` is the unit eigenvector for `values[j]` (with largest-magnitude component
+/// canonicalized non-negative), satisfying `A V = V diag(values)` and `V^T V = I`.
+/// `f32` inputs are promoted to `f64` outputs.
+@overflow(wrap)
 pub fn eigh(a: bml.array.Array) -> Eigen fails { bml.core.Error } {
     let n = a.rows()
     let acols = a.cols()
@@ -29,116 +293,67 @@ pub fn eigh(a: bml.array.Array) -> Eigen fails { bml.core.Error } {
     check_finite(av)?
     let amax = max_abs(av)
     check_symmetric(av, n, amax)?
-    // Symmetric working copy and identity eigenvector matrix, both row-major.
-    let s: Vec<f64> = []
+    if n == 1 {
+        let eigvals = bml.array.Vector.from_f64([av[0]])
+        let eigvecs = bml.array.Array.from_f64(1, 1, [1.0])?
+        return Eigen { values: eigvals, vectors: eigvecs }
+    }
+    if amax == 0.0 {
+        let zvals = std.Vec.filled<f64>(n, 0.0)
+        let eye = std.Vec.filled<f64>(n * n, 0.0)
+        for i in 0..n {
+            eye[i * n + i] = 1.0
+        }
+        return Eigen {
+            values: bml.array.Vector.from_vec_f64(move zvals),
+            vectors: bml.array.Array.from_vec_f64(n, n, move eye)?,
+        }
+    }
+
+    let inv_amax = 1.0 / amax
+    let s = std.Vec.with_capacity<f64>(n * n)
     for i in 0..n {
         for j in 0..n {
-            s.push(0.5 * (av[i * n + j] + av[j * n + i]))
+            s.push(0.5 * (av[i * n + j] + av[j * n + i]) * inv_amax)
         }
     }
-    let v: Vec<f64> = []
+
+    let (d0, e0, q0) = eigh_tridiagonalize(move s, n)
+    let (vals, v) = eigh_tridiag_ql(move d0, move e0, move q0, n)?
+
+    let vm = vals.view_of_mut()
+    let qm = v.view_of_mut()
     for i in 0..n {
-        for j in 0..n {
-            if i == j {
-                v.push(1.0)
-            } else {
-                v.push(0.0)
-            }
-        }
+        vm[i] *= amax
     }
-    let max_sweeps: u64 = 100
-    let eps = 1e-15 * amax
-    let converged = false
-    let sweeps = 0
-    while sweeps < max_sweeps && !converged {
-        let off: f64 = 0.0
-        for p in 0..n {
-            for q in p + 1..n {
-                let ax = s[p * n + q].abs()
-                if ax > off {
-                    off = ax
-                }
-            }
-        }
-        if off <= eps {
-            converged = true
-        } else {
-            for p in 0..(n - 1) {
-                for q in p + 1..n {
-                    let apq = s[p * n + q]
-                    if apq != 0.0 {
-                        let app = s[p * n + p]
-                        let aqq = s[q * n + q]
-                        let tau = (aqq - app) / (2.0 * apq)
-                        let t: f64 = if tau == 0.0 {
-                            1.0
-                        } else if tau.abs() > 1e150 {
-                            0.5 / tau
-                        } else if tau > 0.0 {
-                            1.0 / (tau + (1.0 + tau * tau).sqrt())
-                        } else {
-                            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-                        }
-                        let c = 1.0 / (1.0 + t * t).sqrt()
-                        let sn = t * c
-                        s[p * n + p] = app - t * apq
-                        s[q * n + q] = aqq + t * apq
-                        s[p * n + q] = 0.0
-                        s[q * n + p] = 0.0
-                        for r in 0..n {
-                            if r != p && r != q {
-                                let arp = s[r * n + p]
-                                let arq = s[r * n + q]
-                                let nrp = c * arp - sn * arq
-                                let nrq = sn * arp + c * arq
-                                s[r * n + p] = nrp
-                                s[p * n + r] = nrp
-                                s[r * n + q] = nrq
-                                s[q * n + r] = nrq
-                            }
-                        }
-                        for r in 0..n {
-                            let vrp = v[r * n + p]
-                            let vrq = v[r * n + q]
-                            v[r * n + p] = c * vrp - sn * vrq
-                            v[r * n + q] = sn * vrp + c * vrq
-                        }
-                    }
-                }
-            }
-            sweeps += 1
-        }
-    }
-    if !converged {
-        fail bml.core.Error.NoConvergence { iterations: max_sweeps }
-    }
-    let vals: Vec<f64> = []
-    for i in 0..n {
-        vals.push(s[i * n + i])
-    }
-    // Selection sort ascending, permuting eigenvector columns with the values.
+
+    // Sort eigenvalues ascending, permuting eigenvector columns simultaneously.
     for i in 0..n {
         let min_idx = i
-        let min_val = vals[i]
-        for j in i + 1..n {
-            if vals[j] < min_val {
+        let min_val = vm[i]
+        for j in (i + 1)..n {
+            if vm[j] < min_val {
                 min_idx = j
-                min_val = vals[j]
+                min_val = vm[j]
             }
         }
         if min_idx != i {
-            let old_i = vals[i]
-            vals[i] = vals[min_idx]
-            vals[min_idx] = old_i
+            let old_i = vm[i]
+            vm[i] = vm[min_idx]
+            vm[min_idx] = old_i
             for r in 0..n {
-                let tmp = v[r * n + i]
-                v[r * n + i] = v[r * n + min_idx]
-                v[r * n + min_idx] = tmp
+                let base = r * n
+                let tmp = qm[base + i]
+                qm[base + i] = qm[base + min_idx]
+                qm[base + min_idx] = tmp
             }
         }
     }
-    let eigvals = bml.array.Vector.from_f64(vals)
-    let eigvecs = bml.array.Array.from_f64(n, n, v)?
+
+    eigh_canonicalize_columns(mut qm, n)
+
+    let eigvals = bml.array.Vector.from_vec_f64(move vals)
+    let eigvecs = bml.array.Array.from_vec_f64(n, n, move v)?
     Eigen { values: eigvals, vectors: eigvecs }
 }
 
@@ -228,24 +443,7 @@ pub fn eigh_generalized(a: bml.array.Array, b: bml.array.Array) -> Eigen fails {
             vv[i * n + j] = sum / lv[i * n + i]
         }
     }
-    // Canonicalize eigenvector column signs: largest magnitude entry positive,
-    // lowest row index breaks ties.
-    for j in 0..n {
-        let best_row: u64 = 0
-        let best_abs = vv[j].abs()
-        for r in 1..n {
-            let mag = vv[r * n + j].abs()
-            if mag > best_abs {
-                best_abs = mag
-                best_row = r
-            }
-        }
-        if vv[best_row * n + j] < 0.0 {
-            for r in 0..n {
-                vv[r * n + j] = -vv[r * n + j]
-            }
-        }
-    }
+    eigh_canonicalize_columns(mut vv.view_of_mut(), n)
     check_finite(vv)?
     let eigvecs = bml.array.Array.from_vec_f64(n, n, move vv)?
     Eigen { values: eig_c.values, vectors: eigvecs }

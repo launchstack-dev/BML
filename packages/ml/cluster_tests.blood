@@ -78,6 +78,18 @@ test "cluster: KMeans determinism, n_init and max_iter" {
     assert one.n_iter() == 1
     assert one.labels().len() == 6
     assert one.inertia().is_finite() && one.inertia() >= 0.0
+
+    // Default n_init=10 multi-start achieves best inertia <= any single-start run
+    let ring = bml.array.Array.from_f64(12, 2, [
+         0.0,  0.0,   0.1,  0.0,   0.0,  0.1,
+        10.0,  0.0,  10.1,  0.0,  10.0,  0.1,
+         0.0, 10.0,   0.1, 10.0,   0.0, 10.1,
+        10.0, 10.0,  10.1, 10.0,  10.0, 10.1,
+    ])?
+    let multi_default = (KMeans { n_clusters: 4, seed: 0 }).fit(ring)?
+    let single_start = (KMeans { n_clusters: 4, seed: 0, n_init: 1 }).fit(ring)?
+    assert multi_default.inertia() <= single_start.inertia() + 1e-12
+    assert (multi_default.inertia() - (4.0 * (0.02 / 3.0 * 2.0))).abs() < 1e-9
 }
 
 test "cluster: KMeans with k equal to n and duplicate points" {

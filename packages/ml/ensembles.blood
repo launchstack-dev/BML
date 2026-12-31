@@ -33,12 +33,13 @@ pub struct BaggingRegressor {
 /// `max_features == 0` selects `max(1, floor(sqrt(n_features)))`.
 @derive(Copy)
 pub struct RandomForestClassifier {
-    pub n_estimators: u64 = 25
+    pub n_estimators: u64 = 100
     pub criterion: u64 = 0
     pub max_depth: u64 = 0
     pub min_samples_split: u64 = 2
     pub min_samples_leaf: u64 = 1
     pub max_features: u64 = 0
+    pub oob_score: bool = false
     pub seed: u64 = 0
 }
 
@@ -47,11 +48,12 @@ pub struct RandomForestClassifier {
 /// `max_features == 0` selects `max(1, floor(sqrt(n_features)))`.
 @derive(Copy)
 pub struct RandomForestRegressor {
-    pub n_estimators: u64 = 25
+    pub n_estimators: u64 = 100
     pub max_depth: u64 = 0
     pub min_samples_split: u64 = 2
     pub min_samples_leaf: u64 = 1
     pub max_features: u64 = 0
+    pub oob_score: bool = false
     pub seed: u64 = 0
 }
 
@@ -85,7 +87,7 @@ struct DecisionStump {
 
 /// Fitted bagging classifier.
 pub struct FittedBaggingClassifier {
-    priv trees: Vec<Vec<TreeNode>>
+    priv trees: Vec<TreeNode.SoA>
     priv tree_probs: Vec<Vec<f64>>
     priv classes: Vec<f64>
     priv n_features: u64
@@ -94,25 +96,27 @@ pub struct FittedBaggingClassifier {
 
 /// Fitted bagging regressor.
 pub struct FittedBaggingRegressor {
-    priv trees: Vec<Vec<TreeNode>>
+    priv trees: Vec<TreeNode.SoA>
     priv n_features: u64
     priv importances: Vec<f64>
 }
 
 /// Fitted random forest classifier.
 pub struct FittedRandomForestClassifier {
-    priv trees: Vec<Vec<TreeNode>>
+    priv trees: Vec<TreeNode.SoA>
     priv tree_probs: Vec<Vec<f64>>
     priv classes: Vec<f64>
     priv n_features: u64
     priv importances: Vec<f64>
+    priv oob_score_v: Option<f64>
 }
 
 /// Fitted random forest regressor.
 pub struct FittedRandomForestRegressor {
-    priv trees: Vec<Vec<TreeNode>>
+    priv trees: Vec<TreeNode.SoA>
     priv n_features: u64
     priv importances: Vec<f64>
+    priv oob_score_v: Option<f64>
 }
 
 /// Fitted AdaBoost decision-stump classifier.
@@ -126,11 +130,19 @@ pub struct FittedAdaBoostClassifier {
 
 /// Fitted squared-error gradient boosting regressor.
 pub struct FittedGradientBoostingRegressor {
-    priv trees: Vec<Vec<TreeNode>>
+    priv trees: Vec<TreeNode.SoA>
     priv init_mean: f64
     priv learning_rate: f64
     priv n_features: u64
     priv importances: Vec<f64>
+}
+
+/// Model-agnostic permutation feature importance result (`p` features across `n_repeats` shuffles).
+pub struct PermutationImportance {
+    pub importances_mean: bml.array.Vector
+    pub importances_std: bml.array.Vector
+    pub importances: bml.array.Array
+    pub baseline_score: f64
 }
 
 // ===========================================================================
@@ -220,10 +232,11 @@ priv fn ens_fit_tree_classifier(
     mut counts: [u64],
     mut left_counts: [u64],
     mut right_counts: [u64],
-) -> (Vec<TreeNode>, Vec<f64>, Vec<f64>) {
+) -> (TreeNode.SoA, Vec<f64>, Vec<f64>) {
     let nc = classes.len()
     let importances = std.Vec.filled<f64>(p, 0.0)
-    let nodes: Vec<TreeNode> = [TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: classes[0] }]
+    let nodes = TreeNode.SoA.new()
+    nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: classes[0] })
     let node_probs = std.Vec.filled<f64>(nc, 0.0)
     if n_unique == 0 {
         if nc > 0 { node_probs[0] = 1.0 }
@@ -264,7 +277,7 @@ priv fn ens_fit_tree_classifier(
         }
         match candidate {
             .None => {
-                nodes[node_id] = TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: classes[majority] }
+                tree_soa_set(mut nodes, node_id, TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: classes[majority] })
             }
             .Some(pair) => {
                 let sf = pair.0
@@ -289,7 +302,7 @@ priv fn ens_fit_tree_classifier(
                 }
                 let mr_w = total_w - ml_w
                 if ml_w < min_samples_leaf || mr_w < min_samples_leaf || mid == start || mid == end {
-                    nodes[node_id] = TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: classes[majority] }
+                    tree_soa_set(mut nodes, node_id, TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: classes[majority] })
                 } else {
                     let parent_imp = if criterion == 0 { tree_gini(counts, total_w) } else { tree_entropy(counts, total_w) }
                     for c in 0..nc { right_counts[c] = counts[c] - left_counts[c] }
@@ -303,7 +316,7 @@ priv fn ens_fit_tree_classifier(
                     let right_node = nodes.len()
                     nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: 0.0 })
                     for _ in 0..nc { node_probs.push(0.0) }
-                    nodes[node_id] = TreeNode { is_leaf: false, feature: sf, threshold: thr, left: left_node, right: right_node, value: 0.0 }
+                    tree_soa_set(mut nodes, node_id, TreeNode { is_leaf: false, feature: sf, threshold: thr, left: left_node, right: right_node, value: 0.0 })
                     tasks.push(TreeTaskRange { node: right_node, start: mid, end, depth: task_depth + 1 })
                     tasks.push(TreeTaskRange { node: left_node, start, end: mid, depth: task_depth + 1 })
                 }
@@ -337,10 +350,11 @@ priv fn ens_fit_tree_regressor(
     mut rng: bml.core.SplitMix64,
     mut active_mult: [u64],
     mut work_reg: [RegItem],
-) -> (Vec<TreeNode>, Vec<f64>) {
+) -> (TreeNode.SoA, Vec<f64>) {
     let importances = std.Vec.filled<f64>(p, 0.0)
     let init_val = if n_unique > 0 { yv[samples[0]] } else { 0.0 }
-    let nodes: Vec<TreeNode> = [TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: init_val }]
+    let nodes = TreeNode.SoA.new()
+    nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: init_val })
     if n_unique == 0 { return (nodes, importances) }
     let tasks: Vec<TreeTaskRange> = [TreeTaskRange { node: 0, start: 0, end: n_unique, depth: 0 }]
     let cursor: u64 = 0
@@ -386,7 +400,7 @@ priv fn ens_fit_tree_regressor(
         }
         match candidate {
             .None => {
-                nodes[node_id] = TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: leaf_value }
+                tree_soa_set(mut nodes, node_id, TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: leaf_value })
             }
             .Some(pair) => {
                 let sf = pair.0
@@ -413,7 +427,7 @@ priv fn ens_fit_tree_regressor(
                 }
                 let mr_w = total_w - ml_w
                 if ml_w < min_samples_leaf || mr_w < min_samples_leaf || mid == start || mid == end {
-                    nodes[node_id] = TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: leaf_value }
+                    tree_soa_set(mut nodes, node_id, TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: leaf_value })
                 } else {
                     let r_csum = total_csum - l_csum
                     let ml_f = ml_w.to_f64()
@@ -425,7 +439,7 @@ priv fn ens_fit_tree_regressor(
                     nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: 0.0 })
                     let right_node = nodes.len()
                     nodes.push(TreeNode { is_leaf: true, feature: 0, threshold: 0.0, left: 0, right: 0, value: 0.0 })
-                    nodes[node_id] = TreeNode { is_leaf: false, feature: sf, threshold: thr, left: left_node, right: right_node, value: 0.0 }
+                    tree_soa_set(mut nodes, node_id, TreeNode { is_leaf: false, feature: sf, threshold: thr, left: left_node, right: right_node, value: 0.0 })
                     tasks.push(TreeTaskRange { node: right_node, start: mid, end, depth: task_depth + 1 })
                     tasks.push(TreeTaskRange { node: left_node, start, end: mid, depth: task_depth + 1 })
                 }
@@ -437,14 +451,13 @@ priv fn ens_fit_tree_regressor(
 
 @inline(always)
 @overflow(wrap)
-priv fn ens_eval_tree_flat(nodes: [TreeNode], xv: [f64], row_off: u64) -> f64 {
+priv fn ens_eval_tree_flat(nodes: TreeNode.SoA.View, xv: [f64], row_off: u64) -> f64 {
     loop (cur: u64 = 0) {
-        let node = nodes[cur]
-        if node.is_leaf { break node.value }
-        if xv[row_off + node.feature] <= node.threshold {
-            continue(node.left)
+        if nodes.is_leaf[cur] { break nodes.value[cur] }
+        if xv[row_off + nodes.feature[cur]] <= nodes.threshold[cur] {
+            continue(nodes.left[cur])
         } else {
-            continue(node.right)
+            continue(nodes.right[cur])
         }
     }
 }
@@ -466,7 +479,7 @@ priv fn ens_normalize_importances(raw: [f64]) -> Vec<f64> {
 }
 
 @overflow(wrap)
-priv fn ens_forest_vote_proba(trees: [Vec<TreeNode>], tree_probs: [Vec<f64>], classes: [f64], n_features: u64, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+priv fn ens_forest_vote_proba(trees: [TreeNode.SoA], tree_probs: [Vec<f64>], classes: [f64], n_features: u64, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
     s4_check_predict_x(x, n_features)?
     let rows = x.rows()
     let nc = classes.len()
@@ -496,7 +509,7 @@ priv fn ens_forest_vote_proba(trees: [Vec<TreeNode>], tree_probs: [Vec<f64>], cl
 }
 
 @overflow(wrap)
-priv fn ens_forest_vote_predict(trees: [Vec<TreeNode>], tree_probs: [Vec<f64>], classes: [f64], n_features: u64, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+priv fn ens_forest_vote_predict(trees: [TreeNode.SoA], tree_probs: [Vec<f64>], classes: [f64], n_features: u64, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
     s4_check_predict_x(x, n_features)?
     let rows = x.rows()
     let nc = classes.len()
@@ -528,7 +541,7 @@ priv fn ens_forest_vote_predict(trees: [Vec<TreeNode>], tree_probs: [Vec<f64>], 
 }
 
 @overflow(wrap)
-priv fn ens_forest_mean_predict(trees: [Vec<TreeNode>], n_features: u64, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
+priv fn ens_forest_mean_predict(trees: [TreeNode.SoA], n_features: u64, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
     s4_check_predict_x(x, n_features)?
     let rows = x.rows()
     let nt = trees.len().to_f64()
@@ -585,7 +598,7 @@ pub fn BaggingClassifier.fit(model: BaggingClassifier, x: bml.array.Array, y: bm
     let gos = global_order.view_of()
     let raw_m = (n.to_f64() * model.max_samples).ceil().to_u64()
     let boot_m = if raw_m > 1 { raw_m } else { 1 }
-    let trees: Vec<Vec<TreeNode>> = []
+    let trees: Vec<TreeNode.SoA> = []
     let tree_probs: Vec<Vec<f64>> = []
     let imp_acc = std.Vec.filled<f64>(p, 0.0)
     let sample_mult = std.Vec.filled<u64>(n, 0)
@@ -677,7 +690,7 @@ pub fn BaggingRegressor.fit(model: BaggingRegressor, x: bml.array.Array, y: bml.
     let gos = global_order.view_of()
     let raw_m = (n.to_f64() * model.max_samples).ceil().to_u64()
     let boot_m = if raw_m > 1 { raw_m } else { 1 }
-    let trees: Vec<Vec<TreeNode>> = []
+    let trees: Vec<TreeNode.SoA> = []
     let imp_acc = std.Vec.filled<f64>(p, 0.0)
     let sample_mult = std.Vec.filled<u64>(n, 0)
     let unique_samples = std.Vec.with_capacity<u64>(n)
@@ -733,7 +746,68 @@ pub fn FittedBaggingRegressor.n_estimators(f: FittedBaggingRegressor) -> u64 {
 }
 
 // ===========================================================================
-// RandomForestClassifier & RandomForestRegressor
+// RandomForestClassifier & RandomForestRegressor (with OOB & permutation_importance)
+
+priv fn ens_compute_oob_clf_score(
+    oob_probs: [f64],
+    oob_counts: [u64],
+    y_class: [u64],
+    n: u64,
+    nc: u64,
+) -> f64 fails { bml.core.Error } {
+    let valid: u64 = 0
+    let correct: u64 = 0
+    for i in 0..n {
+        if oob_counts[i] > 0 {
+            valid += 1
+            let pred_c = tree_argmax_proba(oob_probs, i * nc, nc)
+            if pred_c == y_class[i] {
+                correct += 1
+            }
+        }
+    }
+    if valid == 0 {
+        fail bml.core.Error.InvalidConfig { code: 45 }
+    }
+    correct.to_f64() / valid.to_f64()
+}
+
+priv fn ens_compute_oob_reg_score(
+    oob_sum: [f64],
+    oob_counts: [u64],
+    yv: [f64],
+    n: u64,
+) -> f64 fails { bml.core.Error } {
+    let valid: u64 = 0
+    let sum_y: f64 = 0.0
+    for i in 0..n {
+        if oob_counts[i] > 0 {
+            valid += 1
+            sum_y += yv[i]
+        }
+    }
+    if valid == 0 {
+        fail bml.core.Error.InvalidConfig { code: 45 }
+    }
+    let mean_y = sum_y / valid.to_f64()
+    let sse: f64 = 0.0
+    let sst: f64 = 0.0
+    for i in 0..n {
+        let cnt = oob_counts[i]
+        if cnt > 0 {
+            let pred = oob_sum[i] / cnt.to_f64()
+            let err = yv[i] - pred
+            let dev = yv[i] - mean_y
+            sse += err * err
+            sst += dev * dev
+        }
+    }
+    if sst == 0.0 {
+        if sse == 0.0 { 1.0 } else { 0.0 }
+    } else {
+        1.0 - sse / sst
+    }
+}
 
 pub fn RandomForestClassifier.fit(model: RandomForestClassifier, x: bml.array.Array, y: bml.array.Vector) -> FittedRandomForestClassifier fails { bml.core.Error } {
     if model.n_estimators == 0 {
@@ -764,7 +838,19 @@ pub fn RandomForestClassifier.fit(model: RandomForestClassifier, x: bml.array.Ar
     let xcs = x_col.view_of()
     let global_order = tree_presort_columns(xcs, n, p)
     let gos = global_order.view_of()
-    let trees: Vec<Vec<TreeNode>> = []
+    let x_owned = if !model.oob_score || x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv_oob = if model.oob_score {
+        match x.as_f64_slice() {
+            .Some(s) => s,
+            .None => x_owned.view_of(),
+        }
+    } else {
+        []
+    }
+    let oob_probs = if model.oob_score { std.Vec.filled<f64>(n * nc, 0.0) } else { [] }
+    let oob_counts = if model.oob_score { std.Vec.filled<u64>(n, 0) } else { [] }
+
+    let trees: Vec<TreeNode.SoA> = []
     let tree_probs: Vec<Vec<f64>> = []
     let imp_acc = std.Vec.filled<f64>(p, 0.0)
     let sample_mult = std.Vec.filled<u64>(n, 0)
@@ -800,9 +886,31 @@ pub fn RandomForestClassifier.fit(model: RandomForestClassifier, x: bml.array.Ar
             mut left_counts.view_of_mut(),
             mut right_counts.view_of_mut()
         )
+        if model.oob_score {
+            let nv = nodes.view_of()
+            let nps = nprobs.view_of()
+            let opm = oob_probs.view_of_mut()
+            let ocm = oob_counts.view_of_mut()
+            for i in 0..n {
+                if sample_mult[i] == 0 {
+                    let leaf = tree_leaf_index_flat(nv, xv_oob, i * p)
+                    let p_base = leaf * nc
+                    let o_base = i * nc
+                    for c in 0..nc {
+                        opm[o_base + c] += nps[p_base + c]
+                    }
+                    ocm[i] += 1
+                }
+            }
+        }
         for j in 0..p { imp_acc[j] += imp[j] }
         trees.push(move nodes)
         tree_probs.push(move nprobs)
+    }
+    let oob_score_v: Option<f64> = if model.oob_score {
+        .Some(ens_compute_oob_clf_score(oob_probs.view_of(), oob_counts.view_of(), y_class.view_of(), n, nc)?)
+    } else {
+        .None
     }
     FittedRandomForestClassifier {
         trees
@@ -810,18 +918,21 @@ pub fn RandomForestClassifier.fit(model: RandomForestClassifier, x: bml.array.Ar
         classes
         n_features: p
         importances: ens_normalize_importances(imp_acc)
+        oob_score_v
     }
 }
 
 struct RfClsTreeResult {
-    nodes: Vec<TreeNode>
+    nodes: TreeNode.SoA
     node_probs: Vec<f64>
     importances: Vec<f64>
+    oob_mask: Vec<bool>
 }
 
 struct RfRegTreeResult {
-    nodes: Vec<TreeNode>
+    nodes: TreeNode.SoA
     importances: Vec<f64>
+    oob_mask: Vec<bool>
 }
 
 /// Deterministic parallel `RandomForestClassifier` fit over `std.tasks.Tasks`.
@@ -867,6 +978,7 @@ pub fn RandomForestClassifier.fit_par(
     let max_depth = model.max_depth
     let min_samples_split = model.min_samples_split
     let min_samples_leaf = model.min_samples_leaf
+    let want_oob = model.oob_score
 
     let tree_ids = std.Vec.with_capacity<u64>(model.n_estimators)
     for t in 0..model.n_estimators { tree_ids.push(t) }
@@ -881,6 +993,13 @@ pub fn RandomForestClassifier.fit_par(
         let right_counts = std.Vec.filled<u64>(nc, 0)
         let _ = ens_bootstrap_counts(n, n, mut rng, mut sample_mult.view_of_mut(), mut unique_samples)
         let n_u = unique_samples.len()
+        let oob_mask: Vec<bool> = if want_oob {
+            let m_vec = std.Vec.with_capacity<bool>(n)
+            for i in 0..n { m_vec.push(sample_mult[i] == 0) }
+            m_vec
+        } else {
+            []
+        }
         let (nodes, nprobs, imp) = ens_fit_tree_classifier(
             xcs,
             gos,
@@ -903,15 +1022,48 @@ pub fn RandomForestClassifier.fit_par(
             mut left_counts.view_of_mut(),
             mut right_counts.view_of_mut()
         )
-        RfClsTreeResult { nodes, node_probs: nprobs, importances: imp }
+        RfClsTreeResult { nodes, node_probs: nprobs, importances: imp, oob_mask }
     })
-    let trees: Vec<Vec<TreeNode>> = []
+    let x_owned = if !want_oob || x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv_oob = if want_oob {
+        match x.as_f64_slice() {
+            .Some(s) => s,
+            .None => x_owned.view_of(),
+        }
+    } else {
+        []
+    }
+    let oob_probs = if want_oob { std.Vec.filled<f64>(n * nc, 0.0) } else { [] }
+    let oob_counts = if want_oob { std.Vec.filled<u64>(n, 0) } else { [] }
+    let trees: Vec<TreeNode.SoA> = []
     let tree_probs: Vec<Vec<f64>> = []
     let imp_acc = std.Vec.filled<f64>(p, 0.0)
     for res in move results {
         for j in 0..p { imp_acc[j] += res.importances[j] }
+        if want_oob {
+            let nv = res.nodes.view_of()
+            let nps = res.node_probs.view_of()
+            let opm = oob_probs.view_of_mut()
+            let ocm = oob_counts.view_of_mut()
+            for i in 0..n {
+                if res.oob_mask[i] {
+                    let leaf = tree_leaf_index_flat(nv, xv_oob, i * p)
+                    let p_base = leaf * nc
+                    let o_base = i * nc
+                    for c in 0..nc {
+                        opm[o_base + c] += nps[p_base + c]
+                    }
+                    ocm[i] += 1
+                }
+            }
+        }
         trees.push(move res.nodes)
         tree_probs.push(move res.node_probs)
+    }
+    let oob_score_v: Option<f64> = if want_oob {
+        .Some(ens_compute_oob_clf_score(oob_probs.view_of(), oob_counts.view_of(), ycs, n, nc)?)
+    } else {
+        .None
     }
     FittedRandomForestClassifier {
         trees
@@ -919,6 +1071,7 @@ pub fn RandomForestClassifier.fit_par(
         classes
         n_features: p
         importances: ens_normalize_importances(imp_acc)
+        oob_score_v
     }
 }
 
@@ -933,6 +1086,13 @@ pub fn FittedRandomForestClassifier.predict_proba(f: FittedRandomForestClassifie
 pub fn FittedRandomForestClassifier.score(f: FittedRandomForestClassifier, x: bml.array.Array, y: bml.array.Vector) -> f64 fails { bml.core.Error } {
     let pred = f.predict(x)?
     accuracy_score(y, pred)?
+}
+
+pub fn FittedRandomForestClassifier.oob_score(f: FittedRandomForestClassifier) -> f64 fails { bml.core.Error } {
+    match f.oob_score_v {
+        .Some(v) => v,
+        .None => fail bml.core.Error.InvalidConfig { code: 44 },
+    }
 }
 
 pub fn FittedRandomForestClassifier.feature_importances(f: FittedRandomForestClassifier) -> bml.array.Vector {
@@ -961,7 +1121,18 @@ pub fn RandomForestRegressor.fit(model: RandomForestRegressor, x: bml.array.Arra
     let xcs = x_col.view_of()
     let global_order = tree_presort_columns(xcs, n, p)
     let gos = global_order.view_of()
-    let trees: Vec<Vec<TreeNode>> = []
+    let x_owned = if !model.oob_score || x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv_oob = if model.oob_score {
+        match x.as_f64_slice() {
+            .Some(s) => s,
+            .None => x_owned.view_of(),
+        }
+    } else {
+        []
+    }
+    let oob_sum = if model.oob_score { std.Vec.filled<f64>(n, 0.0) } else { [] }
+    let oob_counts = if model.oob_score { std.Vec.filled<u64>(n, 0) } else { [] }
+    let trees: Vec<TreeNode.SoA> = []
     let imp_acc = std.Vec.filled<f64>(p, 0.0)
     let sample_mult = std.Vec.filled<u64>(n, 0)
     let unique_samples = std.Vec.with_capacity<u64>(n)
@@ -988,14 +1159,31 @@ pub fn RandomForestRegressor.fit(model: RandomForestRegressor, x: bml.array.Arra
             mut active_mult.view_of_mut(),
             mut work_reg.view_of_mut()
         )
+        if model.oob_score {
+            let nv = nodes.view_of()
+            let osm = oob_sum.view_of_mut()
+            let ocm = oob_counts.view_of_mut()
+            for i in 0..n {
+                if sample_mult[i] == 0 {
+                    osm[i] += ens_eval_tree_flat(nv, xv_oob, i * p)
+                    ocm[i] += 1
+                }
+            }
+        }
         let norm_imp = ens_normalize_importances(raw_imp.view_of())
         for j in 0..p { imp_acc[j] += norm_imp[j] }
         trees.push(move nodes)
+    }
+    let oob_score_v: Option<f64> = if model.oob_score {
+        .Some(ens_compute_oob_reg_score(oob_sum.view_of(), oob_counts.view_of(), yv.view_of(), n)?)
+    } else {
+        .None
     }
     FittedRandomForestRegressor {
         trees
         n_features: p
         importances: ens_normalize_importances(imp_acc)
+        oob_score_v
     }
 }
 
@@ -1025,6 +1213,7 @@ pub fn RandomForestRegressor.fit_par(
     let max_depth = model.max_depth
     let min_samples_split = model.min_samples_split
     let min_samples_leaf = model.min_samples_leaf
+    let want_oob = model.oob_score
 
     let tree_ids = std.Vec.with_capacity<u64>(model.n_estimators)
     for t in 0..model.n_estimators { tree_ids.push(t) }
@@ -1036,6 +1225,13 @@ pub fn RandomForestRegressor.fit_par(
         let work_reg = std.Vec.filled<RegItem>(n, RegItem { x: 0.0, wy: 0.0, w: 0 })
         let _ = ens_bootstrap_counts(n, n, mut rng, mut sample_mult.view_of_mut(), mut unique_samples)
         let n_u = unique_samples.len()
+        let oob_mask: Vec<bool> = if want_oob {
+            let m_vec = std.Vec.with_capacity<bool>(n)
+            for i in 0..n { m_vec.push(sample_mult[i] == 0) }
+            m_vec
+        } else {
+            []
+        }
         let (nodes, raw_imp) = ens_fit_tree_regressor(
             xcs,
             gos,
@@ -1054,18 +1250,46 @@ pub fn RandomForestRegressor.fit_par(
             mut work_reg.view_of_mut()
         )
         let norm_imp = ens_normalize_importances(raw_imp.view_of())
-        RfRegTreeResult { nodes, importances: norm_imp }
+        RfRegTreeResult { nodes, importances: norm_imp, oob_mask }
     })
-    let trees: Vec<Vec<TreeNode>> = []
+    let x_owned = if !want_oob || x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv_oob = if want_oob {
+        match x.as_f64_slice() {
+            .Some(s) => s,
+            .None => x_owned.view_of(),
+        }
+    } else {
+        []
+    }
+    let oob_sum = if want_oob { std.Vec.filled<f64>(n, 0.0) } else { [] }
+    let oob_counts = if want_oob { std.Vec.filled<u64>(n, 0) } else { [] }
+    let trees: Vec<TreeNode.SoA> = []
     let imp_acc = std.Vec.filled<f64>(p, 0.0)
     for res in move results {
         for j in 0..p { imp_acc[j] += res.importances[j] }
+        if want_oob {
+            let nv = res.nodes.view_of()
+            let osm = oob_sum.view_of_mut()
+            let ocm = oob_counts.view_of_mut()
+            for i in 0..n {
+                if res.oob_mask[i] {
+                    osm[i] += ens_eval_tree_flat(nv, xv_oob, i * p)
+                    ocm[i] += 1
+                }
+            }
+        }
         trees.push(move res.nodes)
+    }
+    let oob_score_v: Option<f64> = if want_oob {
+        .Some(ens_compute_oob_reg_score(oob_sum.view_of(), oob_counts.view_of(), ys, n)?)
+    } else {
+        .None
     }
     FittedRandomForestRegressor {
         trees
         n_features: p
         importances: ens_normalize_importances(imp_acc)
+        oob_score_v
     }
 }
 
@@ -1078,12 +1302,151 @@ pub fn FittedRandomForestRegressor.score(f: FittedRandomForestRegressor, x: bml.
     r2_score(y, pred)?
 }
 
+pub fn FittedRandomForestRegressor.oob_score(f: FittedRandomForestRegressor) -> f64 fails { bml.core.Error } {
+    match f.oob_score_v {
+        .Some(v) => v,
+        .None => fail bml.core.Error.InvalidConfig { code: 44 },
+    }
+}
+
 pub fn FittedRandomForestRegressor.feature_importances(f: FittedRandomForestRegressor) -> bml.array.Vector {
     bml.array.Vector.from_f64(f.importances.clone())
 }
 
 pub fn FittedRandomForestRegressor.n_estimators(f: FittedRandomForestRegressor) -> u64 {
     f.trees.len()
+}
+
+/// Model-agnostic permutation importance (Breiman 2001): evaluates baseline
+/// `score_fn(x, y)` and measures `baseline - score_fn(x_shuffled_j, y)` across
+/// `n_repeats` deterministic `SplitMix64` Fisher-Yates shuffles of each column `j`.
+pub fn permutation_importance(
+    score_fn: (bml.array.Array, bml.array.Vector) -> f64,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+    n_repeats: u64 = 5,
+    seed: u64 = 0,
+) -> PermutationImportance fails { bml.core.Error } {
+    validate_targets(x, y)?
+    if n_repeats == 0 {
+        fail bml.core.Error.InvalidConfig { code: 46 }
+    }
+    let n = x.rows()
+    let p = x.cols()
+    let baseline = score_fn(x, y)
+    if !baseline.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let x_base = x.to_f64_vec()
+    let x_perm = x_base.clone()
+    let perm_idx = std.Vec.with_capacity<u64>(n)
+    for i in 0..n { perm_idx.push(i) }
+
+    let rng = bml.core.SplitMix64.new(seed)
+    let raw_imp = std.Vec.filled<f64>(p * n_repeats, 0.0)
+    let means = std.Vec.filled<f64>(p, 0.0)
+    let stds = std.Vec.filled<f64>(p, 0.0)
+    let nr_f = n_repeats.to_f64()
+
+    for j in 0..p {
+        let sum_d: f64 = 0.0
+        for r in 0..n_repeats {
+            let pm = perm_idx.view_of_mut()
+            for i in 0..n { pm[i] = i }
+            let k = n
+            while k > 1 {
+                k -= 1
+                let pick = rng.next_u64() % (k + 1)
+                let tmp = pm[k]
+                pm[k] = pm[pick]
+                pm[pick] = tmp
+            }
+            let xpm = x_perm.view_of_mut()
+            let xbs = x_base.view_of()
+            for i in 0..n {
+                xpm[i * p + j] = xbs[pm[i] * p + j]
+            }
+            let x_arr = bml.array.Array.from_f64(n, p, x_perm.clone())?
+            let s = score_fn(x_arr, y)
+            if !s.is_finite() {
+                fail bml.core.Error.NonFinite { index: j }
+            }
+            let diff = baseline - s
+            raw_imp[j * n_repeats + r] = diff
+            sum_d += diff
+        }
+        let xpm_restore = x_perm.view_of_mut()
+        let xbs_restore = x_base.view_of()
+        for i in 0..n {
+            xpm_restore[i * p + j] = xbs_restore[i * p + j]
+        }
+        let mean_j = sum_d / nr_f
+        means[j] = mean_j
+        let var_acc: f64 = 0.0
+        for r in 0..n_repeats {
+            let dv = raw_imp[j * n_repeats + r] - mean_j
+            var_acc += dv * dv
+        }
+        stds[j] = (var_acc / nr_f).sqrt()
+    }
+
+    PermutationImportance {
+        importances_mean: bml.array.Vector.from_vec_f64(move means)
+        importances_std: bml.array.Vector.from_vec_f64(move stds)
+        importances: bml.array.Array.from_vec_f64(p, n_repeats, move raw_imp)?
+        baseline_score: baseline
+    }
+}
+
+/// Permutation feature importance from a prediction closure `predict_fn(x)` and
+/// metric closure `metric_fn(y_true, y_pred)`.
+pub fn permutation_importance_predict(
+    predict_fn: (bml.array.Array) -> bml.array.Vector,
+    metric_fn: (bml.array.Vector, bml.array.Vector) -> f64,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+    n_repeats: u64 = 5,
+    seed: u64 = 0,
+) -> PermutationImportance fails { bml.core.Error } {
+    permutation_importance(
+        { xm, ym => metric_fn(ym, predict_fn(xm)) },
+        x,
+        y,
+        n_repeats,
+        seed,
+    )?
+}
+
+pub fn FittedRandomForestClassifier.permutation_importance(
+    f: FittedRandomForestClassifier,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+    n_repeats: u64 = 5,
+    seed: u64 = 0,
+) -> PermutationImportance fails { bml.core.Error } {
+    permutation_importance(
+        { xm, ym => f.score(xm, ym) ?? std.f64.NAN },
+        x,
+        y,
+        n_repeats,
+        seed,
+    )?
+}
+
+pub fn FittedRandomForestRegressor.permutation_importance(
+    f: FittedRandomForestRegressor,
+    x: bml.array.Array,
+    y: bml.array.Vector,
+    n_repeats: u64 = 5,
+    seed: u64 = 0,
+) -> PermutationImportance fails { bml.core.Error } {
+    permutation_importance(
+        { xm, ym => f.score(xm, ym) ?? std.f64.NAN },
+        x,
+        y,
+        n_repeats,
+        seed,
+    )?
 }
 
 // ===========================================================================
@@ -1388,7 +1751,7 @@ pub fn GradientBoostingRegressor.fit(model: GradientBoostingRegressor, x: bml.ar
     let sample_mult = std.Vec.filled<u64>(n, 1)
     let active_mult = std.Vec.filled<u64>(n, 0)
     let work_reg = std.Vec.filled<RegItem>(n, RegItem { x: 0.0, wy: 0.0, w: 0 })
-    let trees: Vec<Vec<TreeNode>> = []
+    let trees: Vec<TreeNode.SoA> = []
     let imp_raw = std.Vec.filled<f64>(p, 0.0)
     let rng = bml.core.SplitMix64.new(0)
     let residuals = std.Vec.filled<f64>(n, 0.0)

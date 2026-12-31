@@ -1,13 +1,13 @@
 namespace bml.ml
 
-/// K-means clustering with k-means++ initialization and Lloyd iterations.
+/// K-means clustering with k-means++ initialization and multi-start Lloyd iterations.
 @derive(Copy)
 pub struct KMeans {
     pub n_clusters: u64 = 8
     pub max_iter: u64 = 100
     pub tol: f64 = 1e-4
     pub seed: u64 = 0
-    pub n_init: u64 = 1
+    pub n_init: u64 = 10
 }
 
 /// Fitted k-means model.

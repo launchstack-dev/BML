@@ -342,3 +342,51 @@ test "eigh_generalized rejects non-SPD B, non-symmetric, shape, empty, and non-f
     let bad_inf_b = try { eigh_generalized(a2, b_inf)?; false } catch { bml.core.Error.NonFinite { index: 0 } => true, err => fail err }
     assert bad_inf_b
 }
+
+test "Householder tridiagonalization + QL eigh satisfies ||A V - V diag(lambda)||_F <= 1e-12 and ||V^T V - I||_F <= 1e-12 across 1x1..40x40" {
+    let sizes: [u64; 8] = [1, 2, 3, 7, 15, 24, 33, 40]
+    for si in 0..8 {
+        let n = sizes[si]
+        let a = eigh_t_random_sym(n, 202600 + n * 31)?
+        let e = eigh(a)?
+        let vals = e.values.to_f64_vec()
+        for i in 1..n {
+            assert vals[i - 1] <= vals[i]
+        }
+        let diag_vals = std.Vec.filled<f64>(n * n, 0.0)
+        let eye_vals = std.Vec.filled<f64>(n * n, 0.0)
+        for i in 0..n {
+            diag_vals[i * n + i] = vals[i]
+            eye_vals[i * n + i] = 1.0
+        }
+        let d_mat = bml.array.Array.from_vec_f64(n, n, move diag_vals)?
+        let i_mat = bml.array.Array.from_vec_f64(n, n, move eye_vals)?
+        let res_eig = eigh_t_fro_diff(a.matmul(e.vectors)?, e.vectors.matmul(d_mat)?)?
+        let res_orth = eigh_t_fro_diff(e.vectors.transpose().matmul(e.vectors)?, i_mat)?
+        assert res_eig <= 1e-12
+        assert res_orth <= 1e-12
+    }
+
+    // Wilkinson 21x21 tridiagonal matrix with nearly-degenerate eigenvalue pairs
+    let nw: u64 = 21
+    let wilk = std.Vec.filled<f64>(nw * nw, 0.0)
+    for i in 0..nw {
+        let center = (10.0 - i.to_f64()).abs()
+        wilk[i * nw + i] = center
+        if i + 1 < nw {
+            wilk[i * nw + (i + 1)] = 1.0
+            wilk[(i + 1) * nw + i] = 1.0
+        }
+    }
+    let w_mat = bml.array.Array.from_vec_f64(nw, nw, move wilk)?
+    let ew = eigh(w_mat)?
+    let w_vals = ew.values.to_f64_vec()
+    let wd = std.Vec.filled<f64>(nw * nw, 0.0)
+    let wi = std.Vec.filled<f64>(nw * nw, 0.0)
+    for i in 0..nw {
+        wd[i * nw + i] = w_vals[i]
+        wi[i * nw + i] = 1.0
+    }
+    assert eigh_t_fro_diff(w_mat.matmul(ew.vectors)?, ew.vectors.matmul(bml.array.Array.from_vec_f64(nw, nw, move wd)?)?)? <= 1e-12
+    assert eigh_t_fro_diff(ew.vectors.transpose().matmul(ew.vectors)?, bml.array.Array.from_vec_f64(nw, nw, move wi)?)? <= 1e-12
+}

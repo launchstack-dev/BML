@@ -1,0 +1,236 @@
+namespace bml.ml
+
+priv fn hnsw_test_exact_topk(
+    data: [f64],
+    n: u64,
+    p: u64,
+    query: [f64],
+    q_off: u64,
+    k: u64,
+) -> Vec<u64> {
+    let ids = std.Vec.with_capacity<u64>(n)
+    let dists = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        ids.push(i)
+        dists.push(bml.array.sq_dist_f64_offset(query, q_off, data, i * p, p))
+    }
+    let im = ids.view_of_mut()
+    let dm = dists.view_of_mut()
+    for a in 0..k {
+        let best = a
+        for b in (a + 1)..n {
+            if dm[b] < dm[best] || (dm[b] == dm[best] && im[b] < im[best]) {
+                best = b
+            }
+        }
+        if best != a {
+            let ti = im[a]
+            let td = dm[a]
+            im[a] = im[best]
+            dm[a] = dm[best]
+            im[best] = ti
+            dm[best] = td
+        }
+    }
+    let out = std.Vec.with_capacity<u64>(k)
+    for j in 0..k {
+        out.push(ids[j])
+    }
+    out
+}
+
+test "HNSW achieves >= 0.95 recall@10 vs brute force on 500x16 point cloud" {
+    let n: u64 = 500
+    let p: u64 = 16
+    let n_q: u64 = 100
+    let k: u64 = 10
+    let rng = bml.core.SplitMix64.new(20261231)
+
+    let data_vals = std.Vec.with_capacity<f64>(n * p)
+    for i in 0..n {
+        let cluster = (i % 5).to_f64() * 3.0
+        for d in 0..p {
+            let shift = if d < 4 { cluster } else { 0.0 }
+            data_vals.push(shift + (rng.next_f64() * 2.0 - 1.0))
+        }
+    }
+    let query_vals = std.Vec.with_capacity<f64>(n_q * p)
+    for qi in 0..n_q {
+        let cluster = (qi % 5).to_f64() * 3.0
+        for d in 0..p {
+            let shift = if d < 4 { cluster } else { 0.0 }
+            query_vals.push(shift + (rng.next_f64() * 2.0 - 1.0))
+        }
+    }
+
+    let x = bml.array.Array.from_f64(n, p, data_vals.clone())?
+    let q = bml.array.Array.from_f64(n_q, p, query_vals.clone())?
+
+    let idx = (Hnsw { m: 16, ef_construction: 100, ef_search: 64, seed: 42 }).fit(x)?
+    assert idx.len() == n
+    assert idx.n_features() == p
+    assert idx.m() == 16
+    assert idx.ef_search() == 64
+    assert idx.max_level() >= 1
+
+    let res = idx.query(q, k)?
+    assert res.indices.len() == n_q
+    assert res.distances.shape() == (n_q, k)
+
+    let hits: u64 = 0
+    let ds = data_vals.view_of()
+    let qs = query_vals.view_of()
+    for qi in 0..n_q {
+        let exact = hnsw_test_exact_topk(ds, n, p, qs, qi * p, k)
+        let got = res.indices[qi].view_of()
+        for j in 0..k {
+            let d_ij = res.distances.get(qi, j)?
+            let expected_d = bml.array.sq_dist_f64_offset(qs, qi * p, ds, got[j] * p, p).sqrt()
+            assert (d_ij - expected_d).abs() < 1e-12
+            if j + 1 < k {
+                assert d_ij <= res.distances.get(qi, j + 1)? + 1e-12
+            }
+        }
+        for e_idx in 0..k {
+            let target = exact[e_idx]
+            for g_idx in 0..k {
+                if got[g_idx] == target {
+                    hits += 1
+                    break
+                }
+            }
+        }
+    }
+    let recall = hits.to_f64() / (n_q * k).to_f64()
+    assert recall >= 0.95
+}
+
+test "HNSW uniform 500x16 recall@10, determinism, and zero-alloc query_one_into scratch reuse" {
+    let n: u64 = 500
+    let p: u64 = 16
+    let n_q: u64 = 60
+    let k: u64 = 10
+    let rng = bml.core.SplitMix64.new(777)
+
+    let data_vals = std.Vec.with_capacity<f64>(n * p)
+    for _ in 0..(n * p) {
+        data_vals.push(rng.next_f64() * 10.0 - 5.0)
+    }
+    let query_vals = std.Vec.with_capacity<f64>(n_q * p)
+    for _ in 0..(n_q * p) {
+        query_vals.push(rng.next_f64() * 10.0 - 5.0)
+    }
+    let x = bml.array.Array.from_f64(n, p, data_vals.clone())?
+    let q = bml.array.Array.from_f64(n_q, p, query_vals.clone())?
+
+    let cfg = Hnsw { m: 16, ef_construction: 120, ef_search: 80, seed: 99 }
+    let idx1 = cfg.fit(x)?
+    let idx2 = cfg.fit(x)?
+    let r1 = idx1.query(q, k)?
+    let r2 = idx2.query(q, k)?
+
+    let scratch = idx1.new_scratch()
+    let one_idx = std.Vec.filled<u64>(k, 0)
+    let one_dist = std.Vec.filled<f64>(k, 0.0)
+    let hits: u64 = 0
+    let ds = data_vals.view_of()
+    let qs = query_vals.view_of()
+
+    for qi in 0..n_q {
+        let q_lo = qi * p
+        let q_hi = q_lo + p
+        idx1.query_one_into(
+            qs[q_lo..q_hi],
+            k,
+            80,
+            mut scratch,
+            mut one_idx.view_of_mut(),
+            mut one_dist.view_of_mut(),
+        )?
+        let exact = hnsw_test_exact_topk(ds, n, p, qs, q_lo, k)
+        for j in 0..k {
+            assert r1.indices[qi][j] == r2.indices[qi][j]
+            assert std.f64.to_bits(r1.distances.get(qi, j)?) == std.f64.to_bits(r2.distances.get(qi, j)?)
+            assert one_idx[j] == r1.indices[qi][j]
+            assert std.f64.to_bits(one_dist[j]) == std.f64.to_bits(r1.distances.get(qi, j)?)
+        }
+        for e_idx in 0..k {
+            let target = exact[e_idx]
+            for g_idx in 0..k {
+                if one_idx[g_idx] == target {
+                    hits += 1
+                    break
+                }
+            }
+        }
+    }
+    let recall = hits.to_f64() / (n_q * k).to_f64()
+    assert recall >= 0.95
+}
+
+test "HNSW validation, f32 support, and single-point edge case" {
+    let x1 = bml.array.Array.from_f32(1, 3, [1.0f32, 2.0f32, 3.0f32])?
+    let idx1 = (Hnsw {}).fit(x1)?
+    assert idx1.len() == 1
+    let q1 = bml.array.Array.from_f32(1, 3, [1.0f32, 2.0f32, 5.0f32])?
+    let r1 = idx1.query(q1, 1)?
+    assert r1.indices[0][0] == 0
+    assert (r1.distances.get(0, 0)? - 2.0).abs() < 1e-6
+
+    let bad_m = try {
+        let _ = (Hnsw { m: 1 }).fit(x1)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 80 } => true,
+        err => fail err,
+    }
+    assert bad_m
+
+    let bad_efc = try {
+        let _ = (Hnsw { ef_construction: 0 }).fit(x1)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 81 } => true,
+        err => fail err,
+    }
+    assert bad_efc
+
+    let bad_efs = try {
+        let _ = (Hnsw { ef_search: 0 }).fit(x1)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 82 } => true,
+        err => fail err,
+    }
+    assert bad_efs
+
+    let bad_k = try {
+        let _ = idx1.query(q1, 2)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 83 } => true,
+        err => fail err,
+    }
+    assert bad_k
+
+    let bad_dim = try {
+        let _ = idx1.query(bml.array.Array.from_f64(1, 2, [1.0, 2.0])?, 1)?
+        false
+    } catch {
+        bml.core.Error.DimensionMismatch { lhs: 2, rhs: 3 } => true,
+        err => fail err,
+    }
+    assert bad_dim
+
+    let sc = idx1.new_scratch()
+    let oi = std.Vec.filled<u64>(1, 0)
+    let od = std.Vec.filled<f64>(1, 0.0)
+    let bad_nan = try {
+        idx1.query_one_into([1.0, std.f64.NAN, 3.0], 1, 10, mut sc, mut oi.view_of_mut(), mut od.view_of_mut())?
+        false
+    } catch {
+        bml.core.Error.NonFinite { index: 1 } => true,
+        err => fail err,
+    }
+    assert bad_nan
+}

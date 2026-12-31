@@ -352,3 +352,80 @@ test "RandomForest fit_par is bit-identical across sequential, Deterministic 1T,
         assert bs == std.f64.to_bits(rfr_mt.feature_importances().get(j)?)
     }
 }
+
+test "RandomForest n_estimators=100 default, out-of-bag oob_score, and permutation_importance" {
+    let rng = bml.core.SplitMix64.new(54321)
+    let n: u64 = 120
+    let p: u64 = 4
+    let x_vals = std.Vec.with_capacity<f64>(n * p)
+    let y_cls_vals = std.Vec.with_capacity<f64>(n)
+    let y_reg_vals = std.Vec.with_capacity<f64>(n)
+    for _ in 0..n {
+        let x0 = rng.next_f64() * 4.0 - 2.0
+        let x1 = rng.next_f64() * 4.0 - 2.0
+        let noise2 = rng.next_f64() * 4.0 - 2.0
+        let noise3 = rng.next_f64() * 4.0 - 2.0
+        x_vals.push(x0)
+        x_vals.push(x1)
+        x_vals.push(noise2)
+        x_vals.push(noise3)
+        let signal = 2.5 * x0 - 1.8 * x1 + 0.6 * x0 * x1
+        y_reg_vals.push(signal)
+        y_cls_vals.push(if signal >= 0.0 { 1.0 } else { 0.0 })
+    }
+    let x = bml.array.Array.from_vec_f64(n, p, move x_vals)?
+    let y_cls = bml.array.Vector.from_vec_f64(move y_cls_vals)
+    let y_reg = bml.array.Vector.from_vec_f64(move y_reg_vals)
+
+    // Default n_estimators == 100 + oob_score == true across fit and fit_par
+    let rfc_cfg = RandomForestClassifier { oob_score: true, seed: 42 }
+    let rfc = rfc_cfg.fit(x, y_cls)?
+    assert rfc.n_estimators() == 100
+    let oob_c = rfc.oob_score()?
+    assert oob_c >= 0.85 && oob_c <= 1.0
+    let rfc_par = provide { std.tasks.PoolTasks } { rfc_cfg.fit_par(x, y_cls)? }
+    assert std.f64.to_bits(oob_c) == std.f64.to_bits(rfc_par.oob_score()?)
+
+    let rfr_cfg = RandomForestRegressor { oob_score: true, seed: 42 }
+    let rfr = rfr_cfg.fit(x, y_reg)?
+    assert rfr.n_estimators() == 100
+    let oob_r = rfr.oob_score()?
+    assert oob_r >= 0.80 && oob_r <= 1.0
+    let rfr_par = provide { std.tasks.PoolTasks } { rfr_cfg.fit_par(x, y_reg)? }
+    assert std.f64.to_bits(oob_r) == std.f64.to_bits(rfr_par.oob_score()?)
+
+    // Disabled oob_score fails cleanly with code 44
+    let rfc_no_oob = (RandomForestClassifier { n_estimators: 5, seed: 1 }).fit(x, y_cls)?
+    let no_oob_err = try {
+        let _ = rfc_no_oob.oob_score()?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 44 } => true,
+        err => fail err,
+    }
+    assert no_oob_err
+
+    // Permutation importance ranks informative x0, x1 strictly above pure-noise x2, x3
+    let pi_cls = rfc.permutation_importance(x, y_cls, 6, 77)?
+    assert pi_cls.importances.shape() == (4, 6)
+    assert pi_cls.importances_mean.len() == 4
+    assert pi_cls.importances_std.len() == 4
+    assert pi_cls.baseline_score >= 0.98
+    assert pi_cls.importances_mean.get(0)? > 0.15
+    assert pi_cls.importances_mean.get(1)? > 0.10
+    assert pi_cls.importances_mean.get(0)? > pi_cls.importances_mean.get(2)? + 0.10
+    assert pi_cls.importances_mean.get(1)? > pi_cls.importances_mean.get(3)? + 0.08
+
+    let pi_reg = permutation_importance_predict(
+        { xm => rfr.predict(xm) ?? bml.array.Vector.from_f64([]) },
+        { yt, yp => r2_score(yt, yp) ?? std.f64.NAN },
+        x,
+        y_reg,
+        6,
+        77,
+    )?
+    assert pi_reg.importances_mean.get(0)? > 0.40
+    assert pi_reg.importances_mean.get(1)? > 0.20
+    assert pi_reg.importances_mean.get(0)? > pi_reg.importances_mean.get(2)? + 0.30
+    assert pi_reg.importances_mean.get(1)? > pi_reg.importances_mean.get(3)? + 0.15
+}

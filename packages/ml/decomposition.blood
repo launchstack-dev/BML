@@ -265,3 +265,520 @@ pub fn FittedPCA.mean(f: FittedPCA) -> bml.array.Vector {
 pub fn FittedPCA.n_components(f: FittedPCA) -> u64 {
     f.n_components
 }
+
+// ===========================================================================
+// TruncatedSVD (dense Array + sparse bml.sci.Csr, Exact + Randomized HMT)
+
+/// Solver choice for `TruncatedSVD`.
+@derive(Copy, Eq)
+pub enum SvdAlgorithm {
+    Randomized
+    Exact
+}
+
+/// Dimensionality reduction via truncated SVD (LSA / uncentered PCA).
+/// Unlike `PCA`, `TruncatedSVD` does not center columns before decomposition,
+/// so it operates directly on `bml.sci.Csr` sparse matrices in `O(nnz * l)`
+/// without densifying.
+@derive(Copy)
+pub struct TruncatedSVD {
+    pub n_components: u64 = 2
+    pub algorithm: SvdAlgorithm = .Randomized
+    pub n_iter: u64 = 5
+    pub n_oversamples: u64 = 10
+    pub seed: u64 = 42
+}
+
+/// Fitted `TruncatedSVD` decomposition.
+pub struct FittedTruncatedSVD {
+    priv components_v: Vec<f64>
+    priv singular_values_v: Vec<f64>
+    priv explained_variance_v: Vec<f64>
+    priv explained_variance_ratio_v: Vec<f64>
+    priv n_features_v: u64
+    priv n_components_v: u64
+}
+
+priv fn tsvd_gaussian_matrix(rows: u64, cols: u64, seed: u64) -> Vec<f64> {
+    let total = rows * cols
+    let out = std.Vec.with_capacity<f64>(total)
+    let rng = bml.core.SplitMix64.new(seed)
+    let two_pi: f64 = 6.28318530717958647692
+    let idx: u64 = 0
+    while idx < total {
+        let u1_raw = rng.next_f64()
+        let u1 = if u1_raw < 1.0e-15 { 1.0e-15 } else { u1_raw }
+        let u2 = rng.next_f64()
+        let r = (-2.0 * u1.ln()).sqrt()
+        let theta = two_pi * u2
+        out.push(r * theta.cos())
+        idx += 1
+        if idx < total {
+            out.push(r * theta.sin())
+            idx += 1
+        }
+    }
+    out
+}
+
+/// Canonicalize component rows (`k x p`) so the entry with largest magnitude
+/// in each row is positive (`u_based_decision=False` in scikit-learn).
+@overflow(wrap)
+priv fn tsvd_flip_components(mut comps: [f64], k: u64, p: u64) {
+    for c in 0..k {
+        let base = c * p
+        let best_j: u64 = 0
+        let best_abs = comps[base].abs()
+        for j in 1..p {
+            let a = comps[base + j].abs()
+            if a > best_abs {
+                best_abs = a
+                best_j = j
+            }
+        }
+        if comps[base + best_j] < 0.0 {
+            for j in 0..p {
+                comps[base + j] = -comps[base + j]
+            }
+        }
+    }
+}
+
+/// Sparse SpMM `out = A * B` where `A` is `n x p` CSR and `B` is `p x l` dense row-major (`out` is `n x l`).
+@overflow(wrap)
+priv fn tsvd_csr_mm(
+    indptr: [u64],
+    indices: [u64],
+    data: [f64],
+    n: u64,
+    b: [f64],
+    l: u64,
+    mut out: [f64],
+) {
+    for t in 0..(n * l) {
+        out[t] = 0.0
+    }
+    for i in 0..n {
+        let out_off = i * l
+        let p_lo = indptr[i]
+        let p_hi = indptr[i + 1]
+        for idx in p_lo..p_hi {
+            let col = indices[idx]
+            let val = data[idx]
+            bml.array.axpy_f64_offset(mut out, out_off, b, col * l, val, l)
+        }
+    }
+}
+
+/// Sparse transpose SpMM `out = A^T * Q` where `A` is `n x p` CSR and `Q` is `n x l` dense row-major (`out` is `p x l`).
+@overflow(wrap)
+priv fn tsvd_csr_t_mm(
+    indptr: [u64],
+    indices: [u64],
+    data: [f64],
+    n: u64,
+    p: u64,
+    q: [f64],
+    l: u64,
+    mut out: [f64],
+) {
+    for t in 0..(p * l) {
+        out[t] = 0.0
+    }
+    for i in 0..n {
+        let q_off = i * l
+        let p_lo = indptr[i]
+        let p_hi = indptr[i + 1]
+        for idx in p_lo..p_hi {
+            let col = indices[idx]
+            let val = data[idx]
+            bml.array.axpy_f64_offset(mut out, col * l, q, q_off, val, l)
+        }
+    }
+}
+
+/// Sparse projection `out = A * C^T` where `A` is `n x p` CSR and `C` is `k x p` row-major (`out` is `n x k`).
+@overflow(wrap)
+priv fn tsvd_csr_project_nt(
+    indptr: [u64],
+    indices: [u64],
+    data: [f64],
+    n: u64,
+    p: u64,
+    comps: [f64],
+    k: u64,
+) -> Vec<f64> {
+    let out = std.Vec.filled<f64>(n * k, 0.0)
+    let om = out.view_of_mut()
+    for i in 0..n {
+        let p_lo = indptr[i]
+        let p_hi = indptr[i + 1]
+        let row_off = i * k
+        for c in 0..k {
+            let comp_off = c * p
+            let acc: f64 = 0.0
+            for idx in p_lo..p_hi {
+                acc += data[idx] * comps[comp_off + indices[idx]]
+            }
+            om[row_off + c] = acc
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn tsvd_col_variances_ddof0(z: [f64], n: u64, k: u64) -> Vec<f64> {
+    let nf = n.to_f64()
+    let means = std.Vec.filled<f64>(k, 0.0)
+    let mm = means.view_of_mut()
+    for i in 0..n {
+        bml.array.axpy_f64_offset(mut mm, 0, z, i * k, 1.0, k)
+    }
+    for c in 0..k {
+        mm[c] /= nf
+    }
+    let vars = std.Vec.filled<f64>(k, 0.0)
+    let vm = vars.view_of_mut()
+    for i in 0..n {
+        let base = i * k
+        for c in 0..k {
+            let dv = z[base + c] - mm[c]
+            vm[c] += dv * dv
+        }
+    }
+    for c in 0..k {
+        let v = vm[c] / nf
+        vm[c] = if v > 0.0 { v } else { 0.0 }
+    }
+    vars
+}
+
+@overflow(wrap)
+priv fn tsvd_total_var_dense_ddof0(xs: [f64], n: u64, p: u64) -> f64 {
+    let nf = n.to_f64()
+    let col_sum = std.Vec.filled<f64>(p, 0.0)
+    let col_sq = std.Vec.filled<f64>(p, 0.0)
+    let sm = col_sum.view_of_mut()
+    let qm = col_sq.view_of_mut()
+    for i in 0..n {
+        let base = i * p
+        for j in 0..p {
+            let v = xs[base + j]
+            sm[j] += v
+            qm[j] += v * v
+        }
+    }
+    let total: f64 = 0.0
+    for j in 0..p {
+        let mean = sm[j] / nf
+        let var_j = qm[j] / nf - mean * mean
+        if var_j > 0.0 {
+            total += var_j
+        }
+    }
+    total
+}
+
+@overflow(wrap)
+priv fn tsvd_total_var_csr_ddof0(indices: [u64], data: [f64], n: u64, p: u64) -> f64 {
+    let nf = n.to_f64()
+    let col_sum = std.Vec.filled<f64>(p, 0.0)
+    let col_sq = std.Vec.filled<f64>(p, 0.0)
+    let sm = col_sum.view_of_mut()
+    let qm = col_sq.view_of_mut()
+    for idx in 0..data.len() {
+        let c = indices[idx]
+        let v = data[idx]
+        sm[c] += v
+        qm[c] += v * v
+    }
+    let total: f64 = 0.0
+    for j in 0..p {
+        let mean = sm[j] / nf
+        let var_j = qm[j] / nf - mean * mean
+        if var_j > 0.0 {
+            total += var_j
+        }
+    }
+    total
+}
+
+@overflow(wrap)
+priv fn tsvd_fit_dense_core(
+    model: TruncatedSVD,
+    x: bml.array.Array,
+) -> (FittedTruncatedSVD, Vec<f64>) fails { bml.core.Error } {
+    validate_design_matrix(x)?
+    let n = x.rows()
+    let p = x.cols()
+    let max_k = if n < p { n } else { p }
+    let k = model.n_components
+    if k == 0 || k > max_k {
+        fail bml.core.Error.InvalidConfig { code: 10 }
+    }
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xs = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
+
+    let raw_l = k.saturating_add(model.n_oversamples)
+    let l = if raw_l < max_k { raw_l } else { max_k }
+    let use_exact = model.algorithm == .Exact || l >= max_k
+
+    let comps = std.Vec.with_capacity<f64>(k * p)
+    let svals = std.Vec.with_capacity<f64>(k)
+
+    if use_exact {
+        let svd_res = bml.linalg.svd(x)?
+        let ss = svd_res.s.as_f64_slice() ?? []
+        let vts = svd_res.vt.as_f64_slice() ?? []
+        for c in 0..k {
+            svals.push(if ss[c] > 0.0 { ss[c] } else { 0.0 })
+            let off = c * p
+            for j in 0..p {
+                comps.push(vts[off + j])
+            }
+        }
+    } else {
+        let omega = tsvd_gaussian_matrix(p, l, model.seed)
+        let y = std.Vec.filled<f64>(n * l, 0.0)
+        bml.array.gemm_f64_acc_into(xs, omega.view_of(), mut y.view_of_mut(), n, p, l, false)
+        let q = bml.linalg.qr(bml.array.Array.from_vec_f64(n, l, move y)?)?.q
+        let z = std.Vec.filled<f64>(p * l, 0.0)
+        let y_work = std.Vec.filled<f64>(n * l, 0.0)
+
+        for _ in 0..model.n_iter {
+            let qs = q.as_f64_slice() ?? []
+            bml.array.gemm_f64_tn_into(xs, qs, mut z.view_of_mut(), p, n, l, false)
+            let qz = bml.linalg.qr(bml.array.Array.from_f64(p, l, z.view_of())?)?.q
+            let qzs = qz.as_f64_slice() ?? []
+            bml.array.gemm_f64_acc_into(xs, qzs, mut y_work.view_of_mut(), n, p, l, false)
+            q = bml.linalg.qr(bml.array.Array.from_f64(n, l, y_work.view_of())?)?.q
+        }
+
+        // B = Q^T X (l x p) via B^T = X^T Q (p x l) then transpose
+        let qs_final = q.as_f64_slice() ?? []
+        bml.array.gemm_f64_tn_into(xs, qs_final, mut z.view_of_mut(), p, n, l, false)
+        let b_mat = std.Vec.filled<f64>(l * p, 0.0)
+        bml.array.transpose_f64_into(z.view_of(), mut b_mat.view_of_mut(), p, l)
+        let svd_b = bml.linalg.svd(bml.array.Array.from_vec_f64(l, p, move b_mat)?)?
+        let ss = svd_b.s.as_f64_slice() ?? []
+        let vts = svd_b.vt.as_f64_slice() ?? []
+        for c in 0..k {
+            svals.push(if ss[c] > 0.0 { ss[c] } else { 0.0 })
+            let off = c * p
+            for j in 0..p {
+                comps.push(vts[off + j])
+            }
+        }
+    }
+
+    tsvd_flip_components(mut comps.view_of_mut(), k, p)
+    let z_proj = std.Vec.filled<f64>(n * k, 0.0)
+    bml.array.gemm_f64_nt_into(xs, comps.view_of(), mut z_proj.view_of_mut(), n, p, k, false)
+
+    let exp_var = tsvd_col_variances_ddof0(z_proj.view_of(), n, k)
+    let full_var = tsvd_total_var_dense_ddof0(xs, n, p)
+    let exp_ratio = std.Vec.with_capacity<f64>(k)
+    for c in 0..k {
+        exp_ratio.push(if full_var > 0.0 { exp_var[c] / full_var } else { 0.0 })
+    }
+
+    (
+        FittedTruncatedSVD {
+            components_v: comps
+            singular_values_v: svals
+            explained_variance_v: exp_var
+            explained_variance_ratio_v: exp_ratio
+            n_features_v: p
+            n_components_v: k
+        },
+        z_proj,
+    )
+}
+
+@overflow(wrap)
+priv fn tsvd_fit_csr_core(
+    model: TruncatedSVD,
+    x: bml.sci.Csr,
+) -> (FittedTruncatedSVD, Vec<f64>) fails { bml.core.Error } {
+    let n = x.rows()
+    let p = x.cols()
+    if n == 0 || p == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let max_k = if n < p { n } else { p }
+    let k = model.n_components
+    if k == 0 || k > max_k {
+        fail bml.core.Error.InvalidConfig { code: 10 }
+    }
+
+    let indptr = x.indptr()
+    let indices = x.indices()
+    let data = x.data()
+    let ips = indptr.view_of()
+    let ids = indices.view_of()
+    let ds = data.view_of()
+
+    let raw_l = k.saturating_add(model.n_oversamples)
+    let l = if raw_l < max_k { raw_l } else { max_k }
+
+    let comps = std.Vec.with_capacity<f64>(k * p)
+    let svals = std.Vec.with_capacity<f64>(k)
+
+    if model.algorithm == .Exact {
+        let dense = x.to_dense()?
+        let svd_res = bml.linalg.svd(dense)?
+        let ss = svd_res.s.as_f64_slice() ?? []
+        let vts = svd_res.vt.as_f64_slice() ?? []
+        for c in 0..k {
+            svals.push(if ss[c] > 0.0 { ss[c] } else { 0.0 })
+            let off = c * p
+            for j in 0..p {
+                comps.push(vts[off + j])
+            }
+        }
+    } else {
+        let omega = tsvd_gaussian_matrix(p, l, model.seed)
+        let y = std.Vec.filled<f64>(n * l, 0.0)
+        tsvd_csr_mm(ips, ids, ds, n, omega.view_of(), l, mut y.view_of_mut())
+        let q = bml.linalg.qr(bml.array.Array.from_vec_f64(n, l, move y)?)?.q
+        let z = std.Vec.filled<f64>(p * l, 0.0)
+        let y_work = std.Vec.filled<f64>(n * l, 0.0)
+
+        for _ in 0..model.n_iter {
+            let qs = q.as_f64_slice() ?? []
+            tsvd_csr_t_mm(ips, ids, ds, n, p, qs, l, mut z.view_of_mut())
+            let qz = bml.linalg.qr(bml.array.Array.from_f64(p, l, z.view_of())?)?.q
+            let qzs = qz.as_f64_slice() ?? []
+            tsvd_csr_mm(ips, ids, ds, n, qzs, l, mut y_work.view_of_mut())
+            q = bml.linalg.qr(bml.array.Array.from_f64(n, l, y_work.view_of())?)?.q
+        }
+
+        let qs_final = q.as_f64_slice() ?? []
+        tsvd_csr_t_mm(ips, ids, ds, n, p, qs_final, l, mut z.view_of_mut())
+        let b_mat = std.Vec.filled<f64>(l * p, 0.0)
+        bml.array.transpose_f64_into(z.view_of(), mut b_mat.view_of_mut(), p, l)
+        let svd_b = bml.linalg.svd(bml.array.Array.from_vec_f64(l, p, move b_mat)?)?
+        let ss = svd_b.s.as_f64_slice() ?? []
+        let vts = svd_b.vt.as_f64_slice() ?? []
+        for c in 0..k {
+            svals.push(if ss[c] > 0.0 { ss[c] } else { 0.0 })
+            let off = c * p
+            for j in 0..p {
+                comps.push(vts[off + j])
+            }
+        }
+    }
+
+    tsvd_flip_components(mut comps.view_of_mut(), k, p)
+    let z_proj = tsvd_csr_project_nt(ips, ids, ds, n, p, comps.view_of(), k)
+
+    let exp_var = tsvd_col_variances_ddof0(z_proj.view_of(), n, k)
+    let full_var = tsvd_total_var_csr_ddof0(ids, ds, n, p)
+    let exp_ratio = std.Vec.with_capacity<f64>(k)
+    for c in 0..k {
+        exp_ratio.push(if full_var > 0.0 { exp_var[c] / full_var } else { 0.0 })
+    }
+
+    (
+        FittedTruncatedSVD {
+            components_v: comps
+            singular_values_v: svals
+            explained_variance_v: exp_var
+            explained_variance_ratio_v: exp_ratio
+            n_features_v: p
+            n_components_v: k
+        },
+        z_proj,
+    )
+}
+
+pub fn TruncatedSVD.fit(model: TruncatedSVD, x: bml.array.Array) -> FittedTruncatedSVD fails { bml.core.Error } {
+    let (fitted, _) = tsvd_fit_dense_core(model, x)?
+    fitted
+}
+
+pub fn TruncatedSVD.fit_transform(model: TruncatedSVD, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let (fitted, z_proj) = tsvd_fit_dense_core(model, x)?
+    bml.array.Array.from_vec_f64(x.rows(), fitted.n_components_v, move z_proj)?
+}
+
+pub fn TruncatedSVD.fit_csr(model: TruncatedSVD, x: bml.sci.Csr) -> FittedTruncatedSVD fails { bml.core.Error } {
+    let (fitted, _) = tsvd_fit_csr_core(model, x)?
+    fitted
+}
+
+pub fn TruncatedSVD.fit_transform_csr(model: TruncatedSVD, x: bml.sci.Csr) -> bml.array.Array fails { bml.core.Error } {
+    let (fitted, z_proj) = tsvd_fit_csr_core(model, x)?
+    bml.array.Array.from_vec_f64(x.rows(), fitted.n_components_v, move z_proj)?
+}
+
+pub fn FittedTruncatedSVD.transform(f: FittedTruncatedSVD, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(x, f.n_features_v)?
+    let rows = x.rows()
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xs = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
+    let out = std.Vec.filled<f64>(rows * f.n_components_v, 0.0)
+    bml.array.gemm_f64_nt_into(xs, f.components_v.view_of(), mut out.view_of_mut(), rows, f.n_features_v, f.n_components_v, false)
+    bml.array.Array.from_vec_f64(rows, f.n_components_v, move out)?
+}
+
+pub fn FittedTruncatedSVD.transform_csr(f: FittedTruncatedSVD, x: bml.sci.Csr) -> bml.array.Array fails { bml.core.Error } {
+    if x.rows() == 0 || x.cols() == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if x.cols() != f.n_features_v {
+        fail bml.core.Error.DimensionMismatch { lhs: x.cols(), rhs: f.n_features_v }
+    }
+    let indptr = x.indptr()
+    let indices = x.indices()
+    let data = x.data()
+    let out = tsvd_csr_project_nt(
+        indptr.view_of(),
+        indices.view_of(),
+        data.view_of(),
+        x.rows(),
+        f.n_features_v,
+        f.components_v.view_of(),
+        f.n_components_v,
+    )
+    bml.array.Array.from_vec_f64(x.rows(), f.n_components_v, move out)?
+}
+
+pub fn FittedTruncatedSVD.inverse_transform(f: FittedTruncatedSVD, z: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    s4_check_predict_x(z, f.n_components_v)?
+    let rows = z.rows()
+    let z_owned = if z.dtype() == .F64 { [] } else { z.to_f64_vec() }
+    let zs = match z.as_f64_slice() {
+        .Some(s) => s,
+        .None => z_owned.view_of(),
+    }
+    let out = std.Vec.filled<f64>(rows * f.n_features_v, 0.0)
+    bml.array.gemm_f64_acc_into(zs, f.components_v.view_of(), mut out.view_of_mut(), rows, f.n_components_v, f.n_features_v, false)
+    bml.array.Array.from_vec_f64(rows, f.n_features_v, move out)?
+}
+
+pub fn FittedTruncatedSVD.components(f: FittedTruncatedSVD) -> bml.array.Array fails { bml.core.Error } {
+    bml.array.Array.from_f64(f.n_components_v, f.n_features_v, f.components_v.clone())?
+}
+
+pub fn FittedTruncatedSVD.singular_values(f: FittedTruncatedSVD) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.singular_values_v.clone())
+}
+
+pub fn FittedTruncatedSVD.explained_variance(f: FittedTruncatedSVD) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.explained_variance_v.clone())
+}
+
+pub fn FittedTruncatedSVD.explained_variance_ratio(f: FittedTruncatedSVD) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.explained_variance_ratio_v.clone())
+}
+
+pub fn FittedTruncatedSVD.n_components(f: FittedTruncatedSVD) -> u64 {
+    f.n_components_v
+}

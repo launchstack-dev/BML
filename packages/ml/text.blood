@@ -226,25 +226,56 @@ pub fn CountVectorizer.fit(model: CountVectorizer, docs: Vec<str>) -> FittedCoun
     }
 }
 
-pub fn FittedCountVectorizer.transform(f: FittedCountVectorizer, docs: Vec<str>) -> bml.array.Array fails { bml.core.Error } {
+/// Transform documents directly into a canonical `bml.sci.Csr` sparse document-term matrix
+/// in `O(total_tokens * log(tokens_per_doc))` without allocating a dense `rows x vocab` buffer.
+pub fn FittedCountVectorizer.transform_csr(f: FittedCountVectorizer, docs: Vec<str>) -> bml.sci.Csr fails { bml.core.Error } {
     let rows = docs.len()
     let cols = f.vocab.len()
-    let vals: Vec<f64> = []
-    for _ in 0..(rows * cols) { vals.push(0.0) }
+    let indptr = std.Vec.with_capacity<u64>(rows + 1)
+    indptr.push(0)
+    let indices: Vec<u64> = []
+    let data: Vec<f64> = []
+    let col_hits: Vec<u64> = []
+
     for i in 0..rows {
+        col_hits.clear()
         let tokens = tokenize_text(docs[i], f.lowercase)
         let grams = text_ngrams(tokens, f.ngram_min, f.ngram_max)
         for gram in grams {
-            match f.index_of.lookup(gram.clone()) {
-                .Some(col) => {
-                    let idx = i * cols + col
-                    vals[idx] = if f.binary { 1.0 } else { vals[idx] + 1.0 }
-                }
+            match f.index_of.lookup(gram) {
+                .Some(col) => col_hits.push(col),
                 .None => {}
             }
         }
+        if col_hits.len() > 0 {
+            std.slice.sort_u64(mut col_hits.view_of_mut())
+            let m = col_hits.len()
+            let pos: u64 = 0
+            while pos < m {
+                let col = col_hits[pos]
+                let run: u64 = 1
+                pos += 1
+                while pos < m && col_hits[pos] == col {
+                    run += 1
+                    pos += 1
+                }
+                indices.push(col)
+                data.push(if f.binary { 1.0 } else { run.to_f64() })
+            }
+        }
+        indptr.push(indices.len())
     }
-    bml.array.Array.from_f64(rows, cols, vals)?
+    bml.sci.Csr.new(rows, cols, indptr.view_of(), indices.view_of(), data.view_of())?
+}
+
+pub fn CountVectorizer.fit_transform_csr(model: CountVectorizer, docs: Vec<str>) -> (FittedCountVectorizer, bml.sci.Csr) fails { bml.core.Error } {
+    let fitted = model.fit(docs)?
+    let counts = fitted.transform_csr(docs)?
+    (fitted, counts)
+}
+
+pub fn FittedCountVectorizer.transform(f: FittedCountVectorizer, docs: Vec<str>) -> bml.array.Array fails { bml.core.Error } {
+    f.transform_csr(docs)?.to_dense()?
 }
 
 pub fn CountVectorizer.fit_transform(model: CountVectorizer, docs: Vec<str>) -> (FittedCountVectorizer, bml.array.Array) fails { bml.core.Error } {
@@ -257,6 +288,36 @@ pub fn CountVectorizer.fit_transform(model: CountVectorizer, docs: Vec<str>) -> 
 pub fn FittedCountVectorizer.get_feature_names(f: FittedCountVectorizer) -> Vec<str> { f.vocab.clone() }
 
 pub fn FittedCountVectorizer.vocabulary_size(f: FittedCountVectorizer) -> u64 { f.vocab.len() }
+
+/// Fit IDF weights directly from a sparse `bml.sci.Csr` count matrix in `O(nnz + cols)`.
+pub fn TfidfTransformer.fit_csr(model: TfidfTransformer, counts: bml.sci.Csr) -> FittedTfidfTransformer fails { bml.core.Error } {
+    let n = counts.rows()
+    let p = counts.cols()
+    if n == 0 || p == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let indices = counts.indices()
+    let data = counts.data()
+    let df_counts = std.Vec.filled<u64>(p, 0)
+    let dfm = df_counts.view_of_mut()
+    for k in 0..data.len() {
+        if data[k] > 0.0 {
+            dfm[indices[k]] += 1
+        }
+    }
+    let nf = n.to_f64()
+    let idf = std.Vec.with_capacity<f64>(p)
+    for j in 0..p {
+        let df_f = df_counts[j].to_f64()
+        let value = if model.smooth_idf {
+            (1.0 + nf).ln() - (1.0 + df_f).ln() + 1.0
+        } else {
+            nf.ln() - df_f.ln() + 1.0
+        }
+        idf.push(if model.use_idf { value } else { 1.0 })
+    }
+    FittedTfidfTransformer { idf: move idf, use_idf: model.use_idf, sublinear_tf: model.sublinear_tf, norm: model.norm }
+}
 
 pub fn TfidfTransformer.fit(model: TfidfTransformer, counts: bml.array.Array) -> FittedTfidfTransformer fails { bml.core.Error } {
     validate_design_matrix(counts)?
@@ -278,6 +339,61 @@ pub fn TfidfTransformer.fit(model: TfidfTransformer, counts: bml.array.Array) ->
         idf.push(if model.use_idf { value } else { 1.0 })
     }
     FittedTfidfTransformer { idf: move idf, use_idf: model.use_idf, sublinear_tf: model.sublinear_tf, norm: model.norm }
+}
+
+/// Apply TF-IDF weighting and row normalization directly on a sparse `bml.sci.Csr` matrix in `O(nnz + rows)`.
+pub fn FittedTfidfTransformer.transform_csr(f: FittedTfidfTransformer, counts: bml.sci.Csr) -> bml.sci.Csr fails { bml.core.Error } {
+    let rows = counts.rows()
+    let cols = counts.cols()
+    if rows == 0 || cols == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if cols != f.idf.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: cols, rhs: f.idf.len() }
+    }
+    let indptr = counts.indptr()
+    let indices = counts.indices()
+    let raw_data = counts.data()
+    let out_indptr = std.Vec.with_capacity<u64>(rows + 1)
+    out_indptr.push(0)
+    let out_indices = std.Vec.with_capacity<u64>(raw_data.len())
+    let out_data = std.Vec.with_capacity<f64>(raw_data.len())
+
+    for i in 0..rows {
+        let lo = indptr[i]
+        let hi = indptr[i + 1]
+        let l1_sum: f64 = 0.0
+        let l2_sq: f64 = 0.0
+        for k in lo..hi {
+            let count = raw_data[k]
+            if count < 0.0 {
+                fail bml.core.Error.InvalidConfig { code: 75 }
+            }
+            let tf = if f.sublinear_tf && count > 0.0 { 1.0 + count.ln() } else { count }
+            let v = tf * f.idf[indices[k]]
+            l1_sum += v.abs()
+            l2_sq += v * v
+        }
+        let l2_denom = l2_sq.sqrt()
+        for k in lo..hi {
+            let count = raw_data[k]
+            let tf = if f.sublinear_tf && count > 0.0 { 1.0 + count.ln() } else { count }
+            let v_raw = tf * f.idf[indices[k]]
+            let v = if f.norm == .L2 {
+                if l2_denom > 0.0 { v_raw / l2_denom } else { v_raw }
+            } else if f.norm == .L1 {
+                if l1_sum > 0.0 { v_raw / l1_sum } else { v_raw }
+            } else {
+                v_raw
+            }
+            if v != 0.0 {
+                out_indices.push(indices[k])
+                out_data.push(v)
+            }
+        }
+        out_indptr.push(out_indices.len())
+    }
+    bml.sci.Csr.new(rows, cols, out_indptr.view_of(), out_indices.view_of(), out_data.view_of())?
 }
 
 pub fn FittedTfidfTransformer.transform(f: FittedTfidfTransformer, counts: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
@@ -337,15 +453,26 @@ pub fn TfidfVectorizer.fit(model: TfidfVectorizer, docs: Vec<str>) -> FittedTfid
         vocabulary: model.vocabulary.clone()
     }
     let counter = counter_model.fit(docs)?
-    let counts = counter.transform(docs)?
+    let counts_csr = counter.transform_csr(docs)?
     let tfidf_model = TfidfTransformer { use_idf: model.use_idf, smooth_idf: model.smooth_idf, sublinear_tf: model.sublinear_tf, norm: model.norm }
-    let transformer = tfidf_model.fit(counts)?
+    let transformer = tfidf_model.fit_csr(counts_csr)?
     FittedTfidfVectorizer { counter, transformer }
 }
 
+/// Transform documents into a sparse `bml.sci.Csr` TF-IDF matrix without intermediate densification.
+pub fn FittedTfidfVectorizer.transform_csr(f: FittedTfidfVectorizer, docs: Vec<str>) -> bml.sci.Csr fails { bml.core.Error } {
+    let counts_csr = f.counter.transform_csr(docs)?
+    f.transformer.transform_csr(counts_csr)?
+}
+
+pub fn TfidfVectorizer.fit_transform_csr(model: TfidfVectorizer, docs: Vec<str>) -> (FittedTfidfVectorizer, bml.sci.Csr) fails { bml.core.Error } {
+    let fitted = model.fit(docs)?
+    let out = fitted.transform_csr(docs)?
+    (fitted, out)
+}
+
 pub fn FittedTfidfVectorizer.transform(f: FittedTfidfVectorizer, docs: Vec<str>) -> bml.array.Array fails { bml.core.Error } {
-    let counts = f.counter.transform(docs)?
-    f.transformer.transform(counts)?
+    f.transform_csr(docs)?.to_dense()?
 }
 
 pub fn TfidfVectorizer.fit_transform(model: TfidfVectorizer, docs: Vec<str>) -> (FittedTfidfVectorizer, bml.array.Array) fails { bml.core.Error } {

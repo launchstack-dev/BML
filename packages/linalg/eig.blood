@@ -1,5 +1,118 @@
 namespace bml.linalg
 
+/// Result of `DGEBAL`-style power-of-two diagonal balancing `B = D^{-1} A D`
+/// where `D = diag(scale)`. Exact radix-2 scaling preserves IEEE-754 mantissas
+/// without rounding loss while equilibrating row and column 1-norms.
+pub struct BalanceResult {
+    pub balanced: bml.array.Array
+    pub scale: bml.array.Vector
+}
+
+/// Full eigendecomposition `A V = V diag(lambda)` of a general real square matrix `A`.
+/// Column `j` of `V` has real part `vectors_re[:, j]` and imaginary part `vectors_im[:, j]`,
+/// normalized to unit complex Euclidean norm `||v_j||_2 = 1` with the largest-magnitude
+/// component rotated to be real and non-negative, corresponding to eigenvalue
+/// `values[j] = (values_re[j], values_im[j])`.
+pub struct GeneralEigen {
+    pub values: Vec<(f64, f64)>
+    pub values_re: bml.array.Vector
+    pub values_im: bml.array.Vector
+    pub vectors_re: bml.array.Array
+    pub vectors_im: bml.array.Array
+    pub scale: bml.array.Vector
+}
+
+/// Power-of-two `DGEBAL` diagonal balancing `B = D^{-1} A D` on an `n x n` row-major
+/// slice `av`. Returns `(balanced_vec, scale_vec)`.
+@overflow(wrap)
+priv fn eig_dgebal_core(av: [f64], n: u64) -> (Vec<f64>, Vec<f64>) {
+    let b = av.to_vec()
+    let scale = std.Vec.filled<f64>(n, 1.0)
+    if n <= 1 {
+        return (b, scale)
+    }
+    let bm = b.view_of_mut()
+    let sm = scale.view_of_mut()
+    let radix: f64 = 2.0
+    let sqrdx: f64 = 4.0
+    let sfmin1: f64 = 1.0e-290
+    let sfmax1: f64 = 1.0e290
+    let sfmin2 = sfmin1 * radix
+    let sfmax2 = sfmax1 / radix
+
+    let pass: u64 = 0
+    let max_passes: u64 = 64
+    let converged = false
+    while !converged && pass < max_passes {
+        converged = true
+        pass += 1
+        for i in 0..n {
+            let c_norm: f64 = 0.0
+            let r_norm: f64 = 0.0
+            let c_max: f64 = 0.0
+            let r_max: f64 = 0.0
+            for j in 0..n {
+                if j != i {
+                    let cij = bm[j * n + i].abs()
+                    let rij = bm[i * n + j].abs()
+                    c_norm += cij
+                    r_norm += rij
+                    if cij > c_max { c_max = cij }
+                    if rij > r_max { r_max = rij }
+                }
+            }
+            if c_norm == 0.0 || r_norm == 0.0 {
+                continue
+            }
+            let s = c_norm + r_norm
+            let f: f64 = 1.0
+            let c = c_norm
+            let g = r_norm / radix
+            while c < g && f < sfmax2 && c < sfmax2 && c_max * f < sfmax2 && r_max / f > sfmin2 {
+                f *= radix
+                c *= sqrdx
+            }
+            g = r_norm * radix
+            while c >= g && f > sfmin2 && c / sqrdx > sfmin2 && r_norm * f < sfmax2 && c_max * f > sfmin2 {
+                f /= radix
+                c /= sqrdx
+            }
+            if (c + r_norm) < 0.95 * s * f {
+                let inv_f = 1.0 / f
+                sm[i] *= f
+                for j in 0..n {
+                    bm[i * n + j] *= inv_f
+                }
+                for j in 0..n {
+                    bm[j * n + i] *= f
+                }
+                converged = false
+            }
+        }
+    }
+    (b, scale)
+}
+
+/// Balance a real square matrix `a` via `DGEBAL`-style power-of-two diagonal similarity
+/// `balanced = D^{-1} a D` (`D = diag(scale)`).
+pub fn balance(a: bml.array.Array) -> BalanceResult fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    let (bv, sv) = eig_dgebal_core(av.view_of(), n)
+    BalanceResult {
+        balanced: bml.array.Array.from_vec_f64(n, n, move bv)?,
+        scale: bml.array.Vector.from_vec_f64(move sv),
+    }
+}
+
 /// Reduce an `n x n` row-major matrix `h` in-place to upper Hessenberg form `Q^T H Q`
 /// using orthogonal Householder similarity transformations.
 priv fn eig_priv_hessenberg(mut h: Vec<f64>, n: u64) {
@@ -79,15 +192,13 @@ priv fn eig_priv_hessenberg(mut h: Vec<f64>, n: u64) {
     }
 }
 
-/// Eigenvalues of a real 2x2 matrix [[a11, a12], [a21, a22]], avoiding cancellation.
+/// Eigenvalues of a real 2x2 matrix `[[a11, a12], [a21, a22]]`, avoiding cancellation.
 priv fn eig_priv_2x2(a11: f64, a12: f64, a21: f64, a22: f64) -> ((f64, f64), (f64, f64)) {
     let half_tr = 0.5 * (a11 + a22)
     let half_diff = 0.5 * (a11 - a22)
     let disc = half_diff * half_diff + a12 * a21
     if disc >= 0.0 {
         let r = disc.sqrt()
-        // Avoid cancellation when computing the smaller-magnitude real root if needed;
-        // for eigenvalues (half_tr - r, half_tr + r) matches trace to machine precision.
         ((half_tr - r, 0.0), (half_tr + r, 0.0))
     } else {
         let im = (-disc).sqrt()
@@ -111,9 +222,460 @@ pub fn hessenberg(a: bml.array.Array) -> bml.array.Array fails { bml.core.Error 
     bml.array.Array.from_f64(n, n, h)?
 }
 
+priv fn eig_pair_comes_before(cand: (f64, f64), best: (f64, f64)) -> bool {
+    let re_diff = cand.0 - best.0
+    if re_diff.abs() <= 1e-13 * (1.0 + best.0.abs() + cand.0.abs()) {
+        cand.1 > best.1
+    } else {
+        cand.0 < best.0
+    }
+}
+
+/// Perturbation-safe `2x2` real solver (`DLALN2` style) for `(T_pp - lam I_2) x = rhs`
+/// where `smin` guards repeated/clustered eigenvalues against zero pivots.
+priv fn eig_solve_2x2_perturbed(
+    m00: f64,
+    m01: f64,
+    m10: f64,
+    m11: f64,
+    r0: f64,
+    r1: f64,
+    smin: f64,
+) -> (f64, f64) {
+    // Complete pivoting over the 2x2 entries
+    let p00 = m00.abs()
+    let p01 = m01.abs()
+    let p10 = m10.abs()
+    let p11 = m11.abs()
+    let swap_rows = (p10 > p00 && p10 >= p01) || (p11 > p01 && p11 >= p00)
+    let (a00, a01, b0, a10, a11, b1) = if swap_rows {
+        (m10, m11, r1, m00, m01, r0)
+    } else {
+        (m00, m01, r0, m10, m11, r1)
+    }
+    let swap_cols = a01.abs() > a00.abs()
+    let (u00_raw, u01, l10, u11_base) = if swap_cols {
+        (a01, a00, a11, a10)
+    } else {
+        (a00, a01, a10, a11)
+    }
+    let u00 = if u00_raw.abs() < smin {
+        if u00_raw >= 0.0 { smin } else { -smin }
+    } else {
+        u00_raw
+    }
+    let f = l10 / u00
+    let u11_raw = u11_base - f * u01
+    let u11 = if u11_raw.abs() < smin {
+        if u11_raw >= 0.0 { smin } else { -smin }
+    } else {
+        u11_raw
+    }
+    let z1 = (b1 - f * b0) / u11
+    let z0 = (b0 - u01 * z1) / u00
+    if swap_cols { (z1, z0) } else { (z0, z1) }
+}
+
+/// Perturbation-safe `4x4` real solver (`DLALN2` style) for complex `2x2` diagonal block
+/// `(M - i * mu * I_2) (x + i * y) = r_re + i * r_im`.
+@overflow(wrap)
+priv fn eig_solve_4x4_perturbed(
+    m00: f64,
+    m01: f64,
+    m10: f64,
+    m11: f64,
+    mu: f64,
+    r_re0: f64,
+    r_re1: f64,
+    r_im0: f64,
+    r_im1: f64,
+    smin: f64,
+) -> (f64, f64, f64, f64) {
+    // 4x5 augmented matrix for variables [x0, x1, y0, y1]
+    let aug: Vec<f64> = [
+        m00,  m01,  mu,   0.0,  r_re0,
+        m10,  m11,  0.0,  mu,   r_re1,
+       -mu,   0.0,  m00,  m01,  r_im0,
+        0.0, -mu,   m10,  m11,  r_im1,
+    ]
+    let am = aug.view_of_mut()
+    for k in 0..4u64 {
+        let piv = k
+        let best = am[k * 5 + k].abs()
+        for i in (k + 1)..4u64 {
+            let cand = am[i * 5 + k].abs()
+            if cand > best {
+                best = cand
+                piv = i
+            }
+        }
+        if piv != k {
+            for j in k..5u64 {
+                let tmp = am[k * 5 + j]
+                am[k * 5 + j] = am[piv * 5 + j]
+                am[piv * 5 + j] = tmp
+            }
+        }
+        let d_raw = am[k * 5 + k]
+        let d = if d_raw.abs() < smin {
+            if d_raw >= 0.0 { smin } else { -smin }
+        } else {
+            d_raw
+        }
+        am[k * 5 + k] = d
+        let inv_d = 1.0 / d
+        for i in (k + 1)..4u64 {
+            let factor = am[i * 5 + k] * inv_d
+            am[i * 5 + k] = 0.0
+            for j in (k + 1)..5u64 {
+                am[i * 5 + j] -= factor * am[k * 5 + j]
+            }
+        }
+    }
+    let sol = std.Vec.filled<f64>(4, 0.0)
+    for rev in 0..4u64 {
+        let i = 3 - rev
+        let acc = am[i * 5 + 4]
+        for j in (i + 1)..4u64 {
+            acc -= am[i * 5 + j] * sol[j]
+        }
+        sol[i] = acc / am[i * 5 + i]
+    }
+    (sol[0], sol[1], sol[2], sol[3])
+}
+
+/// Normalize a real eigenvector column to unit Euclidean norm with largest-magnitude
+/// component canonicalized non-negative.
+@overflow(wrap)
+priv fn eig_normalize_real_vec(mut v: [f64], n: u64) {
+    let vmax: f64 = 0.0
+    for i in 0..n {
+        let a = v[i].abs()
+        if a > vmax { vmax = a }
+    }
+    if vmax == 0.0 {
+        v[0] = 1.0
+        return
+    }
+    let ssq: f64 = 0.0
+    for i in 0..n {
+        let q = v[i] / vmax
+        ssq += q * q
+    }
+    let inv_nrm = 1.0 / (vmax * ssq.sqrt())
+    let best_i: u64 = 0
+    let best_abs: f64 = -1.0
+    for i in 0..n {
+        v[i] *= inv_nrm
+        let a = v[i].abs()
+        if a > best_abs {
+            best_abs = a
+            best_i = i
+        }
+    }
+    if v[best_i] < 0.0 {
+        for i in 0..n {
+            v[i] = -v[i]
+        }
+    }
+}
+
+/// Normalize a complex eigenvector `(v_re, v_im)` to unit complex Euclidean norm
+/// `sqrt(||v_re||^2 + ||v_im||^2) == 1` and rotate phase so the largest-magnitude
+/// component is real and non-negative (matching NumPy/SciPy complex eigenvector gauge).
+@overflow(wrap)
+priv fn eig_normalize_complex_vec(mut v_re: [f64], mut v_im: [f64], n: u64) {
+    let vmax: f64 = 0.0
+    for i in 0..n {
+        let m = std.f64.hypot(v_re[i], v_im[i])
+        if m > vmax { vmax = m }
+    }
+    if vmax == 0.0 {
+        v_re[0] = 1.0
+        return
+    }
+    let ssq: f64 = 0.0
+    for i in 0..n {
+        let qr = v_re[i] / vmax
+        let qi = v_im[i] / vmax
+        ssq += qr * qr + qi * qi
+    }
+    let inv_nrm = 1.0 / (vmax * ssq.sqrt())
+    let best_i: u64 = 0
+    let best_mag: f64 = -1.0
+    for i in 0..n {
+        v_re[i] *= inv_nrm
+        v_im[i] *= inv_nrm
+        let mag = std.f64.hypot(v_re[i], v_im[i])
+        if mag > best_mag {
+            best_mag = mag
+            best_i = i
+        }
+    }
+    if best_mag > 0.0 {
+        let cr = v_re[best_i] / best_mag
+        let ci = -v_im[best_i] / best_mag
+        for i in 0..n {
+            let rr = v_re[i]
+            let ii = v_im[i]
+            v_re[i] = rr * cr - ii * ci
+            v_im[i] = rr * ci + ii * cr
+        }
+        v_im[best_i] = 0.0
+    }
+}
+
+/// Full eigendecomposition `A V = V diag(lambda)` of a general real square matrix `a`,
+/// computed via `DGEBAL`-style power-of-two diagonal balancing `B = D^{-1} A D`,
+/// Householder Hessenberg reduction + Francis double-shift QR to real Schur form
+/// `B = Z T Z^T`, `DTREVC` quasi-triangular real & complex-conjugate eigenvector
+/// back-substitution, back-balancing `V = D Z W`, unit complex L2 normalization,
+/// and deterministic ascending `(re, +|im|, -|im|)` ordering.
+@overflow(wrap)
+pub fn eig_vectors(a: bml.array.Array) -> GeneralEigen fails { bml.core.Error } {
+    let n = a.rows()
+    let acols = a.cols()
+    if acols != n {
+        fail bml.core.Error.InvalidShape { rows: n, cols: acols }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let av = a.to_f64_vec()
+    check_finite(av)?
+    if n == 1 {
+        let pair: Vec<(f64, f64)> = [(av[0], 0.0)]
+        return GeneralEigen {
+            values: pair,
+            values_re: bml.array.Vector.from_f64([av[0]]),
+            values_im: bml.array.Vector.from_f64([0.0]),
+            vectors_re: bml.array.Array.from_f64(1, 1, [1.0])?,
+            vectors_im: bml.array.Array.from_f64(1, 1, [0.0])?,
+            scale: bml.array.Vector.from_f64([1.0]),
+        }
+    }
+
+    let (bv, scale_v) = eig_dgebal_core(av.view_of(), n)
+    let (tv, zv) = mf_schur_core(bv.view_of(), n)?
+    let (starts, sizes) = mf_schur_blocks(tv.view_of(), n)
+    let nb = starts.len()
+    let eps = 2.220446049250313e-16
+    let tnorm = max_abs(tv.view_of())
+    let base_smin = if eps * tnorm > 1.0e-300 { eps * tnorm } else { 1.0e-300 }
+
+    let values: Vec<(f64, f64)> = []
+    // Column-major eigenvector storage during extraction (`col * n + row`), transposed after sorting
+    let cols_re = std.Vec.filled<f64>(n * n, 0.0)
+    let cols_im = std.Vec.filled<f64>(n * n, 0.0)
+    let w_re = std.Vec.filled<f64>(n, 0.0)
+    let w_im = std.Vec.filled<f64>(n, 0.0)
+
+    for q in 0..nb {
+        let idx = starts[q]
+        let qsz = sizes[q]
+        if qsz == 1 {
+            let lam = tv[idx * n + idx]
+            values.push((lam, 0.0))
+            for k in 0..n { w_re[k] = 0.0 }
+            w_re[idx] = 1.0
+            let smin_l = if eps * lam.abs() > base_smin { eps * lam.abs() } else { base_smin }
+
+            for step in 0..q {
+                let p = q - 1 - step
+                let ps = starts[p]
+                let psz = sizes[p]
+                let pe = ps + psz
+                if psz == 1 {
+                    let sum = tv[ps * n + idx]
+                    for k in pe..idx {
+                        sum += tv[ps * n + k] * w_re[k]
+                    }
+                    let denom_raw = tv[ps * n + ps] - lam
+                    let denom = if denom_raw.abs() < smin_l {
+                        if denom_raw >= 0.0 { smin_l } else { -smin_l }
+                    } else {
+                        denom_raw
+                    }
+                    w_re[ps] = -sum / denom
+                } else {
+                    let s0 = tv[ps * n + idx]
+                    let s1 = tv[(ps + 1) * n + idx]
+                    for k in pe..idx {
+                        s0 += tv[ps * n + k] * w_re[k]
+                        s1 += tv[(ps + 1) * n + k] * w_re[k]
+                    }
+                    let (x0, x1) = eig_solve_2x2_perturbed(
+                        tv[ps * n + ps] - lam,
+                        tv[ps * n + (ps + 1)],
+                        tv[(ps + 1) * n + ps],
+                        tv[(ps + 1) * n + (ps + 1)] - lam,
+                        -s0,
+                        -s1,
+                        smin_l,
+                    )
+                    w_re[ps] = x0
+                    w_re[ps + 1] = x1
+                }
+            }
+
+            // Back-transform `v = D * Z[:, 0..=idx] * w_re[0..=idx]`
+            let col_off = idx * n
+            let crm = cols_re.view_of_mut()
+            let active_len = idx + 1
+            for i in 0..n {
+                let u_i = bml.array.dot_f64_offset(zv.view_of(), i * n, w_re.view_of(), 0, active_len)
+                crm[col_off + i] = scale_v[i] * u_i
+            }
+            eig_normalize_real_vec(mut crm[col_off..(col_off + n)], n)
+        } else {
+            // Canonical 2x2 real Schur block [[alpha, beta], [gamma, alpha]] with beta * gamma < 0
+            let alpha = 0.5 * (tv[idx * n + idx] + tv[(idx + 1) * n + (idx + 1)])
+            let beta = tv[idx * n + (idx + 1)]
+            let gamma = tv[(idx + 1) * n + idx]
+            let mu = (-(beta * gamma)).sqrt()
+            values.push((alpha, mu))
+            values.push((alpha, -mu))
+
+            for k in 0..n {
+                w_re[k] = 0.0
+                w_im[k] = 0.0
+            }
+            if beta.abs() >= gamma.abs() {
+                w_re[idx] = 1.0
+                w_im[idx] = 0.0
+                w_re[idx + 1] = 0.0
+                w_im[idx + 1] = mu / beta
+            } else {
+                w_re[idx] = 0.0
+                w_im[idx] = mu / gamma
+                w_re[idx + 1] = 1.0
+                w_im[idx + 1] = 0.0
+            }
+
+            let lam_mag = alpha.abs() + mu
+            let smin_c = if eps * lam_mag > base_smin { eps * lam_mag } else { base_smin }
+            let active_len = idx + 2
+
+            for step in 0..q {
+                let p = q - 1 - step
+                let ps = starts[p]
+                let psz = sizes[p]
+                let pe = ps + psz
+                if psz == 1 {
+                    let sr: f64 = 0.0
+                    let si: f64 = 0.0
+                    for k in pe..active_len {
+                        let tpk = tv[ps * n + k]
+                        sr += tpk * w_re[k]
+                        si += tpk * w_im[k]
+                    }
+                    let d = tv[ps * n + ps] - alpha
+                    // Solve (d - i * mu) (x + i * y) = -sr - i * si
+                    let r_re = -sr
+                    let r_im = -si
+                    let denom = d * d + mu * mu
+                    let safe_denom = if denom < smin_c * smin_c { smin_c * smin_c } else { denom }
+                    w_re[ps] = (d * r_re - mu * r_im) / safe_denom
+                    w_im[ps] = (d * r_im + mu * r_re) / safe_denom
+                } else {
+                    let sr0: f64 = 0.0
+                    let si0: f64 = 0.0
+                    let sr1: f64 = 0.0
+                    let si1: f64 = 0.0
+                    for k in pe..active_len {
+                        let t0k = tv[ps * n + k]
+                        let t1k = tv[(ps + 1) * n + k]
+                        sr0 += t0k * w_re[k]
+                        si0 += t0k * w_im[k]
+                        sr1 += t1k * w_re[k]
+                        si1 += t1k * w_im[k]
+                    }
+                    let (x0, x1, y0, y1) = eig_solve_4x4_perturbed(
+                        tv[ps * n + ps] - alpha,
+                        tv[ps * n + (ps + 1)],
+                        tv[(ps + 1) * n + ps],
+                        tv[(ps + 1) * n + (ps + 1)] - alpha,
+                        mu,
+                        -sr0,
+                        -sr1,
+                        -si0,
+                        -si1,
+                        smin_c,
+                    )
+                    w_re[ps] = x0
+                    w_re[ps + 1] = x1
+                    w_im[ps] = y0
+                    w_im[ps + 1] = y1
+                }
+            }
+
+            let col0 = idx * n
+            let col1 = (idx + 1) * n
+            let crm = cols_re.view_of_mut()
+            let cim = cols_im.view_of_mut()
+            for i in 0..n {
+                let ur = bml.array.dot_f64_offset(zv.view_of(), i * n, w_re.view_of(), 0, active_len)
+                let ui = bml.array.dot_f64_offset(zv.view_of(), i * n, w_im.view_of(), 0, active_len)
+                crm[col0 + i] = scale_v[i] * ur
+                cim[col0 + i] = scale_v[i] * ui
+            }
+            eig_normalize_complex_vec(mut crm[col0..(col0 + n)], mut cim[col0..(col0 + n)], n)
+            // Conjugate partner for (alpha, -mu)
+            for i in 0..n {
+                crm[col1 + i] = crm[col0 + i]
+                cim[col1 + i] = -cim[col0 + i]
+            }
+        }
+    }
+
+    // Sort ascending by real part, placing +im before -im for conjugate pairs.
+    let order = std.Vec.with_capacity<u64>(n)
+    for j in 0..n { order.push(j) }
+    for i in 0..n {
+        let best_pos = i
+        for j in (i + 1)..n {
+            if eig_pair_comes_before(values[order[j]], values[order[best_pos]]) {
+                best_pos = j
+            }
+        }
+        if best_pos != i {
+            let tmp = order[i]
+            order[i] = order[best_pos]
+            order[best_pos] = tmp
+        }
+    }
+
+    let sorted_pairs = std.Vec.with_capacity<(f64, f64)>(n)
+    let vals_re = std.Vec.with_capacity<f64>(n)
+    let vals_im = std.Vec.with_capacity<f64>(n)
+    let vecs_re = std.Vec.filled<f64>(n * n, 0.0)
+    let vecs_im = std.Vec.filled<f64>(n * n, 0.0)
+    for new_j in 0..n {
+        let old_j = order[new_j]
+        let pair = values[old_j]
+        sorted_pairs.push(pair)
+        vals_re.push(pair.0)
+        vals_im.push(pair.1)
+        let src_off = old_j * n
+        for i in 0..n {
+            vecs_re[i * n + new_j] = cols_re[src_off + i]
+            vecs_im[i * n + new_j] = cols_im[src_off + i]
+        }
+    }
+
+    GeneralEigen {
+        values: sorted_pairs,
+        values_re: bml.array.Vector.from_vec_f64(move vals_re),
+        values_im: bml.array.Vector.from_vec_f64(move vals_im),
+        vectors_re: bml.array.Array.from_vec_f64(n, n, move vecs_re)?,
+        vectors_im: bml.array.Array.from_vec_f64(n, n, move vecs_im)?,
+        scale: bml.array.Vector.from_vec_f64(move scale_v),
+    }
+}
+
 /// Eigenvalues `(re, im)` of a general real square matrix `a`, computed via
-/// Householder Hessenberg reduction followed by the Francis implicit double-shift
-/// QR algorithm to real Schur form.
+/// `DGEBAL`-style power-of-two diagonal balancing, Householder Hessenberg reduction,
+/// and the Francis implicit double-shift QR algorithm to real Schur form.
 /// Returned pairs are sorted ascending by real part, with complex conjugate pairs
 /// ordered `(re, +|im|)` followed by `(re, -|im|)`.
 pub fn eig(a: bml.array.Array) -> Vec<(f64, f64)> fails { bml.core.Error } {
@@ -131,7 +693,8 @@ pub fn eig(a: bml.array.Array) -> Vec<(f64, f64)> fails { bml.core.Error } {
         let single: Vec<(f64, f64)> = [(av[0], 0.0)]
         return single
     }
-    let amax = max_abs(av)
+    let (bv, _) = eig_dgebal_core(av.view_of(), n)
+    let amax = max_abs(bv.view_of())
     if amax == 0.0 {
         let zeros: Vec<(f64, f64)> = []
         for _ in 0..n {
@@ -143,7 +706,7 @@ pub fn eig(a: bml.array.Array) -> Vec<(f64, f64)> fails { bml.core.Error } {
     let inv_scale = 1.0 / amax
     let h: Vec<f64> = []
     for i in 0..(n * n) {
-        h.push(av[i] * inv_scale)
+        h.push(bv[i] * inv_scale)
     }
     eig_priv_hessenberg(mut h, n)
 
@@ -194,7 +757,6 @@ pub fn eig(a: bml.array.Array) -> Vec<(f64, f64)> fails { bml.core.Error } {
                 if total_iters >= max_iters {
                     fail bml.core.Error.NoConvergence { iterations: max_iters }
                 }
-                // Find active unreduced block lo..hi (guaranteed hi - lo >= 3)
                 let lo: u64 = 0
                 let scan = hi - 1
                 while scan >= 1 {
@@ -206,7 +768,6 @@ pub fn eig(a: bml.array.Array) -> Vec<(f64, f64)> fails { bml.core.Error } {
                     }
                 }
 
-                // Francis double shift (with LAPACK ad-hoc exceptional shift every 10 non-deflating steps)
                 let m1 = hi - 2
                 let m2 = hi - 1
                 let s_tr: f64 = 0.0
@@ -226,7 +787,6 @@ pub fn eig(a: bml.array.Array) -> Vec<(f64, f64)> fails { bml.core.Error } {
                     t_det = a11 * a22 - a12 * a21
                 }
 
-                // Initial bulge column of H^2 - s*H + t*I at lo
                 let h00 = h[lo * n + lo]
                 let h01 = h[lo * n + (lo + 1)]
                 let h10 = h[(lo + 1) * n + lo]
@@ -236,7 +796,6 @@ pub fn eig(a: bml.array.Array) -> Vec<(f64, f64)> fails { bml.core.Error } {
                 let by = h10 * (h00 + h11 - s_tr)
                 let bz = h10 * h21
 
-                // Chase the bulge from k = lo to hi - 2
                 for k in lo..(hi - 1) {
                     let has3 = (k + 2) < hi
                     let x = if k == lo { bx } else { h[k * n + (k - 1)] }
@@ -302,19 +861,10 @@ pub fn eig(a: bml.array.Array) -> Vec<(f64, f64)> fails { bml.core.Error } {
         }
     }
 
-    // Sort ascending by real part; for equal/near-equal real parts, place +im before -im.
     for i in 0..n {
         let best_idx = i
         for j in (i + 1)..n {
-            let bi = out[best_idx]
-            let cj = out[j]
-            let re_diff = cj.0 - bi.0
-            let swap = if re_diff.abs() <= 1e-13 * (1.0 + bi.0.abs() + cj.0.abs()) {
-                cj.1 > bi.1
-            } else {
-                cj.0 < bi.0
-            };
-            if swap {
+            if eig_pair_comes_before(out[j], out[best_idx]) {
                 best_idx = j
             }
         }

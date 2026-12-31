@@ -94,3 +94,30 @@ test "TfidfVectorizer end to end matches manual count then tfidf" {
     let bad_max = try { (TfidfVectorizer { max_df: 0.0 }).fit(docs)?; false } catch { bml.core.Error.InvalidConfig { code: 71 } => true, err => fail err }
     assert bad_max
 }
+
+test "TfidfVectorizer sparse Csr pipeline matches dense bit-for-bit and composes with TruncatedSVD" {
+    let docs: Vec<str> = []
+    docs.push("alpha beta gamma alpha")
+    docs.push("beta delta epsilon")
+    docs.push("gamma zeta eta theta")
+    docs.push("alpha epsilon theta")
+    docs.push("delta zeta beta")
+    docs.push("eta gamma alpha")
+
+    let vec_cfg = TfidfVectorizer { sublinear_tf: true, ngram_min: 1, ngram_max: 2 }
+    let (fitted, csr_mat) = vec_cfg.fit_transform_csr(docs)?
+    let dense_mat = fitted.transform(docs)?
+    assert csr_mat.shape() == dense_mat.shape()
+    assert csr_mat.nnz() < csr_mat.rows() * csr_mat.cols()
+
+    let csr_as_dense = csr_mat.to_dense()?
+    for i in 0..dense_mat.rows() {
+        for j in 0..dense_mat.cols() {
+            assert std.f64.to_bits(csr_as_dense.get(i, j)?) == std.f64.to_bits(dense_mat.get(i, j)?)
+        }
+    }
+
+    // Sparse LSA end-to-end: TruncatedSVD directly on Csr TF-IDF matrix
+    let lsa = (TruncatedSVD { n_components: 2, seed: 42 }).fit_transform_csr(csr_mat)?
+    assert lsa.shape() == (6, 2)
+}
