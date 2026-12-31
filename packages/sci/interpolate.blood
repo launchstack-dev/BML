@@ -326,3 +326,116 @@ pub fn CubicSpline.second_derivative(sp: CubicSpline, xq: f64) -> f64 fails { bm
     let t = xq - sp.knots[seg]
     2.0 * sp.c[seg] + 6.0 * sp.d[seg] * t
 }
+
+/// Centered and scaled least-squares polynomial fit in normalized coordinate
+/// `u = (x - mean_x) / scale_x` mapped into `[-1, 1]`.
+/// `coeffs` stores ascending powers of `u`: `p(x) = sum_{k=0..=degree} coeffs[k] * u^k`.
+pub struct PolyFitResult {
+    /// Polynomial degree `deg`.
+    pub degree: u64
+    /// Sample mean `mean(x)` used to center inputs before fitting.
+    pub mean_x: f64
+    /// Scale `max_i |x_i - mean_x|` mapping training inputs into `[-1, 1]` (`1.0` when all `x_i` coincide).
+    pub scale_x: f64
+    /// Fitted coefficients in ascending powers of `u = (x - mean_x) / scale_x`.
+    pub coeffs: bml.array.Vector
+}
+
+/// Fit a degree-`deg` least-squares polynomial using centered and scaled coordinates
+/// `u = (x - mean_x) / scale_x` in `[-1, 1]` followed by reduced SVD (`least_squares`).
+/// Avoids catastrophic Vandermonde ill-conditioning on shifted domains such as `[2000.0..2020.0]`.
+pub fn polyfit_centered(
+    x: bml.array.Vector,
+    y: bml.array.Vector,
+    deg: u64,
+) -> PolyFitResult fails { bml.core.Error } {
+    let n = x.len()
+    if n != y.len() {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: y.len() }
+    }
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if deg >= n {
+        fail bml.core.Error.InvalidConfig { code: 704 }
+    }
+    x.require_finite()?
+    y.require_finite()?
+
+    let xv = x.to_f64_vec()
+    let sum_x: f64 = 0.0
+    for i in 0..n {
+        sum_x += xv[i]
+    }
+    let mean_x = sum_x / n.to_f64()
+
+    let max_dev: f64 = 0.0
+    for i in 0..n {
+        let d = (xv[i] - mean_x).abs()
+        if d > max_dev {
+            max_dev = d
+        }
+    }
+    let scale_x = if max_dev > 0.0 { max_dev } else { 1.0 }
+    let inv_scale = 1.0 / scale_x
+
+    let p = deg + 1
+    let design_vals = std.Vec.with_capacity<f64>(n * p)
+    for i in 0..n {
+        let u = (xv[i] - mean_x) * inv_scale
+        let power: f64 = 1.0
+        for _ in 0..p {
+            design_vals.push(power)
+            power *= u
+        }
+    }
+    let design = bml.array.Array.from_vec_f64(n, p, move design_vals)?
+    let coeffs = least_squares(design, y)?
+    PolyFitResult {
+        degree: deg,
+        mean_x,
+        scale_x,
+        coeffs,
+    }
+}
+
+/// Evaluate a centered `PolyFitResult` at scalar `xq` via Horner's method in normalized `u`.
+pub fn PolyFitResult.eval_scalar(fit: PolyFitResult, xq: f64) -> f64 fails { bml.core.Error } {
+    if !std.f64.is_finite(xq) {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let u = (xq - fit.mean_x) / fit.scale_x
+    let k = fit.degree
+    let acc = fit.coeffs.get(k)?
+    while k > 0 {
+        k -= 1
+        acc = acc * u + fit.coeffs.get(k)?
+    }
+    acc
+}
+
+/// Evaluate a centered `PolyFitResult` at every point in `x_eval` via Horner's method.
+pub fn PolyFitResult.eval(fit: PolyFitResult, x_eval: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    x_eval.require_finite()?
+    let cv = fit.coeffs.to_f64_vec()
+    let xv = x_eval.to_f64_vec()
+    let inv_scale = 1.0 / fit.scale_x
+    let deg = fit.degree
+    let out = std.Vec.with_capacity<f64>(xv.len())
+    for i in 0..xv.len() {
+        let u = (xv[i] - fit.mean_x) * inv_scale
+        let k = deg
+        let acc = cv[k]
+        while k > 0 {
+            k -= 1
+            acc = acc * u + cv[k]
+        }
+        out.push(acc)
+    }
+    bml.array.Vector.from_vec_f64(move out)
+}
+
+/// Evaluate a centered `PolyFitResult` at every point in `x_eval` via Horner's method.
+pub fn polyval_centered(fit: PolyFitResult, x_eval: bml.array.Vector) -> bml.array.Vector fails { bml.core.Error } {
+    fit.eval(x_eval)?
+}

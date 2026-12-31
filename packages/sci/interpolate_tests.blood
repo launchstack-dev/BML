@@ -52,3 +52,57 @@ test "CubicSpline natural enforces zero second derivatives at endpoints and inte
     assert (mid.get(1)? - 0.5).abs() < 1e-12
     assert (mid.get(0)? + mid.get(2)? - 1.0).abs() < 1e-12
 }
+
+test "polyfit_centered and polyfit_eval stay accurate to <= 1e-9 on degree-8 shifted domain [2000..2020]" {
+    // Ground-truth degree-8 polynomial defined in centered coordinate t = (x - 2010) / 10:
+    // p(x) = 1.5 - 0.8*t + 2.25*t^2 - 1.1*t^3 + 0.65*t^4 - 0.3*t^5 + 0.18*t^6 - 0.07*t^7 + 0.04*t^8
+    let true_c: Vec<f64> = [1.5, -0.8, 2.25, -1.1, 0.65, -0.3, 0.18, -0.07, 0.04]
+    let xs: Vec<f64> = []
+    let ys: Vec<f64> = []
+    for i in 0..41 {
+        let x = 2000.0 + 0.5 * i.to_f64()
+        let t = (x - 2010.0) / 10.0
+        let k: u64 = 8
+        let val = true_c[k]
+        while k > 0 {
+            k -= 1
+            val = val * t + true_c[k]
+        }
+        xs.push(x)
+        ys.push(val)
+    }
+    let xv = bml.array.Vector.from_vec_f64(move xs)
+    let yv = bml.array.Vector.from_vec_f64(move ys)
+    let fit = polyfit_centered(xv, yv, 8)?
+    assert fit.degree == 8
+    assert (fit.mean_x - 2010.0).abs() < 1e-12
+    assert (fit.scale_x - 10.0).abs() < 1e-12
+    for k in 0..9 {
+        assert (fit.coeffs.get(k)? - true_c[k]).abs() < 1e-11
+    }
+
+    let q_vals: Vec<f64> = [2000.0, 2001.3, 2005.75, 2010.0, 2014.25, 2018.9, 2020.0]
+    let qv = bml.array.Vector.from_f64(q_vals.clone())
+    let pred_fit = fit.eval(qv)?
+    let pred_fn = polyval_centered(fit, qv)?
+    let pred_compat = polyfit_eval(xv, yv, 8, qv)?
+    for i in 0..q_vals.len() {
+        let t = (q_vals[i] - 2010.0) / 10.0
+        let k: u64 = 8
+        let exact = true_c[k]
+        while k > 0 {
+            k -= 1
+            exact = exact * t + true_c[k]
+        }
+        assert (pred_fit.get(i)? - exact).abs() < 1e-11
+        assert (pred_fn.get(i)? - exact).abs() < 1e-11
+        assert (pred_compat.get(i)? - exact).abs() < 1e-11
+        assert (fit.eval_scalar(q_vals[i])? - exact).abs() < 1e-11
+    }
+
+    // Degenerate constant-x degree-0 fit works without division by zero
+    let cx = bml.array.Vector.from_f64([2015.0, 2015.0, 2015.0])
+    let cy = bml.array.Vector.from_f64([2.0, 4.0, 6.0])
+    let cfit = polyfit_centered(cx, cy, 0)?
+    assert (cfit.eval_scalar(2015.0)? - 4.0).abs() < 1e-12
+}
