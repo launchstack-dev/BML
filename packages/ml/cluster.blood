@@ -323,27 +323,7 @@ pub struct FittedDBSCAN {
     priv min_samples: u64
 }
 
-priv fn db_sq_dist_flat(xv: [f64], i: u64, j: u64, p: u64) -> f64 {
-    let acc: f64 = 0.0
-    let ib = i * p
-    let jb = j * p
-    for c in 0..p {
-        let d = xv[ib + c] - xv[jb + c]
-        acc += d * d
-    }
-    acc
-}
-
-priv fn db_neighbors(xv: [f64], n: u64, p: u64, i: u64, eps_sq: f64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for j in 0..n {
-        if db_sq_dist_flat(xv, i, j, p) <= eps_sq {
-            out.push(j)
-        }
-    }
-    out
-}
-
+@overflow(wrap)
 pub fn DBSCAN.fit(model: DBSCAN, x: bml.array.Array) -> FittedDBSCAN fails { bml.core.Error } {
     validate_design_matrix(x)?
     if !model.eps.is_finite() || model.eps <= 0.0 {
@@ -360,11 +340,14 @@ pub fn DBSCAN.fit(model: DBSCAN, x: bml.array.Array) -> FittedDBSCAN fails { bml
         .None => x_owned.view_of(),
     }
     let eps_sq = model.eps * model.eps
+    let tree = ml_build_spatial_index_slices(xv, n, p)
+    let axis_off = std.Vec.filled<f64>(p, 0.0)
     let all_neighbors: Vec<Vec<u64>> = []
-    let core_flags: Vec<bool> = []
+    let core_flags = std.Vec.with_capacity<bool>(n)
     let core_indices: Vec<u64> = []
     for i in 0..n {
-        let nb = db_neighbors(xv, n, p, i, eps_sq)
+        let nb: Vec<u64> = []
+        ml_spatial_query_radius_sorted(tree, xv, i * p, eps_sq, mut axis_off.view_of_mut(), mut nb)
         let is_core = nb.len() >= model.min_samples
         if is_core {
             core_indices.push(i)
@@ -372,11 +355,14 @@ pub fn DBSCAN.fit(model: DBSCAN, x: bml.array.Array) -> FittedDBSCAN fails { bml
         core_flags.push(is_core)
         all_neighbors.push(move nb)
     }
-    let labels: Vec<i64> = []
-    for _ in 0..n { labels.push(-1) }
-    let visited: Vec<bool> = []
-    for _ in 0..n { visited.push(false) }
+
+    let labels = std.Vec.filled<i64>(n, -1)
+    let visited = std.Vec.filled<bool>(n, false)
+    // Mark `queued` on push so every sample is enqueued at most once (`O(C)` instead of `O(C^2)`).
+    let queued = std.Vec.filled<bool>(n, false)
+    let queue = std.Vec.with_capacity<u64>(n)
     let cluster: i64 = 0
+
     for i in 0..n {
         if visited[i] {
             continue
@@ -386,21 +372,29 @@ pub fn DBSCAN.fit(model: DBSCAN, x: bml.array.Array) -> FittedDBSCAN fails { bml
             continue
         }
         labels[i] = cluster
-        let queue: Vec<u64> = []
-        for j in all_neighbors[i] { queue.push(j) }
+        queued[i] = true
+        queue.clear()
+        for nb in all_neighbors[i] {
+            if !queued[nb] {
+                queued[nb] = true
+                queue.push(nb)
+            }
+        }
         let head: u64 = 0
         while head < queue.len() {
             let j = queue[head]
             head += 1
-            if labels[j] >= 0 {
-                continue
+            if labels[j] < 0 {
+                labels[j] = cluster
             }
-            labels[j] = cluster
             if !visited[j] {
                 visited[j] = true
                 if core_flags[j] {
                     for nb in all_neighbors[j] {
-                        queue.push(nb)
+                        if !queued[nb] {
+                            queued[nb] = true
+                            queue.push(nb)
+                        }
                     }
                 }
             }

@@ -289,9 +289,13 @@ pub fn FittedGridSearchCV.best_logistic(f: FittedGridSearchCV) -> FittedLogistic
         .Logistic(fg) => FittedLogistic {
             coefficients: fg.coefficients.clone()
             intercept: fg.intercept
+            intercepts: fg.intercepts.clone()
             classes: fg.classes.clone()
+            n_features: fg.n_features
             fit_intercept: fg.fit_intercept
             C: fg.C
+            n_iter_v: fg.n_iter_v
+            converged_v: fg.converged_v
         },
         .Linear(_) => fail bml.core.Error.InvalidConfig { code: 81 },
     }

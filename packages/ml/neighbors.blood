@@ -1,25 +1,40 @@
 namespace bml.ml
 
-/// Euclidean k-nearest-neighbors classifier (uniform frequency votes).
-/// Squared distances are accumulated in f64. Nearest-neighbor ties are broken
-/// by lower training index; vote ties go to the lower class index.
+/// Neighbor vote/target weighting scheme for `KNeighborsClassifier` and `KNeighborsRegressor`.
+@derive(Copy, Eq, Show)
+pub enum Weights {
+    Uniform
+    Distance
+}
+
+/// Euclidean k-nearest-neighbors classifier backed by an exact spatial tree
+/// (`KDTree` for `p <= 16`, `BallTree` for `p > 16`) and tie-aware binary max-heap.
+/// Nearest-neighbor ties are broken by lower training index; vote ties go to
+/// the lower class index. Supports `Weights.Uniform` and `Weights.Distance` (`1 / d`).
 @derive(Copy)
 pub struct KNeighborsClassifier {
     pub k: u64 = 5
+    pub weights: Weights = .Uniform
 }
 
-/// Euclidean k-nearest-neighbors regressor (uniform average of neighbor targets).
+/// Euclidean k-nearest-neighbors regressor backed by an exact spatial tree
+/// (`KDTree` for `p <= 16`, `BallTree` for `p > 16`) and tie-aware binary max-heap.
+/// Supports `Weights.Uniform` and `Weights.Distance` (`1 / d`).
 @derive(Copy)
 pub struct KNeighborsRegressor {
     pub k: u64 = 5
+    pub weights: Weights = .Uniform
 }
 
 /// Fitted k-nearest-neighbors classifier.
 pub struct FittedKNeighborsClassifier {
     priv x_train: bml.array.Array
     priv y_train: Vec<f64>
+    priv y_class_idx: Vec<u64>
     priv classes: Vec<f64>
+    priv tree: SpatialIndex
     priv k: u64
+    priv weights_v: Weights
     priv n_features: u64
 }
 
@@ -27,7 +42,9 @@ pub struct FittedKNeighborsClassifier {
 pub struct FittedKNeighborsRegressor {
     priv x_train: bml.array.Array
     priv y_train: Vec<f64>
+    priv tree: SpatialIndex
     priv k: u64
+    priv weights_v: Weights
     priv n_features: u64
 }
 
@@ -51,77 +68,38 @@ priv fn knn_normalize_f64(x: bml.array.Array) -> bml.array.Array fails { bml.cor
     }
 }
 
-/// Populate `best_idx` (length `k`) with indices of the `k` nearest training
-/// rows to query row `qi`, breaking ties by ascending training index.
-@overflow(wrap)
-priv fn knn_nearest_k_slices(
-    train_s: [f64],
-    n: u64,
-    p: u64,
-    query_s: [f64],
-    qi: u64,
-    k: u64,
-    mut best_idx: Vec<u64>,
-    mut best_dist: Vec<f64>,
-) {
-    best_idx.clear()
-    best_dist.clear()
-    let q_off = qi * p
-    let i: u64 = 0
-    while i < n {
-        let d = bml.array.sq_dist_f64_offset(query_s, q_off, train_s, i * p, p)
-        let cur_len = best_idx.len()
-        if cur_len == k && d >= best_dist[k - 1] {
-            i += 1
-            continue
+priv fn knn_map_class_indices(y_train: [f64], classes: [f64]) -> Vec<u64> fails { bml.core.Error } {
+    let out = std.Vec.with_capacity<u64>(y_train.len())
+    for i in 0..y_train.len() {
+        match s4_class_index(classes, y_train[i]) {
+            .Some(ci) => out.push(ci),
+            .None => fail bml.core.Error.InvalidLabels,
         }
-        let pos = cur_len
-        let t: u64 = 0
-        while t < cur_len {
-            if d < best_dist[t] {
-                pos = t
-                break
-            }
-            t += 1
-        }
-        if cur_len < k {
-            best_idx.push(i)
-            best_dist.push(d)
-            let s = cur_len
-            while s > pos {
-                best_idx[s] = best_idx[s - 1]
-                best_dist[s] = best_dist[s - 1]
-                s -= 1
-            }
-            best_idx[pos] = i
-            best_dist[pos] = d
-        } else if pos < k {
-            let s = k - 1
-            while s > pos {
-                best_idx[s] = best_idx[s - 1]
-                best_dist[s] = best_dist[s - 1]
-                s -= 1
-            }
-            best_idx[pos] = i
-            best_dist[pos] = d
-        }
-        i += 1
     }
+    out
 }
 
 pub fn KNeighborsClassifier.fit(model: KNeighborsClassifier, x: bml.array.Array, y: bml.array.Vector) -> FittedKNeighborsClassifier fails { bml.core.Error } {
     knn_check_fit_k(model.k)?
     validate_targets(x, y)?
     let n = x.rows()
+    let p = x.cols()
     knn_check_k_bound(model.k, n)?
+    let x_f64 = knn_normalize_f64(x)?
+    let xs = x_f64.as_f64_slice() ?? []
+    let tree = ml_build_spatial_index_slices(xs, n, p)
     let yv = y.to_f64_vec()
-    let classes = s4_sorted_unique(yv)
+    let classes = s4_sorted_unique(yv.view_of())
+    let y_class_idx = knn_map_class_indices(yv.view_of(), classes.view_of())?
     FittedKNeighborsClassifier {
-        x_train: knn_normalize_f64(x)?
+        x_train: x_f64
         y_train: yv
+        y_class_idx
         classes
+        tree
         k: model.k
-        n_features: x.cols()
+        weights_v: model.weights
+        n_features: p
     }
 }
 
@@ -129,39 +107,75 @@ pub fn KNeighborsRegressor.fit(model: KNeighborsRegressor, x: bml.array.Array, y
     knn_check_fit_k(model.k)?
     validate_targets(x, y)?
     let n = x.rows()
+    let p = x.cols()
     knn_check_k_bound(model.k, n)?
+    let x_f64 = knn_normalize_f64(x)?
+    let xs = x_f64.as_f64_slice() ?? []
+    let tree = ml_build_spatial_index_slices(xs, n, p)
     let yv = y.to_f64_vec()
     FittedKNeighborsRegressor {
-        x_train: knn_normalize_f64(x)?
+        x_train: x_f64
         y_train: yv
+        tree
         k: model.k
-        n_features: x.cols()
+        weights_v: model.weights
+        n_features: p
     }
 }
 
-/// Accumulate class frequency votes for one query row into `counts`.
+/// Accumulate normalized class probabilities for query row `qi` into `probs` (length `nc`).
 @overflow(wrap)
-priv fn knn_votes_into(
+priv fn knn_class_probs_into(
     f: FittedKNeighborsClassifier,
-    train_s: [f64],
     query_s: [f64],
     qi: u64,
+    mut scratch: SpatialScratch,
     mut best_idx: Vec<u64>,
-    mut best_dist: Vec<f64>,
-    mut counts: Vec<u64>,
+    mut best_d2: Vec<f64>,
+    mut probs: [f64],
 ) {
-    let n = f.x_train.rows()
     let p = f.n_features
-    knn_nearest_k_slices(train_s, n, p, query_s, qi, f.k, mut best_idx, mut best_dist)
     let nc = f.classes.len()
+    ml_spatial_query_k(f.tree, query_s, qi * p, f.k, .None, mut scratch, mut best_idx, mut best_d2)
     for c in 0..nc {
-        counts[c] = 0
+        probs[c] = 0.0
     }
-    for t in 0..best_idx.len() {
-        let label = f.y_train[best_idx[t]]
-        for c in 0..nc {
-            if f.classes[c] == label {
-                counts[c] += 1
+    let m = best_idx.len()
+    match f.weights_v {
+        .Uniform => {
+            let inv_k = 1.0 / m.to_f64()
+            for t in 0..m {
+                let ci = f.y_class_idx[best_idx[t]]
+                probs[ci] += inv_k
+            }
+        }
+        .Distance => {
+            let n_zero: u64 = 0
+            for t in 0..m {
+                if best_d2[t] <= 0.0 {
+                    n_zero += 1
+                }
+            }
+            if n_zero > 0 {
+                let inv_z = 1.0 / n_zero.to_f64()
+                for t in 0..m {
+                    if best_d2[t] <= 0.0 {
+                        let ci = f.y_class_idx[best_idx[t]]
+                        probs[ci] += inv_z
+                    }
+                }
+            } else {
+                let w_sum: f64 = 0.0
+                for t in 0..m {
+                    let wt = 1.0 / best_d2[t].sqrt()
+                    let ci = f.y_class_idx[best_idx[t]]
+                    probs[ci] += wt
+                    w_sum += wt
+                }
+                let inv_w = 1.0 / w_sum
+                for c in 0..nc {
+                    probs[c] *= inv_w
+                }
             }
         }
     }
@@ -170,70 +184,50 @@ priv fn knn_votes_into(
 pub fn FittedKNeighborsClassifier.predict(f: FittedKNeighborsClassifier, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
     s4_check_predict_x(x, f.n_features)?
     let rows = x.rows()
-    let train_s = f.x_train.as_f64_slice() ?? []
+    let nc = f.classes.len()
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let qs = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
     let out = std.Vec.with_capacity<f64>(rows)
+    let scratch = ml_spatial_scratch_new(f.k, f.n_features)
     let best_idx = std.Vec.with_capacity<u64>(f.k)
-    let best_dist = std.Vec.with_capacity<f64>(f.k)
-    let counts = std.Vec.filled<u64>(f.classes.len(), 0)
-    match x.as_f64_slice() {
-        .Some(qs) => {
-            for i in 0..rows {
-                knn_votes_into(f, train_s, qs, i, mut best_idx, mut best_dist, mut counts)
-                let best: u64 = 0
-                for c in 1..counts.len() {
-                    if counts[c] > counts[best] {
-                        best = c
-                    }
-                }
-                out.push(f.classes[best])
+    let best_d2 = std.Vec.with_capacity<f64>(f.k)
+    let probs = std.Vec.filled<f64>(nc, 0.0)
+
+    for i in 0..rows {
+        knn_class_probs_into(f, qs, i, mut scratch, mut best_idx, mut best_d2, mut probs.view_of_mut())
+        let best: u64 = 0
+        for c in 1..nc {
+            if probs[c] > probs[best] {
+                best = c
             }
         }
-        .None => {
-            let qv = x.to_f64_vec()
-            let qs = qv.view_of()
-            for i in 0..rows {
-                knn_votes_into(f, train_s, qs, i, mut best_idx, mut best_dist, mut counts)
-                let best: u64 = 0
-                for c in 1..counts.len() {
-                    if counts[c] > counts[best] {
-                        best = c
-                    }
-                }
-                out.push(f.classes[best])
-            }
-        }
+        out.push(f.classes[best])
     }
     bml.array.Vector.from_vec_f64(move out)
 }
 
+@overflow(wrap)
 pub fn FittedKNeighborsClassifier.predict_proba(f: FittedKNeighborsClassifier, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
     s4_check_predict_x(x, f.n_features)?
     let rows = x.rows()
     let nc = f.classes.len()
-    let train_s = f.x_train.as_f64_slice() ?? []
-    let out = std.Vec.with_capacity<f64>(rows * nc)
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let qs = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
+    let out = std.Vec.filled<f64>(rows * nc, 0.0)
+    let scratch = ml_spatial_scratch_new(f.k, f.n_features)
     let best_idx = std.Vec.with_capacity<u64>(f.k)
-    let best_dist = std.Vec.with_capacity<f64>(f.k)
-    let counts = std.Vec.filled<u64>(nc, 0)
-    let denom = f.k.to_f64()
-    match x.as_f64_slice() {
-        .Some(qs) => {
-            for i in 0..rows {
-                knn_votes_into(f, train_s, qs, i, mut best_idx, mut best_dist, mut counts)
-                for c in 0..nc {
-                    out.push(counts[c].to_f64() / denom)
-                }
-            }
-        }
-        .None => {
-            let qv = x.to_f64_vec()
-            let qs = qv.view_of()
-            for i in 0..rows {
-                knn_votes_into(f, train_s, qs, i, mut best_idx, mut best_dist, mut counts)
-                for c in 0..nc {
-                    out.push(counts[c].to_f64() / denom)
-                }
-            }
+    let best_d2 = std.Vec.with_capacity<f64>(f.k)
+    {
+        let om = out.view_of_mut()
+        for i in 0..rows {
+            let base = i * nc
+            knn_class_probs_into(f, qs, i, mut scratch, mut best_idx, mut best_d2, mut om[base..(base + nc)])
         }
     }
     bml.array.Array.from_vec_f64(rows, nc, move out)?
@@ -252,39 +246,60 @@ pub fn FittedKNeighborsClassifier.k(f: FittedKNeighborsClassifier) -> u64 {
     f.k
 }
 
+pub fn FittedKNeighborsClassifier.weights(f: FittedKNeighborsClassifier) -> Weights {
+    f.weights_v
+}
+
+@overflow(wrap)
 pub fn FittedKNeighborsRegressor.predict(f: FittedKNeighborsRegressor, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
     s4_check_predict_x(x, f.n_features)?
     let rows = x.rows()
-    let n = f.x_train.rows()
     let p = f.n_features
-    let train_s = f.x_train.as_f64_slice() ?? []
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let qs = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
     let out = std.Vec.with_capacity<f64>(rows)
+    let scratch = ml_spatial_scratch_new(f.k, p)
     let best_idx = std.Vec.with_capacity<u64>(f.k)
-    let best_dist = std.Vec.with_capacity<f64>(f.k)
-    let denom = f.k.to_f64()
-    match x.as_f64_slice() {
-        .Some(qs) => {
-            for i in 0..rows {
-                knn_nearest_k_slices(train_s, n, p, qs, i, f.k, mut best_idx, mut best_dist)
+    let best_d2 = std.Vec.with_capacity<f64>(f.k)
+
+    for i in 0..rows {
+        ml_spatial_query_k(f.tree, qs, i * p, f.k, .None, mut scratch, mut best_idx, mut best_d2)
+        let m = best_idx.len()
+        let val: f64 = match f.weights_v {
+            .Uniform => {
                 let acc: f64 = 0.0
-                for t in 0..best_idx.len() {
+                for t in 0..m {
                     acc += f.y_train[best_idx[t]]
                 }
-                out.push(acc / denom)
+                acc / m.to_f64()
             }
-        }
-        .None => {
-            let qv = x.to_f64_vec()
-            let qs = qv.view_of()
-            for i in 0..rows {
-                knn_nearest_k_slices(train_s, n, p, qs, i, f.k, mut best_idx, mut best_dist)
-                let acc: f64 = 0.0
-                for t in 0..best_idx.len() {
-                    acc += f.y_train[best_idx[t]]
+            .Distance => {
+                let n_zero: u64 = 0
+                let z_acc: f64 = 0.0
+                for t in 0..m {
+                    if best_d2[t] <= 0.0 {
+                        n_zero += 1
+                        z_acc += f.y_train[best_idx[t]]
+                    }
                 }
-                out.push(acc / denom)
+                if n_zero > 0 {
+                    z_acc / n_zero.to_f64()
+                } else {
+                    let w_acc: f64 = 0.0
+                    let w_sum: f64 = 0.0
+                    for t in 0..m {
+                        let wt = 1.0 / best_d2[t].sqrt()
+                        w_acc += wt * f.y_train[best_idx[t]]
+                        w_sum += wt
+                    }
+                    w_acc / w_sum
+                }
             }
         }
+        out.push(val)
     }
     bml.array.Vector.from_vec_f64(move out)
 }
@@ -296,4 +311,8 @@ pub fn FittedKNeighborsRegressor.score(f: FittedKNeighborsRegressor, x: bml.arra
 
 pub fn FittedKNeighborsRegressor.k(f: FittedKNeighborsRegressor) -> u64 {
     f.k
+}
+
+pub fn FittedKNeighborsRegressor.weights(f: FittedKNeighborsRegressor) -> Weights {
+    f.weights_v
 }

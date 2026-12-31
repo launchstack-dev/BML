@@ -23,7 +23,7 @@ pub const ERR_BAD_PERIOD: u64 = 43
 /// Deterministic trend specification for `AutoReg` and `adfuller`.
 @derive(Copy, Eq, Show)
 pub enum ArTrend {
-    None
+    NoTrend
     Constant
     Trend
     ConstantTrend
@@ -48,7 +48,7 @@ pub enum DecomposeMode {
 
 priv fn ar_det_cols(trend: ArTrend) -> u64 {
     match trend {
-        .None => 0
+        .NoTrend => 0
         .Constant => 1
         .Trend => 1
         .ConstantTrend => 2
@@ -57,7 +57,7 @@ priv fn ar_det_cols(trend: ArTrend) -> u64 {
 
 priv fn ar_push_det_row(mut out: Vec<f64>, trend: ArTrend, time_idx_1based: f64) {
     match trend {
-        .None => {}
+        .NoTrend => {}
         .Constant => { out.push(1.0) }
         .Trend => { out.push(time_idx_1based) }
         .ConstantTrend => {
@@ -235,14 +235,14 @@ pub fn AutoReg.fit(model: AutoReg, y: bml.array.Vector) -> AutoRegResults fails 
 
 /// Select the AR lag order up to `maxlag` by AIC or BIC evaluated on the
 /// common effective sample `t = maxlag .. y.len() - 1`.
-/// When `trend != .None`, candidate orders are `0 ..= maxlag`; when
-/// `trend == .None`, candidate orders are `1 ..= maxlag`.
+/// When `trend != .NoTrend`, candidate orders are `0 ..= maxlag`; when
+/// `trend == .NoTrend`, candidate orders are `1 ..= maxlag`.
 pub fn ar_select_order(y: bml.array.Vector, maxlag: u64, criterion: IcKind, trend: ArTrend) -> ArOrderSelection fails { bml.core.Error } {
     if y.len() == 0 {
         fail bml.core.Error.EmptyInput
     }
     y.require_finite()?
-    let min_lag: u64 = if trend == .None { 1 } else { 0 }
+    let min_lag: u64 = if trend == .NoTrend { 1 } else { 0 }
     if maxlag < min_lag {
         fail bml.core.Error.InvalidConfig { code: ERR_BAD_LAG }
     }
@@ -1065,7 +1065,7 @@ priv fn adf_critical_values(trend: ArTrend, nobs: u64) -> (f64, f64, f64) {
     let inv_t = 1.0 / nobs.to_f64()
     let inv_t2 = inv_t * inv_t
     match trend {
-        .None => (
+        .NoTrend => (
             -2.56574 - 2.2358 * inv_t - 3.627 * inv_t2,
             -1.94100 - 0.2686 * inv_t - 3.365 * inv_t2,
             -1.61682 + 0.2656 * inv_t - 2.714 * inv_t2,
@@ -1096,7 +1096,7 @@ priv fn adf_approx_pvalue(stat: f64, trend: ArTrend, c1: f64, c5: f64, c10: f64)
         return 1.0
     }
     let (q50, q90, q99): (f64, f64, f64) = match trend {
-        .None => (-0.50f64, 0.89f64, 2.01f64)
+        .NoTrend => (-0.50f64, 0.89f64, 2.01f64)
         .ConstantTrend => (-2.18f64, -1.25f64, -0.33f64)
         _ => (-1.57f64, -0.44f64, 0.60f64)
     }
@@ -1167,7 +1167,7 @@ priv fn adf_ols_at_lag(yv: [f64], start_diff: u64, lags: u64, trend: ArTrend) ->
         return (fit.tvalues().get(1)?, n_eff, fit.aic(), fit.bic())
     }
 
-    // trend == .None: y_{t-1} is at index 0.
+    // trend == .NoTrend: y_{t-1} is at index 0.
     let p_cols = 1 + lags
     let x_vals: Vec<f64> = []
     for td in start_diff..n_diff {
@@ -1181,7 +1181,7 @@ priv fn adf_ols_at_lag(yv: [f64], start_diff: u64, lags: u64, trend: ArTrend) ->
 }
 
 /// Augmented Dickey-Fuller unit-root test at fixed augmentation lag `lags`.
-/// Supported `trend`: `.None` ("n"), `.Constant` ("c"), `.ConstantTrend` ("ct").
+/// Supported `trend`: `.NoTrend` ("n"), `.Constant` ("c"), `.ConstantTrend` ("ct").
 pub fn adfuller(y: bml.array.Vector, lags: u64, trend: ArTrend) -> AdfResult fails { bml.core.Error } {
     if y.len() == 0 {
         fail bml.core.Error.EmptyInput

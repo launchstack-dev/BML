@@ -371,11 +371,30 @@ priv fn w3c_decode_forest(
 // ===========================================================================
 // 1. KNN (FittedKNeighborsClassifier & FittedKNeighborsRegressor)
 
+priv fn w3c_encode_weights(mut out: Vec<u8>, w: Weights) {
+    match w {
+        .Uniform => out.push(0),
+        .Distance => out.push(1),
+    }
+}
+
+priv fn w3c_decode_weights(bytes: [u8], at: u64) -> Weights fails { bml.core.Error } {
+    let b = w3c_read_u8(bytes, at)?
+    if b == 0 {
+        .Uniform
+    } else if b == 1 {
+        .Distance
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
 pub fn FittedKNeighborsClassifier.to_bytes(f: FittedKNeighborsClassifier) -> Vec<u8> {
     let payload: Vec<u8> = []
     w3c_write_header(mut payload, W3C_TAG_KNN_CLF)
     bml.core.push_u64_le(mut payload, f.k)
     bml.core.push_u64_le(mut payload, f.n_features)
+    w3c_encode_weights(mut payload, f.weights_v)
     w3c_encode_array(mut payload, f.x_train)
     w3c_encode_f64_vec(mut payload, f.y_train)
     w3c_encode_f64_vec(mut payload, f.classes)
@@ -389,6 +408,8 @@ pub fn FittedKNeighborsClassifier.from_bytes(bytes: [u8]) -> FittedKNeighborsCla
     at += 8
     let n_features = w3c_read_u64(payload, at)?
     at += 8
+    let weights_v = w3c_decode_weights(payload, at)?
+    at += 1
     let (x_train, next1) = w3c_decode_array(payload, at)?
     at = next1
     let (y_train, next2) = w3c_decode_f64_vec(payload, at)?
@@ -402,17 +423,24 @@ pub fn FittedKNeighborsClassifier.from_bytes(bytes: [u8]) -> FittedKNeighborsCla
         fail bml.core.Error.InvalidFormat
     }
     w3c_check_sorted_classes(classes, 1)?
+    let y_class_idx = std.Vec.with_capacity<u64>(y_train.len())
     for i in 0..y_train.len() {
         match s4_class_index(classes, y_train[i]) {
-            .Some(_) => {}
+            .Some(ci) => y_class_idx.push(ci),
             .None => fail bml.core.Error.InvalidFormat,
         }
     }
+    let x_f64 = knn_normalize_f64(x_train)?
+    let xs = x_f64.as_f64_slice() ?? []
+    let tree = ml_build_spatial_index_slices(xs, x_f64.rows(), n_features)
     FittedKNeighborsClassifier {
-        x_train
+        x_train: x_f64
         y_train
+        y_class_idx
         classes
+        tree
         k
+        weights_v
         n_features
     }
 }
@@ -422,6 +450,7 @@ pub fn FittedKNeighborsRegressor.to_bytes(f: FittedKNeighborsRegressor) -> Vec<u
     w3c_write_header(mut payload, W3C_TAG_KNN_REG)
     bml.core.push_u64_le(mut payload, f.k)
     bml.core.push_u64_le(mut payload, f.n_features)
+    w3c_encode_weights(mut payload, f.weights_v)
     w3c_encode_array(mut payload, f.x_train)
     w3c_encode_f64_vec(mut payload, f.y_train)
     w3c_seal_payload(payload)
@@ -434,6 +463,8 @@ pub fn FittedKNeighborsRegressor.from_bytes(bytes: [u8]) -> FittedKNeighborsRegr
     at += 8
     let n_features = w3c_read_u64(payload, at)?
     at += 8
+    let weights_v = w3c_decode_weights(payload, at)?
+    at += 1
     let (x_train, next1) = w3c_decode_array(payload, at)?
     at = next1
     let (y_train, next2) = w3c_decode_f64_vec(payload, at)?
@@ -444,10 +475,15 @@ pub fn FittedKNeighborsRegressor.from_bytes(bytes: [u8]) -> FittedKNeighborsRegr
     if k == 0 || n_features == 0 || x_train.cols() != n_features || x_train.rows() < k || y_train.len() != x_train.rows() {
         fail bml.core.Error.InvalidFormat
     }
+    let x_f64 = knn_normalize_f64(x_train)?
+    let xs = x_f64.as_f64_slice() ?? []
+    let tree = ml_build_spatial_index_slices(xs, x_f64.rows(), n_features)
     FittedKNeighborsRegressor {
-        x_train
+        x_train: x_f64
         y_train
+        tree
         k
+        weights_v
         n_features
     }
 }
@@ -1039,7 +1075,9 @@ pub fn FittedGaussianProcessRegressor.to_bytes(f: FittedGaussianProcessRegressor
     bml.core.push_u64_le(mut payload, f.n_samples)
     bml.core.push_u64_le(mut payload, f.n_features)
     w3c_push_f64(mut payload, f.y_mean)
+    w3c_push_f64(mut payload, f.y_std)
     w3c_push_f64(mut payload, f.length_scale)
+    w3c_push_f64(mut payload, f.signal_variance)
     w3c_push_f64(mut payload, f.alpha)
     w3c_push_f64(mut payload, f.log_marginal_likelihood_v)
     w3c_encode_f64_vec(mut payload, f.x_train)
@@ -1057,7 +1095,11 @@ pub fn FittedGaussianProcessRegressor.from_bytes(bytes: [u8]) -> FittedGaussianP
     at += 8
     let y_mean = w3c_read_f64(payload, at)?
     at += 8
+    let y_std = w3c_read_f64(payload, at)?
+    at += 8
     let length_scale = w3c_read_f64(payload, at)?
+    at += 8
+    let signal_variance = w3c_read_f64(payload, at)?
     at += 8
     let alpha = w3c_read_f64(payload, at)?
     at += 8
@@ -1072,7 +1114,7 @@ pub fn FittedGaussianProcessRegressor.from_bytes(bytes: [u8]) -> FittedGaussianP
     if at != payload.len() || n_samples == 0 || n_features == 0 {
         fail bml.core.Error.InvalidFormat
     }
-    if !y_mean.is_finite() || !length_scale.is_finite() || length_scale <= 0.0 || !alpha.is_finite() || alpha < 0.0 || !log_marginal_likelihood_v.is_finite() {
+    if !y_mean.is_finite() || !y_std.is_finite() || y_std <= 0.0 || !length_scale.is_finite() || length_scale <= 0.0 || !signal_variance.is_finite() || signal_variance <= 0.0 || !alpha.is_finite() || alpha < 0.0 || !log_marginal_likelihood_v.is_finite() {
         fail bml.core.Error.InvalidFormat
     }
     let exp_x = n_samples.checked_mul(n_features) ?? 0
@@ -1090,7 +1132,9 @@ pub fn FittedGaussianProcessRegressor.from_bytes(bytes: [u8]) -> FittedGaussianP
         chol_l
         dual_alpha
         y_mean
+        y_std
         length_scale
+        signal_variance
         alpha
         log_marginal_likelihood_v
         n_samples

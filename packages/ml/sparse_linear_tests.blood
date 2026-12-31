@@ -176,7 +176,7 @@ test "SGDRegressor squared and absolute losses and HuberRegressor outlier robust
     assert sgd_div
 }
 
-test "HuberRegressor joint MAD scale fit_mad and fit_scale match Owen Huber optimum" {
+test "HuberRegressor joint L-BFGS-B fit_mad and fit_sklearn_parity match scikit-learn 1.10.0 and survive heavy outlier tails" {
     let x = bml.array.Array.from_f64(8, 2, [
         1.0,  0.2,
         2.0, -0.5,
@@ -192,10 +192,18 @@ test "HuberRegressor joint MAD scale fit_mad and fit_scale match Owen Huber opti
     let hm = (HuberRegressor { alpha: 0.1, delta: 1.35, fit_intercept: true, max_iter: 200, tol: 1e-10 }).fit_mad(x, y)?
     assert hm.scale() > 0.0 && hm.scale().is_finite()
     assert hm.n_iter() > 0
-    assert (hm.coefficients().get(0)? - 1.993368).abs() < 1e-4
-    assert (hm.coefficients().get(1)? - 0.711235).abs() < 1e-4
-    assert (hm.intercept() - 0.402386).abs() < 1e-4
-    assert (hm.scale() - 0.21179).abs() < 1e-4
+    assert (hm.coefficients().get(0)? - 1.99336873).abs() < 1e-5
+    assert (hm.coefficients().get(1)? - 0.71123498).abs() < 1e-5
+    assert (hm.intercept() - 0.40238564).abs() < 1e-5
+    assert (hm.scale() - 0.21179190).abs() < 1e-5
+
+    let hsp = (HuberRegressor { alpha: 0.1, delta: 1.35, fit_intercept: true, max_iter: 200, tol: 1e-10 }).fit_sklearn_parity(x, y)?
+    assert std.f64.to_bits(hsp.coefficients().get(0)?) == std.f64.to_bits(hm.coefficients().get(0)?)
+    assert std.f64.to_bits(hsp.intercept()) == std.f64.to_bits(hm.intercept())
+    assert std.f64.to_bits(hsp.scale()) == std.f64.to_bits(hm.scale())
+
+    let def_sk = HuberRegressor.sklearn_default()
+    assert def_sk.fit_scale && def_sk.delta == 1.35 && def_sk.alpha == 0.0001
 
     // fit_scale = true through HuberRegressor.fit produces identical linear parameters
     let hf = (HuberRegressor { alpha: 0.1, delta: 1.35, fit_intercept: true, max_iter: 200, tol: 1e-10, fit_scale: true }).fit(x, y)?
@@ -203,11 +211,52 @@ test "HuberRegressor joint MAD scale fit_mad and fit_scale match Owen Huber opti
     assert std.f64.to_bits(hf.coefficients().get(1)?) == std.f64.to_bits(hm.coefficients().get(1)?)
     assert std.f64.to_bits(hf.intercept()) == std.f64.to_bits(hm.intercept())
 
-    // fit_intercept = false
+    // fit_intercept = false (verified against sklearn 1.10.0 for both alpha=0.1 and alpha=0.0001)
+    let hm_noint_p1 = (HuberRegressor { alpha: 0.1, delta: 1.35, fit_intercept: false, max_iter: 200, tol: 1e-10 }).fit_sklearn_parity(x, y)?
+    assert hm_noint_p1.intercept() == 0.0
+    assert (hm_noint_p1.coefficients().get(0)? - 2.06796024).abs() < 1e-5
+    assert (hm_noint_p1.coefficients().get(1)? - 0.63820918).abs() < 1e-5
+    assert (hm_noint_p1.scale() - 0.30183604).abs() < 1e-5
+
     let hm_noint = (HuberRegressor { alpha: 0.0001, delta: 1.35, fit_intercept: false, max_iter: 200, tol: 1e-10 }).fit_mad(x, y)?
     assert hm_noint.intercept() == 0.0
     assert (hm_noint.coefficients().get(0)? - 2.067056).abs() < 1e-4
     assert (hm_noint.scale() - 0.300564).abs() < 1e-4
+
+    // Scale equivariance: scaling y -> 500 * y and alpha -> 1 / 500 scales (w, b, sigma) by 500!
+    // Check Owen objective: L(500*w, 500*b, 500*sigma; X, 500*y, alpha/500) = 500 * L(w, b, sigma; X, y, alpha).
+    let y_500_vals: Vec<f64> = []
+    for i in 0..8 { y_500_vals.push(y.get(i)? * 500.0) }
+    let hm_500 = (HuberRegressor { alpha: 0.1 / 500.0, delta: 1.35, fit_intercept: true, max_iter: 300, tol: 1e-10 }).fit_sklearn_parity(
+        x,
+        bml.array.Vector.from_f64(y_500_vals),
+    )?
+    assert (hm_500.coefficients().get(0)? - 500.0 * hm.coefficients().get(0)?).abs() < 1e-2
+    assert (hm_500.intercept() - 500.0 * hm.intercept()).abs() < 1e-2
+    assert (hm_500.scale() - 500.0 * hm.scale()).abs() < 1e-2
+
+    // Extreme outlier-tail regime (40% gross outliers where Newton (p+2)x(p+2) Hessian is singular)
+    let x_tail = bml.array.Array.from_f64(10, 2, [
+        -4.0,  1.0,
+        -3.0, -1.0,
+        -2.0,  0.5,
+        -1.0, -0.5,
+         0.0,  1.0,
+         1.0, -1.0,
+         2.0,  0.5,
+         3.0, -0.5,
+         4.0,  1.0,
+         5.0, -1.0,
+    ])?
+    // True clean line: y = 3.0 * x0 - 2.0 * x1 + 5.0, with 4 massive outliers (+800, -900, +750, -850)
+    let y_tail = bml.array.Vector.from_f64([
+        -9.0,  -2.0,   800.0,   3.0, -900.0,
+        10.0, 750.0,    15.0, -850.0,  22.0,
+    ])
+    let hm_tail = (HuberRegressor { alpha: 1e-3, delta: 1.35, fit_intercept: true, max_iter: 300, tol: 1e-8 }).fit_sklearn_parity(x_tail, y_tail)?
+    assert (hm_tail.coefficients().get(0)? - 3.0).abs() < 0.05
+    assert (hm_tail.coefficients().get(1)? - (-2.0)).abs() < 0.05
+    assert (hm_tail.intercept() - 5.0).abs() < 0.05
 
     // Reject epsilon <= 1.0 in fit_mad
     let bad_eps = try {

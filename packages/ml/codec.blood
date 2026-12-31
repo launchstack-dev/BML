@@ -184,6 +184,10 @@ priv fn encode_logistic_body(mut out: Vec<u8>, f: FittedLogistic) {
     bml.core.push_u64_le(mut out, std.f64.to_bits(f.C))
     let classes = bml.array.Vector.from_f64(f.classes.clone())
     encode_vector(mut out, classes)
+    if f.classes.len() > 2 {
+        let intercepts = bml.array.Vector.from_f64(f.intercepts.clone())
+        encode_vector(mut out, intercepts)
+    }
 }
 
 priv fn decode_logistic_body(bytes: [u8], start: u64) -> (FittedLogistic, u64) fails { bml.core.Error } {
@@ -210,23 +214,61 @@ priv fn decode_logistic_body(bytes: [u8], start: u64) -> (FittedLogistic, u64) f
         .F64 => {}
         _ => fail bml.core.Error.InvalidFormat,
     }
-    if classes_vec.len() != 2 {
+    let nc = classes_vec.len()
+    if nc < 2 {
         fail bml.core.Error.InvalidFormat
     }
     check_decoded_vector(classes_vec)?
-    let c0 = classes_vec.get(0)?
-    let c1 = classes_vec.get(1)?
-    if !(c0 < c1) {
-        fail bml.core.Error.InvalidFormat
+    for c in 1..nc {
+        if !(classes_vec.get(c - 1)? < classes_vec.get(c)?) {
+            fail bml.core.Error.InvalidFormat
+        }
     }
     let classes = classes_vec.to_f64_vec()
-    (FittedLogistic {
-        coefficients: coeff
-        intercept
-        classes
-        fit_intercept
-        C: c_value
-    }, at)
+    if nc == 2 {
+        if coeff.len() == 0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let n_features = coeff.len()
+        (FittedLogistic {
+            coefficients: coeff
+            intercept
+            intercepts: [intercept]
+            classes
+            n_features
+            fit_intercept
+            C: c_value
+            n_iter_v: 0
+            converged_v: true
+        }, at)
+    } else {
+        if coeff.len() == 0 || coeff.len() % nc != 0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let n_features = coeff.len() / nc
+        let (int_vec, next3) = decode_vector(bytes, at)?
+        at = next3
+        match int_vec.dtype() {
+            .F64 => {}
+            _ => fail bml.core.Error.InvalidFormat,
+        }
+        if int_vec.len() != nc {
+            fail bml.core.Error.InvalidFormat
+        }
+        check_decoded_vector(int_vec)?
+        let intercepts = int_vec.to_f64_vec()
+        (FittedLogistic {
+            coefficients: coeff
+            intercept: intercepts[0]
+            intercepts
+            classes
+            n_features
+            fit_intercept
+            C: c_value
+            n_iter_v: 0
+            converged_v: true
+        }, at)
+    }
 }
 
 pub fn FittedScaler.to_bytes(f: FittedScaler) -> Vec<u8> {

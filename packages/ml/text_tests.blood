@@ -56,7 +56,7 @@ test "TfidfTransformer smooth idf sublinear and norms" {
         let norm = (out.get(i, 0)?.pow(2.0) + out.get(i, 1)?.pow(2.0) + out.get(i, 2)?.pow(2.0)).sqrt()
         assert (norm - 1.0).abs() < 1.0e-12
     }
-    let sub = (TfidfTransformer { sublinear_tf: true, norm: .None }).fit(counts)?
+    let sub = (TfidfTransformer { sublinear_tf: true, norm: .Unnormalized }).fit(counts)?
     let sub_out = sub.transform(counts)?
     // sublinear tf for count 2 is 1 + ln(2), times idf[0]=1, no norm.
     assert (sub_out.get(2, 0)? - (1.0 + 2.0f64.ln())).abs() < 1.0e-15

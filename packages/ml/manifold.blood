@@ -24,10 +24,17 @@ pub struct FittedSpectralClustering {
     priv k: u64
 }
 
-/// t-Distributed Stochastic Neighbor Embedding (t-SNE) with exact pairwise
-/// affinities, perplexity binary search, early exaggeration, and momentum
-/// gradient descent on Student-t KL divergence.
-@derive(Copy)
+/// Initialization strategy for `TSNE`.
+@derive(Copy, Eq, Show)
+pub enum TsneInit {
+    Random
+    Pca
+}
+
+/// t-Distributed Stochastic Neighbor Embedding (t-SNE) supporting `TsneInit.Pca`
+/// and `TsneInit.Random`, properly renormalized Student-t `Q` affinities, and
+/// Barnes-Hut 2D quadtree repulsive-force approximation (`angle = 0.5`,
+/// `O(N log N)`) for `N >= 64`.
 pub struct TSNE {
     pub n_components: u64 = 2
     pub perplexity: f64 = 30.0
@@ -35,6 +42,8 @@ pub struct TSNE {
     pub max_iter: u64 = 250
     pub early_exaggeration: f64 = 12.0
     pub early_exaggeration_iter: u64 = 50
+    pub init: TsneInit = .Pca
+    pub angle: f64 = 0.5
     pub seed: u64 = 0
 }
 
@@ -112,7 +121,6 @@ pub fn SpectralClustering.fit(model: SpectralClustering, x: bml.array.Array) -> 
     }
     let k = model.n_clusters
 
-    // 1. RBF affinity matrix W_ij = exp(-gamma * ||x_i - x_j||^2).
     let d2 = manifold_pairwise_sq_dists(xv, n, p)
     let w_data = std.Vec.filled<f64>(n * n, 0.0)
     let wm = w_data.view_of_mut()
@@ -134,7 +142,6 @@ pub fn SpectralClustering.fit(model: SpectralClustering, x: bml.array.Array) -> 
         inv_sqrt_d.push(1.0 / deg[i].sqrt())
     }
 
-    // 2. Normalized symmetric Laplacian L_sym = I - D^(-1/2) W D^(-1/2).
     let lap_data = std.Vec.filled<f64>(n * n, 0.0)
     let lm = lap_data.view_of_mut()
     for i in 0..n {
@@ -146,11 +153,9 @@ pub fn SpectralClustering.fit(model: SpectralClustering, x: bml.array.Array) -> 
     }
     let lap = bml.array.Array.from_vec_f64(n, n, move lap_data)?
 
-    // 3. Eigendecomposition: take k smallest eigenvectors (columns 0..k).
     let eig = bml.linalg.eigh(lap)?
     let ev = eig.vectors.to_f64_vec()
 
-    // 4. Row L2 normalization of the n x k spectral embedding.
     let emb_data = std.Vec.filled<f64>(n * k, 0.0)
     let em = emb_data.view_of_mut()
     for i in 0..n {
@@ -170,7 +175,6 @@ pub fn SpectralClustering.fit(model: SpectralClustering, x: bml.array.Array) -> 
     }
     let embedding_v = bml.array.Array.from_vec_f64(n, k, move emb_data)?
 
-    // 5. Seeded KMeans on row-normalized eigenvectors, then canonicalize labels.
     let km = (KMeans {
         n_clusters: k
         max_iter: model.max_iter
@@ -220,7 +224,74 @@ pub fn FittedSpectralClustering.n_clusters(f: FittedSpectralClustering) -> u64 {
 }
 
 // ===========================================================================
-// TSNE (exact pairwise t-SNE with perplexity binary search & Student-t KL)
+// TSNE (PCA / Random init, renormalized Q, and O(N log N) Barnes-Hut Quadtree)
+
+priv fn tsne_random_init(n: u64, d: u64, seed: u64) -> Vec<f64> {
+    let rng = bml.core.SplitMix64.new(seed)
+    let two_pi: f64 = 6.28318530717958647692
+    let y = std.Vec.with_capacity<f64>(n * d)
+    for _ in 0..(n * d) {
+        let u1_raw = rng.next_f64()
+        let u1 = if u1_raw > 1e-12 { u1_raw } else { 1e-12 }
+        let u2 = rng.next_f64()
+        let z = (-2.0 * u1.ln()).sqrt() * (two_pi * u2).cos() * 1e-4
+        y.push(z)
+    }
+    y
+}
+
+@overflow(wrap)
+priv fn tsne_init_embedding(
+    x: bml.array.Array,
+    n: u64,
+    p: u64,
+    d: u64,
+    init_mode: TsneInit,
+    seed: u64,
+) -> Vec<f64> fails { bml.core.Error } {
+    match init_mode {
+        .Random => tsne_random_init(n, d, seed),
+        .Pca => {
+            let max_k = if n < p { n } else { p }
+            let k_pca = if d < max_k { d } else { max_k }
+            if k_pca == 0 {
+                return tsne_random_init(n, d, seed)
+            }
+            let z_pca = (PCA { n_components: k_pca }).fit_transform(x)?
+            let zs = z_pca.as_f64_slice() ?? []
+            let var0: f64 = 0.0
+            for i in 0..n {
+                let v = zs[i * k_pca]
+                var0 += v * v
+            }
+            let std0 = (var0 / n.to_f64()).sqrt()
+            if !std0.is_finite() || std0 <= 1e-12 {
+                return tsne_random_init(n, d, seed)
+            }
+            let scale = 1e-4 / std0
+            let rng = bml.core.SplitMix64.new(seed)
+            let two_pi: f64 = 6.28318530717958647692
+            let y = std.Vec.filled<f64>(n * d, 0.0)
+            {
+                let ym = y.view_of_mut()
+                for i in 0..n {
+                    let dst = i * d
+                    let src = i * k_pca
+                    for c in 0..k_pca {
+                        ym[dst + c] = zs[src + c] * scale
+                    }
+                    for c in k_pca..d {
+                        let u1_raw = rng.next_f64()
+                        let u1 = if u1_raw > 1e-12 { u1_raw } else { 1e-12 }
+                        let u2 = rng.next_f64()
+                        ym[dst + c] = (-2.0 * u1.ln()).sqrt() * (two_pi * u2).cos() * 1e-4
+                    }
+                }
+            }
+            y
+        }
+    }
+}
 
 /// Binary search for precision `beta_i` matching `target_h = ln(perplexity)`.
 @overflow(wrap)
@@ -319,6 +390,8 @@ priv fn tsne_symmetrized_p(d2: [f64], n: u64, perplexity: f64) -> Vec<f64> {
     p_sym
 }
 
+/// Compute Student-t affinities `q_mat` (renormalized AFTER `1e-12` floor so
+/// `sum_{i != j} q_mat[i, j] == 1.0` to machine precision!) and exact KL divergence.
 @overflow(wrap)
 priv fn tsne_compute_q_and_kl(y: [f64], p_sym: [f64], n: u64, d: u64, mut w_inv: [f64], mut q_mat: [f64]) -> f64 {
     let z_q: f64 = 0.0
@@ -335,13 +408,24 @@ priv fn tsne_compute_q_and_kl(y: [f64], p_sym: [f64], n: u64, d: u64, mut w_inv:
         }
     }
     let inv_z = if z_q > 1e-12 { 1.0 / z_q } else { 1.0 / 1e-12 }
+    let q_sum: f64 = 0.0
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let idx1 = i * n + j
+            let raw_q = w_inv[idx1] * inv_z
+            let qv = if raw_q > 1e-12 { raw_q } else { 1e-12 }
+            q_mat[idx1] = qv
+            q_mat[j * n + i] = qv
+            q_sum += 2.0 * qv
+        }
+    }
+    let inv_qs = if q_sum > 0.0 { 1.0 / q_sum } else { 1.0 }
     let kl: f64 = 0.0
     for i in 0..n {
         for j in (i + 1)..n {
             let idx1 = i * n + j
             let idx2 = j * n + i
-            let raw_q = w_inv[idx1] * inv_z
-            let qv = if raw_q > 1e-12 { raw_q } else { 1e-12 }
+            let qv = q_mat[idx1] * inv_qs
             q_mat[idx1] = qv
             q_mat[idx2] = qv
             let pv = p_sym[idx1]
@@ -351,6 +435,572 @@ priv fn tsne_compute_q_and_kl(y: [f64], p_sym: [f64], n: u64, d: u64, mut w_inv:
         }
     }
     kl
+}
+
+// ---------------------------------------------------------------------------
+// Sparse k-NN P + Barnes-Hut 2D Quadtree (`O(N log N)` for `N >= 64, d == 2`)
+
+priv fn tsne_sparse_conditional_row(d2_nb: [f64], target_h: f64, mut out_p: [f64]) {
+    let k = d2_nb.len()
+    let d_min = d2_nb[0]
+    let beta: f64 = 1.0
+    let beta_min: f64 = 0.0
+    let beta_max: f64 = 0.0
+    let has_min = false
+    let has_max = false
+    for _step in 0..60 {
+        let sum_e: f64 = 0.0
+        for m in 0..k {
+            let e = (-beta * (d2_nb[m] - d_min)).exp()
+            out_p[m] = e
+            sum_e += e
+        }
+        let inv_z = if sum_e > 1e-300 { 1.0 / sum_e } else { 0.0 }
+        let weighted_d: f64 = 0.0
+        for m in 0..k {
+            let pm = out_p[m] * inv_z
+            out_p[m] = pm
+            weighted_d += pm * (d2_nb[m] - d_min)
+        }
+        let h = if sum_e > 1e-300 { sum_e.ln() + beta * weighted_d } else { 0.0 }
+        let h_diff = h - target_h
+        if h_diff.abs() <= 1e-5 {
+            break
+        }
+        if h_diff > 0.0 {
+            beta_min = beta
+            has_min = true
+            if !has_max {
+                beta *= 2.0
+            } else {
+                beta = 0.5 * (beta + beta_max)
+            }
+        } else {
+            beta_max = beta
+            has_max = true
+            if !has_min {
+                beta *= 0.5
+            } else {
+                beta = 0.5 * (beta + beta_min)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn tsne_sort_dir_row(mut idx_row: [u64], mut val_row: [f64]) {
+    let k = idx_row.len()
+    for a in 1..k {
+        let ki = idx_row[a]
+        let kv = val_row[a]
+        let b = a
+        while b > 0 && idx_row[b - 1] > ki {
+            idx_row[b] = idx_row[b - 1]
+            val_row[b] = val_row[b - 1]
+            b -= 1
+        }
+        idx_row[b] = ki
+        val_row[b] = kv
+    }
+}
+
+@overflow(wrap)
+priv fn tsne_lookup_sorted_dir(idx_row: [u64], val_row: [f64], target: u64) -> f64 {
+    let lo: u64 = 0
+    let hi = idx_row.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = idx_row[mid]
+        if v == target {
+            return val_row[mid]
+        } else if v < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    0.0
+}
+
+@overflow(wrap)
+priv fn tsne_sparse_symmetrized_p(xv: [f64], n: u64, p: u64, perplexity: f64) -> (Vec<u64>, Vec<u64>, Vec<f64>) {
+    let k_raw = (3.0 * perplexity).ceil().to_u64()
+    let k_min = if k_raw < 1 { 1u64 } else { k_raw }
+    let k = if k_min < n - 1 { k_min } else { n - 1 }
+    let tree = ml_build_spatial_index_slices(xv, n, p)
+    let scratch = ml_spatial_scratch_new(k, p)
+    let best_idx = std.Vec.with_capacity<u64>(k)
+    let best_d2 = std.Vec.with_capacity<f64>(k)
+    let row_p = std.Vec.filled<f64>(k, 0.0)
+
+    let knn_idx = std.Vec.filled<u64>(n * k, 0)
+    let p_dir = std.Vec.filled<f64>(n * k, 0.0)
+    let target_h = perplexity.ln()
+    {
+        let kim = knn_idx.view_of_mut()
+        let pdm = p_dir.view_of_mut()
+        for i in 0..n {
+            ml_spatial_query_k(tree, xv, i * p, k, .Some(i), mut scratch, mut best_idx, mut best_d2)
+            tsne_sparse_conditional_row(best_d2.view_of(), target_h, mut row_p.view_of_mut())
+            let off = i * k
+            for m in 0..k {
+                kim[off + m] = best_idx[m]
+                pdm[off + m] = row_p[m]
+            }
+            tsne_sort_dir_row(mut kim[off..(off + k)], mut pdm[off..(off + k)])
+        }
+    }
+
+    let deg = std.Vec.filled<u64>(n, 0)
+    {
+        let dm = deg.view_of_mut()
+        let kis = knn_idx.view_of()
+        let pds = p_dir.view_of()
+        for i in 0..n {
+            let off = i * k
+            for m in 0..k {
+                let pij = pds[off + m]
+                if pij <= 0.0 { continue }
+                let j = kis[off + m]
+                let j_off = j * k
+                let pji = tsne_lookup_sorted_dir(kis[j_off..(j_off + k)], pds[j_off..(j_off + k)], i)
+                dm[i] += 1
+                if pji <= 0.0 {
+                    dm[j] += 1
+                }
+            }
+        }
+    }
+
+    let indptr = std.Vec.with_capacity<u64>(n + 1)
+    indptr.push(0)
+    for i in 0..n {
+        indptr.push(indptr[i] + deg[i])
+    }
+    let nnz = indptr[n]
+    let cols = std.Vec.filled<u64>(nnz, 0)
+    let vals = std.Vec.filled<f64>(nnz, 0.0)
+    let cur_pos = indptr[0..n].to_vec()
+    let total_p: f64 = 0.0
+    {
+        let cm = cols.view_of_mut()
+        let vm = vals.view_of_mut()
+        let cpm = cur_pos.view_of_mut()
+        let kis = knn_idx.view_of()
+        let pds = p_dir.view_of()
+        let inv_2n = 1.0 / (2.0 * n.to_f64())
+        for i in 0..n {
+            let off = i * k
+            for m in 0..k {
+                let pij = pds[off + m]
+                if pij <= 0.0 { continue }
+                let j = kis[off + m]
+                let j_off = j * k
+                let pji = tsne_lookup_sorted_dir(kis[j_off..(j_off + k)], pds[j_off..(j_off + k)], i)
+                let sym = (pij + pji) * inv_2n
+                let pi_pos = cpm[i]
+                cm[pi_pos] = j
+                vm[pi_pos] = sym
+                cpm[i] = pi_pos + 1
+                total_p += sym
+                if pji <= 0.0 {
+                    let pj_pos = cpm[j]
+                    cm[pj_pos] = i
+                    vm[pj_pos] = sym
+                    cpm[j] = pj_pos + 1
+                    total_p += sym
+                }
+            }
+        }
+        if total_p > 0.0 {
+            let inv_tp = 1.0 / total_p
+            for e in 0..nnz {
+                vm[e] *= inv_tp
+            }
+        }
+        for i in 0..n {
+            let s = indptr[i]
+            let e = indptr[i + 1]
+            if e > s + 1 {
+                tsne_sort_dir_row(mut cm[s..e], mut vm[s..e])
+            }
+        }
+    }
+    (indptr, cols, vals)
+}
+
+// 56-byte @derive(Copy) quadtree arena node (`flags`: 0=empty, 1=single, 2=coincident, 3=internal).
+@derive(Copy)
+struct TsneQuadNode {
+    cx: f64
+    cy: f64
+    hw: f64
+    com_x: f64
+    com_y: f64
+    count: u32
+    point_idx: u32
+    child0: u32
+    flags: u32
+}
+
+priv fn tsne_qt_empty(cx: f64, cy: f64, hw: f64) -> TsneQuadNode {
+    TsneQuadNode {
+        cx
+        cy
+        hw
+        com_x: 0.0
+        com_y: 0.0
+        count: 0u32
+        point_idx: 0u32
+        child0: 0u32
+        flags: 0u32
+    }
+}
+
+@inline(always)
+priv fn tsne_qt_quadrant(cx: f64, cy: f64, px: f64, py: f64) -> u32 {
+    let qx = if px >= cx { 1u32 } else { 0u32 }
+    let qy = if py >= cy { 2u32 } else { 0u32 }
+    qx + qy
+}
+
+@overflow(wrap)
+priv fn tsne_qt_insert(mut nodes: Vec<TsneQuadNode>, y: [f64], node_id: u64, pt_idx: u64, depth: u64) {
+    let px = y[pt_idx * 2]
+    let py = y[pt_idx * 2 + 1]
+    let nd = nodes[node_id]
+    if nd.flags == 0u32 {
+        nodes[node_id] = TsneQuadNode {
+            cx: nd.cx
+            cy: nd.cy
+            hw: nd.hw
+            com_x: px
+            com_y: py
+            count: 1u32
+            point_idx: pt_idx.to_u32()
+            child0: 0u32
+            flags: 1u32
+        }
+        return
+    }
+    if nd.flags == 2u32 {
+        let old_c = nd.count.to_f64()
+        let new_c = old_c + 1.0
+        nodes[node_id] = TsneQuadNode {
+            cx: nd.cx
+            cy: nd.cy
+            hw: nd.hw
+            com_x: (nd.com_x * old_c + px) / new_c
+            com_y: (nd.com_y * old_c + py) / new_c
+            count: nd.count + 1u32
+            point_idx: nd.point_idx
+            child0: 0u32
+            flags: 2u32
+        }
+        return
+    }
+    if nd.flags == 1u32 {
+        if depth >= 40 || nd.hw <= 1e-11 || ((px - nd.com_x).abs() <= 1e-12 && (py - nd.com_y).abs() <= 1e-12) {
+            nodes[node_id] = TsneQuadNode {
+                cx: nd.cx
+                cy: nd.cy
+                hw: nd.hw
+                com_x: 0.5 * (nd.com_x + px)
+                com_y: 0.5 * (nd.com_y + py)
+                count: 2u32
+                point_idx: nd.point_idx
+                child0: 0u32
+                flags: 2u32
+            }
+            return
+        }
+        let c0 = nodes.len().to_u32()
+        let h2 = 0.5 * nd.hw
+        nodes.push(tsne_qt_empty(nd.cx - h2, nd.cy - h2, h2))
+        nodes.push(tsne_qt_empty(nd.cx + h2, nd.cy - h2, h2))
+        nodes.push(tsne_qt_empty(nd.cx - h2, nd.cy + h2, h2))
+        nodes.push(tsne_qt_empty(nd.cx + h2, nd.cy + h2, h2))
+
+        let existing = nd.point_idx.to_u64()
+        let ex_x = y[existing * 2]
+        let ex_y = y[existing * 2 + 1]
+        nodes[node_id] = TsneQuadNode {
+            cx: nd.cx
+            cy: nd.cy
+            hw: nd.hw
+            com_x: 0.5 * (nd.com_x + px)
+            com_y: 0.5 * (nd.com_y + py)
+            count: 2u32
+            point_idx: 0u32
+            child0: c0
+            flags: 3u32
+        }
+        let q_ex = tsne_qt_quadrant(nd.cx, nd.cy, ex_x, ex_y)
+        let q_pt = tsne_qt_quadrant(nd.cx, nd.cy, px, py)
+        tsne_qt_insert(mut nodes, y, (c0 + q_ex).to_u64(), existing, depth + 1)
+        tsne_qt_insert(mut nodes, y, (c0 + q_pt).to_u64(), pt_idx, depth + 1)
+        return
+    }
+
+    // Internal node (`flags == 3`)
+    let old_c = nd.count.to_f64()
+    let new_c = old_c + 1.0
+    nodes[node_id] = TsneQuadNode {
+        cx: nd.cx
+        cy: nd.cy
+        hw: nd.hw
+        com_x: (nd.com_x * old_c + px) / new_c
+        com_y: (nd.com_y * old_c + py) / new_c
+        count: nd.count + 1u32
+        point_idx: 0u32
+        child0: nd.child0
+        flags: 3u32
+    }
+    let q_pt = tsne_qt_quadrant(nd.cx, nd.cy, px, py)
+    tsne_qt_insert(mut nodes, y, (nd.child0 + q_pt).to_u64(), pt_idx, depth + 1)
+}
+
+@overflow(wrap)
+priv fn tsne_qt_build(mut nodes: Vec<TsneQuadNode>, y: [f64], n: u64) {
+    nodes.clear()
+    let min_x = y[0]
+    let max_x = y[0]
+    let min_y = y[1]
+    let max_y = y[1]
+    for i in 1..n {
+        let vx = y[i * 2]
+        let vy = y[i * 2 + 1]
+        if vx < min_x { min_x = vx }
+        if vx > max_x { max_x = vx }
+        if vy < min_y { min_y = vy }
+        if vy > max_y { max_y = vy }
+    }
+    let cx = 0.5 * (min_x + max_x)
+    let cy = 0.5 * (min_y + max_y)
+    let span_x = max_x - min_x
+    let span_y = max_y - min_y
+    let span = if span_x > span_y { span_x } else { span_y }
+    let hw = 0.5 * span * 1.01 + 1e-9
+    nodes.push(tsne_qt_empty(cx, cy, hw))
+    for i in 0..n {
+        tsne_qt_insert(mut nodes, y, 0, i, 0)
+    }
+}
+
+@overflow(wrap)
+priv fn tsne_qt_repulsive(
+    nodes: [TsneQuadNode],
+    node_id: u64,
+    i: u64,
+    yix: f64,
+    yiy: f64,
+    theta2: f64,
+) -> (f64, f64, f64) {
+    let nd = nodes[node_id]
+    if nd.flags == 0u32 {
+        return (0.0, 0.0, 0.0)
+    }
+    if nd.flags == 1u32 {
+        if nd.point_idx.to_u64() == i {
+            return (0.0, 0.0, 0.0)
+        }
+        let dx = yix - nd.com_x
+        let dy = yiy - nd.com_y
+        let d2 = dx * dx + dy * dy
+        let w = 1.0 / (1.0 + d2)
+        let w2 = w * w
+        return (w, w2 * dx, w2 * dy)
+    }
+    if nd.flags == 2u32 {
+        let inside = (yix - nd.cx).abs() <= nd.hw + 1e-11 && (yiy - nd.cy).abs() <= nd.hw + 1e-11
+        let cnt_u = if inside && nd.count > 0u32 { nd.count - 1u32 } else { nd.count }
+        if cnt_u == 0u32 {
+            return (0.0, 0.0, 0.0)
+        }
+        let cnt = cnt_u.to_f64()
+        let dx = yix - nd.com_x
+        let dy = yiy - nd.com_y
+        let d2 = dx * dx + dy * dy
+        let w = 1.0 / (1.0 + d2)
+        let cw2 = cnt * w * w
+        return (cnt * w, cw2 * dx, cw2 * dy)
+    }
+
+    let dx = yix - nd.com_x
+    let dy = yiy - nd.com_y
+    let d2 = dx * dx + dy * dy
+    let s = 2.0 * nd.hw
+    let inside = (yix - nd.cx).abs() <= nd.hw && (yiy - nd.cy).abs() <= nd.hw
+    if !inside && d2 > 0.0 && (s * s) < theta2 * d2 {
+        let cnt = nd.count.to_f64()
+        let w = 1.0 / (1.0 + d2)
+        let cw2 = cnt * w * w
+        return (cnt * w, cw2 * dx, cw2 * dy)
+    }
+
+    let z_acc: f64 = 0.0
+    let rx_acc: f64 = 0.0
+    let ry_acc: f64 = 0.0
+    let c0 = nd.child0.to_u64()
+    for c in 0..4u64 {
+        let (zc, rxc, ryc) = tsne_qt_repulsive(nodes, c0 + c, i, yix, yiy, theta2)
+        z_acc += zc
+        rx_acc += rxc
+        ry_acc += ryc
+    }
+    (z_acc, rx_acc, ry_acc)
+}
+
+@overflow(wrap)
+priv fn tsne_step_update_and_center(
+    n: u64,
+    d: u64,
+    momentum: f64,
+    learning_rate: f64,
+    grad: [f64],
+    mut y: [f64],
+    mut vel: [f64],
+    mut gains: [f64],
+    mut col_means: [f64],
+) -> () fails { bml.core.Error } {
+    for k in 0..(n * d) {
+        let gk = grad[k]
+        let vk = vel[k]
+        let same_sign = (gk > 0.0 && vk > 0.0) || (gk < 0.0 && vk < 0.0)
+        let ng = if same_sign { gains[k] * 0.8 } else { gains[k] + 0.2 }
+        let clamped_g = if ng < 0.01 { 0.01 } else { ng }
+        gains[k] = clamped_g
+        let nv = momentum * vk - learning_rate * clamped_g * gk
+        vel[k] = nv
+        y[k] += nv
+    }
+
+    let inv_n = 1.0 / n.to_f64()
+    for c in 0..d { col_means[c] = 0.0 }
+    for i in 0..n {
+        let off = i * d
+        for c in 0..d { col_means[c] += y[off + c] }
+    }
+    for c in 0..d { col_means[c] *= inv_n }
+    for i in 0..n {
+        let off = i * d
+        for c in 0..d {
+            let val = y[off + c] - col_means[c]
+            if !val.is_finite() {
+                fail bml.core.Error.NonFinite { index: off + c }
+            }
+            y[off + c] = val
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn tsne_fit_barnes_hut_2d(
+    model: TSNE,
+    xv: [f64],
+    n: u64,
+    p: u64,
+    move y: Vec<f64>,
+) -> FittedTsne fails { bml.core.Error } {
+    let (indptr, cols, p_vals) = tsne_sparse_symmetrized_p(xv, n, p, model.perplexity)
+    let vel = std.Vec.filled<f64>(n * 2, 0.0)
+    let gains = std.Vec.filled<f64>(n * 2, 1.0)
+    let grad = std.Vec.filled<f64>(n * 2, 0.0)
+    let rep_buf = std.Vec.filled<f64>(n * 2, 0.0)
+    let col_means = std.Vec.filled<f64>(2, 0.0)
+    let qt_nodes = std.Vec.with_capacity<TsneQuadNode>(n * 4)
+    let theta2 = model.angle * model.angle
+
+    for iter in 0..model.max_iter {
+        let exag = if iter < model.early_exaggeration_iter { model.early_exaggeration } else { 1.0 }
+        let momentum = if iter < model.early_exaggeration_iter { 0.5 } else { 0.8 }
+
+        tsne_qt_build(mut qt_nodes, y.view_of(), n)
+        let z_total: f64 = 0.0
+        {
+            let qts = qt_nodes.view_of()
+            let rbm = rep_buf.view_of_mut()
+            for i in 0..n {
+                let (zi, rx, ry) = tsne_qt_repulsive(qts, 0, i, y[i * 2], y[i * 2 + 1], theta2)
+                z_total += zi
+                rbm[i * 2] = rx
+                rbm[i * 2 + 1] = ry
+            }
+        }
+        let inv_z = if z_total > 1e-12 { 1.0 / z_total } else { 1.0 / 1e-12 }
+
+        {
+            let gm = grad.view_of_mut()
+            for i in 0..n {
+                let yix = y[i * 2]
+                let yiy = y[i * 2 + 1]
+                let attr_x: f64 = 0.0
+                let attr_y: f64 = 0.0
+                for e in indptr[i]..indptr[i + 1] {
+                    let j = cols[e]
+                    let dx = yix - y[j * 2]
+                    let dy = yiy - y[j * 2 + 1]
+                    let w = 1.0 / (1.0 + dx * dx + dy * dy)
+                    let c_attr = exag * p_vals[e] * w
+                    attr_x += c_attr * dx
+                    attr_y += c_attr * dy
+                }
+                gm[i * 2] = 4.0 * (attr_x - rep_buf[i * 2] * inv_z)
+                gm[i * 2 + 1] = 4.0 * (attr_y - rep_buf[i * 2 + 1] * inv_z)
+            }
+        }
+
+        tsne_step_update_and_center(
+            n,
+            2,
+            momentum,
+            model.learning_rate,
+            grad.view_of(),
+            mut y.view_of_mut(),
+            mut vel.view_of_mut(),
+            mut gains.view_of_mut(),
+            mut col_means.view_of_mut(),
+        )?
+    }
+
+    // Evaluate final Barnes-Hut KL divergence with properly renormalized Q floor
+    tsne_qt_build(mut qt_nodes, y.view_of(), n)
+    let z_final: f64 = 0.0
+    {
+        let qts = qt_nodes.view_of()
+        for i in 0..n {
+            let (zi, _, _) = tsne_qt_repulsive(qts, 0, i, y[i * 2], y[i * 2 + 1], theta2)
+            z_final += zi
+        }
+    }
+    let z_safe = if z_final > 1e-12 { z_final } else { 1e-12 }
+    let n_pairs = (n * (n - 1)).to_f64()
+    let q_denom = z_safe * (1.0 + n_pairs * 1e-12)
+    let final_kl: f64 = 0.0
+    for i in 0..n {
+        let yix = y[i * 2]
+        let yiy = y[i * 2 + 1]
+        for e in indptr[i]..indptr[i + 1] {
+            let pv = p_vals[e]
+            if pv > 0.0 {
+                let j = cols[e]
+                let dx = yix - y[j * 2]
+                let dy = yiy - y[j * 2 + 1]
+                let w = 1.0 / (1.0 + dx * dx + dy * dy)
+                let qv = (w + 1e-12 * z_safe) / q_denom
+                final_kl += pv * (pv / qv).ln()
+            }
+        }
+    }
+    if !final_kl.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    let embedding = bml.array.Array.from_vec_f64(n, 2, move y)?
+    FittedTsne {
+        embedding
+        kl_divergence: final_kl
+        n_iter: model.max_iter
+    }
 }
 
 @overflow(wrap)
@@ -376,26 +1026,23 @@ pub fn TSNE.fit(model: TSNE, x: bml.array.Array) -> FittedTsne fails { bml.core.
     if !model.early_exaggeration.is_finite() || model.early_exaggeration < 1.0 {
         fail bml.core.Error.InvalidConfig { code: 65 }
     }
+    if !model.angle.is_finite() || model.angle < 0.0 || model.angle > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: 66 }
+    }
     let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
     let xv = match x.as_f64_slice() {
         .Some(s) => s,
         .None => x_owned.view_of(),
     }
     let d = model.n_components
+    let y = tsne_init_embedding(x, n, p, d, model.init, model.seed)?
+
+    if n >= 64 && d == 2 && model.angle > 0.0 {
+        return tsne_fit_barnes_hut_2d(model, xv, n, p, move y)?
+    }
+
     let d2 = manifold_pairwise_sq_dists(xv, n, p)
     let p_sym = tsne_symmetrized_p(d2.view_of(), n, model.perplexity)
-
-    // Deterministic Box-Muller Gaussian initialization with std = 1e-4.
-    let rng = bml.core.SplitMix64.new(model.seed)
-    let two_pi: f64 = 6.28318530717958647692
-    let y = std.Vec.with_capacity<f64>(n * d)
-    for _ in 0..(n * d) {
-        let u1_raw = rng.next_f64()
-        let u1 = if u1_raw > 1e-12 { u1_raw } else { 1e-12 }
-        let u2 = rng.next_f64()
-        let z = (-2.0 * u1.ln()).sqrt() * (two_pi * u2).cos() * 1e-4
-        y.push(z)
-    }
 
     let vel = std.Vec.filled<f64>(n * d, 0.0)
     let gains = std.Vec.filled<f64>(n * d, 1.0)
@@ -403,61 +1050,40 @@ pub fn TSNE.fit(model: TSNE, x: bml.array.Array) -> FittedTsne fails { bml.core.
     let w_inv = std.Vec.filled<f64>(n * n, 0.0)
     let q_mat = std.Vec.filled<f64>(n * n, 0.0)
     let col_means = std.Vec.filled<f64>(d, 0.0)
-    let inv_n = 1.0 / n.to_f64()
 
     for iter in 0..model.max_iter {
         let _ = tsne_compute_q_and_kl(y.view_of(), p_sym.view_of(), n, d, mut w_inv.view_of_mut(), mut q_mat.view_of_mut())
         let exag = if iter < model.early_exaggeration_iter { model.early_exaggeration } else { 1.0 }
         let momentum = if iter < model.early_exaggeration_iter { 0.5 } else { 0.8 }
 
-        let gm = grad.view_of_mut()
-        for k in 0..(n * d) { gm[k] = 0.0 }
-        for i in 0..n {
-            let i_row = i * n
-            let i_off = i * d
-            for j in 0..n {
-                if j == i { continue }
-                let coeff = 4.0 * (exag * p_sym[i_row + j] - q_mat[i_row + j]) * w_inv[i_row + j]
-                let j_off = j * d
-                for c in 0..d {
-                    gm[i_off + c] += coeff * (y[i_off + c] - y[j_off + c])
+        {
+            let gm = grad.view_of_mut()
+            for k in 0..(n * d) { gm[k] = 0.0 }
+            for i in 0..n {
+                let i_row = i * n
+                let i_off = i * d
+                for j in 0..n {
+                    if j == i { continue }
+                    let coeff = 4.0 * (exag * p_sym[i_row + j] - q_mat[i_row + j]) * w_inv[i_row + j]
+                    let j_off = j * d
+                    for c in 0..d {
+                        gm[i_off + c] += coeff * (y[i_off + c] - y[j_off + c])
+                    }
                 }
             }
         }
 
-        let ym = y.view_of_mut()
-        let vm = vel.view_of_mut()
-        let gainm = gains.view_of_mut()
-        for k in 0..(n * d) {
-            let gk = gm[k]
-            let vk = vm[k]
-            let same_sign = (gk > 0.0 && vk > 0.0) || (gk < 0.0 && vk < 0.0)
-            let ng = if same_sign { gainm[k] * 0.8 } else { gainm[k] + 0.2 }
-            let clamped_g = if ng < 0.01 { 0.01 } else { ng }
-            gainm[k] = clamped_g
-            let nv = momentum * vk - model.learning_rate * clamped_g * gk
-            vm[k] = nv
-            ym[k] += nv
-        }
-
-        // Center embedding per dimension and check finiteness.
-        let cmm = col_means.view_of_mut()
-        for c in 0..d { cmm[c] = 0.0 }
-        for i in 0..n {
-            let off = i * d
-            for c in 0..d { cmm[c] += ym[off + c] }
-        }
-        for c in 0..d { cmm[c] *= inv_n }
-        for i in 0..n {
-            let off = i * d
-            for c in 0..d {
-                let val = ym[off + c] - cmm[c]
-                if !val.is_finite() {
-                    fail bml.core.Error.NonFinite { index: off + c }
-                }
-                ym[off + c] = val
-            }
-        }
+        tsne_step_update_and_center(
+            n,
+            d,
+            momentum,
+            model.learning_rate,
+            grad.view_of(),
+            mut y.view_of_mut(),
+            mut vel.view_of_mut(),
+            mut gains.view_of_mut(),
+            mut col_means.view_of_mut(),
+        )?
     }
 
     let final_kl = tsne_compute_q_and_kl(y.view_of(), p_sym.view_of(), n, d, mut w_inv.view_of_mut(), mut q_mat.view_of_mut())

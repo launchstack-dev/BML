@@ -286,3 +286,80 @@ test "DBSCAN all noise and validation errors" {
     let non_finite = try { (DBSCAN { eps: 0.5, min_samples: 2 }).fit(bad_x)?; false } catch { bml.core.Error.NonFinite { index: 1 } => true, err => fail err }
     assert non_finite
 }
+
+@overflow(wrap)
+priv fn dbscan_test_brute_reference(xv: [f64], n: u64, p: u64, eps: f64, min_samples: u64) -> (Vec<i64>, Vec<u64>) {
+    let eps_sq = eps * eps
+    let nbs: Vec<Vec<u64>> = []
+    let core = std.Vec.filled<bool>(n, false)
+    let core_idx: Vec<u64> = []
+    for i in 0..n {
+        let row: Vec<u64> = []
+        for j in 0..n {
+            if bml.array.sq_dist_f64_offset(xv, i * p, xv, j * p, p) <= eps_sq {
+                row.push(j)
+            }
+        }
+        if row.len() >= min_samples {
+            core[i] = true
+            core_idx.push(i)
+        }
+        nbs.push(move row)
+    }
+    let labels = std.Vec.filled<i64>(n, -1)
+    let visited = std.Vec.filled<bool>(n, false)
+    let cid: i64 = 0
+    for i in 0..n {
+        if visited[i] { continue }
+        visited[i] = true
+        if !core[i] { continue }
+        labels[i] = cid
+        let q: Vec<u64> = []
+        for j in nbs[i] { q.push(j) }
+        let h: u64 = 0
+        while h < q.len() {
+            let j = q[h]
+            h += 1
+            if labels[j] < 0 {
+                labels[j] = cid
+            }
+            if !visited[j] {
+                visited[j] = true
+                if core[j] {
+                    for nb in nbs[j] { q.push(nb) }
+                }
+            }
+        }
+        cid += 1
+    }
+    (labels, core_idx)
+}
+
+test "DBSCAN spatial-tree range query and deduplicated BFS match brute force on dense 180-point cloud" {
+    let rng = bml.core.SplitMix64.new(777)
+    let n: u64 = 180
+    let p: u64 = 4
+    let xv = std.Vec.with_capacity<f64>(n * p)
+    // 3 dense clusters of 55 points + 15 border/noise points
+    for i in 0..n {
+        if i < 165 {
+            let c = (i % 3).to_f64() * 6.0
+            for d in 0..p {
+                xv.push(c + (rng.next_f64() - 0.5) * 0.5 + d.to_f64() * 0.05)
+            }
+        } else {
+            for _ in 0..p {
+                xv.push((rng.next_f64() - 0.5) * 30.0)
+            }
+        }
+    }
+    let x = bml.array.Array.from_f64(n, p, xv.clone())?
+    let fitted = (DBSCAN { eps: 0.45, min_samples: 5 }).fit(x)?
+    let (ref_labels, ref_cores) = dbscan_test_brute_reference(xv.view_of(), n, p, 0.45, 5)
+    assert fitted.core_sample_indices() == ref_cores
+    let got_labels = fitted.labels()
+    for i in 0..n {
+        assert got_labels.get(i)? == ref_labels[i].to_f64()
+    }
+    assert fitted.n_clusters() == 3
+}

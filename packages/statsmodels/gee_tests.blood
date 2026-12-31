@@ -317,3 +317,50 @@ test "GEE input validation returns typed bml.core.Error" {
     } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true, err => fail err }
     assert bad_pred
 }
+
+
+test "GEE Armijo damping handles quasi-separated Binomial clusters cleanly without NaN" {
+    // 6 clusters of size 4 (24 rows) with quasi-complete separation at x = 0:
+    let x = bml.array.Array.from_f64(24, 1, [
+        -3.0, -1.5, 0.0, 2.0,
+        -2.5, -1.0, 0.0, 2.5,
+        -2.0, -0.5, 0.5, 3.0,
+        -3.0,  0.0, 1.0, 2.0,
+        -1.5,  0.0, 1.5, 2.5,
+        -2.5, -1.0, 1.0, 3.0,
+    ])?
+    let y = bml.array.Vector.from_f64([
+        0.0, 0.0, 0.0, 1.0,
+        0.0, 0.0, 1.0, 1.0,
+        0.0, 0.0, 1.0, 1.0,
+        0.0, 0.0, 1.0, 1.0,
+        0.0, 1.0, 1.0, 1.0,
+        0.0, 0.0, 1.0, 1.0,
+    ])
+    let groups = bml.array.Vector.from_f64([
+        100.0, 100.0, 100.0, 100.0,
+        200.0, 200.0, 200.0, 200.0,
+        300.0, 300.0, 300.0, 300.0,
+        400.0, 400.0, 400.0, 400.0,
+        500.0, 500.0, 500.0, 500.0,
+        600.0, 600.0, 600.0, 600.0,
+    ])
+
+    for cs in [GeeCovStruct.Independence, GeeCovStruct.Exchangeable, GeeCovStruct.Ar1] {
+        let r = Gee {
+            family: .Binomial
+            link: .Logit
+            cov_struct: cs
+            max_iter: 150
+            tol: 1.0e-8
+        }.fit(x, y, groups)?
+        assert r.converged()
+        assert std.f64.is_finite(r.params().get(0)?) && std.f64.is_finite(r.params().get(1)?)
+        assert r.params().get(1)? > 5.0
+        assert std.f64.is_finite(r.dep_param())
+        for i in 0..24 {
+            let fi = r.fitted().get(i)?
+            assert std.f64.is_finite(fi) && fi >= 0.0 && fi <= 1.0
+        }
+    }
+}

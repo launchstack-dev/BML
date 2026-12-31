@@ -1,21 +1,40 @@
 namespace bml.ml
 
-/// Binary logistic regression fitted with damped Newton / IRLS.
+/// Optimization algorithm for `LogisticRegression`.
+@derive(Copy, Eq, Show)
+pub enum LogisticSolver {
+    Auto
+    NewtonCholesky
+    Lbfgs
+}
+
+/// Binary and joint multinomial L2-regularized logistic regression (`K >= 2` classes).
+///
+/// - For `K == 2`, `.Auto` uses damped Newton-Cholesky when `n_features <= 512`
+///   and L-BFGS for higher dimensions.
+/// - For `K >= 3`, `.Auto` and `.Lbfgs` minimize the joint multinomial softmax
+///   cross-entropy objective `sum_i (-log softmax(X_i W^T + b)_{y_i}) + (0.5 / C) * ||W||_F^2`
+///   via L-BFGS with BLIS GEMM, returning calibrated `(N, K)` softmax `predict_proba`.
 @derive(Copy)
 pub struct LogisticRegression {
     pub C: f64 = 1.0
     pub fit_intercept: bool = true
     pub max_iter: u64 = 100
     pub tol: f64 = 1e-9
+    pub solver: LogisticSolver = .Auto
 }
 
-/// Fitted binary logistic model.
+/// Fitted binary or multinomial logistic model.
 pub struct FittedLogistic {
     priv coefficients: bml.array.Vector
     priv intercept: f64
+    priv intercepts: Vec<f64>
     priv classes: Vec<f64>
+    priv n_features: u64
     priv fit_intercept: bool
     priv C: f64
+    priv n_iter_v: u64
+    priv converged_v: bool
 }
 
 @inline(always)
@@ -72,6 +91,418 @@ priv fn logistic_gradient_into(xv: [f64], n: u64, p: u64, z: [f64], w: [f64], b:
 }
 
 @overflow(wrap)
+priv fn logistic_binary_line_search(
+    xv: [f64],
+    n: u64,
+    p: u64,
+    zs: [f64],
+    ws: [f64],
+    b: f64,
+    inv_c: f64,
+    k: u64,
+    old_obj: f64,
+    old_grad_l2: f64,
+    tol: f64,
+    ds: [f64],
+    gd: f64,
+    mut twm: [f64],
+    mut tgm: [f64],
+) -> (bool, f64) {
+    if !gd.is_finite() || gd <= 0.0 {
+        return (false, b)
+    }
+    let d = p + k
+    let f_scale = 1.0 + old_obj.abs()
+    let step: f64 = 1.0
+    for _ in 0..64 {
+        for j in 0..p { twm[j] = ws[j] - step * ds[j] }
+        let trial_b = if k == 1 { b - step * ds[p] } else { b }
+        let trial_obj = logistic_loss_flat(xv, n, p, zs, twm, trial_b, inv_c)
+        if trial_obj.is_finite() {
+            if trial_obj <= old_obj - 1e-4 * step * gd {
+                return (true, trial_b)
+            }
+            if step * gd <= 1e-7 * f_scale && trial_obj <= old_obj + 1e-8 * f_scale {
+                logistic_gradient_into(xv, n, p, zs, twm, trial_b, inv_c, k, mut tgm)
+                let tg_inf = max_abs(tgm)
+                let tg_l2 = bml.array.dot_f64_offset(tgm, 0, tgm, 0, d).sqrt()
+                if tg_inf <= tol || tg_l2 < (1.0 - 1e-7) * old_grad_l2 {
+                    return (true, trial_b)
+                }
+            }
+        }
+        step *= 0.5
+    }
+    (false, b)
+}
+
+@overflow(wrap)
+priv fn logistic_fit_binary_newton(
+    model: LogisticRegression,
+    xv: [f64],
+    n: u64,
+    p: u64,
+    zs: [f64],
+    move classes: Vec<f64>,
+) -> FittedLogistic fails { bml.core.Error } {
+    let k: u64 = if model.fit_intercept { 1 } else { 0 }
+    let d = p + k
+    let inv_c = 1.0 / model.C
+    let w = std.Vec.filled<f64>(p, 0.0)
+    let grad = std.Vec.filled<f64>(d, 0.0)
+    let hess = std.Vec.filled<f64>(d * d, 0.0)
+    let trial_w = std.Vec.filled<f64>(p, 0.0)
+    let trial_g = std.Vec.filled<f64>(d, 0.0)
+    let b: f64 = 0.0
+    let converged = false
+    let iterations: u64 = 0
+
+    for iter in 0..model.max_iter {
+        iterations = iter + 1
+        logistic_gradient_into(xv, n, p, zs, w.view_of(), b, inv_c, k, mut grad.view_of_mut())
+        if max_abs(grad.view_of()) <= model.tol {
+            converged = true
+            break
+        }
+        {
+            let hm = hess.view_of_mut()
+            for idx in 0..(d * d) { hm[idx] = 0.0 }
+            for j in 0..p { hm[j * d + j] = inv_c }
+            let ws = w.view_of()
+            for i in 0..n {
+                let off = i * p
+                let eta = b + bml.array.dot_f64_offset(xv, off, ws, 0, p)
+                let q = stable_sigmoid(-zs[i] * eta)
+                let s = q * (1.0 - q)
+                if s > 0.0 {
+                    for a in 0..p {
+                        let sa = s * xv[off + a]
+                        if sa != 0.0 {
+                            bml.array.axpy_f64_offset(mut hm, a * d + a, xv, off + a, sa, p - a)
+                        }
+                    }
+                    if k == 1 {
+                        bml.array.axpy_f64_offset(mut hm, p * d, xv, off, s, p)
+                        hm[p * d + p] += s
+                    }
+                }
+            }
+            for a in 0..p {
+                for c in (a + 1)..p {
+                    hm[c * d + a] = hm[a * d + c]
+                }
+                if k == 1 {
+                    hm[a * d + p] = hm[p * d + a]
+                }
+            }
+        }
+
+        let maybe_delta: Option<Vec<f64>> = try {
+            .Some(solve_cholesky(hess.view_of(), grad.view_of(), d, 0.0)?)
+        } catch {
+            bml.core.Error.Singular { pivot: _ } => .None,
+            err => fail err,
+        }
+
+        let old_obj = logistic_loss_flat(xv, n, p, zs, w.view_of(), b, inv_c)
+        let gg = bml.array.dot_f64_offset(grad.view_of(), 0, grad.view_of(), 0, d)
+        let old_grad_l2 = gg.sqrt()
+        let accepted = false
+        let next_b = b
+        match maybe_delta {
+            .Some(delta) => {
+                let gd = bml.array.dot_f64_offset(grad.view_of(), 0, delta.view_of(), 0, d)
+                let (ok, nb) = logistic_binary_line_search(
+                    xv, n, p, zs, w.view_of(), b, inv_c, k, old_obj, old_grad_l2, model.tol,
+                    delta.view_of(), gd, mut trial_w.view_of_mut(), mut trial_g.view_of_mut(),
+                )
+                if ok {
+                    accepted = true
+                    next_b = nb
+                }
+            }
+            .None => {}
+        }
+
+        // Honest fallback: if Newton direction failed or stalled, try steepest descent
+        // before declaring line-search exhaustion. NEVER falsely set `converged = true`!
+        if !accepted {
+            let (ok_sd, nb_sd) = logistic_binary_line_search(
+                xv, n, p, zs, w.view_of(), b, inv_c, k, old_obj, old_grad_l2, model.tol,
+                grad.view_of(), gg, mut trial_w.view_of_mut(), mut trial_g.view_of_mut(),
+            )
+            if ok_sd {
+                accepted = true
+                next_b = nb_sd
+            }
+        }
+
+        if !accepted {
+            // Line search could not make progress before reaching gradient tolerance:
+            // keep `converged = false` honestly!
+            break
+        }
+
+        let max_step: f64 = if k == 1 { (next_b - b).abs() } else { 0.0 }
+        {
+            let wm = w.view_of_mut()
+            let tws = trial_w.view_of()
+            for j in 0..p {
+                let diff = (tws[j] - wm[j]).abs()
+                if diff > max_step { max_step = diff }
+                wm[j] = tws[j]
+            }
+        }
+        b = next_b
+        if max_step <= model.tol {
+            logistic_gradient_into(xv, n, p, zs, w.view_of(), b, inv_c, k, mut grad.view_of_mut())
+            if max_abs(grad.view_of()) <= model.tol {
+                converged = true
+                break
+            }
+        }
+    }
+    if !converged {
+        logistic_gradient_into(xv, n, p, zs, w.view_of(), b, inv_c, k, mut grad.view_of_mut())
+        if max_abs(grad.view_of()) <= model.tol {
+            converged = true
+        }
+    }
+    if !converged {
+        fail bml.core.Error.NoConvergence { iterations }
+    }
+    FittedLogistic {
+        coefficients: bml.array.Vector.from_vec_f64(move w)
+        intercept: b
+        intercepts: [b]
+        classes
+        n_features: p
+        fit_intercept: model.fit_intercept
+        C: model.C
+        n_iter_v: iterations
+        converged_v: true
+    }
+}
+
+@overflow(wrap)
+priv fn logistic_fit_binary_lbfgs(
+    model: LogisticRegression,
+    xv: [f64],
+    n: u64,
+    p: u64,
+    zs: [f64],
+    move classes: Vec<f64>,
+) -> FittedLogistic fails { bml.core.Error } {
+    let k: u64 = if model.fit_intercept { 1 } else { 0 }
+    let d = p + k
+    let inv_c = 1.0 / model.C
+    let x0 = std.Vec.filled<f64>(d, 0.0)
+    let grad = std.Vec.filled<f64>(d, 0.0)
+    let opt = ml_lbfgsb_new_unconstrained(x0.view_of(), model.max_iter, model.tol)
+
+    loop {
+        let cur = ml_lbfgsb_x(opt).to_vec()
+        let cur_s = cur.view_of()
+        let b = if k == 1 { cur_s[p] } else { 0.0 }
+        let loss = logistic_loss_flat(xv, n, p, zs, cur_s[0..p], b, inv_c)
+        logistic_gradient_into(xv, n, p, zs, cur_s[0..p], b, inv_c, k, mut grad.view_of_mut())
+        match ml_lbfgsb_tell_and_ask(mut opt, loss, grad.view_of()) {
+            .EvalNext => {}
+            .Converged => break,
+            .Stopped => break,
+        }
+    }
+
+    let iters = ml_lbfgsb_iters(opt)
+    if !ml_lbfgsb_converged(opt) {
+        fail bml.core.Error.NoConvergence { iterations: iters }
+    }
+    let best = ml_lbfgsb_best_x(opt)
+    let w = best[0..p].to_vec()
+    let b = if k == 1 { best[p] } else { 0.0 }
+    FittedLogistic {
+        coefficients: bml.array.Vector.from_vec_f64(move w)
+        intercept: b
+        intercepts: [b]
+        classes
+        n_features: p
+        fit_intercept: model.fit_intercept
+        C: model.C
+        n_iter_v: iters
+        converged_v: true
+    }
+}
+
+/// Evaluate joint multinomial softmax cross-entropy loss and gradient wrt
+/// `theta = [W_flat (nc * p), b (nc if fit_intercept)]` using BLIS GEMM.
+@overflow(wrap)
+priv fn logistic_multinomial_loss_grad(
+    xv: [f64],
+    y_cls: [u64],
+    n: u64,
+    p: u64,
+    nc: u64,
+    fit_intercept: bool,
+    inv_c: f64,
+    theta: [f64],
+    mut logits: [f64],
+    mut grad: [f64],
+) -> f64 {
+    let wp = nc * p
+    let w_slice = theta[0..wp]
+    // Compute logits = X @ W^T (shape n x nc) via SIMD BLIS GEMM
+    bml.array.gemm_f64_nt_into(xv, w_slice, mut logits, n, p, nc, false)
+
+    if fit_intercept {
+        for i in 0..n {
+            let row = i * nc
+            for c in 0..nc {
+                logits[row + c] += theta[wp + c]
+            }
+        }
+    }
+
+    let loss: f64 = 0.0
+    if fit_intercept {
+        for c in 0..nc {
+            grad[wp + c] = 0.0
+        }
+    }
+
+    // In-place softmax residuals `R_{i, c} = softmax(z_i)_c - 1[y_i == c]` into `logits`
+    for i in 0..n {
+        let row = i * nc
+        let yi = y_cls[i]
+        let z_yi = logits[row + yi]
+        let m_val = logits[row]
+        for c in 1..nc {
+            let v = logits[row + c]
+            if v > m_val { m_val = v }
+        }
+        let sum_e: f64 = 0.0
+        for c in 0..nc {
+            let e = (logits[row + c] - m_val).exp()
+            logits[row + c] = e
+            sum_e += e
+        }
+        let lse = m_val + sum_e.ln()
+        loss += lse - z_yi
+
+        let inv_s = 1.0 / sum_e
+        for c in 0..nc {
+            let prob = logits[row + c] * inv_s
+            let res = if c == yi { prob - 1.0 } else { prob }
+            logits[row + c] = res
+            if fit_intercept {
+                grad[wp + c] += res
+            }
+        }
+    }
+
+    // grad_W = R^T @ X + inv_c * W (shape nc x p) via SIMD BLIS GEMM
+    bml.array.gemm_f64_tn_into(logits, xv, mut grad[0..wp], nc, n, p, false)
+    let w_norm2: f64 = 0.0
+    for idx in 0..wp {
+        let wv = w_slice[idx]
+        w_norm2 += wv * wv
+        grad[idx] += inv_c * wv
+    }
+    loss + 0.5 * inv_c * w_norm2
+}
+
+@overflow(wrap)
+priv fn logistic_fit_multinomial_lbfgs(
+    model: LogisticRegression,
+    xv: [f64],
+    n: u64,
+    p: u64,
+    y_cls: [u64],
+    move classes: Vec<f64>,
+) -> FittedLogistic fails { bml.core.Error } {
+    let nc = classes.len()
+    let wp = nc * p
+    let d = if model.fit_intercept { wp + nc } else { wp }
+    let inv_c = 1.0 / model.C
+    let x0 = std.Vec.filled<f64>(d, 0.0)
+    let logits = std.Vec.filled<f64>(n * nc, 0.0)
+    let grad = std.Vec.filled<f64>(d, 0.0)
+    let opt = ml_lbfgsb_new_unconstrained(x0.view_of(), model.max_iter, model.tol)
+
+    loop {
+        let cur = ml_lbfgsb_x(opt).to_vec()
+        let loss = logistic_multinomial_loss_grad(
+            xv,
+            y_cls,
+            n,
+            p,
+            nc,
+            model.fit_intercept,
+            inv_c,
+            cur.view_of(),
+            mut logits.view_of_mut(),
+            mut grad.view_of_mut(),
+        )
+        match ml_lbfgsb_tell_and_ask(mut opt, loss, grad.view_of()) {
+            .EvalNext => {}
+            .Converged => break,
+            .Stopped => break,
+        }
+    }
+
+    let iters = ml_lbfgsb_iters(opt)
+    if !ml_lbfgsb_converged(opt) {
+        fail bml.core.Error.NoConvergence { iterations: iters }
+    }
+
+    let best = ml_lbfgsb_best_x(opt)
+    let w_vec = best[0..wp].to_vec()
+    // Enforce exact symmetric zero-sum gauge on W and b (`sum_c b_c == 0`), matching scikit-learn
+    {
+        let wm = w_vec.view_of_mut()
+        let inv_nc = 1.0 / nc.to_f64()
+        for j in 0..p {
+            let col_sum: f64 = 0.0
+            for c in 0..nc {
+                col_sum += wm[c * p + j]
+            }
+            let mean_w = col_sum * inv_nc
+            // Only remove numerical drift (< 1e-9); L2 optimal W already satisfies sum_c W_{c,j} = 0
+            if mean_w.abs() < 1e-7 {
+                for c in 0..nc {
+                    wm[c * p + j] -= mean_w
+                }
+            }
+        }
+    }
+    let intercepts = std.Vec.filled<f64>(nc, 0.0)
+    if model.fit_intercept {
+        let im = intercepts.view_of_mut()
+        let b_sum: f64 = 0.0
+        for c in 0..nc {
+            let bc = best[wp + c]
+            im[c] = bc
+            b_sum += bc
+        }
+        let b_mean = b_sum / nc.to_f64()
+        for c in 0..nc {
+            im[c] -= b_mean
+        }
+    }
+    let b0 = intercepts[0]
+    FittedLogistic {
+        coefficients: bml.array.Vector.from_vec_f64(move w_vec)
+        intercept: b0
+        intercepts
+        classes
+        n_features: p
+        fit_intercept: model.fit_intercept
+        C: model.C
+        n_iter_v: iters
+        converged_v: true
+    }
+}
+
+@overflow(wrap)
 pub fn LogisticRegression.fit(model: LogisticRegression, x: bml.array.Array, y: bml.array.Vector) -> FittedLogistic fails { bml.core.Error } {
     if !model.C.is_finite() || model.C <= 0.0 {
         fail bml.core.Error.InvalidConfig { code: 2 }
@@ -92,132 +523,41 @@ pub fn LogisticRegression.fit(model: LogisticRegression, x: bml.array.Array, y: 
         .Some(s) => s,
         .None => y_owned.view_of(),
     }
-    let first = yv[0]
-    let second = first
-    let have_second = false
-    for i in 1..n {
-        let v = yv[i]
-        if v != first {
-            if !have_second {
-                have_second = true
-                second = v
-            } else if v != second {
-                fail bml.core.Error.UnsupportedMulticlass
-            }
-        }
-    }
-    if !have_second {
+
+    let classes = s4_sorted_unique(yv)
+    if classes.len() < 2 {
         fail bml.core.Error.InvalidLabels
     }
-    let classes: Vec<f64> = if first < second { [first, second] } else { [second, first] }
-    let positive = classes[1]
-    let z = std.Vec.with_capacity<f64>(n)
-    for i in 0..n { z.push(if yv[i] == positive { 1.0 } else { -1.0 }) }
-    let zs = z.view_of()
 
-    let k: u64 = if model.fit_intercept { 1 } else { 0 }
-    let d = p + k
-    let inv_c = 1.0 / model.C
-    let w = std.Vec.filled<f64>(p, 0.0)
-    let grad = std.Vec.filled<f64>(d, 0.0)
-    let hess = std.Vec.filled<f64>(d * d, 0.0)
-    let trial_w = std.Vec.filled<f64>(p, 0.0)
-    let b: f64 = 0.0
-    let converged = false
-    let iterations: u64 = 0
-
-    for iter in 0..model.max_iter {
-        iterations = iter + 1
-        let gm = grad.view_of_mut()
-        logistic_gradient_into(xv, n, p, zs, w.view_of(), b, inv_c, k, mut gm)
-        if max_abs(grad.view_of()) <= model.tol {
-            converged = true
-            break
-        }
-        let hm = hess.view_of_mut()
-        for idx in 0..(d * d) { hm[idx] = 0.0 }
-        for j in 0..p { hm[j * d + j] = inv_c }
-        let ws = w.view_of()
-        for i in 0..n {
-            let off = i * p
-            let eta = b + bml.array.dot_f64_offset(xv, off, ws, 0, p)
-            let q = stable_sigmoid(-zs[i] * eta)
-            let s = q * (1.0 - q)
-            if s > 0.0 {
-                // Accumulate upper triangle of symmetric Hessian using SIMD axpy.
-                for a in 0..p {
-                    let sa = s * xv[off + a]
-                    if sa != 0.0 {
-                        bml.array.axpy_f64_offset(mut hm, a * d + a, xv, off + a, sa, p - a)
-                    }
-                }
-                if k == 1 {
-                    bml.array.axpy_f64_offset(mut hm, p * d, xv, off, s, p)
-                    hm[p * d + p] += s
+    if classes.len() == 2 {
+        let positive = classes[1]
+        let z = std.Vec.with_capacity<f64>(n)
+        for i in 0..n { z.push(if yv[i] == positive { 1.0 } else { -1.0 }) }
+        return match model.solver {
+            .NewtonCholesky => logistic_fit_binary_newton(model, xv, n, p, z.view_of(), move classes)?,
+            .Lbfgs => logistic_fit_binary_lbfgs(model, xv, n, p, z.view_of(), move classes)?,
+            .Auto => {
+                if p <= 512 {
+                    logistic_fit_binary_newton(model, xv, n, p, z.view_of(), move classes)?
+                } else {
+                    logistic_fit_binary_lbfgs(model, xv, n, p, z.view_of(), move classes)?
                 }
             }
         }
-        for a in 0..p {
-            for c in (a + 1)..p {
-                hm[c * d + a] = hm[a * d + c]
-            }
-            if k == 1 {
-                hm[a * d + p] = hm[p * d + a]
-            }
-        }
-        let delta = solve_cholesky(hess.view_of(), grad.view_of(), d, 0.0)?
-        let ds = delta.view_of()
-        let old_obj = logistic_loss_flat(xv, n, p, zs, ws, b, inv_c)
-        let gd = bml.array.dot_f64_offset(grad.view_of(), 0, ds, 0, d)
-        let step: f64 = 1.0
-        let accepted = false
-        let next_b = b
-        let twm = trial_w.view_of_mut()
-        for _ in 0..80 {
-            for j in 0..p { twm[j] = ws[j] - step * ds[j] }
-            let trial_b = if k == 1 { b - step * ds[p] } else { b }
-            let trial_obj = logistic_loss_flat(xv, n, p, zs, twm, trial_b, inv_c)
-            if trial_obj <= old_obj - 1e-4 * step * gd {
-                next_b = trial_b
-                accepted = true
-                break
-            }
-            step *= 0.5
-        }
-        if !accepted {
-            converged = true
-            break
-        }
-        let max_step: f64 = if k == 1 { (next_b - b).abs() } else { 0.0 }
-        let wm = w.view_of_mut()
-        let tws = trial_w.view_of()
-        for j in 0..p {
-            let diff = (tws[j] - wm[j]).abs()
-            if diff > max_step { max_step = diff }
-            wm[j] = tws[j]
-        }
-        b = next_b
-        if max_step <= model.tol {
-            converged = true
-            break
-        }
     }
-    if !converged {
-        let gm = grad.view_of_mut()
-        logistic_gradient_into(xv, n, p, zs, w.view_of(), b, inv_c, k, mut gm)
-        if max_abs(grad.view_of()) <= model.tol {
-            converged = true
+
+    match model.solver {
+        .NewtonCholesky => fail bml.core.Error.UnsupportedMulticlass,
+        .Auto | .Lbfgs => {
+            let y_cls = std.Vec.with_capacity<u64>(n)
+            for i in 0..n {
+                match s4_class_index(classes.view_of(), yv[i]) {
+                    .Some(ci) => y_cls.push(ci),
+                    .None => fail bml.core.Error.InvalidLabels,
+                }
+            }
+            logistic_fit_multinomial_lbfgs(model, xv, n, p, y_cls.view_of(), move classes)?
         }
-    }
-    if !converged {
-        fail bml.core.Error.NoConvergence { iterations: iterations }
-    }
-    FittedLogistic {
-        coefficients: bml.array.Vector.from_vec_f64(move w)
-        intercept: b
-        classes
-        fit_intercept: model.fit_intercept
-        C: model.C
     }
 }
 
@@ -225,18 +565,42 @@ pub fn FittedLogistic.coefficients(f: FittedLogistic) -> bml.array.Vector {
     f.coefficients.clone()
 }
 
+/// Coefficient matrix matching scikit-learn `coef_` shape: `(1, p)` for binary
+/// `K == 2` and `(K, p)` for multinomial `K >= 3`.
+pub fn FittedLogistic.coef_matrix(f: FittedLogistic) -> bml.array.Array fails { bml.core.Error } {
+    let rows = if f.classes.len() == 2 { 1u64 } else { f.classes.len() }
+    bml.array.Array.from_f64(rows, f.n_features, f.coefficients.to_f64_vec())?
+}
+
 pub fn FittedLogistic.intercept(f: FittedLogistic) -> f64 {
     f.intercept
 }
 
+/// Intercept vector matching scikit-learn `intercept_`: length `1` for binary
+/// `K == 2` and length `K` for multinomial `K >= 3`.
+pub fn FittedLogistic.intercept_vec(f: FittedLogistic) -> bml.array.Vector {
+    bml.array.Vector.from_f64(f.intercepts.clone())
+}
+
 pub fn FittedLogistic.classes(f: FittedLogistic) -> bml.array.Vector {
-    bml.array.Vector.from_f64(f.classes)
+    bml.array.Vector.from_f64(f.classes.clone())
+}
+
+pub fn FittedLogistic.n_iter(f: FittedLogistic) -> u64 {
+    f.n_iter_v
+}
+
+pub fn FittedLogistic.converged(f: FittedLogistic) -> bool {
+    f.converged_v
 }
 
 @overflow(wrap)
 pub fn FittedLogistic.decision_function(f: FittedLogistic, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
-    let p = f.coefficients.len()
+    let p = f.n_features
     check_xy_cols(x, p)?
+    if f.classes.len() != 2 {
+        fail bml.core.Error.UnsupportedMulticlass
+    }
     let rows = x.rows()
     let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
     let xv = match x.as_f64_slice() {
@@ -251,32 +615,125 @@ pub fn FittedLogistic.decision_function(f: FittedLogistic, x: bml.array.Array) -
     bml.array.Vector.from_vec_f64(move out)
 }
 
+/// Linear logits matrix: `(N, 1)` for binary `K == 2` and `(N, K)` for
+/// multinomial `K >= 3` (`X @ W^T + b`).
 @overflow(wrap)
-pub fn FittedLogistic.predict_proba(f: FittedLogistic, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
-    let p = f.coefficients.len()
+pub fn FittedLogistic.decision_matrix(f: FittedLogistic, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let p = f.n_features
     check_xy_cols(x, p)?
     let rows = x.rows()
+    if rows == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if f.classes.len() == 2 {
+        let dec = f.decision_function(x)?
+        return bml.array.Array.from_f64(rows, 1, dec.to_f64_vec())?
+    }
+    let nc = f.classes.len()
     let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
     let xv = match x.as_f64_slice() {
         .Some(s) => s,
         .None => x_owned.view_of(),
     }
     let cs = f.coefficients.as_f64_slice() ?? []
-    let out = std.Vec.with_capacity<f64>(rows * 2)
-    for i in 0..rows {
-        let p1 = stable_sigmoid(f.intercept + bml.array.dot_f64_offset(xv, i * p, cs, 0, p))
-        out.push(1.0 - p1)
-        out.push(p1)
+    let out = std.Vec.filled<f64>(rows * nc, 0.0)
+    {
+        let om = out.view_of_mut()
+        bml.array.gemm_f64_nt_into(xv, cs, mut om, rows, p, nc, false)
+        for i in 0..rows {
+            let base = i * nc
+            for c in 0..nc {
+                om[base + c] += f.intercepts[c]
+            }
+        }
     }
-    bml.array.Array.from_vec_f64(rows, 2, move out)?
+    bml.array.Array.from_vec_f64(rows, nc, move out)?
 }
 
+@overflow(wrap)
+pub fn FittedLogistic.predict_proba(f: FittedLogistic, x: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
+    let p = f.n_features
+    check_xy_cols(x, p)?
+    let rows = x.rows()
+    let nc = f.classes.len()
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let xv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
+    }
+    let cs = f.coefficients.as_f64_slice() ?? []
+    if nc == 2 {
+        let out = std.Vec.with_capacity<f64>(rows * 2)
+        for i in 0..rows {
+            let p1 = stable_sigmoid(f.intercept + bml.array.dot_f64_offset(xv, i * p, cs, 0, p))
+            out.push(1.0 - p1)
+            out.push(p1)
+        }
+        return bml.array.Array.from_vec_f64(rows, 2, move out)?
+    }
+
+    let out = std.Vec.filled<f64>(rows * nc, 0.0)
+    {
+        let om = out.view_of_mut()
+        bml.array.gemm_f64_nt_into(xv, cs, mut om, rows, p, nc, false)
+        for i in 0..rows {
+            let base = i * nc
+            let m_val = om[base] + f.intercepts[0]
+            om[base] = m_val
+            for c in 1..nc {
+                let v = om[base + c] + f.intercepts[c]
+                om[base + c] = v
+                if v > m_val { m_val = v }
+            }
+            let sum_e: f64 = 0.0
+            for c in 0..nc {
+                let e = (om[base + c] - m_val).exp()
+                om[base + c] = e
+                sum_e += e
+            }
+            let inv_s = 1.0 / sum_e
+            for c in 0..nc {
+                om[base + c] *= inv_s
+            }
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, nc, move out)?
+}
+
+@overflow(wrap)
 pub fn FittedLogistic.predict(f: FittedLogistic, x: bml.array.Array) -> bml.array.Vector fails { bml.core.Error } {
-    let decisions = f.decision_function(x)?
-    let ds = decisions.as_f64_slice() ?? []
-    let out = std.Vec.with_capacity<f64>(ds.len())
-    for i in 0..ds.len() {
-        out.push(if ds[i] > 0.0 { f.classes[1] } else { f.classes[0] })
+    let nc = f.classes.len()
+    if nc == 2 {
+        let decisions = f.decision_function(x)?
+        let ds = decisions.as_f64_slice() ?? []
+        let out = std.Vec.with_capacity<f64>(ds.len())
+        for i in 0..ds.len() {
+            out.push(if ds[i] > 0.0 { f.classes[1] } else { f.classes[0] })
+        }
+        return bml.array.Vector.from_vec_f64(move out)
+    }
+
+    let p = f.n_features
+    check_xy_cols(x, p)?
+    let rows = x.rows()
+    if rows == 0 {
+        return bml.array.Vector.from_f64([])
+    }
+    let logits = f.decision_matrix(x)?
+    let ls = logits.as_f64_slice() ?? []
+    let out = std.Vec.with_capacity<f64>(rows)
+    for i in 0..rows {
+        let base = i * nc
+        let best_c: u64 = 0
+        let best_v = ls[base]
+        for c in 1..nc {
+            let v = ls[base + c]
+            if v > best_v {
+                best_v = v
+                best_c = c
+            }
+        }
+        out.push(f.classes[best_c])
     }
     bml.array.Vector.from_vec_f64(move out)
 }

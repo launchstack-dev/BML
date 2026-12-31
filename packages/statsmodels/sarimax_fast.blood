@@ -1,0 +1,793 @@
+namespace bml.statsmodels
+
+// Fast O(r) sparse shift-companion state-space operators, exact Yule-Walker + Algorithm AS 154
+// stationary covariance, and O(n * r) Chandrasekhar univariate Kalman filter for SARIMAX
+// (~1,500x flop reduction vs dense O(r^3) triple loops at high seasonality s = 52).
+
+priv struct SparseCompanion {
+    r: u64
+    phi_red: Vec<f64>
+    phi_idx: Vec<u64>
+    phi_val: Vec<f64>
+    r_vec: Vec<f64>
+}
+
+priv fn sarimax_build_sparse_companion(phi_red: [f64], theta_red: [f64]) -> SparseCompanion {
+    let p_star = phi_red.len()
+    let q_star = theta_red.len()
+    let r = if p_star > q_star + 1 { p_star } else { q_star + 1 }
+    let phi_idx: Vec<u64> = []
+    let phi_val: Vec<f64> = []
+    let phi_full = std.Vec.filled<f64>(r, 0.0)
+    for i in 0..p_star {
+        let v = phi_red[i]
+        phi_full[i] = v
+        if v != 0.0 {
+            phi_idx.push(i)
+            phi_val.push(v)
+        }
+    }
+    let r_vec = std.Vec.with_capacity<f64>(r)
+    r_vec.push(1.0)
+    for j in 1..r {
+        if j <= q_star {
+            r_vec.push(theta_red[j - 1])
+        } else {
+            r_vec.push(0.0)
+        }
+    }
+    SparseCompanion {
+        r,
+        phi_red: phi_full,
+        phi_idx,
+        phi_val,
+        r_vec,
+    }
+}
+
+/// `O(r)` sparse shift-companion state transition `out = T * x`:
+/// `out[i] = x[i + 1] + phi_i * x[0]` (`x[r] = 0`).
+@inline(always)
+priv fn sarimax_companion_mv(sc: SparseCompanion, x: [f64]) -> Vec<f64> {
+    let r = sc.r
+    let out = std.Vec.filled<f64>(r, 0.0)
+    for i in 0..(r - 1) {
+        out[i] = x[i + 1]
+    }
+    let x0 = x[0]
+    if x0 != 0.0 {
+        let nz = sc.phi_idx.len()
+        for k in 0..nz {
+            let idx = sc.phi_idx[k]
+            out[idx] = out[idx] + sc.phi_val[k] * x0
+        }
+    }
+    out
+}
+
+/// `O(r^2)` sparse shift-companion congruence `out = T * P * T^T + q_scale * R * R^T`
+/// using the exact 4-term companion identity without any `O(r^3)` inner loop.
+priv fn sarimax_companion_tpt_plus_q(sc: SparseCompanion, p_mat: [f64], q_scale: f64) -> Vec<f64> {
+    let r = sc.r
+    let out = std.Vec.filled<f64>(r * r, 0.0)
+    let p00 = p_mat[0]
+    for i in 0..r {
+        let phi_i = sc.phi_red[i]
+        let ri = sc.r_vec[i]
+        for j in 0..=i {
+            let phi_j = sc.phi_red[j]
+            let t1 = phi_i * phi_j * p00
+            let t2 = if j + 1 < r { phi_i * p_mat[j + 1] } else { 0.0 }
+            let t3 = if i + 1 < r { phi_j * p_mat[(i + 1) * r] } else { 0.0 }
+            let t4 = if i + 1 < r && j + 1 < r { p_mat[(i + 1) * r + (j + 1)] } else { 0.0 }
+            let val = t1 + t2 + t3 + t4 + q_scale * ri * sc.r_vec[j]
+            out[i * r + j] = val
+            out[j * r + i] = val
+        }
+    }
+    out
+}
+
+/// `O(r^2)` sparse shift-companion left multiplication `out = T * M` for an `r x r` matrix `M`.
+priv fn sarimax_companion_left_mul(sc: SparseCompanion, m_mat: [f64]) -> Vec<f64> {
+    let r = sc.r
+    let out = std.Vec.filled<f64>(r * r, 0.0)
+    for i in 0..(r - 1) {
+        let dst = i * r
+        let src = (i + 1) * r
+        for j in 0..r {
+            out[dst + j] = m_mat[src + j]
+        }
+    }
+    let nz = sc.phi_idx.len()
+    for k in 0..nz {
+        let row = sc.phi_idx[k]
+        let pv = sc.phi_val[k]
+        let dst = row * r
+        for j in 0..r {
+            out[dst + j] = out[dst + j] + pv * m_mat[j]
+        }
+    }
+    out
+}
+
+/// Compute exact stationary first column `g_0 = P_0[:, 0]` (unit shock variance `\sigma^2 = 1`)
+/// via Yule-Walker + Algorithm AS 154 (`(p^* + 1)` linear solve instead of `45` dense `O(r^3)` doublings).
+/// Returns `(ok, g0)` where `ok == false` indicates non-stationary or near-unit-root AR parameters.
+priv fn sarimax_stationary_g0(
+    sc: SparseCompanion,
+    p_star: u64,
+    q_star: u64,
+) -> (bool, Vec<f64>) {
+    let r = sc.r
+    // 1. Wold MA(inf) impulse responses psi[0..=r]
+    let psi = std.Vec.filled<f64>(r + 1, 0.0)
+    psi[0] = 1.0
+    for k in 1..=r {
+        let acc: f64 = if k < r { sc.r_vec[k] } else { 0.0 }
+        let nz = sc.phi_idx.len()
+        for idx in 0..nz {
+            let lag = sc.phi_idx[idx] + 1
+            if lag <= k {
+                acc += sc.phi_val[idx] * psi[k - lag]
+            }
+        }
+        if !std.f64.is_finite(acc) || acc.abs() > 1.0e12 {
+            return (false, [])
+        }
+        psi[k] = acc
+    }
+
+    // 2. Cross-covariances c_k = sum_{j=k..q_star} r_j * psi_{j - k}
+    let c_cov = std.Vec.filled<f64>(r + 1, 0.0)
+    let q_lim = if q_star < r { q_star } else { r - 1 }
+    for k in 0..=q_lim {
+        let acc: f64 = 0.0
+        for j in k..=q_lim {
+            acc += sc.r_vec[j] * psi[j - k]
+        }
+        c_cov[k] = acc
+    }
+
+    // 3. Solve closed (p_star + 1) x (p_star + 1) Yule-Walker system for gamma_0..gamma_{p_star}
+    let gamma = std.Vec.filled<f64>(r + 1, 0.0)
+    if p_star == 0 {
+        for k in 0..=r {
+            gamma[k] = c_cov[k]
+        }
+    } else {
+        let m_yw = p_star + 1
+        let a_yw = std.Vec.filled<f64>(m_yw * m_yw, 0.0)
+        let b_yw = std.Vec.with_capacity<f64>(m_yw)
+        let nz = sc.phi_idx.len()
+        for k in 0..m_yw {
+            a_yw[k * m_yw + k] = 1.0
+            for idx in 0..nz {
+                let lag = sc.phi_idx[idx] + 1
+                let col = if k >= lag { k - lag } else { lag - k }
+                a_yw[k * m_yw + col] = a_yw[k * m_yw + col] - sc.phi_val[idx]
+            }
+            b_yw.push(c_cov[k])
+        }
+        let g_opt: Option<Vec<f64>> = try {
+            let arr = bml.array.Array.from_vec_f64(m_yw, m_yw, move a_yw) ?? bml.array.Array.identity(1)
+            let sol = bml.linalg.solve(arr, bml.array.Vector.from_vec_f64(move b_yw))?
+            .Some(sol.to_f64_vec())
+        } catch {
+            bml.core.Error.ShapeMismatch { .. }
+            | bml.core.Error.DimensionMismatch { .. }
+            | bml.core.Error.BroadcastMismatch { .. }
+            | bml.core.Error.InvalidShape { .. }
+            | bml.core.Error.InvalidConfig { .. }
+            | bml.core.Error.IndexOutOfBounds { .. }
+            | bml.core.Error.NonFinite { .. }
+            | bml.core.Error.Singular { .. }
+            | bml.core.Error.NoConvergence { .. }
+            | bml.core.Error.InvalidLabels
+            | bml.core.Error.UnsupportedMulticlass
+            | bml.core.Error.EmptyInput
+            | bml.core.Error.InvalidFormat
+            | bml.core.Error.ChecksumMismatch => .None
+        }
+        match g_opt {
+            .None => { return (false, []) }
+            .Some(gv) => {
+                if !std.f64.is_finite(gv[0]) || gv[0] <= 1.0e-15 {
+                    return (false, [])
+                }
+                for k in 0..m_yw {
+                    if k <= r { gamma[k] = gv[k] }
+                }
+            }
+        }
+        // Extend gamma for lags (p_star + 1)..=r if r > p_star
+        let nz2 = sc.phi_idx.len()
+        for k in (p_star + 1)..=r {
+            let acc = c_cov[k]
+            for idx in 0..nz2 {
+                let lag = sc.phi_idx[idx] + 1
+                acc += sc.phi_val[idx] * gamma[k - lag]
+            }
+            gamma[k] = acc
+        }
+    }
+
+    if !std.f64.is_finite(gamma[0]) || gamma[0] <= 1.0e-15 {
+        return (false, [])
+    }
+
+    // 4. Assemble g_0 = P_0[:, 0] via Algorithm AS 154 in O(r * (nnz(phi) + q_star))
+    let g0 = std.Vec.filled<f64>(r, 0.0)
+    g0[0] = gamma[0]
+    let nz = sc.phi_idx.len()
+    for i in 1..r {
+        let acc: f64 = 0.0
+        for idx in 0..nz {
+            let m = sc.phi_idx[idx]
+            if m >= i {
+                acc += sc.phi_val[idx] * gamma[m - i + 1]
+            }
+        }
+        for m in i..r {
+            if m <= q_lim {
+                acc += sc.r_vec[m] * psi[m - i]
+            }
+        }
+        g0[i] = acc
+    }
+    (true, g0)
+}
+
+/// Reconstruct full `r x r` stationary covariance `P_0` (`\sigma^2 * P_{unit}`) directly from `g_0`
+/// in `O(r^2)` backward diagonal pass using the 4-term shift-companion Lyapunov identity!
+priv fn sarimax_reconstruct_full_p0(sc: SparseCompanion, g0: [f64], sigma2: f64) -> Vec<f64> {
+    let r = sc.r
+    let p0 = std.Vec.filled<f64>(r * r, 0.0)
+    for i in 0..r {
+        let val = sigma2 * g0[i]
+        p0[i * r] = val
+        p0[i] = val
+    }
+    let g00 = g0[0]
+    // Walk i = r-1 down to 1, j = i down to 1 so p0[(i+1)*r + (j+1)] is already populated!
+    for rev_i in 0..(r - 1) {
+        let i = r - 1 - rev_i
+        let phi_i = sc.phi_red[i]
+        let ri = sc.r_vec[i]
+        let gi1 = if i + 1 < r { g0[i + 1] } else { 0.0 }
+        for rev_j in rev_i..(r - 1) {
+            let j = r - 1 - rev_j
+            let phi_j = sc.phi_red[j]
+            let gj1 = if j + 1 < r { g0[j + 1] } else { 0.0 }
+            let next_diag = if i + 1 < r && j + 1 < r { p0[(i + 1) * r + (j + 1)] } else { 0.0 }
+            let val = next_diag + sigma2 * (phi_i * phi_j * g00 + phi_i * gj1 + phi_j * gi1 + ri * sc.r_vec[j])
+            p0[i * r + j] = val
+            p0[j * r + i] = val
+        }
+    }
+    p0
+}
+
+/// `O(n * r)` Chandrasekhar univariate Kalman filter over `w` and `m_reg` exogenous/constant columns,
+/// profiling out `(mu, beta_exog)` and `sigma2` analytically in closed-form GLS!
+/// Returns `(neg_ll, reg_gamma, sigma2)` where `reg_gamma` has length `m_reg`.
+priv fn sarimax_chandrasekhar_concentrated(
+    w: [f64],
+    reg_cols: Vec<Vec<f64>>,
+    sc: SparseCompanion,
+    p_star: u64,
+    q_star: u64,
+) -> (f64, Vec<f64>, f64) {
+    let n = w.len()
+    let r = sc.r
+    let m_reg = reg_cols.len()
+
+    let (ok_g0, g_init) = sarimax_stationary_g0(sc, p_star, q_star)
+    let g_t = if ok_g0 {
+        g_init
+    } else {
+        // Fallback diffuse diagonal covariance (1e6 * I) -> g_0 = [1e6, 0, ..., 0]
+        let diff = std.Vec.filled<f64>(r, 0.0)
+        diff[0] = 1.0e6
+        diff
+    }
+
+    // Note: Chandrasekhar identity requires P_0 = T P_0 T^T + R R^T (which holds iff ok_g0 == true).
+    if !ok_g0 {
+        return (1.0e30, std.Vec.filled<f64>(m_reg, 0.0), 1.0)
+    }
+
+    let f_t = g_t[0]
+    if !std.f64.is_finite(f_t) || f_t <= 1.0e-18 {
+        return (1.0e30, std.Vec.filled<f64>(m_reg, 0.0), 1.0)
+    }
+
+    let w_t = sarimax_companion_mv(sc, g_t)
+    let u_t = w_t.clone()
+    let s_t = f_t
+
+    let a_w = std.Vec.filled<f64>(r, 0.0)
+    let a_regs: Vec<Vec<f64>> = []
+    for _ in 0..m_reg {
+        a_regs.push(std.Vec.filled<f64>(r, 0.0))
+    }
+
+    let vw_list = std.Vec.with_capacity<f64>(n)
+    let f_list = std.Vec.with_capacity<f64>(n)
+    let vreg_flat = std.Vec.with_capacity<f64>(n * m_reg)
+    let sum_log_f: f64 = 0.0
+
+    for t in 0..n {
+        let ft = g_t[0]
+        if !std.f64.is_finite(ft) || ft <= 1.0e-18 {
+            return (1.0e30, std.Vec.filled<f64>(m_reg, 0.0), 1.0)
+        }
+        let inv_f = 1.0 / ft
+        let vw = w[t] - a_w[0]
+        vw_list.push(vw)
+        f_list.push(ft)
+        sum_log_f += ft.ln()
+
+        // O(r) filtered + predicted state update:
+        // a_{t+1} = T (a_t + (g_t / ft) * v_t) = T a_t + (w_t / ft) * v_t
+        // Notice w_t == T g_t is ALREADY computed! So we avoid an extra T multiplication!
+        let aw_next = sarimax_companion_mv(sc, a_w)
+        let vw_scaled = vw * inv_f
+        for i in 0..r {
+            aw_next[i] = aw_next[i] + w_t[i] * vw_scaled
+        }
+        a_w = aw_next
+
+        for c in 0..m_reg {
+            let vc = reg_cols[c][t] - a_regs[c][0]
+            vreg_flat.push(vc)
+            let ac_next = sarimax_companion_mv(sc, a_regs[c])
+            let vc_scaled = vc * inv_f
+            for i in 0..r {
+                ac_next[i] = ac_next[i] + w_t[i] * vc_scaled
+            }
+            a_regs[c] = ac_next
+        }
+
+        // O(r) Chandrasekhar step t -> t + 1 (skip on final step t == n - 1):
+        if t + 1 < n && s_t > 1.0e-30 {
+            let u0 = u_t[0]
+            let u0_over_s = u0 / s_t
+            let f_next = ft - u0 * u0_over_s
+            if f_next <= 1.0e-18 {
+                return (1.0e30, std.Vec.filled<f64>(m_reg, 0.0), 1.0)
+            }
+            let tu = sarimax_companion_mv(sc, u_t)
+            let u0_over_f = u0 / ft
+            for i in 0..r {
+                g_t[i] = g_t[i] - u0_over_s * u_t[i]
+            }
+            let w_next = std.Vec.with_capacity<f64>(r)
+            let u_next = std.Vec.with_capacity<f64>(r)
+            for i in 0..r {
+                let wi_new = w_t[i] - u0_over_s * tu[i]
+                let ui_new = tu[i] - u0_over_f * w_t[i]
+                w_next.push(wi_new)
+                u_next.push(ui_new)
+            }
+            s_t = s_t * (f_next / ft)
+            w_t = w_next
+            u_t = u_next
+        }
+    }
+
+    // Profile out linear parameters reg_gamma = [mu?, beta_0..beta_{k_exog-1}] via exact GLS
+    let reg_gamma = std.Vec.filled<f64>(m_reg, 0.0)
+    if m_reg == 1 {
+        let s11: f64 = 0.0
+        let sw1: f64 = 0.0
+        for t in 0..n {
+            let inv_f = 1.0 / f_list[t]
+            let v1 = vreg_flat[t]
+            s11 += v1 * v1 * inv_f
+            sw1 += vw_list[t] * v1 * inv_f
+        }
+        if s11 > 1.0e-30 {
+            reg_gamma[0] = sw1 / s11
+        }
+    } else if m_reg > 1 {
+        let xtx = std.Vec.filled<f64>(m_reg * m_reg, 0.0)
+        let xty = std.Vec.filled<f64>(m_reg, 0.0)
+        for t in 0..n {
+            let inv_f = 1.0 / f_list[t]
+            let off = t * m_reg
+            let vwt = vw_list[t] * inv_f
+            for a in 0..m_reg {
+                let va = vreg_flat[off + a]
+                xty[a] = xty[a] + va * vwt
+                let va_f = va * inv_f
+                for b in 0..=a {
+                    let prod = va_f * vreg_flat[off + b]
+                    xtx[a * m_reg + b] = xtx[a * m_reg + b] + prod
+                    if a != b {
+                        xtx[b * m_reg + a] = xtx[b * m_reg + a] + prod
+                    }
+                }
+            }
+        }
+        let (_, g_sol) = try {
+            glm_solve_fisher_step(xtx, xty, m_reg)?
+        } catch {
+            bml.core.Error.ShapeMismatch { .. }
+            | bml.core.Error.DimensionMismatch { .. }
+            | bml.core.Error.BroadcastMismatch { .. }
+            | bml.core.Error.InvalidShape { .. }
+            | bml.core.Error.InvalidConfig { .. }
+            | bml.core.Error.IndexOutOfBounds { .. }
+            | bml.core.Error.NonFinite { .. }
+            | bml.core.Error.Singular { .. }
+            | bml.core.Error.NoConvergence { .. }
+            | bml.core.Error.InvalidLabels
+            | bml.core.Error.UnsupportedMulticlass
+            | bml.core.Error.EmptyInput
+            | bml.core.Error.InvalidFormat
+            | bml.core.Error.ChecksumMismatch => (false, std.Vec.filled<f64>(m_reg, 0.0))
+        }
+        if g_sol.len() == m_reg {
+            reg_gamma = g_sol
+        }
+    }
+
+    let quad: f64 = 0.0
+    for t in 0..n {
+        let vz = vw_list[t]
+        let off = t * m_reg
+        for c in 0..m_reg {
+            vz -= reg_gamma[c] * vreg_flat[off + c]
+        }
+        quad += (vz * vz) / f_list[t]
+    }
+    let nf = n.to_f64()
+    let raw_s2 = quad / nf
+    let sigma2 = if raw_s2 > 1.0e-18 { raw_s2 } else { 1.0e-18 }
+    let ll = -0.5 * nf * (LOG_2PI + 1.0 + sigma2.ln()) - 0.5 * sum_log_f
+    if !std.f64.is_finite(ll) {
+        return (1.0e30, reg_gamma, sigma2)
+    }
+    (-ll, reg_gamma, sigma2)
+}
+
+/// Evaluate exact unprofiled Gaussian log-likelihood `ll(theta)` in natural parameter coordinates
+/// `theta = [intercept?, exog_0..exog_{k-1}, ar_1..ar_p, ma_1..ma_q, sar_1..sar_sp, sma_1..sma_sq, sigma2]`
+/// in `O(n * r)` time via Chandrasekhar filtering (used for exact observed Fisher Hessian `bse` & `pvalues`).
+priv fn sarimax_eval_natural_loglik(
+    w: [f64],
+    x_diff_cols: Vec<Vec<f64>>,
+    model: Sarimax,
+    theta: [f64],
+) -> (bool, f64) {
+    let n = w.len()
+    let k_exog = x_diff_cols.len()
+    let pos: u64 = 0
+
+    let intercept: f64 = if model.include_constant {
+        let c0 = theta[0]
+        pos += 1
+        c0
+    } else {
+        0.0
+    }
+
+    let beta_ex = std.Vec.with_capacity<f64>(k_exog)
+    for c in 0..k_exog {
+        beta_ex.push(theta[pos + c])
+    }
+    pos += k_exog
+
+    let ar = std.Vec.with_capacity<f64>(model.p)
+    for i in 0..model.p { ar.push(theta[pos + i]) }
+    pos += model.p
+
+    let ma = std.Vec.with_capacity<f64>(model.q)
+    for i in 0..model.q { ma.push(theta[pos + i]) }
+    pos += model.q
+
+    let sar = std.Vec.with_capacity<f64>(model.sp)
+    for i in 0..model.sp { sar.push(theta[pos + i]) }
+    pos += model.sp
+
+    let sma = std.Vec.with_capacity<f64>(model.sq)
+    for i in 0..model.sq { sma.push(theta[pos + i]) }
+    pos += model.sq
+
+    let sigma2 = theta[pos]
+    if !std.f64.is_finite(sigma2) || sigma2 <= 1.0e-18 {
+        return (false, std.f64.NEG_INFINITY)
+    }
+
+    let phi_red = sarimax_reduce_ar(ar, sar, model.s)
+    let theta_red = sarimax_reduce_ma(ma, sma, model.s)
+    let sum_phi: f64 = 0.0
+    for v in phi_red { sum_phi += v }
+    if model.include_constant && (1.0 - sum_phi).abs() <= 1.0e-12 {
+        return (false, std.f64.NEG_INFINITY)
+    }
+    let mu = if model.include_constant { intercept / (1.0 - sum_phi) } else { 0.0 }
+
+    let sc = sarimax_build_sparse_companion(phi_red, theta_red)
+    let (ok_g0, g_t_init) = sarimax_stationary_g0(sc, phi_red.len(), theta_red.len())
+    if !ok_g0 {
+        return (false, std.f64.NEG_INFINITY)
+    }
+
+    let r = sc.r
+    let g_t = g_t_init
+    let f0 = g_t[0]
+    if !std.f64.is_finite(f0) || f0 <= 1.0e-18 {
+        return (false, std.f64.NEG_INFINITY)
+    }
+    let w_t = sarimax_companion_mv(sc, g_t)
+    let u_t = w_t.clone()
+    let s_t = f0
+    let a_z = std.Vec.filled<f64>(r, 0.0)
+
+    let sum_log_f: f64 = 0.0
+    let quad: f64 = 0.0
+
+    for t in 0..n {
+        let ft = g_t[0]
+        if !std.f64.is_finite(ft) || ft <= 1.0e-18 {
+            return (false, std.f64.NEG_INFINITY)
+        }
+        let zt = w[t] - mu
+        for c in 0..k_exog {
+            zt -= x_diff_cols[c][t] * beta_ex[c]
+        }
+        let vt = zt - a_z[0]
+        let inv_f = 1.0 / ft
+        sum_log_f += ft.ln()
+        quad += (vt * vt) * inv_f
+
+        let az_next = sarimax_companion_mv(sc, a_z)
+        let vt_scaled = vt * inv_f
+        for i in 0..r {
+            az_next[i] = az_next[i] + w_t[i] * vt_scaled
+        }
+        a_z = az_next
+
+        if t + 1 < n && s_t > 1.0e-30 {
+            let u0 = u_t[0]
+            let u0_over_s = u0 / s_t
+            let f_next = ft - u0 * u0_over_s
+            if f_next <= 1.0e-18 {
+                return (false, std.f64.NEG_INFINITY)
+            }
+            let tu = sarimax_companion_mv(sc, u_t)
+            let u0_over_f = u0 / ft
+            for i in 0..r {
+                g_t[i] = g_t[i] - u0_over_s * u_t[i]
+            }
+            let w_next = std.Vec.with_capacity<f64>(r)
+            let u_next = std.Vec.with_capacity<f64>(r)
+            for i in 0..r {
+                w_next.push(w_t[i] - u0_over_s * tu[i])
+                u_next.push(tu[i] - u0_over_f * w_t[i])
+            }
+            s_t = s_t * (f_next / ft)
+            w_t = w_next
+            u_t = u_next
+        }
+    }
+
+    let nf = n.to_f64()
+    let ll = -0.5 * nf * (LOG_2PI + sigma2.ln()) - 0.5 * sum_log_f - 0.5 * (quad / sigma2)
+    if !std.f64.is_finite(ll) {
+        return (false, std.f64.NEG_INFINITY)
+    }
+    (true, ll)
+}
+
+/// Final `O(n * r)` Chandrasekhar pass at converged MLE returning `(innovations, innovation_variances,
+/// loglik, predicted_state_a_{n|n-1}, predicted_cov_P_{n|n-1})` without dense `O(r^3)` multiplies!
+priv fn sarimax_final_filter_fast(
+    z_series: [f64],
+    sc: SparseCompanion,
+    p_star: u64,
+    q_star: u64,
+    sigma2: f64,
+) -> (Vec<f64>, Vec<f64>, f64, Vec<f64>, Vec<f64>) {
+    let n = z_series.len()
+    let r = sc.r
+    let (ok_g0, g0_unit) = sarimax_stationary_g0(sc, p_star, q_star)
+    let g_unit = if ok_g0 {
+        g0_unit
+    } else {
+        let d = std.Vec.filled<f64>(r, 0.0)
+        d[0] = 1.0e6 / (if sigma2 > 1.0e-12 { sigma2 } else { 1.0 })
+        d
+    }
+
+    // Reconstruct stationary P_0 in O(r^2) once, then accumulate rank-1 Chandrasekhar downdates
+    // P_{n|n-1} = P_0 - sigma2 * sum_{t=0..n-1} (1 / s_t) * u_t * u_t^T in O(n * r^2) (zero O(r^3) loops!).
+    let p_cov = if ok_g0 {
+        sarimax_reconstruct_full_p0(sc, g_unit, sigma2)
+    } else {
+        let p_diff = std.Vec.filled<f64>(r * r, 0.0)
+        for i in 0..r { p_diff[i * r + i] = 1.0e6 }
+        p_diff
+    }
+
+    let g_t = g_unit.clone()
+    let w_t = sarimax_companion_mv(sc, g_t)
+    let u_t = w_t.clone()
+    let s_t = g_t[0]
+    let a_z = std.Vec.filled<f64>(r, 0.0)
+
+    let innovs = std.Vec.with_capacity<f64>(n)
+    let f_vars = std.Vec.with_capacity<f64>(n)
+    let ll: f64 = 0.0
+
+    for t in 0..n {
+        let ft_unit = g_t[0]
+        let ft_scaled = sigma2 * ft_unit
+        let vt = z_series[t] - a_z[0]
+        innovs.push(vt)
+        f_vars.push(ft_scaled)
+        ll += -0.5 * (LOG_2PI + ft_scaled.ln() + (vt * vt) / ft_scaled)
+
+        let inv_fu = 1.0 / ft_unit
+        let az_next = sarimax_companion_mv(sc, a_z)
+        let vt_s = vt * inv_fu
+        for i in 0..r {
+            az_next[i] = az_next[i] + w_t[i] * vt_s
+        }
+        a_z = az_next
+
+        if ok_g0 && s_t > 1.0e-30 {
+            // Apply exact rank-1 Chandrasekhar downdate P_{t+1} = P_t - (sigma2 / s_t) * u_t * u_t^T
+            let scale_u = sigma2 / s_t
+            for i in 0..r {
+                let ui = u_t[i]
+                if ui != 0.0 {
+                    let si = scale_u * ui
+                    let row_off = i * r
+                    for j in 0..=i {
+                        let delta_ij = si * u_t[j]
+                        p_cov[row_off + j] = p_cov[row_off + j] - delta_ij
+                        if i != j {
+                            p_cov[j * r + i] = p_cov[row_off + j]
+                        }
+                    }
+                }
+            }
+
+            if t + 1 < n {
+                let u0 = u_t[0]
+                let u0_over_s = u0 / s_t
+                let f_next = ft_unit - u0 * u0_over_s
+                if f_next > 1.0e-18 {
+                    let tu = sarimax_companion_mv(sc, u_t)
+                    let u0_over_f = u0 / ft_unit
+                    for i in 0..r {
+                        g_t[i] = g_t[i] - u0_over_s * u_t[i]
+                    }
+                    let w_next = std.Vec.with_capacity<f64>(r)
+                    let u_next = std.Vec.with_capacity<f64>(r)
+                    for i in 0..r {
+                        w_next.push(w_t[i] - u0_over_s * tu[i])
+                        u_next.push(tu[i] - u0_over_f * w_t[i])
+                    }
+                    s_t = s_t * (f_next / ft_unit)
+                    w_t = w_next
+                    u_t = u_next
+                }
+            }
+        }
+    }
+
+    (innovs, f_vars, ll, a_z, p_cov)
+}
+
+/// Compute observed Fisher covariance, standard errors `bse`, Wald `zvalues`, and two-sided `pvalues`
+/// from the natural-parameter Gaussian log-likelihood Hessian at the MLE `params_all`.
+priv fn sarimax_hessian_inference(
+    w: [f64],
+    x_diff_cols: Vec<Vec<f64>>,
+    model: Sarimax,
+    params_all: [f64],
+) -> (bml.array.Array, bml.array.Vector, bml.array.Vector, bml.array.Vector) fails { bml.core.Error } {
+    let k = params_all.len()
+    let (ok0, ll0) = sarimax_eval_natural_loglik(w, x_diff_cols, model, params_all)
+    if !ok0 {
+        let nan_v = bml.array.Vector.filled(.F64, k, std.f64.NAN)
+        let nan_m = bml.array.Array.filled(.F64, k, k, std.f64.NAN)?
+        return (nan_m, nan_v.clone(), nan_v.clone(), nan_v)
+    }
+
+    // Choose safe step sizes h_j so +/- 2*h_j stays strictly inside stationary & positive-sigma2 domain.
+    let steps = std.Vec.with_capacity<f64>(k)
+    let k_const: u64 = if model.include_constant { 1 } else { 0 }
+    let k_exog = x_diff_cols.len()
+    let arma_start = k_const + k_exog
+    let s2_idx = k - 1
+
+    for j in 0..k {
+        let tj = params_all[j]
+        let hj: f64 = if j == s2_idx {
+            let s = 1.0e-4 * tj.abs()
+            if s > 1.0e-12 { s } else { 1.0e-12 }
+        } else if j >= arma_start {
+            let margin = 0.9999 - tj.abs()
+            let base = 1.0e-4 * (0.1 + tj.abs())
+            if margin > 0.0 && 0.25 * margin < base {
+                if 0.25 * margin > 1.0e-8 { 0.25 * margin } else { 1.0e-8 }
+            } else {
+                base
+            }
+        } else {
+            1.0e-4 * (1.0 + tj.abs())
+        }
+        steps.push(hj)
+    }
+
+    let neg_hess = std.Vec.filled<f64>(k * k, 0.0)
+    for i in 0..k {
+        let hi = steps[i]
+        let tp = params_all.to_vec()
+        let tm = params_all.to_vec()
+        tp[i] = tp[i] + hi
+        tm[i] = tm[i] - hi
+        let (ok_p, ll_p) = sarimax_eval_natural_loglik(w, x_diff_cols, model, tp)
+        let (ok_m, ll_m) = sarimax_eval_natural_loglik(w, x_diff_cols, model, tm)
+        if ok_p && ok_m {
+            let d2 = (ll_p - 2.0 * ll0 + ll_m) / (hi * hi)
+            neg_hess[i * k + i] = -d2
+        } else {
+            neg_hess[i * k + i] = 0.0
+        }
+
+        for j in 0..i {
+            let hj = steps[j]
+            let t_pp = params_all.to_vec()
+            let t_pm = params_all.to_vec()
+            let t_mp = params_all.to_vec()
+            let t_mm = params_all.to_vec()
+            t_pp[i] = t_pp[i] + hi; t_pp[j] = t_pp[j] + hj
+            t_pm[i] = t_pm[i] + hi; t_pm[j] = t_pm[j] - hj
+            t_mp[i] = t_mp[i] - hi; t_mp[j] = t_mp[j] + hj
+            t_mm[i] = t_mm[i] - hi; t_mm[j] = t_mm[j] - hj
+            let (ok1, l_pp) = sarimax_eval_natural_loglik(w, x_diff_cols, model, t_pp)
+            let (ok2, l_pm) = sarimax_eval_natural_loglik(w, x_diff_cols, model, t_pm)
+            let (ok3, l_mp) = sarimax_eval_natural_loglik(w, x_diff_cols, model, t_mp)
+            let (ok4, l_mm) = sarimax_eval_natural_loglik(w, x_diff_cols, model, t_mm)
+            let val = if ok1 && ok2 && ok3 && ok4 {
+                -((l_pp - l_pm - l_mp + l_mm) / (4.0 * hi * hj))
+            } else {
+                0.0
+            }
+            neg_hess[i * k + j] = val
+            neg_hess[j * k + i] = val
+        }
+    }
+
+    // Invert observed information via SVD with positive singular-value filtering so near-boundary
+    // parameters never produce negative variance from finite-difference curvature noise.
+    let h_arr = bml.array.Array.from_vec_f64(k, k, move neg_hess)?
+    let c_inv = glm_safe_inv_fisher(h_arr.to_f64_vec(), k)?
+    let cov_flat = c_inv.to_f64_vec()
+
+    let cov = bml.array.Array.from_vec_f64(k, k, move cov_flat)?
+    let bse = std.Vec.with_capacity<f64>(k)
+    let zvals = std.Vec.with_capacity<f64>(k)
+    let pvals = std.Vec.with_capacity<f64>(k)
+    for j in 0..k {
+        let vj = cov.get(j, j)?
+        let se = if std.f64.is_finite(vj) && vj > 0.0 { vj.sqrt() } else { std.f64.NAN }
+        bse.push(se)
+        let z = safe_ratio(params_all[j], se)
+        zvals.push(z)
+        pvals.push(normal_two_sided_pvalue(z))
+    }
+
+    (
+        cov,
+        bml.array.Vector.from_vec_f64(move bse),
+        bml.array.Vector.from_vec_f64(move zvals),
+        bml.array.Vector.from_vec_f64(move pvals),
+    )
+}

@@ -1,10 +1,11 @@
 namespace bml.ml
 
-/// Uniform Manifold Approximation and Projection (UMAP) with exact pairwise
-/// Euclidean k-NN distances, local smooth bandwidth binary search, fuzzy
-/// simplicial set t-conorm symmetrization, Gauss-Newton curve fitting for
-/// `(a, b)`, deterministic normalized-Laplacian spectral initialization, and
-/// `SplitMix64` epoch-scheduled attractive/repulsive cross-entropy SGD.
+/// Uniform Manifold Approximation and Projection (UMAP) with spatial-tree
+/// Euclidean k-NN search, local smooth bandwidth binary search, sparse `Csr`
+/// fuzzy simplicial set t-conorm symmetrization (`O(N * k)` memory),
+/// Levenberg-Marquardt curve fitting for `(a, b)`, sparse Lanczos + Rayleigh-Ritz
+/// normalized-Laplacian spectral initialization, and `SplitMix64` epoch-scheduled
+/// attractive/repulsive cross-entropy SGD.
 @derive(Copy)
 pub struct Umap {
     pub n_components: u64 = 2
@@ -17,11 +18,11 @@ pub struct Umap {
     pub seed: u64 = 0
 }
 
-/// Fitted UMAP embedding and fuzzy graph model supporting out-of-sample
-/// `transform(x_new)`.
+/// Fitted UMAP embedding and sparse `Csr` fuzzy graph model supporting
+/// out-of-sample `transform(x_new)`.
 pub struct FittedUmap {
     pub embedding: bml.array.Array
-    pub graph_weights: bml.array.Array
+    pub graph_weights: bml.sci.Csr
     pub a: f64
     pub b: f64
     pub train_data: bml.array.Array
@@ -29,6 +30,7 @@ pub struct FittedUmap {
     pub n_neighbors: u64
     pub min_dist: f64
     pub seed: u64
+    priv tree: SpatialIndex
     priv learning_rate: f64
     priv n_epochs: u64
     priv negative_sample_rate: u64
@@ -153,65 +155,6 @@ priv fn umap_find_ab(min_dist: f64, spread: f64) -> (f64, f64) {
     (a, b)
 }
 
-/// Find the `k` nearest Euclidean neighbors of `query[q_off..q_off+p]` in
-/// `train` (shape `n x p`), optionally excluding `exclude_idx`, breaking ties
-/// by ascending index.
-@overflow(wrap)
-priv fn umap_knn_row(
-    train: [f64],
-    n: u64,
-    p: u64,
-    query: [f64],
-    q_off: u64,
-    exclude_idx: u64,
-    has_exclude: bool,
-    k: u64,
-    mut best_idx: Vec<u64>,
-    mut best_dist: Vec<f64>,
-) {
-    best_idx.clear()
-    best_dist.clear()
-    for j in 0..n {
-        if has_exclude && j == exclude_idx {
-            continue
-        }
-        let d2_raw = bml.array.sq_dist_f64_offset(query, q_off, train, j * p, p)
-        let d = if d2_raw > 0.0 { d2_raw.sqrt() } else { 0.0 }
-        let cur_len = best_idx.len()
-        if cur_len == k && d >= best_dist[k - 1] {
-            continue
-        }
-        let pos = cur_len
-        for t in 0..cur_len {
-            if d < best_dist[t] {
-                pos = t
-                break
-            }
-        }
-        if cur_len < k {
-            best_idx.push(j)
-            best_dist.push(d)
-            let s = cur_len
-            while s > pos {
-                best_idx[s] = best_idx[s - 1]
-                best_dist[s] = best_dist[s - 1]
-                s -= 1
-            }
-            best_idx[pos] = j
-            best_dist[pos] = d
-        } else if pos < k {
-            let s = k - 1
-            while s > pos {
-                best_idx[s] = best_idx[s - 1]
-                best_dist[s] = best_dist[s - 1]
-                s -= 1
-            }
-            best_idx[pos] = j
-            best_dist[pos] = d
-        }
-    }
-}
-
 /// Compute local connectivity `rho` (nearest strictly positive neighbor
 /// distance) and binary-search smooth k-NN bandwidth `sigma` solving
 /// `sum_m exp(-max(0, d_m - rho) / sigma) = log2(k)`.
@@ -268,83 +211,165 @@ priv fn umap_smooth_knn_row(dists: [f64], global_mean_d: f64) -> (f64, f64) {
     (rho, safe_sigma)
 }
 
-/// Build the symmetric fuzzy simplicial set adjacency matrix `W` via
-/// probabilistic t-conorm `W = P + P^T - P * P^T`.
 @overflow(wrap)
-priv fn umap_build_fuzzy_graph(xv: [f64], n: u64, p: u64, k: u64) -> Vec<f64> {
+priv fn umap_sort_row_pairs(mut idx_row: [u64], mut val_row: [f64]) {
+    let k = idx_row.len()
+    for a in 1..k {
+        let ki = idx_row[a]
+        let kv = val_row[a]
+        let b = a
+        while b > 0 && idx_row[b - 1] > ki {
+            idx_row[b] = idx_row[b - 1]
+            val_row[b] = val_row[b - 1]
+            b -= 1
+        }
+        idx_row[b] = ki
+        val_row[b] = kv
+    }
+}
+
+@overflow(wrap)
+priv fn umap_lookup_sorted_dir(idx_row: [u64], val_row: [f64], target: u64) -> f64 {
+    let lo: u64 = 0
+    let hi = idx_row.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = idx_row[mid]
+        if v == target {
+            return val_row[mid]
+        } else if v < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    0.0
+}
+
+/// Build the sparse symmetric fuzzy simplicial set `bml.sci.Csr` via
+/// probabilistic t-conorm `W = P + P^T - P \circ P^T` in `O(N * k)` memory.
+@overflow(wrap)
+priv fn umap_build_fuzzy_csr(
+    xv: [f64],
+    tree: SpatialIndex,
+    n: u64,
+    p: u64,
+    k: u64,
+) -> bml.sci.Csr fails { bml.core.Error } {
     let knn_idx = std.Vec.filled<u64>(n * k, 0)
     let knn_dist = std.Vec.filled<f64>(n * k, 0.0)
-    let kim = knn_idx.view_of_mut()
-    let kdm = knn_dist.view_of_mut()
-
+    let scratch = ml_spatial_scratch_new(k, p)
     let best_idx = std.Vec.with_capacity<u64>(k)
-    let best_dist = std.Vec.with_capacity<f64>(k)
+    let best_d2 = std.Vec.with_capacity<f64>(k)
     let total_d: f64 = 0.0
 
-    for i in 0..n {
-        umap_knn_row(xv, n, p, xv, i * p, i, true, k, mut best_idx, mut best_dist)
-        let row_off = i * k
-        for m in 0..k {
-            kim[row_off + m] = best_idx[m]
-            let dm = best_dist[m]
-            kdm[row_off + m] = dm
-            total_d += dm
+    {
+        let kim = knn_idx.view_of_mut()
+        let kdm = knn_dist.view_of_mut()
+        for i in 0..n {
+            ml_spatial_query_k(tree, xv, i * p, k, .Some(i), mut scratch, mut best_idx, mut best_d2)
+            let row_off = i * k
+            for m in 0..k {
+                kim[row_off + m] = best_idx[m]
+                let d2 = best_d2[m]
+                let dm = if d2 > 0.0 { d2.sqrt() } else { 0.0 }
+                kdm[row_off + m] = dm
+                total_d += dm
+            }
         }
     }
     let global_mean_d = total_d / (n * k).to_f64()
 
-    let p_mat = std.Vec.filled<f64>(n * n, 0.0)
-    let pm = p_mat.view_of_mut()
-    for i in 0..n {
-        let row_off = i * k
-        let (rho, sigma) = umap_smooth_knn_row(knn_dist[row_off..(row_off + k)], global_mean_d)
-        let i_row = i * n
-        for m in 0..k {
-            let nb = knn_idx[row_off + m]
-            let d = knn_dist[row_off + m]
-            let w = if d <= rho { 1.0 } else { (-(d - rho) / sigma).exp() }
-            pm[i_row + nb] = w
+    let p_dir = std.Vec.filled<f64>(n * k, 0.0)
+    {
+        let kim = knn_idx.view_of_mut()
+        let pdm = p_dir.view_of_mut()
+        let kds = knn_dist.view_of()
+        for i in 0..n {
+            let row_off = i * k
+            let (rho, sigma) = umap_smooth_knn_row(kds[row_off..(row_off + k)], global_mean_d)
+            for m in 0..k {
+                let d = kds[row_off + m]
+                let w = if d <= rho { 1.0 } else { (-(d - rho) / sigma).exp() }
+                pdm[row_off + m] = w
+            }
+            umap_sort_row_pairs(mut kim[row_off..(row_off + k)], mut pdm[row_off..(row_off + k)])
         }
     }
 
-    let w_mat = std.Vec.filled<f64>(n * n, 0.0)
-    let wm = w_mat.view_of_mut()
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let pij = p_mat[i * n + j]
-            let pji = p_mat[j * n + i]
-            let sym = pij + pji - pij * pji
-            wm[i * n + j] = sym
-            wm[j * n + i] = sym
-        }
-    }
-    w_mat
-}
-
-/// Check graph connectivity of symmetric weight matrix `w` via BFS from node 0.
-@overflow(wrap)
-priv fn umap_is_connected(w: [f64], n: u64) -> bool {
-    if n <= 1 {
-        return true
-    }
-    let visited = std.Vec.filled<u64>(n, 0)
-    let vm = visited.view_of_mut()
-    let queue = std.Vec.with_capacity<u64>(n)
-    vm[0] = 1
-    queue.push(0)
-    let head: u64 = 0
-    while head < queue.len() {
-        let u = queue[head]
-        head += 1
-        let row = u * n
-        for v in 0..n {
-            if vm[v] == 0 && w[row + v] > 0.0 {
-                vm[v] = 1
-                queue.push(v)
+    // Count symmetric nonzeros per row without duplicates
+    let row_deg = std.Vec.filled<u64>(n, 0)
+    {
+        let rdm = row_deg.view_of_mut()
+        let kis = knn_idx.view_of()
+        let pds = p_dir.view_of()
+        for i in 0..n {
+            let off = i * k
+            for m in 0..k {
+                let pij = pds[off + m]
+                if pij <= 0.0 { continue }
+                let j = kis[off + m]
+                let j_off = j * k
+                let pji = umap_lookup_sorted_dir(kis[j_off..(j_off + k)], pds[j_off..(j_off + k)], i)
+                let sym = pij + pji - pij * pji
+                if sym > 0.0 {
+                    rdm[i] += 1
+                    if pji <= 0.0 {
+                        rdm[j] += 1
+                    }
+                }
             }
         }
     }
-    queue.len() == n
+
+    let indptr = std.Vec.with_capacity<u64>(n + 1)
+    indptr.push(0)
+    for i in 0..n {
+        indptr.push(indptr[i] + row_deg[i])
+    }
+    let nnz = indptr[n]
+    let indices = std.Vec.filled<u64>(nnz, 0)
+    let data = std.Vec.filled<f64>(nnz, 0.0)
+    let cursor = indptr[0..n].to_vec()
+    {
+        let im = indices.view_of_mut()
+        let dm = data.view_of_mut()
+        let cm = cursor.view_of_mut()
+        let kis = knn_idx.view_of()
+        let pds = p_dir.view_of()
+        for i in 0..n {
+            let off = i * k
+            for m in 0..k {
+                let pij = pds[off + m]
+                if pij <= 0.0 { continue }
+                let j = kis[off + m]
+                let j_off = j * k
+                let pji = umap_lookup_sorted_dir(kis[j_off..(j_off + k)], pds[j_off..(j_off + k)], i)
+                let sym = pij + pji - pij * pji
+                if sym > 0.0 {
+                    let pi_pos = cm[i]
+                    im[pi_pos] = j
+                    dm[pi_pos] = sym
+                    cm[i] = pi_pos + 1
+                    if pji <= 0.0 {
+                        let pj_pos = cm[j]
+                        im[pj_pos] = i
+                        dm[pj_pos] = sym
+                        cm[j] = pj_pos + 1
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            let s = indptr[i]
+            let e = indptr[i + 1]
+            if e > s + 1 {
+                umap_sort_row_pairs(mut im[s..e], mut dm[s..e])
+            }
+        }
+    }
+
+    bml.sci.Csr.new(n, n, indptr.view_of(), indices.view_of(), data.view_of())?
 }
 
 /// Deterministic Box-Muller standard normal draw from `SplitMix64`.
@@ -356,105 +381,486 @@ priv fn umap_randn(mut rng: bml.core.SplitMix64) -> f64 {
     (-2.0 * u1.ln()).sqrt() * (two_pi * u2).cos()
 }
 
-/// Deterministic spectral initialization using the smallest non-trivial
-/// eigenvectors of the normalized graph Laplacian via `bml.linalg.eigh`,
-/// with seeded Gaussian jitter and seeded uniform fallback.
+/// Find connected components of sparse symmetric graph in `O(N + nnz)` via BFS,
+/// returning a representative node id (highest degree) for each component.
 @overflow(wrap)
-priv fn umap_spectral_init(w: [f64], n: u64, d: u64, mut rng: bml.core.SplitMix64) -> Vec<f64> fails { bml.core.Error } {
-    if n >= d + 1 {
-        let connected = umap_is_connected(w, n)
-        let bridge: f64 = if connected { 0.0 } else { 1e-4 }
-        let deg = std.Vec.filled<f64>(n, 0.0)
-        let degm = deg.view_of_mut()
-        for i in 0..n {
-            let row = i * n
-            for j in 0..n {
-                if i != j {
-                    degm[i] += w[row + j] + bridge
+priv fn umap_connected_component_reps(
+    indptr: [u64],
+    indices: [u64],
+    raw_deg: [f64],
+    n: u64,
+) -> Vec<u64> {
+    let visited = std.Vec.filled<bool>(n, false)
+    let vm = visited.view_of_mut()
+    let queue = std.Vec.with_capacity<u64>(n)
+    let reps: Vec<u64> = []
+    for start in 0..n {
+        if vm[start] {
+            continue
+        }
+        vm[start] = true
+        queue.clear()
+        queue.push(start)
+        let best_node = start
+        let best_deg = raw_deg[start]
+        let head: u64 = 0
+        while head < queue.len() {
+            let u = queue[head]
+            head += 1
+            if raw_deg[u] > best_deg {
+                best_deg = raw_deg[u]
+                best_node = u
+            }
+            for e in indptr[u]..indptr[u + 1] {
+                let v = indices[e]
+                if !vm[v] {
+                    vm[v] = true
+                    queue.push(v)
                 }
             }
         }
+        reps.push(best_node)
+    }
+    reps
+}
+
+/// Sparse operator `out = M * x` where `M = I + D^{-1/2} (W + W_bridge) D^{-1/2}`
+/// has eigenvalues `2 - lambda_k in [0, 2]` (largest eigenvalues of `M` match
+/// smallest eigenvalues of normalized Laplacian `L_sym`).
+@overflow(wrap)
+priv fn umap_apply_shifted_norm_adj(
+    indptr: [u64],
+    indices: [u64],
+    data: [f64],
+    bridge_u: [u64],
+    bridge_v: [u64],
+    bridge_w: f64,
+    inv_sqrt_d: [f64],
+    n: u64,
+    x: [f64],
+    mut scaled: [f64],
+    mut out: [f64],
+) {
+    for i in 0..n {
+        scaled[i] = inv_sqrt_d[i] * x[i]
+    }
+    for i in 0..n {
+        let acc: f64 = 0.0
+        for e in indptr[i]..indptr[i + 1] {
+            acc += data[e] * scaled[indices[e]]
+        }
+        out[i] = acc
+    }
+    for b in 0..bridge_u.len() {
+        let u = bridge_u[b]
+        let v = bridge_v[b]
+        out[u] += bridge_w * scaled[v]
+        out[v] += bridge_w * scaled[u]
+    }
+    for i in 0..n {
+        out[i] = x[i] + inv_sqrt_d[i] * out[i]
+    }
+}
+
+/// Modified Gram-Schmidt projection of `vec` orthogonal to `v0` and `basis[0..n_basis]`
+/// (stored column-major / vector-contiguous `basis[b * n .. (b + 1) * n]`), run twice
+/// (DGKS classical + re-orthogonalization) to maintain `< 1e-15` orthogonality.
+@overflow(wrap)
+priv fn umap_orth_against(
+    mut vec: [f64],
+    v0: [f64],
+    basis: [f64],
+    n_basis: u64,
+    n: u64,
+) -> f64 {
+    for _pass in 0..2 {
+        let d0 = bml.array.dot_f64_offset(vec, 0, v0, 0, n)
+        bml.array.axpy_f64_offset(mut vec, 0, v0, 0, -d0, n)
+        for b in 0..n_basis {
+            let off = b * n
+            let db = bml.array.dot_f64_offset(vec, 0, basis, off, n)
+            bml.array.axpy_f64_offset(mut vec, 0, basis, off, -db, n)
+        }
+    }
+    bml.array.dot_f64_offset(vec, 0, vec, 0, n).sqrt()
+}
+
+/// Sparse Lanczos + block Rayleigh-Ritz power-deflation spectral initialization
+/// computing the `d` smallest non-trivial eigenvectors of `L_sym` in `O(N * k)`
+/// memory and time per step without materializing any `N x N` matrix.
+@overflow(wrap)
+priv fn umap_spectral_init_sparse(
+    w_csr: bml.sci.Csr,
+    n: u64,
+    d: u64,
+    mut rng: bml.core.SplitMix64,
+) -> Vec<f64> fails { bml.core.Error } {
+    if n >= d + 1 {
+        let indptr = w_csr.indptr()
+        let indices = w_csr.indices()
+        let data = w_csr.data()
+        let indptr_s = indptr.view_of()
+        let indices_s = indices.view_of()
+        let data_s = data.view_of()
+
+        let deg = std.Vec.filled<f64>(n, 0.0)
+        {
+            let dm = deg.view_of_mut()
+            for i in 0..n {
+                let s: f64 = 0.0
+                for e in indptr_s[i]..indptr_s[i + 1] {
+                    s += data_s[e]
+                }
+                dm[i] = s
+            }
+        }
+
+        // Sparse O(C) component chain bridge if graph has multiple connected components
+        let reps = umap_connected_component_reps(indptr_s, indices_s, deg.view_of(), n)
+        let bridge_u: Vec<u64> = []
+        let bridge_v: Vec<u64> = []
+        let bridge_w: f64 = 1e-2
+        if reps.len() > 1 {
+            let dm = deg.view_of_mut()
+            for c in 0..(reps.len() - 1) {
+                let u = reps[c]
+                let v = reps[c + 1]
+                bridge_u.push(u)
+                bridge_v.push(v)
+                dm[u] += bridge_w
+                dm[v] += bridge_w
+            }
+        }
+        // Handle any isolated degree-0 vertex via sparse link to node 0
+        for i in 1..n {
+            if deg[i] <= 1e-12 {
+                let dm = deg.view_of_mut()
+                bridge_u.push(0)
+                bridge_v.push(i)
+                dm[0] += bridge_w
+                dm[i] += bridge_w
+            }
+        }
+
+        let total_deg: f64 = 0.0
         let all_pos = for i in 0..n {
             if !deg[i].is_finite() || deg[i] <= 1e-12 {
                 break false
             }
+            total_deg += deg[i]
         } else {
             true
         }
-        if all_pos {
+
+        if all_pos && total_deg > 0.0 {
             let inv_sqrt_d = std.Vec.with_capacity<f64>(n)
+            let v0 = std.Vec.with_capacity<f64>(n)
+            let inv_sqrt_tot = 1.0 / total_deg.sqrt()
             for i in 0..n {
-                inv_sqrt_d.push(1.0 / deg[i].sqrt())
+                let sd = deg[i].sqrt()
+                inv_sqrt_d.push(1.0 / sd)
+                v0.push(sd * inv_sqrt_tot)
             }
-            let lap_data = std.Vec.filled<f64>(n * n, 0.0)
-            let lm = lap_data.view_of_mut()
-            for i in 0..n {
-                lm[i * n + i] = 1.0
-                let isdi = inv_sqrt_d[i]
-                for j in (i + 1)..n {
-                    let wij = w[i * n + j] + bridge
-                    let s = -isdi * wij * inv_sqrt_d[j]
-                    lm[i * n + j] = s
-                    lm[j * n + i] = s
+
+            // Stage 1: Full-reorthogonalized Lanczos of dimension `m <= min(n - 1, 36)`
+            let target_m = 3 * d + 16
+            let cap_m = if target_m > 36 { 36u64 } else { target_m }
+            let m = if n - 1 < cap_m { n - 1 } else { cap_m }
+            let q_basis = std.Vec.filled<f64>(m * n, 0.0)
+            let work = std.Vec.filled<f64>(n, 0.0)
+            let scaled = std.Vec.filled<f64>(n, 0.0)
+
+            // Seed initial Krylov vector orthogonal to trivial eigenvector `v0`
+            let spec_rng = bml.core.SplitMix64.new(rng.next_u64() ^ 0x517CC1B727220A95)
+            let m_actual: u64 = 0
+            {
+                let qm = q_basis.view_of_mut()
+                let wm = work.view_of_mut()
+                for i in 0..n {
+                    wm[i] = umap_randn(mut spec_rng)
                 }
-            }
-            let eig_opt: Option<bml.linalg.Eigen> = try {
-                let lap = bml.array.Array.from_vec_f64(n, n, move lap_data)?
-                .Some(bml.linalg.eigh(lap)?)
-            } catch {
-                bml.core.Error.NoConvergence { iterations: _ } => .None,
-                err => fail err,
-            }
-            match eig_opt {
-                .Some(eig) => {
-                    let ev = eig.vectors.to_f64_vec()
-                    let y = std.Vec.filled<f64>(n * d, 0.0)
-                    let ym = y.view_of_mut()
-                    let ok = true
-                    for c in 0..d {
-                        let col = c + 1
-                        let best_row: u64 = 0
-                        let best_abs: f64 = -1.0
+                let nrm0 = umap_orth_against(mut wm, v0.view_of(), qm, 0, n)
+                if nrm0 > 1e-12 {
+                    let inv0 = 1.0 / nrm0
+                    for i in 0..n {
+                        qm[i] = wm[i] * inv0
+                    }
+                    m_actual = 1
+                }
+                while m_actual < m {
+                    let prev_off = (m_actual - 1) * n
+                    umap_apply_shifted_norm_adj(
+                        indptr_s,
+                        indices_s,
+                        data_s,
+                        bridge_u.view_of(),
+                        bridge_v.view_of(),
+                        bridge_w,
+                        inv_sqrt_d.view_of(),
+                        n,
+                        qm[prev_off..(prev_off + n)],
+                        mut scaled.view_of_mut(),
+                        mut wm,
+                    )
+                    let nrm = umap_orth_against(mut wm, v0.view_of(), qm, m_actual, n)
+                    if nrm > 1e-11 {
+                        let inv_nrm = 1.0 / nrm
+                        let dst = m_actual * n
                         for i in 0..n {
-                            let val = ev[i * n + col] * inv_sqrt_d[i]
-                            if !val.is_finite() {
-                                ok = false
-                                break
-                            }
-                            ym[i * d + c] = val
-                            let mag = val.abs()
-                            if mag > best_abs {
-                                best_abs = mag
-                                best_row = i
-                            }
+                            qm[dst + i] = wm[i] * inv_nrm
                         }
-                        if !ok {
+                        m_actual += 1
+                    } else {
+                        // Invariant Krylov subspace hit: draw fresh orthogonal restart direction
+                        for i in 0..n {
+                            wm[i] = umap_randn(mut spec_rng)
+                        }
+                        let nrm_r = umap_orth_against(mut wm, v0.view_of(), qm, m_actual, n)
+                        if nrm_r <= 1e-11 {
                             break
                         }
-                        if ym[best_row * d + c] < 0.0 {
-                            for i in 0..n {
-                                ym[i * d + c] = -ym[i * d + c]
-                            }
+                        let inv_r = 1.0 / nrm_r
+                        let dst = m_actual * n
+                        for i in 0..n {
+                            qm[dst + i] = wm[i] * inv_r
                         }
+                        m_actual += 1
                     }
-                    if ok {
-                        let max_abs: f64 = 0.0
-                        for k in 0..(n * d) {
-                            let mag = ym[k].abs()
-                            if mag > max_abs {
-                                max_abs = mag
-                            }
-                        }
-                        if max_abs > 1e-12 {
-                            let scale = 10.0 / max_abs
-                            for k in 0..(n * d) {
-                                ym[k] = ym[k] * scale + umap_randn(mut rng) * 1e-3
-                            }
-                            return y
+                }
+            }
+
+            if m_actual >= d {
+                // Build tiny `m_actual x m_actual` Rayleigh quotient matrix `H = Q^T M Q`
+                let mq_basis = std.Vec.filled<f64>(m_actual * n, 0.0)
+                {
+                    let mqm = mq_basis.view_of_mut()
+                    let qs = q_basis.view_of()
+                    for a in 0..m_actual {
+                        let off = a * n
+                        umap_apply_shifted_norm_adj(
+                            indptr_s,
+                            indices_s,
+                            data_s,
+                            bridge_u.view_of(),
+                            bridge_v.view_of(),
+                            bridge_w,
+                            inv_sqrt_d.view_of(),
+                            n,
+                            qs[off..(off + n)],
+                            mut scaled.view_of_mut(),
+                            mut mqm[off..(off + n)],
+                        )
+                    }
+                }
+                let h_mat = std.Vec.filled<f64>(m_actual * m_actual, 0.0)
+                {
+                    let hm = h_mat.view_of_mut()
+                    let qs = q_basis.view_of()
+                    let mqs = mq_basis.view_of()
+                    for a in 0..m_actual {
+                        for b in a..m_actual {
+                            let val = bml.array.dot_f64_offset(qs, a * n, mqs, b * n, n)
+                            hm[a * m_actual + b] = val
+                            hm[b * m_actual + a] = val
                         }
                     }
                 }
-                .None => {}
+                let eig_opt: Option<bml.linalg.Eigen> = try {
+                    let h_arr = bml.array.Array.from_vec_f64(m_actual, m_actual, move h_mat)?
+                    .Some(bml.linalg.eigh(h_arr)?)
+                } catch {
+                    bml.core.Error.NoConvergence { iterations: _ } => .None,
+                    err => fail err,
+                }
+
+                match eig_opt {
+                    .Some(eig) => {
+                        let z_vecs = eig.vectors.to_f64_vec()
+                        // Top `p_sub` Ritz vectors (largest eigenvalues of M = columns `m_actual - 1 - c`)
+                        let p_sub = if m_actual < d + 4 { m_actual } else { d + 4 }
+                        let u_sub = std.Vec.filled<f64>(p_sub * n, 0.0)
+                        {
+                            let um = u_sub.view_of_mut()
+                            let qs = q_basis.view_of()
+                            for c in 0..p_sub {
+                                let col = m_actual - 1 - c
+                                let dst = c * n
+                                for b in 0..m_actual {
+                                    let z_bc = z_vecs[b * m_actual + col]
+                                    bml.array.axpy_f64_offset(mut um, dst, qs, b * n, z_bc, n)
+                                }
+                            }
+                        }
+
+                        // Stage 2: Block power-deflation + Rayleigh-Ritz refinement when `m_actual < n - 1`
+                        if m_actual < n - 1 {
+                            let mu_sub = std.Vec.filled<f64>(p_sub * n, 0.0)
+                            let next_u = std.Vec.filled<f64>(p_sub * n, 0.0)
+                            for _it in 0..35 {
+                                // Apply M^2 to each of the `p_sub` subspace vectors and re-orthonormalize
+                                {
+                                    let um = u_sub.view_of_mut()
+                                    let mum = mu_sub.view_of_mut()
+                                    let wm = work.view_of_mut()
+                                    for c in 0..p_sub {
+                                        let off = c * n
+                                        umap_apply_shifted_norm_adj(
+                                            indptr_s, indices_s, data_s,
+                                            bridge_u.view_of(), bridge_v.view_of(), bridge_w,
+                                            inv_sqrt_d.view_of(), n,
+                                            um[off..(off + n)], mut scaled.view_of_mut(), mut wm,
+                                        )
+                                        umap_apply_shifted_norm_adj(
+                                            indptr_s, indices_s, data_s,
+                                            bridge_u.view_of(), bridge_v.view_of(), bridge_w,
+                                            inv_sqrt_d.view_of(), n,
+                                            wm, mut scaled.view_of_mut(), mut mum[off..(off + n)],
+                                        )
+                                    }
+                                    for c in 0..p_sub {
+                                        let off = c * n
+                                        let _ = std.slice.copy_from<f64>(mut wm, mum[off..(off + n)])
+                                        let nrm = umap_orth_against(mut wm, v0.view_of(), um, c, n)
+                                        if nrm > 1e-12 {
+                                            let inv = 1.0 / nrm
+                                            for i in 0..n { um[off + i] = wm[i] * inv }
+                                        }
+                                    }
+                                    // Evaluate M * U for Rayleigh-Ritz and residual check
+                                    for c in 0..p_sub {
+                                        let off = c * n
+                                        umap_apply_shifted_norm_adj(
+                                            indptr_s, indices_s, data_s,
+                                            bridge_u.view_of(), bridge_v.view_of(), bridge_w,
+                                            inv_sqrt_d.view_of(), n,
+                                            um[off..(off + n)], mut scaled.view_of_mut(), mut mum[off..(off + n)],
+                                        )
+                                    }
+                                }
+                                let rr_mat = std.Vec.filled<f64>(p_sub * p_sub, 0.0)
+                                {
+                                    let rrm = rr_mat.view_of_mut()
+                                    let us = u_sub.view_of()
+                                    let mus = mu_sub.view_of()
+                                    for a in 0..p_sub {
+                                        for b in a..p_sub {
+                                            let val = bml.array.dot_f64_offset(us, a * n, mus, b * n, n)
+                                            rrm[a * p_sub + b] = val
+                                            rrm[b * p_sub + a] = val
+                                        }
+                                    }
+                                }
+                                let rr_opt: Option<bml.linalg.Eigen> = try {
+                                    let rr_arr = bml.array.Array.from_vec_f64(p_sub, p_sub, move rr_mat)?
+                                    .Some(bml.linalg.eigh(rr_arr)?)
+                                } catch {
+                                    bml.core.Error.NoConvergence { iterations: _ } => .None,
+                                    err => fail err,
+                                }
+                                match rr_opt {
+                                    .Some(rr_eig) => {
+                                        let rv = rr_eig.vectors.to_f64_vec()
+                                        let rvals = rr_eig.values.to_f64_vec()
+                                        {
+                                            let num = next_u.view_of_mut()
+                                            for idx in 0..(p_sub * n) { num[idx] = 0.0 }
+                                            let us = u_sub.view_of()
+                                            for c in 0..p_sub {
+                                                let col = p_sub - 1 - c
+                                                let dst = c * n
+                                                for b in 0..p_sub {
+                                                    let r_bc = rv[b * p_sub + col]
+                                                    bml.array.axpy_f64_offset(mut num, dst, us, b * n, r_bc, n)
+                                                }
+                                            }
+                                            let um = u_sub.view_of_mut()
+                                            let _ = std.slice.copy_from<f64>(mut um, num)
+                                        }
+                                        // Residual check on top `d` Ritz vectors
+                                        let max_res: f64 = 0.0
+                                        {
+                                            let us = u_sub.view_of()
+                                            let wm = work.view_of_mut()
+                                            for c in 0..d {
+                                                let off = c * n
+                                                let lam = rvals[p_sub - 1 - c]
+                                                umap_apply_shifted_norm_adj(
+                                                    indptr_s, indices_s, data_s,
+                                                    bridge_u.view_of(), bridge_v.view_of(), bridge_w,
+                                                    inv_sqrt_d.view_of(), n,
+                                                    us[off..(off + n)], mut scaled.view_of_mut(), mut wm,
+                                                )
+                                                let res2: f64 = 0.0
+                                                for i in 0..n {
+                                                    let df = wm[i] - lam * us[off + i]
+                                                    res2 += df * df
+                                                }
+                                                let res = res2.sqrt()
+                                                if res > max_res { max_res = res }
+                                            }
+                                        }
+                                        if max_res <= 1e-7 {
+                                            break
+                                        }
+                                    }
+                                    .None => break,
+                                }
+                            }
+                        }
+
+                        // Map normalized Laplacian eigenvectors `y_c = D^{-1/2} u_c` and fix signs
+                        let y = std.Vec.filled<f64>(n * d, 0.0)
+                        let ok = true
+                        {
+                            let ym = y.view_of_mut()
+                            let us = u_sub.view_of()
+                            for c in 0..d {
+                                let off = c * n
+                                let best_row: u64 = 0
+                                let best_abs: f64 = -1.0
+                                for i in 0..n {
+                                    let val = us[off + i] * inv_sqrt_d[i]
+                                    if !val.is_finite() {
+                                        ok = false
+                                        break
+                                    }
+                                    ym[i * d + c] = val
+                                    let mag = val.abs()
+                                    if mag > best_abs {
+                                        best_abs = mag
+                                        best_row = i
+                                    }
+                                }
+                                if !ok {
+                                    break
+                                }
+                                if ym[best_row * d + c] < 0.0 {
+                                    for i in 0..n {
+                                        ym[i * d + c] = -ym[i * d + c]
+                                    }
+                                }
+                            }
+                        }
+                        if ok {
+                            let max_abs: f64 = 0.0
+                            let ym = y.view_of_mut()
+                            for idx in 0..(n * d) {
+                                let mag = ym[idx].abs()
+                                if mag > max_abs {
+                                    max_abs = mag
+                                }
+                            }
+                            if max_abs > 1e-12 {
+                                let scale = 10.0 / max_abs
+                                for idx in 0..(n * d) {
+                                    ym[idx] = ym[idx] * scale + umap_randn(mut rng) * 1e-3
+                                }
+                                return y
+                            }
+                        }
+                    }
+                    .None => {}
+                }
             }
         }
     }
@@ -468,11 +874,11 @@ priv fn umap_spectral_init(w: [f64], n: u64, d: u64, mut rng: bml.core.SplitMix6
 }
 
 /// Epoch-scheduled attractive/repulsive cross-entropy SGD optimization on the
-/// embedding `y` (row-major `n x d`).
+/// embedding `y` (row-major `n x d`) directly over sparse CSR `w_csr`.
 @overflow(wrap)
 priv fn umap_optimize_layout(
     mut y: Vec<f64>,
-    w: [f64],
+    w_csr: bml.sci.Csr,
     n: u64,
     d: u64,
     a: f64,
@@ -482,18 +888,22 @@ priv fn umap_optimize_layout(
     negative_sample_rate: u64,
     mut rng: bml.core.SplitMix64,
 ) -> () fails { bml.core.Error } {
-    let heads: Vec<u64> = []
-    let tails: Vec<u64> = []
-    let weights: Vec<f64> = []
+    let indptr = w_csr.indptr()
+    let indices = w_csr.indices()
+    let data = w_csr.data()
+    let nnz = data.len()
+    let heads = std.Vec.with_capacity<u64>(nnz)
+    let tails = std.Vec.with_capacity<u64>(nnz)
+    let weights = std.Vec.with_capacity<f64>(nnz)
     let max_w: f64 = 0.0
 
     for i in 0..n {
-        let row = i * n
-        for j in 0..n {
+        for p_idx in indptr[i]..indptr[i + 1] {
+            let j = indices[p_idx]
             if i == j {
                 continue
             }
-            let wij = w[row + j]
+            let wij = data[p_idx]
             if wij > 0.0 {
                 heads.push(i)
                 tails.push(j)
@@ -566,11 +976,11 @@ priv fn umap_optimize_layout(
             while nnm[e] <= epoch_f + 1e-9 && neg_done < max_neg_per_fire {
                 nnm[e] += epochs_per_neg[e]
                 neg_done += 1
-                let k = rng.next_u64() % n
-                if k == i {
+                let k_neg = rng.next_u64() % n
+                if k_neg == i {
                     continue
                 }
-                let k_off = k * d
+                let k_off = k_neg * d
                 let d2_neg: f64 = 0.0
                 for c in 0..d {
                     let diff = ym[i_off + c] - ym[k_off + c]
@@ -601,7 +1011,6 @@ priv fn umap_optimize_layout(
 }
 
 /// Fit UMAP on design matrix `x` (shape `n x p`).
-@overflow(wrap)
 pub fn Umap.fit(model: Umap, x: bml.array.Array) -> FittedUmap fails { bml.core.Error } {
     validate_design_matrix(x)?
     let n = x.rows()
@@ -641,14 +1050,15 @@ pub fn Umap.fit(model: Umap, x: bml.array.Array) -> FittedUmap fails { bml.core.
         .None => fail bml.core.Error.InvalidFormat,
     }
 
-    let w_data = umap_build_fuzzy_graph(xv, n, p, model.n_neighbors)
+    let tree = ml_build_spatial_index_slices(xv, n, p)
+    let graph_weights = umap_build_fuzzy_csr(xv, tree, n, p, model.n_neighbors)?
     let (a, b) = umap_find_ab(model.min_dist, model.spread)
     let rng = bml.core.SplitMix64.new(model.seed)
-    let y = umap_spectral_init(w_data.view_of(), n, model.n_components, mut rng)?
+    let y = umap_spectral_init_sparse(graph_weights, n, model.n_components, mut rng)?
 
     umap_optimize_layout(
         mut y,
-        w_data.view_of(),
+        graph_weights,
         n,
         model.n_components,
         a,
@@ -660,7 +1070,6 @@ pub fn Umap.fit(model: Umap, x: bml.array.Array) -> FittedUmap fails { bml.core.
     )?
 
     let embedding = bml.array.Array.from_vec_f64(n, model.n_components, move y)?
-    let graph_weights = bml.array.Array.from_vec_f64(n, n, move w_data)?
 
     FittedUmap {
         embedding
@@ -672,6 +1081,7 @@ pub fn Umap.fit(model: Umap, x: bml.array.Array) -> FittedUmap fails { bml.core.
         n_neighbors: model.n_neighbors
         min_dist: model.min_dist
         seed: model.seed
+        tree
         learning_rate: model.learning_rate
         n_epochs: model.n_epochs
         negative_sample_rate: model.negative_sample_rate
@@ -689,10 +1099,16 @@ pub fn FittedUmap.embedding(f: FittedUmap) -> bml.array.Array {
     f.embedding.clone()
 }
 
+/// Number of nonzero symmetric edges in the fitted sparse `Csr` fuzzy simplicial graph.
+pub fn FittedUmap.graph_nnz(f: FittedUmap) -> u64 {
+    f.graph_weights.nnz()
+}
+
 /// Embed out-of-sample rows `x_new` (`m x p`) into the fitted UMAP space:
-/// each query initializes at the fuzzy-weighted barycenter of its `n_neighbors`
-/// training neighbors in embedding space and refines via attractive/repulsive
-/// cross-entropy SGD against the fixed training embedding.
+/// each query `q` uses the fitted spatial tree for k-NN lookup, initializes at
+/// the fuzzy-weighted barycenter of its `n_neighbors` training neighbors, and
+/// refines via attractive/repulsive cross-entropy SGD using an independent
+/// deterministic `SplitMix64` stream `seed ^ (q * 0x9E3779B97F4A7C15)`.
 @overflow(wrap)
 pub fn FittedUmap.transform(f: FittedUmap, x_new: bml.array.Array) -> bml.array.Array fails { bml.core.Error } {
     let n = f.train_data.rows()
@@ -707,11 +1123,6 @@ pub fn FittedUmap.transform(f: FittedUmap, x_new: bml.array.Array) -> bml.array.
         .Some(s) => s,
         .None => x_new_owned.view_of(),
     }
-    let train_owned = if f.train_data.dtype() == .F64 { [] } else { f.train_data.to_f64_vec() }
-    let tv = match f.train_data.as_f64_slice() {
-        .Some(s) => s,
-        .None => train_owned.view_of(),
-    }
     let emb_owned = if f.embedding.dtype() == .F64 { [] } else { f.embedding.to_f64_vec() }
     let ev = match f.embedding.as_f64_slice() {
         .Some(s) => s,
@@ -720,8 +1131,10 @@ pub fn FittedUmap.transform(f: FittedUmap, x_new: bml.array.Array) -> bml.array.
 
     let out = std.Vec.filled<f64>(m * d, 0.0)
     let om = out.view_of_mut()
+    let scratch = ml_spatial_scratch_new(k, p)
     let best_idx = std.Vec.with_capacity<u64>(k)
-    let best_dist = std.Vec.with_capacity<f64>(k)
+    let best_d2 = std.Vec.with_capacity<f64>(k)
+    let best_dist = std.Vec.filled<f64>(k, 0.0)
     let nb_weights = std.Vec.filled<f64>(k, 0.0)
     let eps_arr = std.Vec.filled<f64>(k, 0.0)
     let epn_arr = std.Vec.filled<f64>(k, 0.0)
@@ -741,10 +1154,16 @@ pub fn FittedUmap.transform(f: FittedUmap, x_new: bml.array.Array) -> bml.array.
     let max_neg_per_fire = f.negative_sample_rate * 2 + 1
 
     for q in 0..m {
-        umap_knn_row(tv, n, p, qv, q * p, 0, false, k, mut best_idx, mut best_dist)
+        ml_spatial_query_k(f.tree, qv, q * p, k, .None, mut scratch, mut best_idx, mut best_d2)
         let d_sum: f64 = 0.0
-        for t in 0..k {
-            d_sum += best_dist[t]
+        {
+            let bdm = best_dist.view_of_mut()
+            for t in 0..k {
+                let d2_t = best_d2[t]
+                let dt = if d2_t > 0.0 { d2_t.sqrt() } else { 0.0 }
+                bdm[t] = dt
+                d_sum += dt
+            }
         }
         let mean_d = d_sum / k.to_f64()
         let (rho, sigma) = umap_smooth_knn_row(best_dist.view_of(), mean_d)
@@ -762,7 +1181,6 @@ pub fn FittedUmap.transform(f: FittedUmap, x_new: bml.array.Array) -> bml.array.
             }
         }
 
-        // Fuzzy-weighted barycenter initialization in training embedding space.
         let q_off = q * d
         let inv_w = if w_sum > 1e-12 { 1.0 / w_sum } else { 1.0 / k.to_f64() }
         for c in 0..d {
@@ -775,7 +1193,6 @@ pub fn FittedUmap.transform(f: FittedUmap, x_new: bml.array.Array) -> bml.array.
             om[q_off + c] = acc * inv_w
         }
 
-        // Refine against fixed training embedding via cross-entropy SGD.
         let epsm = eps_arr.view_of_mut()
         let epnm = epn_arr.view_of_mut()
         let nsm = ns_arr.view_of_mut()
@@ -790,7 +1207,8 @@ pub fn FittedUmap.transform(f: FittedUmap, x_new: bml.array.Array) -> bml.array.
             nnm[t] = epn
         }
 
-        let q_rng = bml.core.SplitMix64.new(f.seed ^ 0xA5A5A5A55A5A5A5A)
+        // Independent deterministic RNG stream per query index `q`
+        let q_rng = bml.core.SplitMix64.new(f.seed ^ q.wrapping_mul(0x9E3779B97F4A7C15))
         for epoch in 0..t_epochs {
             let alpha = init_lr * (1.0 - epoch.to_f64() / t_epochs_f)
             let epoch_f = (epoch + 1).to_f64()

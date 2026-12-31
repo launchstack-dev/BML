@@ -356,7 +356,23 @@ priv fn rfe_fit_one(est: RfeEstimator, x: bml.array.Array, y: bml.array.Vector) 
         }
         .Logistic(lg) => {
             let f = lg.fit(x, y)?
-            let c = f.coefficients().to_f64_vec()
+            let raw = f.coefficients().to_f64_vec()
+            let p_sub = x.cols()
+            let c = if raw.len() == p_sub {
+                raw
+            } else {
+                let nc = raw.len() / p_sub
+                let norms = std.Vec.with_capacity<f64>(p_sub)
+                for j in 0..p_sub {
+                    let sq: f64 = 0.0
+                    for k_cls in 0..nc {
+                        let v = raw[k_cls * p_sub + j]
+                        sq += v * v
+                    }
+                    norms.push(sq.sqrt())
+                }
+                norms
+            }
             (c, .Logistic(f))
         }
     }

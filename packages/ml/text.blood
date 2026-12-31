@@ -9,7 +9,7 @@ namespace bml.ml
 
 /// Row norm applied by `TfidfTransformer`.
 @derive(Copy, Eq)
-pub enum TfidfNorm { L2, L1, None }
+pub enum TfidfNorm { L2, L1, Unnormalized }
 
 /// Bag-of-words count vectorizer configuration.
 pub struct CountVectorizer {

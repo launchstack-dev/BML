@@ -1,15 +1,23 @@
 namespace bml.ml
 
 /// Gaussian process regressor with isotropic RBF kernel
-/// `k(x, x') = exp(-||x - x'||^2 / (2 * length_scale^2))`
+/// `k(x, x') = signal_variance * exp(-||x - x'||^2 / (2 * length_scale^2))`
 /// and diagonal observation noise variance `alpha`.
-/// Fitted via Cholesky factorization `K + alpha * I = L * L^T` (Rasmussen &
-/// Williams 2006, Algorithm 2.1). `predict` returns `(mean, std)`.
+///
+/// Supports full target standardization `(y - y_mean) / y_std` when
+/// `normalize_y = true` (rescaling both predictive mean and posterior `std`)
+/// and optional log-marginal-likelihood (LML) hyperparameter optimization via
+/// L-BFGS-B over `(log_length_scale, log_sigma_f, log_noise)` when
+/// `optimize_hyperparams = true`.
 @derive(Copy)
 pub struct GaussianProcessRegressor {
     pub length_scale: f64 = 1.0
+    pub signal_variance: f64 = 1.0
     pub alpha: f64 = 1e-10
     pub normalize_y: bool = false
+    pub optimize_hyperparams: bool = false
+    pub n_restarts_optimizer: u64 = 0
+    pub seed: u64 = 0
 }
 
 /// Fitted Gaussian process regressor.
@@ -18,58 +26,65 @@ pub struct FittedGaussianProcessRegressor {
     priv chol_l: Vec<f64>
     priv dual_alpha: Vec<f64>
     priv y_mean: f64
+    priv y_std: f64
     priv length_scale: f64
+    priv signal_variance: f64
     priv alpha: f64
     priv log_marginal_likelihood_v: f64
     priv n_samples: u64
     priv n_features: u64
 }
 
-priv fn gp_rbf_train(x: bml.array.Array, i: u64, j: u64, p: u64, inv_2l2: f64) -> f64 fails { bml.core.Error } {
-    let dist2: f64 = 0.0
-    for col in 0..p {
-        let d = x.get(i, col)? - x.get(j, col)?
-        dist2 += d * d
-    }
-    (-dist2 * inv_2l2).exp()
-}
-
-priv fn gp_rbf_query(query: bml.array.Array, qi: u64, x_train: [f64], ti: u64, p: u64, inv_2l2: f64) -> f64 fails { bml.core.Error } {
-    let dist2: f64 = 0.0
-    let base = ti * p
-    for col in 0..p {
-        let d = query.get(qi, col)? - x_train[base + col]
-        dist2 += d * d
-    }
-    (-dist2 * inv_2l2).exp()
-}
-
+@overflow(wrap)
 priv fn gp_cholesky_factor(kmat: [f64], n: u64) -> Vec<f64> fails { bml.core.Error } {
-    let l: Vec<f64> = []
-    for _ in 0..(n * n) {
-        l.push(0.0)
-    }
+    let l = std.Vec.filled<f64>(n * n, 0.0)
+    let lm = l.view_of_mut()
     for i in 0..n {
         for j in 0..(i + 1) {
             let sum = kmat[i * n + j]
             for k in 0..j {
-                sum -= l[i * n + k] * l[j * n + k]
+                sum -= lm[i * n + k] * lm[j * n + k]
             }
             if i == j {
                 if !sum.is_finite() || sum <= 0.0 {
                     fail bml.core.Error.Singular { pivot: i }
                 }
-                l[i * n + i] = sum.sqrt()
+                lm[i * n + i] = sum.sqrt()
             } else {
-                l[i * n + j] = sum / l[j * n + j]
+                lm[i * n + j] = sum / lm[j * n + j]
             }
         }
     }
     l
 }
 
+@overflow(wrap)
+priv fn gp_try_cholesky_into(kmat: [f64], n: u64, mut lm: [f64]) -> bool {
+    for idx in 0..(n * n) {
+        lm[idx] = 0.0
+    }
+    for i in 0..n {
+        for j in 0..(i + 1) {
+            let sum = kmat[i * n + j]
+            for k in 0..j {
+                sum -= lm[i * n + k] * lm[j * n + k]
+            }
+            if i == j {
+                if !sum.is_finite() || sum <= 0.0 {
+                    return false
+                }
+                lm[i * n + i] = sum.sqrt()
+            } else {
+                lm[i * n + j] = sum / lm[j * n + j]
+            }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
 priv fn gp_forward_solve(l: [f64], rhs: [f64], n: u64) -> Vec<f64> {
-    let z: Vec<f64> = []
+    let z = std.Vec.with_capacity<f64>(n)
     for i in 0..n {
         let sum = rhs[i]
         for k in 0..i {
@@ -80,22 +95,231 @@ priv fn gp_forward_solve(l: [f64], rhs: [f64], n: u64) -> Vec<f64> {
     z
 }
 
+@overflow(wrap)
 priv fn gp_backward_solve(l: [f64], z: [f64], n: u64) -> Vec<f64> {
-    let out: Vec<f64> = []
-    for _ in 0..n {
-        out.push(0.0)
-    }
+    let out = std.Vec.filled<f64>(n, 0.0)
+    let om = out.view_of_mut()
     for rev in 0..n {
         let i = n - 1 - rev
         let sum = z[i]
         for k in (i + 1)..n {
-            sum -= l[k * n + i] * out[k]
+            sum -= l[k * n + i] * om[k]
         }
-        out[i] = sum / l[i * n + i]
+        om[i] = sum / l[i * n + i]
     }
     out
 }
 
+@overflow(wrap)
+priv fn gp_pairwise_sq_dists(x_flat: [f64], n: u64, p: u64) -> Vec<f64> {
+    let d2 = std.Vec.filled<f64>(n * n, 0.0)
+    let dm = d2.view_of_mut()
+    for i in 0..n {
+        let ioff = i * p
+        for j in (i + 1)..n {
+            let v = bml.array.sq_dist_f64_offset(x_flat, ioff, x_flat, j * p, p)
+            dm[i * n + j] = v
+            dm[j * n + i] = v
+        }
+    }
+    d2
+}
+
+/// Evaluate negative log marginal likelihood `-LML` and exact analytical gradient
+/// wrt `(log_length_scale, log_sigma_f, log_noise)` into `grad` (length 3).
+/// Returns `+INFINITY` if `K` is numerically non-SPD at the trial point.
+@overflow(wrap)
+priv fn gp_eval_nll_and_grad(
+    d2: [f64],
+    yc: [f64],
+    n: u64,
+    theta: [f64],
+    mut k_rbf: [f64],
+    mut k_tot: [f64],
+    mut chol_buf: [f64],
+    mut linv_buf: [f64],
+    mut grad: [f64],
+) -> f64 {
+    let log2pi: f64 = 1.8378770664093453
+    let l = theta[0].exp()
+    let sf2 = (2.0 * theta[1]).exp()
+    let noise = theta[2].exp()
+    if !l.is_finite() || l <= 0.0 || !sf2.is_finite() || sf2 <= 0.0 || !noise.is_finite() || noise < 0.0 {
+        grad[0] = 0.0
+        grad[1] = 0.0
+        grad[2] = 0.0
+        return std.f64.INFINITY
+    }
+    let inv_l2 = 1.0 / (l * l)
+    let inv_2l2 = 0.5 * inv_l2
+    for i in 0..n {
+        let row = i * n
+        k_rbf[row + i] = sf2
+        k_tot[row + i] = sf2 + noise
+        for j in (i + 1)..n {
+            let kv = sf2 * (-d2[row + j] * inv_2l2).exp()
+            k_rbf[row + j] = kv
+            k_rbf[j * n + i] = kv
+            k_tot[row + j] = kv
+            k_tot[j * n + i] = kv
+        }
+    }
+    if !gp_try_cholesky_into(k_tot, n, mut chol_buf) {
+        grad[0] = 0.0
+        grad[1] = 0.0
+        grad[2] = 0.0
+        return std.f64.INFINITY
+    }
+
+    let z = gp_forward_solve(chol_buf, yc, n)
+    let alpha_v = gp_backward_solve(chol_buf, z.view_of(), n)
+    let quad: f64 = 0.0
+    let log_det_half: f64 = 0.0
+    for i in 0..n {
+        quad += yc[i] * alpha_v[i]
+        log_det_half += chol_buf[i * n + i].ln()
+    }
+    let nll = 0.5 * quad + log_det_half + 0.5 * n.to_f64() * log2pi
+    if !nll.is_finite() {
+        grad[0] = 0.0
+        grad[1] = 0.0
+        grad[2] = 0.0
+        return std.f64.INFINITY
+    }
+
+    // Compute L^{-1} into lower triangle of `linv_buf` (`linv_buf[r * n + col]` for `r >= col`).
+    for idx in 0..(n * n) {
+        linv_buf[idx] = 0.0
+    }
+    for col in 0..n {
+        linv_buf[col * n + col] = 1.0 / chol_buf[col * n + col]
+        for r in (col + 1)..n {
+            let sum: f64 = 0.0
+            for k in col..r {
+                sum -= chol_buf[r * n + k] * linv_buf[k * n + col]
+            }
+            linv_buf[r * n + col] = sum / chol_buf[r * n + r]
+        }
+    }
+
+    // Accumulate d(-LML)/d(theta_m) = -0.5 * sum_{i,j} (alpha_i * alpha_j - K_inv_{ij}) * dK_{ij}/dtheta_m
+    let g_l: f64 = 0.0
+    let g_sf: f64 = 0.0
+    let g_noise: f64 = 0.0
+    for i in 0..n {
+        // Diagonal i == j
+        let kinv_ii: f64 = 0.0
+        for r in i..n {
+            let v = linv_buf[r * n + i]
+            kinv_ii += v * v
+        }
+        let w_ii = alpha_v[i] * alpha_v[i] - kinv_ii
+        // d2[i, i] == 0 so diagonal contributes 0 to g_l, 2 * sf2 to dK/d(ln sigma_f), noise to dK/d(ln noise)
+        g_sf -= w_ii * sf2
+        g_noise -= 0.5 * w_ii * noise
+
+        // Off-diagonal j > i (counted twice by symmetry)
+        let row = i * n
+        for j in (i + 1)..n {
+            let kinv_ij: f64 = 0.0
+            for r in j..n {
+                kinv_ij += linv_buf[r * n + i] * linv_buf[r * n + j]
+            }
+            let w_ij = alpha_v[i] * alpha_v[j] - kinv_ij
+            let kij = k_rbf[row + j]
+            let d2_ij = d2[row + j]
+            g_l -= w_ij * kij * (d2_ij * inv_l2)
+            g_sf -= 2.0 * w_ij * kij
+        }
+    }
+
+    grad[0] = g_l
+    grad[1] = g_sf
+    grad[2] = g_noise
+    nll
+}
+
+@overflow(wrap)
+priv fn gp_optimize_lml(
+    d2: [f64],
+    yc: [f64],
+    n: u64,
+    init_l: f64,
+    init_sf2: f64,
+    init_alpha: f64,
+    n_restarts: u64,
+    seed: u64,
+) -> (f64, f64, f64) {
+    let lo: Vec<f64> = [(-11.512925464970229), (-11.512925464970229), (-23.025850929940457)]
+    let hi: Vec<f64> = [11.512925464970229, 11.512925464970229, 4.605170185988092]
+    let has_lo: Vec<bool> = [true, true, true]
+    let has_hi: Vec<bool> = [true, true, true]
+
+    let k_rbf = std.Vec.filled<f64>(n * n, 0.0)
+    let k_tot = std.Vec.filled<f64>(n * n, 0.0)
+    let chol_buf = std.Vec.filled<f64>(n * n, 0.0)
+    let linv_buf = std.Vec.filled<f64>(n * n, 0.0)
+    let grad = std.Vec.filled<f64>(3, 0.0)
+
+    let safe_init_noise = if init_alpha > 1e-10 { init_alpha } else { 1e-10 }
+    let base_theta: Vec<f64> = [init_l.ln(), 0.5 * init_sf2.ln(), safe_init_noise.ln()]
+    let best_nll = gp_eval_nll_and_grad(
+        d2, yc, n, base_theta.view_of(),
+        mut k_rbf.view_of_mut(), mut k_tot.view_of_mut(),
+        mut chol_buf.view_of_mut(), mut linv_buf.view_of_mut(), mut grad.view_of_mut(),
+    )
+    let best_l = init_l
+    let best_sf2 = init_sf2
+    let best_noise = if best_nll.is_finite() { init_alpha } else { safe_init_noise }
+
+    let rng = bml.core.SplitMix64.new(seed ^ 0x6A09E667F3BCC908)
+    let total_starts = 1 + n_restarts
+    for s in 0..total_starts {
+        let start_noise = if init_alpha > 1e-5 { init_alpha } else { 1e-5 }
+        let x0: Vec<f64> = if s == 0 {
+            [init_l.ln(), 0.5 * init_sf2.ln(), start_noise.ln()]
+        } else {
+            [
+                (rng.next_f64() * 8.0) - 4.0,
+                (rng.next_f64() * 6.0) - 3.0,
+                (rng.next_f64() * 14.0) - 12.0,
+            ]
+        }
+        let opt = ml_lbfgsb_new_bounded(
+            x0.view_of(),
+            lo.view_of(),
+            hi.view_of(),
+            has_lo.view_of(),
+            has_hi.view_of(),
+            120,
+            1e-7,
+        )
+        loop {
+            let cur_x = ml_lbfgsb_x(opt).to_vec()
+            let nll = gp_eval_nll_and_grad(
+                d2, yc, n, cur_x.view_of(),
+                mut k_rbf.view_of_mut(), mut k_tot.view_of_mut(),
+                mut chol_buf.view_of_mut(), mut linv_buf.view_of_mut(), mut grad.view_of_mut(),
+            )
+            match ml_lbfgsb_tell_and_ask(mut opt, nll, grad.view_of()) {
+                .EvalNext => {}
+                .Converged => break,
+                .Stopped => break,
+            }
+        }
+        let cand_nll = ml_lbfgsb_best_f(opt)
+        if cand_nll.is_finite() && cand_nll < best_nll {
+            let bx = ml_lbfgsb_best_x(opt)
+            best_nll = cand_nll
+            best_l = bx[0].exp()
+            best_sf2 = (2.0 * bx[1]).exp()
+            best_noise = bx[2].exp()
+        }
+    }
+    (best_l, best_sf2, best_noise)
+}
+
+@overflow(wrap)
 pub fn GaussianProcessRegressor.fit(model: GaussianProcessRegressor, x: bml.array.Array, y: bml.array.Vector) -> FittedGaussianProcessRegressor fails { bml.core.Error } {
     if !model.length_scale.is_finite() || model.length_scale <= 0.0 {
         fail bml.core.Error.InvalidConfig { code: 51 }
@@ -103,35 +327,66 @@ pub fn GaussianProcessRegressor.fit(model: GaussianProcessRegressor, x: bml.arra
     if !model.alpha.is_finite() || model.alpha < 0.0 {
         fail bml.core.Error.InvalidConfig { code: 52 }
     }
+    if !model.signal_variance.is_finite() || model.signal_variance <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 53 }
+    }
     validate_targets(x, y)?
     let n = x.rows()
     let p = x.cols()
+    let x_flat = x.to_f64_vec()
+    let y_raw = y.to_f64_vec()
+
     let y_mean = if model.normalize_y { y.mean()? } else { 0.0 }
-    let yc: Vec<f64> = []
-    for i in 0..n {
-        yc.push(y.get(i)? - y_mean)
-    }
-    let x_flat: Vec<f64> = []
-    for i in 0..n {
-        for j in 0..p {
-            x_flat.push(x.get(i, j)?)
+    let y_std: f64 = if model.normalize_y {
+        let var_acc: f64 = 0.0
+        for i in 0..n {
+            let d = y_raw[i] - y_mean
+            var_acc += d * d
         }
+        let sd = (var_acc / n.to_f64()).sqrt()
+        if sd > 0.0 { sd } else { 1.0 }
+    } else {
+        1.0
     }
-    let inv_2l2 = 0.5 / (model.length_scale * model.length_scale)
-    let kmat: Vec<f64> = []
+    let inv_ystd = 1.0 / y_std
+    let yc = std.Vec.with_capacity<f64>(n)
     for i in 0..n {
-        for j in 0..n {
-            let kv = if i == j {
-                1.0 + model.alpha
-            } else {
-                gp_rbf_train(x, i, j, p, inv_2l2)?
+        yc.push((y_raw[i] - y_mean) * inv_ystd)
+    }
+
+    let d2 = gp_pairwise_sq_dists(x_flat.view_of(), n, p)
+    let (fit_l, fit_sf2, fit_alpha) = if model.optimize_hyperparams {
+        gp_optimize_lml(
+            d2.view_of(),
+            yc.view_of(),
+            n,
+            model.length_scale,
+            model.signal_variance,
+            model.alpha,
+            model.n_restarts_optimizer,
+            model.seed,
+        )
+    } else {
+        (model.length_scale, model.signal_variance, model.alpha)
+    }
+
+    let inv_2l2 = 0.5 / (fit_l * fit_l)
+    let kmat = std.Vec.filled<f64>(n * n, 0.0)
+    {
+        let km = kmat.view_of_mut()
+        for i in 0..n {
+            let row = i * n
+            km[row + i] = fit_sf2 + fit_alpha
+            for j in (i + 1)..n {
+                let kv = fit_sf2 * (-d2[row + j] * inv_2l2).exp()
+                km[row + j] = kv
+                km[j * n + i] = kv
             }
-            kmat.push(kv)
         }
     }
-    let chol_l = gp_cholesky_factor(kmat, n)?
-    let z = gp_forward_solve(chol_l, yc, n)
-    let dual_alpha = gp_backward_solve(chol_l, z, n)
+    let chol_l = gp_cholesky_factor(kmat.view_of(), n)?
+    let z = gp_forward_solve(chol_l.view_of(), yc.view_of(), n)
+    let dual_alpha = gp_backward_solve(chol_l.view_of(), z.view_of(), n)
 
     let quad: f64 = 0.0
     let log_det_half: f64 = 0.0
@@ -147,8 +402,10 @@ pub fn GaussianProcessRegressor.fit(model: GaussianProcessRegressor, x: bml.arra
         chol_l
         dual_alpha
         y_mean
-        length_scale: model.length_scale
-        alpha: model.alpha
+        y_std
+        length_scale: fit_l
+        signal_variance: fit_sf2
+        alpha: fit_alpha
         log_marginal_likelihood_v: lml
         n_samples: n
         n_features: p
@@ -156,33 +413,59 @@ pub fn GaussianProcessRegressor.fit(model: GaussianProcessRegressor, x: bml.arra
 }
 
 /// Predict posterior `(mean, std)` vectors at query points `x`.
+@overflow(wrap)
 pub fn FittedGaussianProcessRegressor.predict(f: FittedGaussianProcessRegressor, x: bml.array.Array) -> (bml.array.Vector, bml.array.Vector) fails { bml.core.Error } {
     s4_check_predict_x(x, f.n_features)?
     let m = x.rows()
     let n = f.n_samples
     let p = f.n_features
-    let inv_2l2 = 0.5 / (f.length_scale * f.length_scale)
-    let means: Vec<f64> = []
-    let stds: Vec<f64> = []
-    for q in 0..m {
-        let k_star: Vec<f64> = []
-        let mu = f.y_mean
-        for i in 0..n {
-            let kv = gp_rbf_query(x, q, f.x_train, i, p, inv_2l2)?
-            k_star.push(kv)
-            mu += kv * f.dual_alpha[i]
-        }
-        let v = gp_forward_solve(f.chol_l, k_star, n)
-        let v_norm2: f64 = 0.0
-        for i in 0..n {
-            v_norm2 += v[i] * v[i]
-        }
-        let var_raw = 1.0 - v_norm2
-        let var_clamped = if var_raw > 0.0 { var_raw } else { 0.0 }
-        means.push(mu)
-        stds.push(var_clamped.sqrt())
+    let x_owned = if x.dtype() == .F64 { [] } else { x.to_f64_vec() }
+    let qv = match x.as_f64_slice() {
+        .Some(s) => s,
+        .None => x_owned.view_of(),
     }
-    (bml.array.Vector.from_f64(means), bml.array.Vector.from_f64(stds))
+    let tv = f.x_train.view_of()
+    let ls = f.chol_l.view_of()
+    let da = f.dual_alpha.view_of()
+    let inv_2l2 = 0.5 / (f.length_scale * f.length_scale)
+    let sf2 = f.signal_variance
+
+    let means = std.Vec.with_capacity<f64>(m)
+    let stds = std.Vec.with_capacity<f64>(m)
+    let k_star = std.Vec.filled<f64>(n, 0.0)
+    let v_buf = std.Vec.filled<f64>(n, 0.0)
+
+    for q in 0..m {
+        let q_off = q * p
+        let mu_norm: f64 = 0.0
+        {
+            let ksm = k_star.view_of_mut()
+            for i in 0..n {
+                let dist2 = bml.array.sq_dist_f64_offset(qv, q_off, tv, i * p, p)
+                let kv = sf2 * (-dist2 * inv_2l2).exp()
+                ksm[i] = kv
+                mu_norm += kv * da[i]
+            }
+        }
+        let v_norm2: f64 = 0.0
+        {
+            let vm = v_buf.view_of_mut()
+            for i in 0..n {
+                let sum = k_star[i]
+                for k in 0..i {
+                    sum -= ls[i * n + k] * vm[k]
+                }
+                let vi = sum / ls[i * n + i]
+                vm[i] = vi
+                v_norm2 += vi * vi
+            }
+        }
+        let var_norm = sf2 - v_norm2
+        let var_clamped = if var_norm > 0.0 { var_norm } else { 0.0 }
+        means.push(f.y_mean + f.y_std * mu_norm)
+        stds.push(f.y_std * var_clamped.sqrt())
+    }
+    (bml.array.Vector.from_vec_f64(move means), bml.array.Vector.from_vec_f64(move stds))
 }
 
 /// Convenience accessor returning only the posterior predictive mean vector.
@@ -209,6 +492,22 @@ pub fn FittedGaussianProcessRegressor.length_scale(f: FittedGaussianProcessRegre
     f.length_scale
 }
 
+pub fn FittedGaussianProcessRegressor.signal_variance(f: FittedGaussianProcessRegressor) -> f64 {
+    f.signal_variance
+}
+
+pub fn FittedGaussianProcessRegressor.sigma_f(f: FittedGaussianProcessRegressor) -> f64 {
+    f.signal_variance.sqrt()
+}
+
 pub fn FittedGaussianProcessRegressor.alpha(f: FittedGaussianProcessRegressor) -> f64 {
     f.alpha
+}
+
+pub fn FittedGaussianProcessRegressor.y_mean(f: FittedGaussianProcessRegressor) -> f64 {
+    f.y_mean
+}
+
+pub fn FittedGaussianProcessRegressor.y_std(f: FittedGaussianProcessRegressor) -> f64 {
+    f.y_std
 }

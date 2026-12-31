@@ -257,3 +257,141 @@ test "neighbors: configuration and input validation" {
     }
     assert score_bad
 }
+
+@overflow(wrap)
+priv fn knn_test_brute_force_k(
+    train_s: [f64],
+    n: u64,
+    p: u64,
+    query_s: [f64],
+    q_off: u64,
+    k: u64,
+) -> (Vec<u64>, Vec<f64>) {
+    let pairs_idx = std.Vec.with_capacity<u64>(n)
+    let pairs_d2 = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        pairs_idx.push(i)
+        pairs_d2.push(bml.array.sq_dist_f64_offset(query_s, q_off, train_s, i * p, p))
+    }
+    let order = std.Vec.with_capacity<u64>(n)
+    for i in 0..n { order.push(i) }
+    order.sort_by { a, b =>
+        let da = pairs_d2[a]
+        let db = pairs_d2[b]
+        if da < db { .Less } else if da > db { .Greater } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    let out_i = std.Vec.with_capacity<u64>(k)
+    let out_d = std.Vec.with_capacity<f64>(k)
+    for t in 0..k {
+        let id = order[t]
+        out_i.push(pairs_idx[id])
+        out_d.push(pairs_d2[id])
+    }
+    (out_i, out_d)
+}
+
+test "neighbors: KDTree, BallTree, and max-heap match brute force bit-for-bit plus Weights.Distance" {
+    // 1. Non-trivial 220 x 6 point cloud with exact duplicates and ties: verify BOTH KDTree and BallTree
+    //    match brute-force k-NN indices and squared distances bit-for-bit across 60 queries!
+    let rng = bml.core.SplitMix64.new(20261230)
+    let n: u64 = 220
+    let p: u64 = 6
+    let m: u64 = 60
+    let train_v = std.Vec.with_capacity<f64>(n * p)
+    for i in 0..n {
+        if i >= 200 {
+            // Exact duplicate rows of earlier points to stress tie-breaking & degenerate leaves
+            let src = (i - 200) * p
+            for c in 0..p { train_v.push(train_v[src + c]) }
+        } else {
+            for _ in 0..p {
+                // Quantized grid values create frequent exact Euclidean distance ties
+                let g = ((rng.next_u64() % 21).to_f64() - 10.0) * 0.5
+                train_v.push(g)
+            }
+        }
+    }
+    let query_v = std.Vec.with_capacity<f64>(m * p)
+    for _ in 0..(m * p) {
+        query_v.push(((rng.next_u64() % 25).to_f64() - 12.0) * 0.5)
+    }
+
+    let kd_idx: SpatialIndex = .Kd(ml_kd_build(train_v.view_of(), n, p, 8))
+    let ball_idx: SpatialIndex = .Ball(ml_ball_build(train_v.view_of(), n, p, 8))
+    for k in [1u64, 5u64, 15u64] {
+        let sc_kd = ml_spatial_scratch_new(k, p)
+        let sc_bl = ml_spatial_scratch_new(k, p)
+        let kd_i: Vec<u64> = []
+        let kd_d: Vec<f64> = []
+        let bl_i: Vec<u64> = []
+        let bl_d: Vec<f64> = []
+        for q in 0..m {
+            let (bf_i, bf_d) = knn_test_brute_force_k(train_v.view_of(), n, p, query_v.view_of(), q * p, k)
+            ml_spatial_query_k(kd_idx, query_v.view_of(), q * p, k, .None, mut sc_kd, mut kd_i, mut kd_d)
+            ml_spatial_query_k(ball_idx, query_v.view_of(), q * p, k, .None, mut sc_bl, mut bl_i, mut bl_d)
+            assert kd_i == bf_i
+            assert bl_i == bf_i
+            for t in 0..k {
+                assert std.f64.to_bits(kd_d[t]) == std.f64.to_bits(bf_d[t])
+                assert std.f64.to_bits(bl_d[t]) == std.f64.to_bits(bf_d[t])
+            }
+        }
+    }
+
+    // 2. High-dimensional (p = 20 > 16 -> BallTree auto-selected) classifier & regressor
+    let p_hi: u64 = 20
+    let n_hi: u64 = 80
+    let x_hi_v = std.Vec.with_capacity<f64>(n_hi * p_hi)
+    let y_hi_cls = std.Vec.with_capacity<f64>(n_hi)
+    let y_hi_reg = std.Vec.with_capacity<f64>(n_hi)
+    for i in 0..n_hi {
+        let cls = (i % 3).to_f64()
+        y_hi_cls.push(cls)
+        y_hi_reg.push(cls * 10.0 + (i % 5).to_f64())
+        for c in 0..p_hi {
+            x_hi_v.push(cls * 4.0 + (rng.next_f64() - 0.5) + c.to_f64() * 0.01)
+        }
+    }
+    let x_hi = bml.array.Array.from_f64(n_hi, p_hi, x_hi_v)?
+    let clf_hi = (KNeighborsClassifier { k: 5, weights: .Distance }).fit(x_hi, bml.array.Vector.from_f64(y_hi_cls.clone()))?
+    assert clf_hi.weights() == .Distance
+    assert clf_hi.score(x_hi, bml.array.Vector.from_f64(y_hi_cls))? == 1.0
+
+    let reg_hi = (KNeighborsRegressor { k: 5, weights: .Distance }).fit(x_hi, bml.array.Vector.from_f64(y_hi_reg.clone()))?
+    assert reg_hi.weights() == .Distance
+    assert reg_hi.score(x_hi, bml.array.Vector.from_f64(y_hi_reg))? > 0.999999
+
+    // 3. Analytical Weights.Distance check (1 / d Euclidean inverse weighting & zero-distance exact hit)
+    // Points at x = [0.0, 3.0, 4.0], y_cls = [1.0, 0.0, 0.0], query at x = 1.0:
+    // distances are d0 = 1.0 (class 1, w=1.0), d1 = 2.0 (class 0, w=0.5), d2 = 3.0 (class 0, w=1/3).
+    // Uniform vote (k=3): class 0 has 2/3, class 1 has 1/3 -> predicts 0.0!
+    // Distance vote (k=3): class 1 has w=1.0, class 0 has w=0.5 + 1/3 = 5/6 < 1.0 -> predicts 1.0!
+    let x_w = bml.array.Array.from_f64(3, 1, [0.0, 3.0, 4.0])?
+    let y_w_cls = bml.array.Vector.from_f64([1.0, 0.0, 0.0])
+    let q_w = bml.array.Array.from_f64(2, 1, [1.0, 3.0])?
+    let clf_unif = (KNeighborsClassifier { k: 3, weights: .Uniform }).fit(x_w, y_w_cls)?
+    let clf_dist = (KNeighborsClassifier { k: 3, weights: .Distance }).fit(x_w, y_w_cls)?
+    assert clf_unif.predict(q_w)?.get(0)? == 0.0
+    assert clf_dist.predict(q_w)?.get(0)? == 1.0
+    let p_dist = clf_dist.predict_proba(q_w)?
+    let expected_p1 = 1.0 / (1.0 + 0.5 + (1.0 / 3.0))
+    assert (p_dist.get(0, 1)? - expected_p1).abs() < 1e-12
+    assert (p_dist.get(0, 0)? - (1.0 - expected_p1)).abs() < 1e-12
+    // Query 1 at x = 3.0 hits training index 1 with distance 0.0 -> exact probability [1.0, 0.0]
+    assert p_dist.get(1, 0)? == 1.0 && p_dist.get(1, 1)? == 0.0
+
+    let y_w_reg = bml.array.Vector.from_f64([100.0, 10.0, 40.0])
+    let reg_dist = (KNeighborsRegressor { k: 3, weights: .Distance }).fit(x_w, y_w_reg)?
+    let r_pred = reg_dist.predict(q_w)?
+    let exp_r0 = (1.0 * 100.0 + 0.5 * 10.0 + (1.0 / 3.0) * 40.0) / (1.0 + 0.5 + (1.0 / 3.0))
+    assert (r_pred.get(0)? - exp_r0).abs() < 1e-12
+    assert r_pred.get(1)? == 10.0
+
+    // BMW3 codec round-trip preserves Weights.Distance
+    let clf_rt = FittedKNeighborsClassifier.from_bytes(clf_dist.to_bytes())?
+    assert clf_rt.weights() == .Distance
+    assert std.f64.to_bits(clf_rt.predict_proba(q_w)?.get(0, 1)?) == std.f64.to_bits(p_dist.get(0, 1)?)
+    let reg_rt = FittedKNeighborsRegressor.from_bytes(reg_dist.to_bytes())?
+    assert reg_rt.weights() == .Distance
+    assert std.f64.to_bits(reg_rt.predict(q_w)?.get(0)?) == std.f64.to_bits(r_pred.get(0)?)
+}

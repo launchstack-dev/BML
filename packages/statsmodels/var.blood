@@ -11,11 +11,11 @@ namespace bml.statsmodels
 priv const VAR_LOG_2PI: f64 = 1.8378770664093453
 
 /// Deterministic trend specification for `Var`.
-/// Maps to statsmodels trend codes: `.None` ("n"), `.Constant` ("c"),
+/// Maps to statsmodels trend codes: `.NoTrend` ("n"), `.Constant` ("c"),
 /// `.ConstantTrend` ("ct"), `.ConstantTrendQuad` ("ctt").
 @derive(Copy, Eq, Show)
 pub enum VarTrend {
-    None
+    NoTrend
     Constant
     ConstantTrend
     ConstantTrendQuad
@@ -24,7 +24,7 @@ pub enum VarTrend {
 /// Number of deterministic columns prepended to each VAR equation.
 pub fn VarTrend.ntrend(trend: VarTrend) -> u64 {
     match trend {
-        .None => 0
+        .NoTrend => 0
         .Constant => 1
         .ConstantTrend => 2
         .ConstantTrendQuad => 3
@@ -33,7 +33,7 @@ pub fn VarTrend.ntrend(trend: VarTrend) -> u64 {
 
 priv fn var_push_det(mut out: Vec<f64>, trend: VarTrend, time_1based: f64) {
     match trend {
-        .None => {}
+        .NoTrend => {}
         .Constant => { out.push(1.0) }
         .ConstantTrend => {
             out.push(1.0)
@@ -406,8 +406,8 @@ priv fn var_argmin(v: [f64]) -> u64 {
 /// Select VAR lag order up to `maxlags` by AIC, BIC, HQIC, and FPE on the
 /// common effective sample starting at `maxlags`, matching
 /// `VAR.select_order(maxlags, trend)` (without user exogenous variables).
-/// Candidate orders are `0..=maxlags` when `trend != .None` and `1..=maxlags`
-/// when `trend == .None`.
+/// Candidate orders are `0..=maxlags` when `trend != .NoTrend` and `1..=maxlags`
+/// when `trend == .NoTrend`.
 pub fn Var.select_order(
     endog: bml.array.Array,
     maxlags: u64,
@@ -424,7 +424,7 @@ pub fn Var.select_order(
         fail bml.core.Error.InvalidShape { rows: t, cols: k + ntrend + 1 }
     }
     let max_estimable = (t - k - ntrend) / (1 + k)
-    let p_min: u64 = if trend == .None { 1 } else { 0 }
+    let p_min: u64 = if trend == .NoTrend { 1 } else { 0 }
     if maxlags < p_min || maxlags > max_estimable {
         fail bml.core.Error.InvalidConfig { code: ERR_BAD_ORDER }
     }

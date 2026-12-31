@@ -111,7 +111,7 @@ test "VAR(2) select_order, IRF, FEVD, and trend handling" {
     assert sel.selected_aic() <= 4
     assert sel.selected_bic() <= 4
     assert sel.selected_bic() >= 1
-    let sel_n = Var.select_order(endog, 4, .None)?
+    let sel_n = Var.select_order(endog, 4, .NoTrend)?
     assert sel_n.p_min() == 1
     assert sel_n.aic_scores().len() == 4
     assert sel_n.selected_aic() >= 1
@@ -192,7 +192,7 @@ test "VAR(2) select_order, IRF, FEVD, and trend handling" {
         gv.push(grow[i])
     }
     let scalar = bml.array.Array.from_f64(30, 1, gv)?
-    let exp_res = Var { lags: 1, trend: .None }.fit(scalar)?
+    let exp_res = Var { lags: 1, trend: .NoTrend }.fit(scalar)?
     assert !exp_res.is_stable()?
     assert exp_res.root_moduli().get(0)? > 1.0
 }

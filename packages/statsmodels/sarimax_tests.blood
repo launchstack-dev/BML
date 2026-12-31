@@ -220,3 +220,103 @@ test "KalmanFilter directly reproduces Sarimax ARMA(1,1) log-likelihood and fore
         assert (kfc.se().get(h)? - sfc.se().get(h)?).abs() < 1.0e-12
     }
 }
+
+
+test "Sarimax Hessian bse, pvalues, exogenous X support, and s=52 high-seasonality O(r) transition" {
+    let y = bml.array.Vector.from_f64([
+        0.52, 0.89, 1.14, 0.41, -0.35, -0.78, -0.22, 0.63, 0.91, 0.48,
+        -0.19, -0.64, -0.85, -0.31, 0.44, 1.02, 0.77, 0.15, -0.49, -0.72,
+        -0.14, 0.58, 0.84, 0.39, -0.26, -0.68, -0.41, 0.27, 0.79, 0.93,
+        0.34, -0.29, -0.74, -0.38, 0.21, 0.66,
+    ])
+
+    // 1. Verify ARMA(1,1) Hessian standard errors and pvalues against statsmodels 0.15.0 (cov_type='approx'):
+    // statsmodels bse: [0.1488938188, 0.1036730981, 0.0243228015]
+    let r1 = Sarimax { p: 1, d: 0, q: 1, include_constant: false }.fit(y)?
+    assert r1.bse().len() == 3 && r1.pvalues().len() == 3
+    assert (r1.bse().get(0)? - 0.14889381883160643).abs() < 2.0e-3
+    assert (r1.bse().get(1)? - 0.10367309808557135).abs() < 2.0e-3
+    assert (r1.bse().get(2)? - 0.024322801535932866).abs() < 1.0e-3
+    assert r1.pvalues().get(0)? > 1.0e-4 && r1.pvalues().get(0)? < 2.0e-3
+    assert r1.pvalues().get(1)? < 1.0e-10
+    let (ci_lo, ci_hi) = r1.conf_int(0.05)?
+    assert ci_lo.get(0)? < r1.params().get(0)? && r1.params().get(0)? < ci_hi.get(0)?
+
+    // 2. Exogenous X + constant trend parity against statsmodels 0.15.0:
+    // y_ex = y + 1.4 * sin(0.3*t) - 0.8 * (0.05*t) + 2.0
+    let yv = y.to_f64_vec()
+    let x_flat: Vec<f64> = []
+    let y_ex_v: Vec<f64> = []
+    for t in 0..36u64 {
+        let tf = t.to_f64()
+        let x0 = (0.3 * tf).sin()
+        let x1 = 0.05 * tf
+        x_flat.push(x0)
+        x_flat.push(x1)
+        y_ex_v.push(yv[t] + 1.4 * x0 - 0.8 * x1 + 2.0)
+    }
+    let x_mat = bml.array.Array.from_vec_f64(36, 2, move x_flat)?
+    let y_ex = bml.array.Vector.from_vec_f64(move y_ex_v)
+
+    let r_ex = Sarimax { p: 1, d: 0, q: 1, include_constant: true }.fit(y_ex, .Some(x_mat))?
+    assert r_ex.converged() && r_ex.k_exog() == 2 && r_ex.params().len() == 6
+    // statsmodels 0.15.0 params: [1.15299204, 1.31108889, -0.88634818, 0.49241757, 0.90614099, 0.09941068], llf = -10.89737766
+    assert (r_ex.intercept() - 1.1529920385937333).abs() < 2.0e-3
+    assert (r_ex.exog_params().get(0)? - 1.3110888887222878).abs() < 2.0e-3
+    assert (r_ex.exog_params().get(1)? - (-0.8863481793206822)).abs() < 2.0e-3
+    assert (r_ex.ar_params().get(0)? - 0.49241757114026635).abs() < 2.0e-3
+    assert (r_ex.ma_params().get(0)? - 0.9061409854506897).abs() < 2.0e-3
+    assert (r_ex.sigma2() - 0.09941067749554593).abs() < 5.0e-4
+    assert (r_ex.loglik() - (-10.89737765762871)).abs() < 1.0e-4
+    assert (r_ex.bse().get(0)? - 0.38434969801709673).abs() < 1.5e-2
+    assert (r_ex.bse().get(1)? - 0.25968662747109983).abs() < 1.0e-2
+
+    let xf_flat: Vec<f64> = []
+    for t in 36..40u64 {
+        let tf = t.to_f64()
+        xf_flat.push((0.3 * tf).sin())
+        xf_flat.push(0.05 * tf)
+    }
+    let x_fut = bml.array.Array.from_vec_f64(4, 2, move xf_flat)?
+    let fc_ex = r_ex.forecast(4, .Some(x_fut))?
+    assert (fc_ex.mean().get(0)? - 0.021748021340815882).abs() < 2.0e-3
+    assert (fc_ex.mean().get(1)? - (-0.3610781060422301)).abs() < 2.0e-3
+    assert (fc_ex.se().get(0)? - 0.31531644789478175).abs() < 2.0e-3
+    assert (fc_ex.se().get(3)? - 0.5936621495514846).abs() < 2.0e-3
+
+    // Missing exog_future on an exog-fitted model fails ERR_BAD_EXOG cleanly.
+    let bad_fc = try {
+        let _ = r_ex.forecast(4, .None)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_BAD_EXOG } => true,
+        err => fail err
+    }
+    assert bad_fc
+
+    // 3. High-seasonality s = 52 (state_dim r = 54) fits and forecasts rapidly via O(r) Chandrasekhar!
+    // Simulate stationary multiplicative seasonal AR: (1 - 0.35 B)(1 - 0.75 B^52) y_t = eps_t.
+    let n52: u64 = 208
+    let burn: u64 = 104
+    let tot52 = n52 + burn
+    let sim52 = std.Vec.filled<f64>(tot52, 0.0)
+    for t in 0..tot52 {
+        let eps = (((t * 17 + 11) % 31).to_f64() - 15.0) * 0.08
+        let v = eps
+        if t >= 1 { v += 0.35 * sim52[t - 1] }
+        if t >= 52 { v += 0.75 * sim52[t - 52] }
+        if t >= 53 { v -= 0.2625 * sim52[t - 53] }
+        sim52[t] = v
+    }
+    let y52_v = std.Vec.with_capacity<f64>(n52)
+    for t in burn..tot52 {
+        y52_v.push(sim52[t])
+    }
+    let y52 = bml.array.Vector.from_vec_f64(move y52_v)
+    let r52 = Sarimax { p: 1, d: 0, q: 0, sp: 1, sd: 0, sq: 0, s: 52, max_iter: 80, tol: 1.0e-7 }.fit(y52)?
+    assert r52.nobs() == 208
+    assert r52.seasonal_ar_params().get(0)? > 0.6
+    assert std.f64.is_finite(r52.bse().get(0)?) && std.f64.is_finite(r52.bse().get(1)?)
+    let fc52 = r52.forecast(8)?
+    assert fc52.mean().len() == 8 && std.f64.is_finite(fc52.se().get(7)?)
+}

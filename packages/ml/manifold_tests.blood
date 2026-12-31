@@ -286,4 +286,127 @@ test "TSNE validation errors" {
         err => fail err,
     }
     assert bad_inf
+
+    let bad_angle = try {
+        let _ = (TSNE { perplexity: 2.0, angle: 1.5 }).fit(x)?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: 66 } => true,
+        err => fail err,
+    }
+    assert bad_angle
+}
+
+test "TSNE q_mat proper renormalization, TsneInit.Pca vs Random, and Barnes-Hut quadtree O(N log N) for N >= 64" {
+    // 1. Direct renormalization check on extreme spread where off-diagonal Q hits 1e-12 clamp
+    let y_far: Vec<f64> = [
+        0.0, 0.0,
+        0.01, 0.0,
+        10000.0, 0.0,
+        0.0, 10000.0,
+        -10000.0, -10000.0,
+    ]
+    let p_dummy = std.Vec.filled<f64>(25, 0.05)
+    for i in 0..5 { p_dummy[i * 5 + i] = 0.0 }
+    let w_inv = std.Vec.filled<f64>(25, 0.0)
+    let q_mat = std.Vec.filled<f64>(25, 0.0)
+    let _ = tsne_compute_q_and_kl(y_far.view_of(), p_dummy.view_of(), 5, 2, mut w_inv.view_of_mut(), mut q_mat.view_of_mut())
+    let q_sum: f64 = 0.0
+    for i in 0..5 {
+        assert q_mat[i * 5 + i] == 0.0
+        for j in 0..5 {
+            if i != j {
+                assert q_mat[i * 5 + j] > 0.0
+                q_sum += q_mat[i * 5 + j]
+            }
+        }
+    }
+    assert (q_sum - 1.0).abs() < 1e-14
+
+    // 2. Barnes-Hut 2D quadtree (`N = 75 >= 64`, 3 clusters of 25 points in 5D, `init = .Pca`, `angle = 0.5`)
+    let rng = bml.core.SplitMix64.new(12345)
+    let n: u64 = 75
+    let p: u64 = 5
+    let xv = std.Vec.with_capacity<f64>(n * p)
+    for i in 0..n {
+        let c = i / 25
+        for dim in 0..p {
+            let center = if dim == c { 12.0 } else { 0.0 }
+            xv.push(center + (rng.next_f64() - 0.5) * 0.4)
+        }
+    }
+    let x_bh = bml.array.Array.from_f64(n, p, xv)?
+
+    let bh_early = (TSNE {
+        n_components: 2
+        perplexity: 10.0
+        learning_rate: 80.0
+        max_iter: 1
+        early_exaggeration: 4.0
+        early_exaggeration_iter: 1
+        init: .Pca
+        angle: 0.5
+        seed: 9
+    }).fit(x_bh)?
+    let bh_fit1 = (TSNE {
+        n_components: 2
+        perplexity: 10.0
+        learning_rate: 80.0
+        max_iter: 120
+        early_exaggeration: 4.0
+        early_exaggeration_iter: 30
+        init: .Pca
+        angle: 0.5
+        seed: 9
+    }).fit(x_bh)?
+    let bh_fit2 = (TSNE {
+        n_components: 2
+        perplexity: 10.0
+        learning_rate: 80.0
+        max_iter: 120
+        early_exaggeration: 4.0
+        early_exaggeration_iter: 30
+        init: .Pca
+        angle: 0.5
+        seed: 9
+    }).fit(x_bh)?
+    let bh_rand = (TSNE {
+        n_components: 2
+        perplexity: 10.0
+        learning_rate: 80.0
+        max_iter: 120
+        early_exaggeration: 4.0
+        early_exaggeration_iter: 30
+        init: .Random
+        angle: 0.5
+        seed: 9
+    }).fit(x_bh)?
+
+    assert bh_fit1.embedding.shape() == (75, 2)
+    assert bh_rand.embedding.shape() == (75, 2)
+    assert bh_fit1.kl_divergence.is_finite() && bh_fit1.kl_divergence >= 0.0
+    assert bh_fit1.kl_divergence < bh_early.kl_divergence
+    assert std.f64.to_bits(bh_fit1.kl_divergence) == std.f64.to_bits(bh_fit2.kl_divergence)
+
+    let intra_s: f64 = 0.0
+    let intra_cnt: u64 = 0
+    let inter_s: f64 = 0.0
+    let inter_cnt: u64 = 0
+    for i in 0..n {
+        let ci = i / 25
+        for j in (i + 1)..n {
+            let cj = j / 25
+            let dx = bh_fit1.embedding.get(i, 0)? - bh_fit1.embedding.get(j, 0)?
+            let dy = bh_fit1.embedding.get(i, 1)? - bh_fit1.embedding.get(j, 1)?
+            let d = (dx * dx + dy * dy).sqrt()
+            if ci == cj {
+                intra_s += d
+                intra_cnt += 1
+            } else {
+                inter_s += d
+                inter_cnt += 1
+            }
+        }
+    }
+    assert (inter_s / inter_cnt.to_f64()) > (intra_s / intra_cnt.to_f64()) * 4.0
 }

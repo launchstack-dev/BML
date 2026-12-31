@@ -232,63 +232,38 @@ pub fn ElasticNet.fit(model: ElasticNet, x: bml.array.Array, y: bml.array.Vector
 }
 
 @overflow(wrap)
-priv fn huber_owen_loss(
+priv fn huber_owen_loss_and_grad(
     xv: [f64],
     yv: [f64],
     n: u64,
     p: u64,
-    w: [f64],
-    b: f64,
-    sigma: f64,
-    eps: f64,
-    alpha: f64,
-) -> f64 {
-    let thr = eps * sigma
-    let inv_s = 1.0 / sigma
-    let eps2_s = eps * eps * sigma
-    let acc: f64 = n.to_f64() * sigma
-    for i in 0..n {
-        let r = yv[i] - (b + bml.array.dot_f64_offset(xv, i * p, w, 0, p))
-        let ar = r.abs()
-        if ar <= thr {
-            acc += r * r * inv_s
-        } else {
-            acc += 2.0 * eps * ar - eps2_s
-        }
-    }
-    acc + alpha * bml.array.dot_f64_offset(w, 0, w, 0, p)
-}
-
-@overflow(wrap)
-priv fn huber_owen_grad_hess(
-    xv: [f64],
-    yv: [f64],
-    n: u64,
-    p: u64,
-    w: [f64],
-    b: f64,
-    sigma: f64,
+    params: [f64],
     eps: f64,
     alpha: f64,
     fit_intercept: bool,
     mut g: [f64],
-    mut h: [f64],
-    mut v_buf: [f64],
 ) -> f64 {
     let m = if fit_intercept { p + 2 } else { p + 1 }
+    let s_idx = m - 1
+    let sigma = params[s_idx]
+    if !sigma.is_finite() || sigma <= 0.0 {
+        for k in 0..m { g[k] = 0.0 }
+        return std.f64.INFINITY
+    }
+    let b = if fit_intercept { params[p] } else { 0.0 }
+    let ws = params[0..p]
     for k in 0..m { g[k] = 0.0 }
-    for k in 0..(m * m) { h[k] = 0.0 }
+
     let thr = eps * sigma
     let inv_s = 1.0 / sigma
     let two_inv_s = 2.0 * inv_s
     let eps2 = eps * eps
     let eps2_s = eps2 * sigma
     let loss: f64 = n.to_f64() * sigma
-    let s_idx = m - 1
 
     for i in 0..n {
         let off = i * p
-        let r = yv[i] - (b + bml.array.dot_f64_offset(xv, off, w, 0, p))
+        let r = yv[i] - (b + bml.array.dot_f64_offset(xv, off, ws, 0, p))
         let ar = r.abs()
         if ar <= thr {
             loss += r * r * inv_s
@@ -297,18 +272,10 @@ priv fn huber_owen_grad_hess(
             if fit_intercept { g[p] += fac }
             let rs = r * inv_s
             g[s_idx] += 1.0 - rs * rs
-            for j in 0..p { v_buf[j] = xv[off + j] }
-            if fit_intercept { v_buf[p] = 1.0 }
-            v_buf[s_idx] = rs
-            for r_idx in 0..m {
-                let vr = two_inv_s * v_buf[r_idx]
-                if vr != 0.0 {
-                    bml.array.axpy_f64_offset(mut h, r_idx * m + r_idx, v_buf, r_idx, vr, m - r_idx)
-                }
-            }
         } else {
             loss += 2.0 * eps * ar - eps2_s
-            let sgn: f64 = if r > 0.0 { 1.0 } else if r < 0.0 { -1.0 } else { 0.0 }
+            // Match sklearn.linear_model._huber._huber_loss_and_gradient (`signed_outliers = 1; [r < 0] = -1`)
+            let sgn: f64 = if r < 0.0 { -1.0 } else { 1.0 }
             let fac = -2.0 * eps * sgn
             bml.array.axpy_f64_offset(mut g, 0, xv, off, fac, p)
             if fit_intercept { g[p] += fac }
@@ -316,20 +283,31 @@ priv fn huber_owen_grad_hess(
         }
     }
     for j in 0..p {
-        g[j] += 2.0 * alpha * w[j]
-        h[j * m + j] += 2.0 * alpha
+        g[j] += 2.0 * alpha * ws[j]
     }
-    for r_idx in 0..m {
-        for c_idx in (r_idx + 1)..m {
-            h[c_idx * m + r_idx] = h[r_idx * m + c_idx]
-        }
+    loss + alpha * bml.array.dot_f64_offset(ws, 0, ws, 0, p)
+}
+
+/// Default `HuberRegressor` configuration matching `sklearn.linear_model.HuberRegressor()`
+/// (`alpha = 0.0001`, `delta = 1.35`, `fit_intercept = true`, `max_iter = 100`,
+/// `tol = 1e-5`, `fit_scale = true`).
+pub fn HuberRegressor.sklearn_default() -> HuberRegressor {
+    HuberRegressor {
+        alpha: 0.0001
+        delta: 1.35
+        fit_intercept: true
+        max_iter: 100
+        tol: 1e-5
+        fit_scale: true
     }
-    loss + alpha * bml.array.dot_f64_offset(w, 0, w, 0, p)
 }
 
 /// Fit joint `(w, intercept, sigma)` Huber regression minimizing Owen's (2007)
-/// convex objective `n * sigma + sum_i sigma * H_eps((y_i - x_i^T w - b) / sigma) + alpha * ||w||^2`,
-/// matching `sklearn.linear_model.HuberRegressor`.
+/// convex scale-invariant objective
+/// `n * sigma + sum_i sigma * H_delta((y_i - x_i^T w - b) / sigma) + alpha * ||w||_2^2`
+/// via box-constrained L-BFGS-B (`sigma >= f64::EPSILON`), avoiding singular
+/// `(p + 2) x (p + 2)` outlier-tail Hessians and matching
+/// `sklearn.linear_model.HuberRegressor`.
 @overflow(wrap)
 pub fn HuberRegressor.fit_mad(model: HuberRegressor, x: bml.array.Array, y: bml.array.Vector) -> FittedHuber fails { bml.core.Error } {
     if !model.alpha.is_finite() || model.alpha < 0.0 {
@@ -358,127 +336,69 @@ pub fn HuberRegressor.fit_mad(model: HuberRegressor, x: bml.array.Array, y: bml.
         .None => y_owned.view_of(),
     }
 
-    let w = std.Vec.filled<f64>(p, 0.0)
-    let b: f64 = if model.fit_intercept { bml.sci.median(y)? } else { 0.0 }
+    let b0: f64 = if model.fit_intercept { bml.sci.median(y)? } else { 0.0 }
     let abs_dev = std.Vec.with_capacity<f64>(n)
     for i in 0..n {
-        abs_dev.push((yv[i] - b).abs())
+        abs_dev.push((yv[i] - b0).abs())
     }
     let mad = bml.sci.median(bml.array.Vector.from_vec_f64(move abs_dev))?
-    let sigma: f64 = if mad > 1e-12 { mad } else { 1.0 }
+    let sigma0: f64 = if mad > 1e-6 { mad } else { 1.0 }
 
     let m = if model.fit_intercept { p + 2 } else { p + 1 }
     let s_idx = m - 1
-    let g = std.Vec.filled<f64>(m, 0.0)
-    let h = std.Vec.filled<f64>(m * m, 0.0)
-    let h_damped = std.Vec.filled<f64>(m * m, 0.0)
-    let neg_g = std.Vec.filled<f64>(m, 0.0)
-    let v_buf = std.Vec.filled<f64>(m, 0.0)
-    let nw = std.Vec.filled<f64>(p, 0.0)
-    let iters_run: u64 = 0
-    let eps = model.delta
-    let sigma_min: f64 = 1e-12
+    let x0 = std.Vec.filled<f64>(m, 0.0)
+    if model.fit_intercept {
+        x0[p] = b0
+    }
+    x0[s_idx] = sigma0
 
-    for iter in 0..model.max_iter {
-        iters_run = iter + 1
-        let loss = huber_owen_grad_hess(
-            xv, yv, n, p, w.view_of(), b, sigma, eps, model.alpha, model.fit_intercept,
-            mut g.view_of_mut(), mut h.view_of_mut(), mut v_buf.view_of_mut()
+    let sigma_min: f64 = 2.220446049250313e-16
+    let lo = std.Vec.filled<f64>(m, 0.0)
+    let hi = std.Vec.filled<f64>(m, 0.0)
+    let has_lo = std.Vec.filled<bool>(m, false)
+    let has_hi = std.Vec.filled<bool>(m, false)
+    lo[s_idx] = sigma_min
+    has_lo[s_idx] = true
+
+    // Allow sufficient quasi-Newton sub-steps inside max_iter budget so L-BFGS-B
+    // reaches full machine precision even from heavy-outlier initializations.
+    let lbfgs_budget = if model.max_iter < 50 { model.max_iter * 4 } else { model.max_iter * 2 }
+    let opt = ml_lbfgsb_new_bounded(
+        x0.view_of(),
+        lo.view_of(),
+        hi.view_of(),
+        has_lo.view_of(),
+        has_hi.view_of(),
+        lbfgs_budget,
+        model.tol,
+    )
+    let grad = std.Vec.filled<f64>(m, 0.0)
+    loop {
+        let cur = ml_lbfgsb_x(opt).to_vec()
+        let loss = huber_owen_loss_and_grad(
+            xv,
+            yv,
+            n,
+            p,
+            cur.view_of(),
+            model.delta,
+            model.alpha,
+            model.fit_intercept,
+            mut grad.view_of_mut(),
         )
-        let max_g: f64 = 0.0
-        for k in 0..m {
-            let ag = g[k].abs()
-            if ag > max_g { max_g = ag }
-        }
-        if max_g <= model.tol {
-            break
-        }
-        let ngm = neg_g.view_of_mut()
-        for k in 0..m { ngm[k] = -g[k] }
-
-        // Damped Newton step via Cholesky on H + lam * I.
-        let step = std.Vec.filled<f64>(m, 0.0)
-        let solved = false
-        let lam: f64 = 1e-12
-        for _attempt in 0..14 {
-            let hdm = h_damped.view_of_mut()
-            for k in 0..(m * m) { hdm[k] = h[k] }
-            for k in 0..m { hdm[k * m + k] += lam }
-            let maybe_step: Option<Vec<f64>> = try {
-                let sol = solve_cholesky(h_damped.view_of(), neg_g.view_of(), m, 0.0)?
-                .Some(sol)
-            } catch {
-                bml.core.Error.Singular { pivot: _ } => .None,
-                err => fail err,
-            }
-            match maybe_step {
-                .Some(sol) => {
-                    step = move sol
-                    solved = true
-                    break
-                }
-                .None => {
-                    lam *= 10.0
-                }
-            }
-        }
-        if !solved {
-            let sm = step.view_of_mut()
-            for k in 0..m { sm[k] = -g[k] }
-        }
-        let g_dot_d = bml.array.dot_f64_offset(g.view_of(), 0, step.view_of(), 0, m)
-        if g_dot_d >= 0.0 {
-            let sm = step.view_of_mut()
-            for k in 0..m { sm[k] = -g[k] }
-            g_dot_d = bml.array.dot_f64_offset(g.view_of(), 0, step.view_of(), 0, m)
-        }
-        if g_dot_d >= 0.0 {
-            break
-        }
-
-        // Backtracking Armijo line search while keeping sigma > sigma_min.
-        let t: f64 = 1.0
-        let ds = step[s_idx]
-        while sigma + t * ds <= sigma_min && t > 1e-15 {
-            t *= 0.5
-        }
-        let accepted = for _ls in 0..45 {
-            let ns = sigma + t * ds
-            if ns > sigma_min {
-                let nwm = nw.view_of_mut()
-                for j in 0..p { nwm[j] = w[j] + t * step[j] }
-                let nb = if model.fit_intercept { b + t * step[p] } else { 0.0 }
-                let nloss = huber_owen_loss(xv, yv, n, p, nw.view_of(), nb, ns, eps, model.alpha)
-                if nloss.is_finite() && nloss <= loss + 1e-4 * t * g_dot_d {
-                    let wm = w.view_of_mut()
-                    for j in 0..p { wm[j] = nw[j] }
-                    b = nb
-                    sigma = ns
-                    break true
-                }
-            }
-            t *= 0.5
-        } else {
-            false
-        }
-        if !accepted {
-            break
-        }
-        let max_step: f64 = 0.0
-        let max_param: f64 = sigma
-        if b.abs() > max_param { max_param = b.abs() }
-        for j in 0..p {
-            let aw = w[j].abs()
-            if aw > max_param { max_param = aw }
-        }
-        for k in 0..m {
-            let st = (t * step[k]).abs()
-            if st > max_step { max_step = st }
-        }
-        if max_step <= model.tol * (1.0 + max_param) {
-            break
+        match ml_lbfgsb_tell_and_ask(mut opt, loss, grad.view_of()) {
+            .EvalNext => {}
+            .Converged => break,
+            .Stopped => break,
         }
     }
+
+    let best = ml_lbfgsb_best_x(opt)
+    let w = best[0..p].to_vec()
+    let b = if model.fit_intercept { best[p] } else { 0.0 }
+    let sigma = best[s_idx]
+    let raw_iters = ml_lbfgsb_iters(opt)
+    let iters_run = if raw_iters == 0 { 1u64 } else if raw_iters > model.max_iter { model.max_iter } else { raw_iters }
 
     FittedHuber {
         linear: FittedLinear {
@@ -489,6 +409,12 @@ pub fn HuberRegressor.fit_mad(model: HuberRegressor, x: bml.array.Array, y: bml.
         scale_v: sigma
         n_iter_v: iters_run
     }
+}
+
+/// Explicit `scikit-learn 1.10.0`-parity joint `(w, intercept, sigma)` Huber fit
+/// via L-BFGS-B over Owen's scale-invariant loss with `alpha * ||w||_2^2` penalty.
+pub fn HuberRegressor.fit_sklearn_parity(model: HuberRegressor, x: bml.array.Array, y: bml.array.Vector) -> FittedHuber fails { bml.core.Error } {
+    model.fit_mad(x, y)?
 }
 
 pub fn FittedHuber.coefficients(f: FittedHuber) -> bml.array.Vector {

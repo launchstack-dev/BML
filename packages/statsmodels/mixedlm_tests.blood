@@ -276,3 +276,43 @@ test "MixedLm input validation returns typed bml.core.Error" {
     } catch { bml.core.Error.DimensionMismatch { lhs: 2, rhs: 1 } => true, err => fail err }
     assert bad_pred
 }
+
+
+test "MixedLm O(N) hash grouping scales to 500 clusters and stabilized high-SNR REML" {
+    // 500 clusters x 4 observations = 2,000 rows with shuffled non-contiguous group IDs
+    // and high random-intercept SNR (sigma_u = 50.0, sigma_e = 0.05 -> D = 1,000,000 -> L = 1,000 > 128!).
+    let n_g: u64 = 500
+    let m_per: u64 = 4
+    let n = n_g * m_per
+    let x_vals = std.Vec.with_capacity<f64>(n)
+    let y_vals = std.Vec.with_capacity<f64>(n)
+    let g_vals = std.Vec.with_capacity<f64>(n)
+
+    for idx in 0..n {
+        // Interleave group IDs deterministically using coprime stride
+        let perm = (idx * 37 + 11) % n
+        let g = perm / m_per
+        let t = (perm % m_per).to_f64() - 1.5
+        let u_g = ((g * 17) % 101).to_f64() - 50.0
+        let eps = if (perm % 2) == 0 { 0.04 } else { -0.04 }
+        let gid_label = (10000 - g * 7).to_f64()
+        x_vals.push(t)
+        y_vals.push(3.0 + 1.75 * t + u_g + eps)
+        g_vals.push(gid_label)
+    }
+
+    let x = bml.array.Array.from_vec_f64(n, 1, move x_vals)?
+    let y = bml.array.Vector.from_vec_f64(move y_vals)
+    let groups = bml.array.Vector.from_vec_f64(move g_vals)
+
+    let res = MixedLm { add_intercept: true, reml: true }.fit(x, y, groups)?
+    assert res.converged()
+    assert res.nobs() == 2000 && res.n_groups() == 500
+    assert (res.fe_params().get(1)? - 1.75).abs() < 0.05
+    assert res.cov_re().get(0, 0)? > 500.0
+    assert res.scale() > 0.0 && res.scale() < 0.01
+    // Verify group_ids are strictly ascending
+    for g in 1..500u64 {
+        assert res.group_ids().get(g)? > res.group_ids().get(g - 1)?
+    }
+}
