@@ -112,13 +112,23 @@ pub fn describe(v: bml.array.Vector, ddof: u64) -> Description fails { bml.core.
 pub fn covariance(x: bml.array.Vector, y: bml.array.Vector, ddof: u64) -> f64 fails { bml.core.Error } {
     if x.len() != y.len() { fail bml.core.Error.DimensionMismatch { lhs: x.len(), rhs: y.len() } }
     if x.len() <= ddof { fail bml.core.Error.EmptyInput }
+    let n = x.len()
     let mx = x.mean()?
     let my = y.mean()?
     let acc: f64 = 0.0
-    for i in 0..x.len() {
-        acc += ((x.get(i)?) - mx) * ((y.get(i)?) - my)
+    let rx: f64 = 0.0
+    let ry: f64 = 0.0
+    for i in 0..n {
+        let dx = (x.get(i)?) - mx
+        let dy = (y.get(i)?) - my
+        rx += dx
+        ry += dy
+        acc += dx * dy
     }
-    acc / (x.len() - ddof).to_f64()
+    if std.f64.is_finite(acc) {
+        acc -= (rx / n.to_f64()) * ry
+    }
+    acc / (n - ddof).to_f64()
 }
 
 /// Pearson correlation coefficient. Returns NaN when either input has zero variance.
@@ -128,7 +138,8 @@ pub fn correlation(x: bml.array.Vector, y: bml.array.Vector) -> f64 fails { bml.
     let cov = covariance(x, y, 0)?
     let denom = (vx * vy).sqrt()
     if denom == 0.0 { return std.f64.NAN }
-    cov / denom
+    let r = cov / denom
+    if r > 1.0 { 1.0 } else if r < -1.0 { -1.0 } else { r }
 }
 
 /// Column-wise z-score: (x - mean) / std with population std; zero-variance columns map to 0.
@@ -171,4 +182,7 @@ test "describe, covariance and correlation" {
     let flat = bml.array.Vector.from_f64([3.0, 3.0, 3.0])
     assert zscore(flat)?.sum() == 0.0
     assert std.f64.is_nan(correlation(flat, x)?)
+    let hi = bml.array.Vector.from_f64([1e16, 1e16 + 2.0])
+    assert covariance(hi, hi, 0)? == 1.0
+    assert correlation(hi, hi)? == 1.0
 }
