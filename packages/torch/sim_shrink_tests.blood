@@ -1,0 +1,379 @@
+namespace bml.torch
+
+// Switchblade-style pure-Blood ASCII-opcode stateful invariant simulator and
+// delta-debugging `sim_shrink` counterexample minimizer for `bml.torch.Session`.
+//
+// Opcode alphabet (single-byte ASCII):
+//   'P' (80): create 2x2 trainable parameter leaf (`Session.param`)
+//   'L' (76): create 2x2 non-parameter leaf (`Session.leaf`)
+//   'A' (65): elementwise `add` of top two 2x2 tensors
+//   'M' (77): `matmul` of top two 2x2 tensors
+//   'R' (82): `relu` of top 2x2 tensor
+//   'N' (78): scoped `no_grad` transient DAG verifying zero tape leak
+//   'Z' (90): `zero_grad` verifying all tracked parameter grads == 0.0
+//   'C' (67): `compact_tape` verifying param IDs, shapes, and values survive
+//   'B' (66): `sum_all` + `backward` verifying exact forward & gradient parity
+//             against an isolated clean-slate replay of the active epoch DAG
+
+@derive(Copy, Eq)
+priv enum TorchSimDagOp {
+    Param(u64)
+    Leaf(u64)
+    Add(u64, u64)
+    Matmul(u64, u64)
+    Relu(u64)
+}
+
+priv fn torch_sim_matrix_vals(seed_idx: u64) -> Vec<f64> {
+    let out = std.Vec.with_capacity<f64>(4)
+    for k in 0..4u64 {
+        let raw = ((seed_idx * 7u64 + k * 5u64 + 3u64) % 11u64).to_f64() - 5.0
+        // Odd eighths avoid 0.0 ReLU boundary kinks.
+        let val = (2.0 * raw + 1.0) / 8.0
+        out.push(val)
+    }
+    out
+}
+
+priv fn torch_sim_add_2x2(a: [f64], b: [f64]) -> Vec<f64> {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]]
+}
+
+priv fn torch_sim_matmul_2x2(a: [f64], b: [f64]) -> Vec<f64> {
+    [
+        a[0] * b[0] + a[1] * b[2],
+        a[0] * b[1] + a[1] * b[3],
+        a[2] * b[0] + a[3] * b[2],
+        a[2] * b[1] + a[3] * b[3],
+    ]
+}
+
+priv fn torch_sim_relu_2x2(a: [f64]) -> Vec<f64> {
+    [
+        if a[0] > 0.0 { a[0] } else { 0.0 },
+        if a[1] > 0.0 { a[1] } else { 0.0 },
+        if a[2] > 0.0 { a[2] } else { 0.0 },
+        if a[3] > 0.0 { a[3] } else { 0.0 },
+    ]
+}
+
+priv fn torch_sim_close_vec(actual: [f64], expected: [f64], tol: f64) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..actual.len() {
+        if !actual[i].is_finite() || (actual[i] - expected[i]).abs() > tol {
+            return false
+        }
+    }
+    true
+}
+
+/// Replay only the active post-compaction DAG on a brand-new `Session` to
+/// compute ground-truth isolated single-backward parameter gradients.
+priv fn torch_sim_clean_epoch_grads(
+    param_vals: Vec<Vec<f64>>,
+    dag_ops: [TorchSimDagOp],
+    leaf_seeds: [u64],
+    top_dag_idx: u64,
+) -> Vec<Vec<f64>> fails { bml.core.Error } {
+    let clean = Session.new()
+    let clean_pids = std.Vec.with_capacity<u64>(param_vals.len())
+    for pv in param_vals {
+        let pid = clean.param(bml.array.Array.from_f64(2, 2, pv.clone())?)?
+        clean_pids.push(pid)
+    }
+    let dag_nodes = std.Vec.with_capacity<u64>(dag_ops.len())
+    for i in 0..dag_ops.len() {
+        let nid = match dag_ops[i] {
+            .Param(p_ord) => clean_pids[p_ord],
+            .Leaf(l_idx) => clean.leaf(bml.array.Array.from_f64(2, 2, torch_sim_matrix_vals(leaf_seeds[l_idx]))?)?,
+            .Add(ia, ib) => add(mut clean, dag_nodes[ia], dag_nodes[ib])?,
+            .Matmul(ia, ib) => matmul(mut clean, dag_nodes[ia], dag_nodes[ib])?,
+            .Relu(ia) => relu(mut clean, dag_nodes[ia])?,
+        }
+        dag_nodes.push(nid)
+    }
+    let loss_id = sum_all(mut clean, dag_nodes[top_dag_idx])?
+    clean.backward(loss_id)?
+    let grads = std.Vec.with_capacity<Vec<f64>>(clean_pids.len())
+    for pid in clean_pids {
+        grads.push(clean.grad_vec(pid)?)
+    }
+    grads
+}
+
+/// Execute an ASCII-opcode trace against `bml.torch.Session`, checking
+/// forward shadow values, `no_grad` watermark conservation, `compact_tape`
+/// parameter preservation, and isolated backward gradient equivalence.
+/// When `plant_fault` is true, omits `zero_grad` before a repeat backward so
+/// `sim_shrink` can falsify and shrink the counterexample trace.
+priv fn torch_sim_run_inner(trace: [u8], plant_fault: bool) -> bool fails { bml.core.Error } {
+    let s = Session.new()
+    let param_ids: Vec<u64> = []
+    let param_vals: Vec<Vec<f64>> = []
+    let live_ids: Vec<u64> = []
+    let shadow_stack: Vec<Vec<f64>> = []
+    let dag_ops: Vec<TorchSimDagOp> = []
+    let leaf_seeds: Vec<u64> = []
+    let has_dirty_grad = false
+
+    for step in 0..trace.len() {
+        let op = trace[step]
+        if op == 80u8 {
+            // 'P': push parameter (cap at 4 params so traces exercise deep reuse)
+            if param_ids.len() < 4u64 {
+                let vals = torch_sim_matrix_vals(step + 1u64)
+                let pid = s.param(bml.array.Array.from_f64(2, 2, vals.clone())?)?
+                let p_ord = param_ids.len()
+                param_ids.push(pid)
+                param_vals.push(vals.clone())
+                live_ids.push(pid)
+                shadow_stack.push(vals)
+                dag_ops.push(.Param(p_ord))
+                if s.parameters() != param_ids {
+                    return false
+                }
+            }
+        } else if op == 76u8 {
+            // 'L': push non-parameter leaf
+            let seed_val = step + 101u64
+            let vals = torch_sim_matrix_vals(seed_val)
+            let lid = s.leaf(bml.array.Array.from_f64(2, 2, vals.clone())?)?
+            let l_ord = leaf_seeds.len()
+            leaf_seeds.push(seed_val)
+            live_ids.push(lid)
+            shadow_stack.push(vals)
+            dag_ops.push(.Leaf(l_ord))
+        } else if op == 65u8 {
+            // 'A': add top two tensors
+            let n = live_ids.len()
+            if n >= 2u64 {
+                let ia = n - 2u64
+                let ib = n - 1u64
+                let cid = add(mut s, live_ids[ia], live_ids[ib])?
+                let c_sh = torch_sim_add_2x2(shadow_stack[ia].view_of(), shadow_stack[ib].view_of())
+                if !torch_sim_close_vec(s.tensor_vec(cid)?.view_of(), c_sh.view_of(), 1.0e-12) {
+                    return false
+                }
+                live_ids.push(cid)
+                shadow_stack.push(c_sh)
+                dag_ops.push(.Add(ia, ib))
+            }
+        } else if op == 77u8 {
+            // 'M': matmul top two tensors
+            let n = live_ids.len()
+            if n >= 2u64 {
+                let ia = n - 2u64
+                let ib = n - 1u64
+                let cid = matmul(mut s, live_ids[ia], live_ids[ib])?
+                let c_sh = torch_sim_matmul_2x2(shadow_stack[ia].view_of(), shadow_stack[ib].view_of())
+                if !torch_sim_close_vec(s.tensor_vec(cid)?.view_of(), c_sh.view_of(), 1.0e-12) {
+                    return false
+                }
+                live_ids.push(cid)
+                shadow_stack.push(c_sh)
+                dag_ops.push(.Matmul(ia, ib))
+            }
+        } else if op == 82u8 {
+            // 'R': relu top tensor
+            let n = live_ids.len()
+            if n >= 1u64 {
+                let ia = n - 1u64
+                let cid = relu(mut s, live_ids[ia])?
+                let c_sh = torch_sim_relu_2x2(shadow_stack[ia].view_of())
+                if !torch_sim_close_vec(s.tensor_vec(cid)?.view_of(), c_sh.view_of(), 1.0e-12) {
+                    return false
+                }
+                live_ids.push(cid)
+                shadow_stack.push(c_sh)
+                dag_ops.push(.Relu(ia))
+            }
+        } else if op == 78u8 {
+            // 'N': scoped no_grad transient work must leave tape watermark unchanged
+            if !live_ids.is_empty() {
+                let top = live_ids[live_ids.len() - 1u64]
+                let top_sh = shadow_stack[shadow_stack.len() - 1u64].clone()
+                let mark = s.node_count()
+                let scope = s.enter_no_grad_scoped()
+                if s.is_grad_enabled() {
+                    s.exit_no_grad_scoped(scope)
+                    return false
+                }
+                let tmp1 = add(mut s, top, top)?
+                let tmp2 = relu(mut s, tmp1)?
+                let dbl = torch_sim_relu_2x2(torch_sim_add_2x2(top_sh.view_of(), top_sh.view_of()).view_of())
+                let ok_tmp = torch_sim_close_vec(s.tensor_vec(tmp2)?.view_of(), dbl.view_of(), 1.0e-12)
+                s.exit_no_grad_scoped(scope)
+                if !ok_tmp || !s.is_grad_enabled() || s.node_count() != mark {
+                    return false
+                }
+            }
+        } else if op == 90u8 {
+            // 'Z': zero_grad
+            s.zero_grad()
+            has_dirty_grad = false
+            for pid in param_ids {
+                let gv = s.grad_vec(pid)?
+                for v in gv {
+                    if v != 0.0 {
+                        return false
+                    }
+                }
+            }
+        } else if op == 67u8 {
+            // 'C': compact_tape preserves parameter IDs and values while dropping transients
+            s.compact_tape()
+            if s.parameters() != param_ids {
+                return false
+            }
+            if param_ids.is_empty() {
+                if s.node_count() != 0u64 {
+                    return false
+                }
+            } else {
+                let max_pid = param_ids[param_ids.len() - 1u64]
+                if s.node_count() != max_pid + 1u64 {
+                    return false
+                }
+            }
+            live_ids.clear()
+            shadow_stack.clear()
+            dag_ops.clear()
+            leaf_seeds.clear()
+            for p_ord in 0..param_ids.len() {
+                let pid = param_ids[p_ord]
+                if !torch_sim_close_vec(s.tensor_vec(pid)?.view_of(), param_vals[p_ord].view_of(), 0.0) {
+                    return false
+                }
+                live_ids.push(pid)
+                shadow_stack.push(param_vals[p_ord].clone())
+                dag_ops.push(.Param(p_ord))
+            }
+        } else if op == 66u8 {
+            // 'B': sum_all + backward + exact gradient equivalence check
+            if !live_ids.is_empty() && !param_ids.is_empty() {
+                if !(plant_fault && has_dirty_grad) {
+                    s.zero_grad()
+                }
+                let top_idx = live_ids.len() - 1u64
+                let loss_id = sum_all(mut s, live_ids[top_idx])?
+                let sh_top = shadow_stack[top_idx].view_of()
+                let want_sum = sh_top[0] + sh_top[1] + sh_top[2] + sh_top[3]
+                let got_sum = s.tensor(loss_id)?.get(0, 0)?
+                if (got_sum - want_sum).abs() > 1.0e-11 {
+                    return false
+                }
+                s.backward(loss_id)?
+                has_dirty_grad = true
+                let clean_grads = torch_sim_clean_epoch_grads(
+                    param_vals,
+                    dag_ops.view_of(),
+                    leaf_seeds.view_of(),
+                    top_idx,
+                )?
+                for p_ord in 0..param_ids.len() {
+                    let got_g = s.grad_vec(param_ids[p_ord])?
+                    if !torch_sim_close_vec(got_g.view_of(), clean_grads[p_ord].view_of(), 1.0e-10) {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Pure-Blood delta-debugging (`ddmin`) ASCII-opcode trace shrinker: reduces
+/// any failing trace to a 1-minimal counterexample where removing any single
+/// opcode causes the invariant check to pass.
+priv fn sim_shrink_torch(failing_trace: [u8], plant_fault: bool) -> Vec<u8> fails { bml.core.Error } {
+    let cur = std.Vec.with_capacity<u8>(failing_trace.len())
+    for b in failing_trace {
+        cur.push(b)
+    }
+    let chunk = cur.len() / 2u64
+    while chunk >= 1u64 {
+        let start: u64 = 0u64
+        let reduced = false
+        while start < cur.len() {
+            let end = if start + chunk < cur.len() { start + chunk } else { cur.len() }
+            if cur.len() > end - start {
+                let cand = std.Vec.with_capacity<u8>(cur.len() - (end - start))
+                for i in 0..start {
+                    cand.push(cur[i])
+                }
+                for i in end..cur.len() {
+                    cand.push(cur[i])
+                }
+                if !torch_sim_run_inner(cand.view_of(), plant_fault)? {
+                    cur = move cand
+                    reduced = true
+                } else {
+                    start += chunk
+                }
+            } else {
+                break
+            }
+        }
+        if reduced {
+            let half = cur.len() / 2u64
+            chunk = if half < chunk { half } else { chunk }
+        } else {
+            if chunk == 1u64 {
+                break
+            }
+            chunk /= 2u64
+        }
+    }
+    cur
+}
+
+test "switchblade-style ASCII-opcode stateful simulation invariants on bml.torch.Session" {
+    let curated: Vec<str> = [
+        "PLAMRBNZCBAMRB",
+        "PPLAMNRCBMARZCB",
+        "PNLPRAMBCNZPLMB",
+        "PBCBPBCZPLAMRNCB",
+    ]
+    for tr in curated {
+        assert torch_sim_run_inner(std.bytes.of_str(tr), false)?
+    }
+
+    let alphabet = std.bytes.of_str("PLAMRNZCB")
+    let rng = bml.core.SplitMix64.new(0x26_53_49_4Du64)
+    for _ in 0..64u64 {
+        let trace = std.Vec.with_capacity<u8>(40)
+        trace.push(80u8) // seed at least one 'P' early so backward executes deeply
+        for _ in 1..40u64 {
+            let idx = rng.next_u64() % alphabet.len()
+            trace.push(alphabet[idx])
+        }
+        assert torch_sim_run_inner(trace.view_of(), false)?
+    }
+}
+
+test "sim_shrink minimizes planted bml.torch.Session fault to 1-minimal ASCII trace" {
+    let noisy = std.bytes.of_str("LNPCZLARNPMCRZBLANCPRMBZLNPCAMRBZCT")
+    // Unmutated Session passes the entire 35-opcode trace.
+    assert torch_sim_run_inner(noisy, false)?
+    // Planted fault (missing zero_grad before repeat backward) is caught.
+    assert !torch_sim_run_inner(noisy, true)?
+
+    let minimal = sim_shrink_torch(noisy, true)?
+    assert !torch_sim_run_inner(minimal.view_of(), true)?
+    // Must shrink 35 opcodes down to at most 4 ASCII opcodes (exact "PBB" = 3 bytes).
+    assert minimal.len() == 3u64
+    assert minimal[0] == 80u8 && minimal[1] == 66u8 && minimal[2] == 66u8
+
+    // Prove strict 1-minimality: deleting any single opcode makes the failure disappear.
+    for drop_idx in 0..minimal.len() {
+        let sub = std.Vec.with_capacity<u8>(minimal.len() - 1u64)
+        for i in 0..minimal.len() {
+            if i != drop_idx {
+                sub.push(minimal[i])
+            }
+        }
+        assert torch_sim_run_inner(sub.view_of(), true)?
+    }
+}

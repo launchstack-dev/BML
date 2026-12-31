@@ -1,0 +1,1752 @@
+/// N-D shape support and full GPU + CPU-fallback forward/backward ops on
+/// `bml.gpu.Autograd`: `conv1d`, `conv2d`, `batch_norm2d_train`,
+/// `batch_norm2d_train_running`, `batch_norm2d_infer`, `max_pool2d`,
+/// `embedding`, counter-based Philox `dropout`, and tiled `sdpa`.
+namespace bml.gpu
+
+// ---------------------------------------------------------------------------
+// Shape & dimension validation helpers
+// ---------------------------------------------------------------------------
+
+priv fn nd_conv_out_dim(in_dim: u64, k: u64, stride: u64, pad: u64, dilation: u64) -> u64 fails { bml.core.Error } {
+    if in_dim == 0u64 || k == 0u64 || stride == 0u64 || dilation == 0u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let eff_k = (k - 1u64) * dilation + 1u64
+    let padded = in_dim + 2u64 * pad
+    if padded < eff_k {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    (padded - eff_k) / stride + 1u64
+}
+
+priv fn nd_shape_4d(ag: Autograd, id: u64) -> (u64, u64, u64, u64) fails { bml.core.Error } {
+    ensure_valid_node(ag, id)?
+    let d = ag.nodes[id].shape.dims.view_of()
+    if d.len() != 4u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    (d[0], d[1], d[2], d[3])
+}
+
+priv fn nd_shape_3d(ag: Autograd, id: u64) -> (u64, u64, u64) fails { bml.core.Error } {
+    ensure_valid_node(ag, id)?
+    let d = ag.nodes[id].shape.dims.view_of()
+    if d.len() != 3u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    (d[0], d[1], d[2])
+}
+
+priv fn nd_parse_sdpa_dims(
+    q_sh: bml.torch.TensorShape,
+    k_sh: bml.torch.TensorShape,
+    v_sh: bml.torch.TensorShape,
+) -> (u64, u64, u64, u64, u64, bml.torch.TensorShape) fails { bml.core.Error } {
+    let qd = q_sh.dims.view_of()
+    let kd = k_sh.dims.view_of()
+    let vd = v_sh.dims.view_of()
+    let r = qd.len()
+    if r != kd.len() || r != vd.len() || (r != 2u64 && r != 3u64 && r != 4u64) {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    if r == 2u64 {
+        let (sq, dk) = (qd[0], qd[1])
+        let (sk, dk2) = (kd[0], kd[1])
+        let (sk2, dv) = (vd[0], vd[1])
+        if dk != dk2 || sk != sk2 {
+            fail bml.core.Error.DimensionMismatch { lhs: dk, rhs: dk2 }
+        }
+        (1u64, sq, sk, dk, dv, bml.torch.TensorShape.d2(sq, dv)?)
+    } else if r == 3u64 {
+        let (b, sq, dk) = (qd[0], qd[1], qd[2])
+        if kd[0] != b || vd[0] != b || kd[2] != dk || kd[1] != vd[1] {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+        }
+        (b, sq, kd[1], dk, vd[2], bml.torch.TensorShape.d3(b, sq, vd[2])?)
+    } else {
+        let (b, h, sq, dk) = (qd[0], qd[1], qd[2], qd[3])
+        if kd[0] != b || kd[1] != h || vd[0] != b || vd[1] != h || kd[3] != dk || kd[2] != vd[2] {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+        }
+        (b * h, sq, kd[2], dk, vd[3], bml.torch.TensorShape.d4(b, h, sq, vd[3])?)
+    }
+}
+
+priv fn validate_f32_slice(xs: [f32]) -> () fails { bml.core.Error } {
+    for i in 0..xs.len() {
+        if !xs[i].is_finite() {
+            fail bml.core.Error.NonFinite { index: i }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// N-D Leaf, Param, Indices, Shape, Reshape, and Flatten APIs
+// ---------------------------------------------------------------------------
+
+/// Return the N-D `bml.torch.TensorShape` metadata of node `id`.
+pub fn Autograd.shape(ag: Autograd, id: u64) -> bml.torch.TensorShape fails { bml.core.Error } {
+    ensure_valid_node(ag, id)?
+    ag.nodes[id].shape.clone()
+}
+
+/// Register a trainable N-D parameter leaf (`F32` resident on GPU when CUDA is active).
+pub fn Autograd.param_nd(
+    mut ag: Autograd,
+    shape: bml.torch.TensorShape,
+    values: [f32],
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    let n = shape.numel()
+    if values.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: values.len() }
+    }
+    validate_f32_slice(values)?
+    let (rows, cols) = shape.as_2d_storage()
+    let arr = bml.array.Array.from_f32(rows, cols, values)?
+    if ag.use_cuda {
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_upload(mut s, arr)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, rows, cols, shape, true, .Leaf, slot, .None, .None)
+    } else {
+        push_cpu_node_nd(mut ag, shape, true, .Leaf, move arr, .None, .None, .None)
+    }
+}
+
+/// Register a 4D `(N, C, H, W)` or `(C_out, C_in_g, kH, kW)` trainable parameter leaf.
+pub fn Autograd.param_4d(
+    mut ag: Autograd,
+    d0: u64,
+    d1: u64,
+    d2: u64,
+    d3: u64,
+    values: [f32],
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ag.param_nd(bml.torch.TensorShape.d4(d0, d1, d2, d3)?, values)?
+}
+
+/// Register a 3D `(D0, D1, D2)` trainable parameter leaf (e.g., Conv1d weight `(C_out, C_in_g, K)`).
+pub fn Autograd.param_3d(
+    mut ag: Autograd,
+    d0: u64,
+    d1: u64,
+    d2: u64,
+    values: [f32],
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ag.param_nd(bml.torch.TensorShape.d3(d0, d1, d2)?, values)?
+}
+
+/// Register a non-parameter N-D input leaf (`F32` resident on GPU when CUDA is active).
+pub fn Autograd.input_nd(
+    mut ag: Autograd,
+    shape: bml.torch.TensorShape,
+    values: [f32],
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    let n = shape.numel()
+    if values.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: values.len() }
+    }
+    validate_f32_slice(values)?
+    let (rows, cols) = shape.as_2d_storage()
+    let arr = bml.array.Array.from_f32(rows, cols, values)?
+    if ag.use_cuda {
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_upload(mut s, arr)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, rows, cols, shape, false, .Leaf, slot, .None, .None)
+    } else {
+        push_cpu_node_nd(mut ag, shape, false, .Leaf, move arr, .None, .None, .None)
+    }
+}
+
+/// Register a 4D `(N, C, H, W)` non-parameter input leaf.
+pub fn Autograd.input_4d(
+    mut ag: Autograd,
+    n: u64,
+    c: u64,
+    h: u64,
+    w: u64,
+    values: [f32],
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ag.input_nd(bml.torch.TensorShape.d4(n, c, h, w)?, values)?
+}
+
+/// Register a 3D `(B, T, D)` non-parameter input leaf.
+pub fn Autograd.input_3d(
+    mut ag: Autograd,
+    b: u64,
+    t: u64,
+    d: u64,
+    values: [f32],
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ag.input_nd(bml.torch.TensorShape.d3(b, t, d)?, values)?
+}
+
+/// Register a 1D device-resident `u32` token index leaf for `Autograd.embedding`.
+pub fn Autograd.indices(mut ag: Autograd, ids: [u64]) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    if ids.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    let u32s = std.Vec.with_capacity<u32>(ids.len())
+    for v in ids {
+        if v > 0xFFFF_FFFFu64 {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+        }
+        u32s.push(v.to_u32())
+    }
+    let sh = bml.torch.TensorShape.d1(ids.len())?
+    if ag.use_cuda {
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_upload_u32(mut s, u32s)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, 1u64, ids.len(), sh, false, .Indices, slot, .None, .None)
+    } else {
+        let dummy = bml.array.Array.zeros(.F32, 1u64, ids.len())?
+        push_cpu_node_nd(mut ag, sh, false, .Indices, move dummy, .Some(move u32s), .None, .None)
+    }
+}
+
+/// Register a 2D `(B, T)` device-resident `u32` token index leaf for batched `Autograd.embedding`.
+pub fn Autograd.indices_2d(
+    mut ag: Autograd,
+    batch: u64,
+    seq_len: u64,
+    ids: [u64],
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    if batch == 0u64 || seq_len == 0u64 || ids.len() != batch * seq_len {
+        fail bml.core.Error.InvalidShape { rows: batch, cols: seq_len }
+    }
+    let u32s = std.Vec.with_capacity<u32>(ids.len())
+    for v in ids {
+        if v > 0xFFFF_FFFFu64 {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+        }
+        u32s.push(v.to_u32())
+    }
+    let sh = bml.torch.TensorShape.d2(batch, seq_len)?
+    if ag.use_cuda {
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_upload_u32(mut s, u32s)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, 1u64, ids.len(), sh, false, .Indices, slot, .None, .None)
+    } else {
+        let dummy = bml.array.Array.zeros(.F32, 1u64, ids.len())?
+        push_cpu_node_nd(mut ag, sh, false, .Indices, move dummy, .Some(move u32s), .None, .None)
+    }
+}
+
+/// Reshape node `x_id` to `new_shape` (0 PCIe DtoD copy on CUDA).
+pub fn Autograd.reshape(
+    mut ag: Autograd,
+    x_id: u64,
+    new_shape: bml.torch.TensorShape,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_valid_node(ag, x_id)?
+    let cur_n = ag.nodes[x_id].shape.numel()
+    let new_n = new_shape.numel()
+    if cur_n != new_n {
+        fail bml.core.Error.DimensionMismatch { lhs: cur_n, rhs: new_n }
+    }
+    let (nr, nc) = new_shape.as_2d_storage()
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            let xm = managed_meta(s, rx)?
+            let out = managed_new_f32(mut s, nr, nc)?
+            let om = managed_meta(s, out)?
+            let cpy_res: Result<(), bml.core.Error> = try {
+                CudaDriver.copy_dtod_async(om.dev_buf, xm.dev_buf, xm.nbytes, s.stream)?
+                record_pending_use(mut s, xm.resource)?
+                record_pending_use(mut s, om.resource)?
+                Result.Ok(())
+            } catch {
+                e => Result.Err(e),
+            }
+            match cpy_res {
+                .Ok(_) => Result.Ok(out),
+                .Err(e) => { free_managed(mut s, out); Result.Err(e) }
+            }
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, nr, nc, new_shape, false, .Reshape(x_id), slot, .None, .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let out = bml.array.Array.from_vec_f32(nr, nc, move xv)?
+        push_cpu_node_nd(mut ag, new_shape, false, .Reshape(x_id), move out, .None, .None, .None)
+    }
+}
+
+/// Flatten `(N, d1, d2, ...)` into 2D `(N, d1 * d2 * ...)` (0 PCIe on CUDA).
+pub fn Autograd.flatten(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_valid_node(ag, x_id)?
+    let d = ag.nodes[x_id].shape.dims.view_of()
+    let n = d[0]
+    let rest = ag.nodes[x_id].shape.numel() / n
+    ag.reshape(x_id, bml.torch.TensorShape.d2(n, rest)?)?
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Blood F32 CPU Fallback Implementations for All N-D Ops
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn cpu_conv2d_fwd_f32(
+    x: [f32],
+    w: [f32],
+    bias_opt: Option<Vec<f32>>,
+    n_batch: u64,
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    c_out: u64,
+    kh: u64,
+    kw: u64,
+    sh: u64,
+    sw: u64,
+    ph: u64,
+    pw: u64,
+    dh: u64,
+    dw: u64,
+    groups: u64,
+    h_out: u64,
+    w_out: u64,
+) -> Vec<f32> {
+    let c_in_g = c_in / groups
+    let c_out_g = c_out / groups
+    let hw_in = h_in * w_in
+    let hw_out = h_out * w_out
+    let out = std.Vec.filled<f32>(n_batch * c_out * hw_out, 0.0f32)
+    for nb in 0..n_batch {
+        for g in 0..groups {
+            for co_l in 0..c_out_g {
+                let co = g * c_out_g + co_l
+                let b_val: f64 = match bias_opt {
+                    .Some(bv) => bv[co].to_f64(),
+                    .None => 0.0,
+                }
+                for oh in 0..h_out {
+                    for ow in 0..w_out {
+                        let acc = b_val
+                        for ci_l in 0..c_in_g {
+                            let ci = g * c_in_g + ci_l
+                            for r in 0..kh {
+                                let ih_p = oh * sh + r * dh
+                                if ih_p >= ph && ih_p - ph < h_in {
+                                    let ih = ih_p - ph
+                                    for c in 0..kw {
+                                        let iw_p = ow * sw + c * dw
+                                        if iw_p >= pw && iw_p - pw < w_in {
+                                            let iw = iw_p - pw
+                                            let xv = x[((nb * c_in + ci) * h_in + ih) * w_in + iw].to_f64()
+                                            let wv = w[((co * c_in_g + ci_l) * kh + r) * kw + c].to_f64()
+                                            acc += xv * wv
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        out[(nb * c_out + co) * hw_out + oh * w_out + ow] = acc.to_f32()
+                    }
+                }
+            }
+        }
+    }
+    let _ = hw_in
+    out
+}
+
+@overflow(wrap)
+priv fn cpu_conv2d_bwd_f32(
+    x: [f32],
+    w: [f32],
+    dy: [f32],
+    has_bias: bool,
+    n_batch: u64,
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    c_out: u64,
+    kh: u64,
+    kw: u64,
+    sh: u64,
+    sw: u64,
+    ph: u64,
+    pw: u64,
+    dh: u64,
+    dw: u64,
+    groups: u64,
+    h_out: u64,
+    w_out: u64,
+) -> (Vec<f32>, Vec<f32>, Option<Vec<f32>>) {
+    let c_in_g = c_in / groups
+    let c_out_g = c_out / groups
+    let hw_out = h_out * w_out
+    let dx64 = std.Vec.filled<f64>(n_batch * c_in * h_in * w_in, 0.0)
+    let dw64 = std.Vec.filled<f64>(c_out * c_in_g * kh * kw, 0.0)
+    let db64 = std.Vec.filled<f64>(if has_bias { c_out } else { 0u64 }, 0.0)
+    for nb in 0..n_batch {
+        for g in 0..groups {
+            for co_l in 0..c_out_g {
+                let co = g * c_out_g + co_l
+                for oh in 0..h_out {
+                    for ow in 0..w_out {
+                        let dyv = dy[(nb * c_out + co) * hw_out + oh * w_out + ow].to_f64()
+                        if has_bias {
+                            db64[co] += dyv
+                        }
+                        for ci_l in 0..c_in_g {
+                            let ci = g * c_in_g + ci_l
+                            for r in 0..kh {
+                                let ih_p = oh * sh + r * dh
+                                if ih_p >= ph && ih_p - ph < h_in {
+                                    let ih = ih_p - ph
+                                    for c in 0..kw {
+                                        let iw_p = ow * sw + c * dw
+                                        if iw_p >= pw && iw_p - pw < w_in {
+                                            let iw = iw_p - pw
+                                            let xi = ((nb * c_in + ci) * h_in + ih) * w_in + iw
+                                            let wi = ((co * c_in_g + ci_l) * kh + r) * kw + c
+                                            dx64[xi] += dyv * w[wi].to_f64()
+                                            dw64[wi] += dyv * x[xi].to_f64()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dx = std.Vec.with_capacity<f32>(dx64.len())
+    for v in dx64 { dx.push(v.to_f32()) }
+    let dw_v = std.Vec.with_capacity<f32>(dw64.len())
+    for v in dw64 { dw_v.push(v.to_f32()) }
+    let db_opt: Option<Vec<f32>> = if has_bias {
+        let db = std.Vec.with_capacity<f32>(c_out)
+        for v in db64 { db.push(v.to_f32()) }
+        .Some(move db)
+    } else {
+        .None
+    }
+    (dx, dw_v, db_opt)
+}
+
+@overflow(wrap)
+priv fn cpu_bn2d_train_fwd_f32(
+    x: [f32],
+    gamma: [f32],
+    beta: [f32],
+    n_batch: u64,
+    channels: u64,
+    hw: u64,
+    eps: f32,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let m_cnt = n_batch * hw
+    let inv_m = 1.0 / m_cnt.to_f64()
+    let eps64 = eps.to_f64()
+    let out = std.Vec.filled<f32>(n_batch * channels * hw, 0.0f32)
+    let sm = std.Vec.filled<f32>(channels, 0.0f32)
+    let si = std.Vec.filled<f32>(channels, 0.0f32)
+    let bvar = std.Vec.filled<f32>(channels, 0.0f32)
+    for c in 0..channels {
+        let sum: f64 = 0.0
+        for nb in 0..n_batch {
+            let base = (nb * channels + c) * hw
+            for p in 0..hw { sum += x[base + p].to_f64() }
+        }
+        let mu = sum * inv_m
+        let sq: f64 = 0.0
+        for nb in 0..n_batch {
+            let base = (nb * channels + c) * hw
+            for p in 0..hw {
+                let d = x[base + p].to_f64() - mu
+                sq += d * d
+            }
+        }
+        let var_b = sq * inv_m
+        let inv_std = 1.0 / (var_b + eps64).sqrt()
+        sm[c] = mu.to_f32()
+        si[c] = inv_std.to_f32()
+        bvar[c] = var_b.to_f32()
+        let gam = gamma[c].to_f64()
+        let bet = beta[c].to_f64()
+        for nb in 0..n_batch {
+            let base = (nb * channels + c) * hw
+            for p in 0..hw {
+                out[base + p] = ((x[base + p].to_f64() - mu) * inv_std * gam + bet).to_f32()
+            }
+        }
+    }
+    (out, sm, si, bvar)
+}
+
+@overflow(wrap)
+priv fn cpu_bn2d_train_bwd_f32(
+    x: [f32],
+    gamma: [f32],
+    dy: [f32],
+    smean: [f32],
+    sinv: [f32],
+    n_batch: u64,
+    channels: u64,
+    hw: u64,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let m_cnt = n_batch * hw
+    let inv_m = 1.0 / m_cnt.to_f64()
+    let dx = std.Vec.filled<f32>(n_batch * channels * hw, 0.0f32)
+    let dg = std.Vec.filled<f32>(channels, 0.0f32)
+    let db = std.Vec.filled<f32>(channels, 0.0f32)
+    for c in 0..channels {
+        let mu = smean[c].to_f64()
+        let inv_std = sinv[c].to_f64()
+        let gam = gamma[c].to_f64()
+        let sum_dy: f64 = 0.0
+        let sum_dyx: f64 = 0.0
+        for nb in 0..n_batch {
+            let base = (nb * channels + c) * hw
+            for p in 0..hw {
+                let dyv = dy[base + p].to_f64()
+                let xhat = (x[base + p].to_f64() - mu) * inv_std
+                sum_dy += dyv
+                sum_dyx += dyv * xhat
+            }
+        }
+        dg[c] = sum_dyx.to_f32()
+        db[c] = sum_dy.to_f32()
+        let m_dy = sum_dy * inv_m
+        let m_dyx = sum_dyx * inv_m
+        for nb in 0..n_batch {
+            let base = (nb * channels + c) * hw
+            for p in 0..hw {
+                let dyv = dy[base + p].to_f64()
+                let xhat = (x[base + p].to_f64() - mu) * inv_std
+                dx[base + p] = (gam * inv_std * (dyv - m_dy - xhat * m_dyx)).to_f32()
+            }
+        }
+    }
+    (dx, dg, db)
+}
+
+@overflow(wrap)
+priv fn cpu_max_pool2d_fwd_f32(
+    x: [f32],
+    n_batch: u64,
+    channels: u64,
+    h_in: u64,
+    w_in: u64,
+    kh: u64,
+    kw: u64,
+    sh: u64,
+    sw: u64,
+    ph: u64,
+    pw: u64,
+    h_out: u64,
+    w_out: u64,
+) -> (Vec<f32>, Vec<u32>) {
+    let hw_in = h_in * w_in
+    let hw_out = h_out * w_out
+    let total = n_batch * channels * hw_out
+    let out = std.Vec.filled<f32>(total, 0.0f32)
+    let arg = std.Vec.filled<u32>(total, 0u32)
+    for nc in 0..(n_batch * channels) {
+        let p_base = nc * hw_in
+        let o_base = nc * hw_out
+        for oh in 0..h_out {
+            for ow in 0..w_out {
+                let best_v: f32 = -3.4028234e38f32
+                let best_i: u32 = 0u32
+                let has_any = false
+                for r in 0..kh {
+                    let ih_p = oh * sh + r
+                    if ih_p >= ph && ih_p - ph < h_in {
+                        let ih = ih_p - ph
+                        for c in 0..kw {
+                            let iw_p = ow * sw + c
+                            if iw_p >= pw && iw_p - pw < w_in {
+                                let iw = iw_p - pw
+                                let loc = ih * w_in + iw
+                                let v = x[p_base + loc]
+                                if !has_any || v > best_v {
+                                    best_v = v
+                                    best_i = loc.to_u32()
+                                    has_any = true
+                                }
+                            }
+                        }
+                    }
+                }
+                let oi = o_base + oh * w_out + ow
+                out[oi] = best_v
+                arg[oi] = best_i
+            }
+        }
+    }
+    (out, arg)
+}
+
+@overflow(wrap)
+priv fn cpu_philox_dropout_f32(
+    x: [f32],
+    seed: u64,
+    offset: u64,
+    keep_prob: f32,
+    inv_keep: f32,
+) -> Vec<f32> {
+    let out = std.Vec.with_capacity<f32>(x.len())
+    for i in 0..x.len() {
+        let u = bml.ptx.philox_u32_to_uniform_f32(bml.ptx.philox4x32_10_u32(seed, offset, i))
+        out.push(if u < keep_prob { x[i] * inv_keep } else { 0.0f32 })
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn cpu_sdpa_fwd_f32(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    bh: u64,
+    s_q: u64,
+    s_k: u64,
+    d_k: u64,
+    d_v: u64,
+    causal: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    let scale = 1.0 / d_k.to_f64().sqrt()
+    let out = std.Vec.filled<f32>(bh * s_q * d_v, 0.0f32)
+    let lse = std.Vec.filled<f32>(bh * s_q, 0.0f32)
+    let row_s = std.Vec.filled<f64>(s_k, 0.0)
+    for m in 0..bh {
+        let qb = m * s_q * d_k
+        let kb = m * s_k * d_k
+        let vb = m * s_k * d_v
+        let ob = m * s_q * d_v
+        for i in 0..s_q {
+            let valid_k = if causal {
+                if i + 1u64 < s_k { i + 1u64 } else { s_k }
+            } else {
+                s_k
+            }
+            let mx: f64 = -1.0e300
+            for j in 0..valid_k {
+                let dot: f64 = 0.0
+                for d in 0..d_k {
+                    dot += q[qb + i * d_k + d].to_f64() * k[kb + j * d_k + d].to_f64()
+                }
+                let sc = dot * scale
+                row_s[j] = sc
+                if j == 0u64 || sc > mx { mx = sc }
+            }
+            let sum_e: f64 = 0.0
+            for j in 0..valid_k {
+                let e = (row_s[j] - mx).exp()
+                row_s[j] = e
+                sum_e += e
+            }
+            lse[m * s_q + i] = (mx + sum_e.ln()).to_f32()
+            let inv = 1.0 / sum_e
+            for d in 0..d_v {
+                let acc: f64 = 0.0
+                for j in 0..valid_k {
+                    acc += (row_s[j] * inv) * v[vb + j * d_v + d].to_f64()
+                }
+                out[ob + i * d_v + d] = acc.to_f32()
+            }
+        }
+    }
+    (out, lse)
+}
+
+@overflow(wrap)
+priv fn cpu_sdpa_bwd_f32(
+    q: [f32],
+    k: [f32],
+    v: [f32],
+    o: [f32],
+    do_v: [f32],
+    lse: [f32],
+    bh: u64,
+    s_q: u64,
+    s_k: u64,
+    d_k: u64,
+    d_v: u64,
+    causal: bool,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let scale = 1.0 / d_k.to_f64().sqrt()
+    let dq64 = std.Vec.filled<f64>(bh * s_q * d_k, 0.0)
+    let dk64 = std.Vec.filled<f64>(bh * s_k * d_k, 0.0)
+    let dv64 = std.Vec.filled<f64>(bh * s_k * d_v, 0.0)
+    for m in 0..bh {
+        let qb = m * s_q * d_k
+        let kb = m * s_k * d_k
+        let vb = m * s_k * d_v
+        let ob = m * s_q * d_v
+        for i in 0..s_q {
+            let valid_k = if causal {
+                if i + 1u64 < s_k { i + 1u64 } else { s_k }
+            } else {
+                s_k
+            }
+            let delta: f64 = 0.0
+            for d in 0..d_v {
+                delta += o[ob + i * d_v + d].to_f64() * do_v[ob + i * d_v + d].to_f64()
+            }
+            let lse_i = lse[m * s_q + i].to_f64()
+            for j in 0..valid_k {
+                let dot: f64 = 0.0
+                for d in 0..d_k {
+                    dot += q[qb + i * d_k + d].to_f64() * k[kb + j * d_k + d].to_f64()
+                }
+                let p_ij = (dot * scale - lse_i).exp()
+                let dp_ij: f64 = 0.0
+                for d in 0..d_v {
+                    let dov = do_v[ob + i * d_v + d].to_f64()
+                    dp_ij += dov * v[vb + j * d_v + d].to_f64()
+                    dv64[vb + j * d_v + d] += p_ij * dov
+                }
+                let ds_ij = scale * p_ij * (dp_ij - delta)
+                for d in 0..d_k {
+                    dq64[qb + i * d_k + d] += ds_ij * k[kb + j * d_k + d].to_f64()
+                    dk64[kb + j * d_k + d] += ds_ij * q[qb + i * d_k + d].to_f64()
+                }
+            }
+        }
+    }
+    let dq = std.Vec.with_capacity<f32>(dq64.len())
+    for x in dq64 { dq.push(x.to_f32()) }
+    let dk = std.Vec.with_capacity<f32>(dk64.len())
+    for x in dk64 { dk.push(x.to_f32()) }
+    let dv = std.Vec.with_capacity<f32>(dv64.len())
+    for x in dv64 { dv.push(x.to_f32()) }
+    (dq, dk, dv)
+}
+
+// ---------------------------------------------------------------------------
+// Public Forward Tape Operations on `Autograd` (0 PCIe on CUDA)
+// ---------------------------------------------------------------------------
+
+/// 2D cross-correlation over NCHW input `(N, C_in, H_in, W_in)` and weight
+/// `(C_out, C_in / groups, kH, kW)` with optional `(1, C_out)` bias.
+pub fn Autograd.conv2d(
+    mut ag: Autograd,
+    x_id: u64,
+    w_id: u64,
+    bias_id: Option<u64>,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+    dilation_h: u64,
+    dilation_w: u64,
+    groups: u64,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    let (n_batch, c_in, h_in, w_in) = nd_shape_4d(ag, x_id)?
+    let (c_out, w_cin, kh, kw) = nd_shape_4d(ag, w_id)?
+    if groups == 0u64 || c_in % groups != 0u64 || c_out % groups != 0u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let c_in_g = c_in / groups
+    if c_in_g != w_cin {
+        fail bml.core.Error.DimensionMismatch { lhs: c_in_g, rhs: w_cin }
+    }
+    let h_out = nd_conv_out_dim(h_in, kh, stride_h, pad_h, dilation_h)?
+    let w_out = nd_conv_out_dim(w_in, kw, stride_w, pad_w, dilation_w)?
+    let has_bias = false
+    let bid_val: u64 = 0u64
+    if bias_id is .Some(bid) {
+        ensure_valid_node(ag, bid)?
+        if ag.nodes[bid].shape.numel() != c_out {
+            fail bml.core.Error.DimensionMismatch { lhs: c_out, rhs: ag.nodes[bid].shape.numel() }
+        }
+        has_bias = true
+        bid_val = bid
+    }
+    let out_sh = bml.torch.TensorShape.d4(n_batch, c_out, h_out, w_out)?
+    let (orows, ocols) = out_sh.as_2d_storage()
+    let meta = Conv2dOpMeta {
+        x: x_id, w: w_id, bias: bid_val,
+        sh: stride_h.to_u32(), sw: stride_w.to_u32(), ph: pad_h.to_u32(), pw: pad_w.to_u32(),
+        dh: dilation_h.to_u32(), dw: dilation_w.to_u32(), groups: groups.to_u32(),
+        has_bias, is_1d: false,
+    }
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let rw = node_dev_val(ag, w_id)?
+        let rb_opt: Option<ManagedId> = if has_bias { .Some(node_dev_val(ag, bid_val)?) } else { .None }
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_conv2d_fwd(
+                mut s, rx, rw, rb_opt,
+                n_batch, c_in, h_in, w_in, c_out, kh, kw,
+                stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w, groups,
+                h_out, w_out,
+            )?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, orows, ocols, out_sh, false, .Conv2d(meta), slot, .None, .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let wv = node_cpu_val(ag, w_id)?.to_f32_vec()
+        let bv_opt: Option<Vec<f32>> = if has_bias { .Some(node_cpu_val(ag, bid_val)?.to_f32_vec()) } else { .None }
+        let ov = cpu_conv2d_fwd_f32(
+            xv, wv, bv_opt,
+            n_batch, c_in, h_in, w_in, c_out, kh, kw,
+            stride_h, stride_w, pad_h, pad_w, dilation_h, dilation_w, groups,
+            h_out, w_out,
+        )
+        let arr = bml.array.Array.from_vec_f32(orows, ocols, move ov)?
+        push_cpu_node_nd(mut ag, out_sh, false, .Conv2d(meta), move arr, .None, .None, .None)
+    }
+}
+
+/// 1D cross-correlation over NCL input `(N, C_in, L_in)` and weight `(C_out, C_in / groups, K)`
+/// with optional `(1, C_out)` bias.
+pub fn Autograd.conv1d(
+    mut ag: Autograd,
+    x_id: u64,
+    w_id: u64,
+    bias_id: Option<u64>,
+    stride: u64,
+    pad: u64,
+    dilation: u64,
+    groups: u64,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    let (n_batch, c_in, l_in) = nd_shape_3d(ag, x_id)?
+    let (c_out, w_cin, kw) = nd_shape_3d(ag, w_id)?
+    if groups == 0u64 || c_in % groups != 0u64 || c_out % groups != 0u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    if c_in / groups != w_cin {
+        fail bml.core.Error.DimensionMismatch { lhs: c_in / groups, rhs: w_cin }
+    }
+    let l_out = nd_conv_out_dim(l_in, kw, stride, pad, dilation)?
+    let has_bias = false
+    let bid_val: u64 = 0u64
+    if bias_id is .Some(bid) {
+        ensure_valid_node(ag, bid)?
+        if ag.nodes[bid].shape.numel() != c_out {
+            fail bml.core.Error.DimensionMismatch { lhs: c_out, rhs: ag.nodes[bid].shape.numel() }
+        }
+        has_bias = true
+        bid_val = bid
+    }
+    let out_sh = bml.torch.TensorShape.d3(n_batch, c_out, l_out)?
+    let (orows, ocols) = out_sh.as_2d_storage()
+    let meta = Conv2dOpMeta {
+        x: x_id, w: w_id, bias: bid_val,
+        sh: 1u32, sw: stride.to_u32(), ph: 0u32, pw: pad.to_u32(),
+        dh: 1u32, dw: dilation.to_u32(), groups: groups.to_u32(),
+        has_bias, is_1d: true,
+    }
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let rw = node_dev_val(ag, w_id)?
+        let rb_opt: Option<ManagedId> = if has_bias { .Some(node_dev_val(ag, bid_val)?) } else { .None }
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_conv2d_fwd(
+                mut s, rx, rw, rb_opt,
+                n_batch, c_in, 1u64, l_in, c_out, 1u64, kw,
+                1u64, stride, 0u64, pad, 1u64, dilation, groups,
+                1u64, l_out,
+            )?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, orows, ocols, out_sh, false, .Conv2d(meta), slot, .None, .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let wv = node_cpu_val(ag, w_id)?.to_f32_vec()
+        let bv_opt: Option<Vec<f32>> = if has_bias { .Some(node_cpu_val(ag, bid_val)?.to_f32_vec()) } else { .None }
+        let ov = cpu_conv2d_fwd_f32(
+            xv, wv, bv_opt,
+            n_batch, c_in, 1u64, l_in, c_out, 1u64, kw,
+            1u64, stride, 0u64, pad, 1u64, dilation, groups,
+            1u64, l_out,
+        )
+        let arr = bml.array.Array.from_vec_f32(orows, ocols, move ov)?
+        push_cpu_node_nd(mut ag, out_sh, false, .Conv2d(meta), move arr, .None, .None, .None)
+    }
+}
+
+/// Fused 4D NCHW `BatchNorm2d` in training mode with on-device Bessel `M/(M-1)`
+/// running mean and variance updates (0 PCIe on CUDA).
+pub fn Autograd.batch_norm2d_train_running(
+    mut ag: Autograd,
+    x_id: u64,
+    gamma_id: u64,
+    beta_id: u64,
+    run_mean_id: u64,
+    run_var_id: u64,
+    eps: f32,
+    momentum: f32,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    if !eps.is_finite() || eps <= 0.0f32 || !momentum.is_finite() || momentum < 0.0f32 || momentum > 1.0f32 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let (n_batch, channels, h, w) = nd_shape_4d(ag, x_id)?
+    ensure_valid_node(ag, gamma_id)?
+    ensure_valid_node(ag, beta_id)?
+    ensure_valid_node(ag, run_mean_id)?
+    ensure_valid_node(ag, run_var_id)?
+    if ag.nodes[gamma_id].shape.numel() != channels || ag.nodes[beta_id].shape.numel() != channels
+        || ag.nodes[run_mean_id].shape.numel() != channels || ag.nodes[run_var_id].shape.numel() != channels {
+        fail bml.core.Error.DimensionMismatch { lhs: channels, rhs: ag.nodes[gamma_id].shape.numel() }
+    }
+    let hw = h * w
+    let out_sh = bml.torch.TensorShape.d4(n_batch, channels, h, w)?
+    let (orows, ocols) = out_sh.as_2d_storage()
+    let meta = BatchNorm2dOpMeta {
+        x: x_id, gamma: gamma_id, beta: beta_id,
+        has_running: true, run_mean: run_mean_id, run_var: run_var_id,
+        eps_bits: std.f32.to_bits(eps),
+    }
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let rg = node_dev_val(ag, gamma_id)?
+        let rb = node_dev_val(ag, beta_id)?
+        let rrm = node_dev_val(ag, run_mean_id)?
+        let rrv = node_dev_val(ag, run_var_id)?
+        let s = take_session(mut ag)?
+        let res: Result<(ManagedId, ManagedId, ManagedId), bml.core.Error> = try {
+            Result.Ok(managed_bn2d_train_fwd(
+                mut s, rx, rg, rb, .Some(rrm), .Some(rrv),
+                n_batch, channels, hw, eps, momentum,
+            )?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let (out_slot, sm_slot, si_slot) = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, orows, ocols, out_sh, false, .BatchNorm2dTrain(meta), out_slot, .Some(sm_slot), .Some(si_slot))
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let gv = node_cpu_val(ag, gamma_id)?.to_f32_vec()
+        let bv = node_cpu_val(ag, beta_id)?.to_f32_vec()
+        let (ov, sm, si, bvar) = cpu_bn2d_train_fwd_f32(xv, gv, bv, n_batch, channels, hw, eps)
+        let rm = node_cpu_val(ag, run_mean_id)?.to_f32_vec()
+        let rv = node_cpu_val(ag, run_var_id)?.to_f32_vec()
+        let m_cnt = n_batch * hw
+        let bessel = if m_cnt > 1u64 { m_cnt.to_f64() / (m_cnt - 1u64).to_f64() } else { 1.0 }
+        let mom64 = momentum.to_f64()
+        let om = 1.0 - mom64
+        for c in 0..channels {
+            rm[c] = (om * rm[c].to_f64() + mom64 * sm[c].to_f64()).to_f32()
+            rv[c] = (om * rv[c].to_f64() + mom64 * (bvar[c].to_f64() * bessel)).to_f32()
+        }
+        ag.nodes[run_mean_id].val_cpu = .Some(bml.array.Array.from_vec_f32(1u64, channels, move rm)?)
+        ag.nodes[run_var_id].val_cpu = .Some(bml.array.Array.from_vec_f32(1u64, channels, move rv)?)
+        let arr = bml.array.Array.from_vec_f32(orows, ocols, move ov)?
+        push_cpu_node_nd(mut ag, out_sh, false, .BatchNorm2dTrain(meta), move arr, .None, .Some(move sm), .Some(move si))
+    }
+}
+
+/// Fused 4D NCHW `BatchNorm2d` in training mode without modifying running stats.
+pub fn Autograd.batch_norm2d_train(
+    mut ag: Autograd,
+    x_id: u64,
+    gamma_id: u64,
+    beta_id: u64,
+    eps: f32,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    if !eps.is_finite() || eps <= 0.0f32 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let (n_batch, channels, h, w) = nd_shape_4d(ag, x_id)?
+    ensure_valid_node(ag, gamma_id)?
+    ensure_valid_node(ag, beta_id)?
+    if ag.nodes[gamma_id].shape.numel() != channels || ag.nodes[beta_id].shape.numel() != channels {
+        fail bml.core.Error.DimensionMismatch { lhs: channels, rhs: ag.nodes[gamma_id].shape.numel() }
+    }
+    let hw = h * w
+    let out_sh = bml.torch.TensorShape.d4(n_batch, channels, h, w)?
+    let (orows, ocols) = out_sh.as_2d_storage()
+    let meta = BatchNorm2dOpMeta {
+        x: x_id, gamma: gamma_id, beta: beta_id,
+        has_running: false, run_mean: 0u64, run_var: 0u64,
+        eps_bits: std.f32.to_bits(eps),
+    }
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let rg = node_dev_val(ag, gamma_id)?
+        let rb = node_dev_val(ag, beta_id)?
+        let s = take_session(mut ag)?
+        let res: Result<(ManagedId, ManagedId, ManagedId), bml.core.Error> = try {
+            Result.Ok(managed_bn2d_train_fwd(
+                mut s, rx, rg, rb, .None, .None,
+                n_batch, channels, hw, eps, 0.0f32,
+            )?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let (out_slot, sm_slot, si_slot) = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, orows, ocols, out_sh, false, .BatchNorm2dTrain(meta), out_slot, .Some(sm_slot), .Some(si_slot))
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let gv = node_cpu_val(ag, gamma_id)?.to_f32_vec()
+        let bv = node_cpu_val(ag, beta_id)?.to_f32_vec()
+        let (ov, sm, si, _) = cpu_bn2d_train_fwd_f32(xv, gv, bv, n_batch, channels, hw, eps)
+        let arr = bml.array.Array.from_vec_f32(orows, ocols, move ov)?
+        push_cpu_node_nd(mut ag, out_sh, false, .BatchNorm2dTrain(meta), move arr, .None, .Some(move sm), .Some(move si))
+    }
+}
+
+/// Fused 4D NCHW `BatchNorm2d` in inference mode using device-resident running stats.
+pub fn Autograd.batch_norm2d_infer(
+    mut ag: Autograd,
+    x_id: u64,
+    gamma_id: u64,
+    beta_id: u64,
+    run_mean_id: u64,
+    run_var_id: u64,
+    eps: f32,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    if !eps.is_finite() || eps <= 0.0f32 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let (n_batch, channels, h, w) = nd_shape_4d(ag, x_id)?
+    ensure_valid_node(ag, gamma_id)?
+    ensure_valid_node(ag, beta_id)?
+    ensure_valid_node(ag, run_mean_id)?
+    ensure_valid_node(ag, run_var_id)?
+    if ag.nodes[gamma_id].shape.numel() != channels || ag.nodes[beta_id].shape.numel() != channels
+        || ag.nodes[run_mean_id].shape.numel() != channels || ag.nodes[run_var_id].shape.numel() != channels {
+        fail bml.core.Error.DimensionMismatch { lhs: channels, rhs: ag.nodes[gamma_id].shape.numel() }
+    }
+    let hw = h * w
+    let out_sh = bml.torch.TensorShape.d4(n_batch, channels, h, w)?
+    let (orows, ocols) = out_sh.as_2d_storage()
+    let meta = BatchNorm2dOpMeta {
+        x: x_id, gamma: gamma_id, beta: beta_id,
+        has_running: true, run_mean: run_mean_id, run_var: run_var_id,
+        eps_bits: std.f32.to_bits(eps),
+    }
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let rg = node_dev_val(ag, gamma_id)?
+        let rb = node_dev_val(ag, beta_id)?
+        let rrm = node_dev_val(ag, run_mean_id)?
+        let rrv = node_dev_val(ag, run_var_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_bn2d_infer_fwd(mut s, rx, rg, rb, rrm, rrv, n_batch, channels, hw, eps)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let out_slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, orows, ocols, out_sh, false, .BatchNorm2dInfer(meta), out_slot, .None, .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let gv = node_cpu_val(ag, gamma_id)?.to_f32_vec()
+        let bv = node_cpu_val(ag, beta_id)?.to_f32_vec()
+        let rm = node_cpu_val(ag, run_mean_id)?.to_f32_vec()
+        let rv = node_cpu_val(ag, run_var_id)?.to_f32_vec()
+        let ov = std.Vec.filled<f32>(n_batch * channels * hw, 0.0f32)
+        let eps64 = eps.to_f64()
+        for c in 0..channels {
+            let inv_std = 1.0 / (rv[c].to_f64() + eps64).sqrt()
+            let scale = gv[c].to_f64() * inv_std
+            let mu = rm[c].to_f64()
+            let bet = bv[c].to_f64()
+            for nb in 0..n_batch {
+                let base = (nb * channels + c) * hw
+                for p in 0..hw {
+                    ov[base + p] = ((xv[base + p].to_f64() - mu) * scale + bet).to_f32()
+                }
+            }
+        }
+        let arr = bml.array.Array.from_vec_f32(orows, ocols, move ov)?
+        push_cpu_node_nd(mut ag, out_sh, false, .BatchNorm2dInfer(meta), move arr, .None, .None, .None)
+    }
+}
+
+/// Argmax-indexed 4D NCHW `MaxPool2d` forward with device-resident argmax indices.
+pub fn Autograd.max_pool2d(
+    mut ag: Autograd,
+    x_id: u64,
+    kh: u64,
+    kw: u64,
+    stride_h: u64,
+    stride_w: u64,
+    pad_h: u64,
+    pad_w: u64,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    let (n_batch, channels, h_in, w_in) = nd_shape_4d(ag, x_id)?
+    let h_out = nd_conv_out_dim(h_in, kh, stride_h, pad_h, 1u64)?
+    let w_out = nd_conv_out_dim(w_in, kw, stride_w, pad_w, 1u64)?
+    let out_sh = bml.torch.TensorShape.d4(n_batch, channels, h_out, w_out)?
+    let (orows, ocols) = out_sh.as_2d_storage()
+    let meta = MaxPool2dOpMeta { x: x_id, kh, kw, sh: stride_h, sw: stride_w, ph: pad_h, pw: pad_w }
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let s = take_session(mut ag)?
+        let res: Result<(ManagedId, ManagedId), bml.core.Error> = try {
+            Result.Ok(managed_max_pool2d_fwd(
+                mut s, rx, n_batch, channels, h_in, w_in, kh, kw, stride_h, stride_w, pad_h, pad_w, h_out, w_out,
+            )?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let (out_slot, arg_slot) = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, orows, ocols, out_sh, false, .MaxPool2d(meta), out_slot, .Some(arg_slot), .None)
+    } else {
+        let xv = node_cpu_val(ag, x_id)?.to_f32_vec()
+        let (ov, arg) = cpu_max_pool2d_fwd_f32(
+            xv, n_batch, channels, h_in, w_in, kh, kw, stride_h, stride_w, pad_h, pad_w, h_out, w_out,
+        )
+        let arr = bml.array.Array.from_vec_f32(orows, ocols, move ov)?
+        push_cpu_node_nd(mut ag, out_sh, false, .MaxPool2d(meta), move arr, .Some(move arg), .None, .None)
+    }
+}
+
+/// Embedding table lookup `weight[indices]` for `weight: (V, D)` and resident
+/// `indices` of shape `(T,)` -> `(T, D)` or `(B, T)` -> `(B, T, D)`.
+pub fn Autograd.embedding(
+    mut ag: Autograd,
+    weight_id: u64,
+    indices_id: u64,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_valid_node(ag, weight_id)?
+    ensure_valid_node(ag, indices_id)?
+    let is_idx = match ag.nodes[indices_id].op { .Indices => true, _ => false }
+    if !is_idx {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let w_dims = ag.nodes[weight_id].shape.dims.view_of()
+    if w_dims.len() != 2u64 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let vocab = w_dims[0]
+    let dim = w_dims[1]
+    let idx_dims = ag.nodes[indices_id].shape.dims.view_of()
+    let num_idx = ag.nodes[indices_id].shape.numel()
+    let out_sh = if idx_dims.len() == 1u64 {
+        bml.torch.TensorShape.d2(idx_dims[0], dim)?
+    } else if idx_dims.len() == 2u64 {
+        bml.torch.TensorShape.d3(idx_dims[0], idx_dims[1], dim)?
+    } else {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let (orows, ocols) = out_sh.as_2d_storage()
+    if ag.use_cuda {
+        let rw = node_dev_val(ag, weight_id)?
+        let ri = node_dev_val(ag, indices_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            Result.Ok(managed_embedding_fwd(mut s, rw, ri, num_idx, vocab, dim, orows, ocols)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let out_slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, orows, ocols, out_sh, false, .Embedding(weight_id, indices_id), out_slot, .None, .None)
+    } else {
+        let wv = node_cpu_val(ag, weight_id)?.to_f32_vec()
+        let .Some(ids) = ag.nodes[indices_id].aux_u32_cpu else {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+        }
+        let ov = std.Vec.filled<f32>(num_idx * dim, 0.0f32)
+        for i in 0..num_idx {
+            let tok = ids[i].to_u64()
+            if tok < vocab {
+                for d in 0..dim {
+                    ov[i * dim + d] = wv[tok * dim + d]
+                }
+            }
+        }
+        let arr = bml.array.Array.from_vec_f32(orows, ocols, move ov)?
+        push_cpu_node_nd(mut ag, out_sh, false, .Embedding(weight_id, indices_id), move arr, .None, .None, .None)
+    }
+}
+
+/// Stateless counter-based Philox-4x32-10 inverted dropout (`Train` / `Eval` mode).
+/// Recomputes the exact same Philox mask in backward (zero mask VRAM overhead,
+/// bit-identical between CUDA and CPU fallback).
+pub fn Autograd.dropout(
+    mut ag: Autograd,
+    x_id: u64,
+    drop_prob: f32,
+    mode: bml.torch.TrainMode,
+    seed: u64,
+    offset: u64,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_valid_node(ag, x_id)?
+    if !drop_prob.is_finite() || drop_prob < 0.0f32 || drop_prob >= 1.0f32 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG }
+    }
+    let rows = ag.nodes[x_id].rows
+    let cols = ag.nodes[x_id].cols
+    let sh = ag.nodes[x_id].shape.clone()
+    let is_train = mode.is_train() && drop_prob > 0.0f32
+    let keep_prob = 1.0f32 - drop_prob
+    let inv_keep = 1.0f32 / keep_prob
+    let meta = DropoutOpMeta {
+        x: x_id,
+        is_train,
+        keep_bits: std.f32.to_bits(keep_prob),
+        inv_keep_bits: std.f32.to_bits(inv_keep),
+        seed,
+        offset,
+    }
+    if ag.use_cuda {
+        let rx = node_dev_val(ag, x_id)?
+        let s = take_session(mut ag)?
+        let res: Result<ManagedId, bml.core.Error> = try {
+            if is_train {
+                Result.Ok(managed_philox_dropout(mut s, rx, seed, offset, keep_prob, inv_keep)?)
+            } else {
+                Result.Ok(managed_clone(mut s, rx)?)
+            }
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let out_slot = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, rows, cols, sh, false, .Dropout(meta), out_slot, .None, .None)
+    } else {
+        let x = node_cpu_val(ag, x_id)?
+        let out = if is_train {
+            let ov = cpu_philox_dropout_f32(x.to_f32_vec(), seed, offset, keep_prob, inv_keep)
+            bml.array.Array.from_vec_f32(rows, cols, move ov)?
+        } else {
+            x
+        }
+        push_cpu_node_nd(mut ag, sh, false, .Dropout(meta), move out, .None, .None, .None)
+    }
+}
+
+/// Tiled FlashAttention-style scaled dot-product attention supporting 2D `(S, D)`,
+/// 3D `(B, S, D)`, and 4D `(B, H, S, D)` inputs and optional causal masking.
+pub fn Autograd.scaled_dot_product_attention(
+    mut ag: Autograd,
+    q_id: u64,
+    k_id: u64,
+    v_id: u64,
+    causal: bool,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ensure_valid_node(ag, q_id)?
+    ensure_valid_node(ag, k_id)?
+    ensure_valid_node(ag, v_id)?
+    let (bh, s_q, s_k, d_k, d_v, out_sh) = nd_parse_sdpa_dims(
+        ag.nodes[q_id].shape.clone(),
+        ag.nodes[k_id].shape.clone(),
+        ag.nodes[v_id].shape.clone(),
+    )?
+    let (orows, ocols) = out_sh.as_2d_storage()
+    let meta = SdpaOpMeta {
+        q: q_id, k: k_id, v: v_id,
+        bh: bh.to_u32(), s_q: s_q.to_u32(), s_k: s_k.to_u32(), d_k: d_k.to_u32(), d_v: d_v.to_u32(),
+        causal,
+    }
+    if ag.use_cuda {
+        let rq = node_dev_val(ag, q_id)?
+        let rk = node_dev_val(ag, k_id)?
+        let rv = node_dev_val(ag, v_id)?
+        let s = take_session(mut ag)?
+        let res: Result<(ManagedId, ManagedId), bml.core.Error> = try {
+            Result.Ok(managed_sdpa_fwd(mut s, rq, rk, rv, bh, s_q, s_k, d_k, d_v, causal, orows, ocols)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        put_session(mut ag, move s)
+        let (out_slot, lse_slot) = match res { .Ok(v) => v, .Err(e) => fail e }
+        push_dev_node_nd(mut ag, orows, ocols, out_sh, false, .Sdpa(meta), out_slot, .Some(lse_slot), .None)
+    } else {
+        let qv = node_cpu_val(ag, q_id)?.to_f32_vec()
+        let kv = node_cpu_val(ag, k_id)?.to_f32_vec()
+        let vv = node_cpu_val(ag, v_id)?.to_f32_vec()
+        let (ov, lse) = cpu_sdpa_fwd_f32(qv, kv, vv, bh, s_q, s_k, d_k, d_v, causal)
+        let arr = bml.array.Array.from_vec_f32(orows, ocols, move ov)?
+        push_cpu_node_nd(mut ag, out_sh, false, .Sdpa(meta), move arr, .None, .Some(move lse), .None)
+    }
+}
+
+/// Short alias for `Autograd.scaled_dot_product_attention`.
+pub fn Autograd.sdpa(
+    mut ag: Autograd,
+    q_id: u64,
+    k_id: u64,
+    v_id: u64,
+    causal: bool,
+) -> u64 needs { CudaDriver } fails { bml.core.Error } {
+    ag.scaled_dot_product_attention(q_id, k_id, v_id, causal)?
+}
+
+// ---------------------------------------------------------------------------
+// Backward Pass Helpers (CUDA & CPU Fallback)
+// ---------------------------------------------------------------------------
+
+priv fn backward_cuda_reshape(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let gm = managed_meta(s, g_slot)?
+    let xr = nodes[x].rows
+    let xc = nodes[x].cols
+    let dx = managed_new_f32(mut s, xr, xc)?
+    let dxm = managed_meta(s, dx)?
+    let cpy_res: Result<(), bml.core.Error> = try {
+        CudaDriver.copy_dtod_async(dxm.dev_buf, gm.dev_buf, gm.nbytes, s.stream)?
+        record_pending_use(mut s, gm.resource)?
+        record_pending_use(mut s, dxm.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match cpy_res {
+        .Ok(_) => accum_dev_grad(mut s, mut nodes, x, dx, epoch)?,
+        .Err(e) => { free_managed(mut s, dx); fail e }
+    }
+}
+
+priv fn backward_cuda_conv2d(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    idx: u64,
+    meta: Conv2dOpMeta,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let .Some(rx) = nodes[meta.x].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(rw) = nodes[meta.w].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let xd = nodes[meta.x].shape.dims.view_of()
+    let wd = nodes[meta.w].shape.dims.view_of()
+    let yd = nodes[idx].shape.dims.view_of()
+    let (n_batch, c_in, h_in, w_in, c_out, kh, kw, h_out, w_out) = if meta.is_1d {
+        (xd[0], xd[1], 1u64, xd[2], wd[0], 1u64, wd[2], 1u64, yd[2])
+    } else {
+        (xd[0], xd[1], xd[2], xd[3], wd[0], wd[2], wd[3], yd[2], yd[3])
+    }
+    let (dx, dw, db_opt) = managed_conv2d_bwd(
+        mut s, rx, rw, g_slot, meta.has_bias,
+        n_batch, c_in, h_in, w_in, c_out, kh, kw,
+        meta.sh.to_u64(), meta.sw.to_u64(), meta.ph.to_u64(), meta.pw.to_u64(),
+        meta.dh.to_u64(), meta.dw.to_u64(), meta.groups.to_u64(),
+        h_out, w_out,
+    )?
+    let res_x: Result<(), bml.core.Error> = try {
+        accum_dev_grad(mut s, mut nodes, meta.x, dx, epoch)?
+        Result.Ok(())
+    } catch {
+        e => {
+            free_managed(mut s, dw)
+            if db_opt is .Some(db) { free_managed(mut s, db) }
+            Result.Err(e)
+        }
+    }
+    match res_x { .Ok(_) => {}, .Err(e) => fail e }
+    let res_w: Result<(), bml.core.Error> = try {
+        accum_dev_grad(mut s, mut nodes, meta.w, dw, epoch)?
+        Result.Ok(())
+    } catch {
+        e => {
+            if db_opt is .Some(db) { free_managed(mut s, db) }
+            Result.Err(e)
+        }
+    }
+    match res_w { .Ok(_) => {}, .Err(e) => fail e }
+    if db_opt is .Some(db) {
+        accum_dev_grad(mut s, mut nodes, meta.bias, db, epoch)?
+    }
+}
+
+priv fn backward_cuda_bn2d_train(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    idx: u64,
+    meta: BatchNorm2dOpMeta,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let .Some(rx) = nodes[meta.x].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(rg) = nodes[meta.gamma].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(rsm) = nodes[idx].aux0_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(rsi) = nodes[idx].aux1_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let xd = nodes[meta.x].shape.dims.view_of()
+    let (dx, dgam, dbeta) = managed_bn2d_train_bwd(
+        mut s, rx, rg, g_slot, rsm, rsi, xd[0], xd[1], xd[2] * xd[3],
+    )?
+    let res_x: Result<(), bml.core.Error> = try {
+        accum_dev_grad(mut s, mut nodes, meta.x, dx, epoch)?
+        Result.Ok(())
+    } catch {
+        e => { free_managed(mut s, dgam); free_managed(mut s, dbeta); Result.Err(e) }
+    }
+    match res_x { .Ok(_) => {}, .Err(e) => fail e }
+    let res_g: Result<(), bml.core.Error> = try {
+        accum_dev_grad(mut s, mut nodes, meta.gamma, dgam, epoch)?
+        Result.Ok(())
+    } catch {
+        e => { free_managed(mut s, dbeta); Result.Err(e) }
+    }
+    match res_g { .Ok(_) => {}, .Err(e) => fail e }
+    accum_dev_grad(mut s, mut nodes, meta.beta, dbeta, epoch)?
+}
+
+priv fn backward_cuda_bn2d_infer(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    meta: BatchNorm2dOpMeta,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let .Some(rx) = nodes[meta.x].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(rg) = nodes[meta.gamma].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(rrm) = nodes[meta.run_mean].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(rrv) = nodes[meta.run_var].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let xd = nodes[meta.x].shape.dims.view_of()
+    let eps = std.f32.from_bits(meta.eps_bits)
+    let (dx, dgam, dbeta) = managed_bn2d_infer_bwd(
+        mut s, rx, rg, rrm, rrv, g_slot, xd[0], xd[1], xd[2] * xd[3], eps,
+    )?
+    let res_x: Result<(), bml.core.Error> = try {
+        accum_dev_grad(mut s, mut nodes, meta.x, dx, epoch)?
+        Result.Ok(())
+    } catch {
+        e => { free_managed(mut s, dgam); free_managed(mut s, dbeta); Result.Err(e) }
+    }
+    match res_x { .Ok(_) => {}, .Err(e) => fail e }
+    let res_g: Result<(), bml.core.Error> = try {
+        accum_dev_grad(mut s, mut nodes, meta.gamma, dgam, epoch)?
+        Result.Ok(())
+    } catch {
+        e => { free_managed(mut s, dbeta); Result.Err(e) }
+    }
+    match res_g { .Ok(_) => {}, .Err(e) => fail e }
+    accum_dev_grad(mut s, mut nodes, meta.beta, dbeta, epoch)?
+}
+
+priv fn backward_cuda_max_pool2d(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    idx: u64,
+    meta: MaxPool2dOpMeta,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let .Some(rarg) = nodes[idx].aux0_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let xd = nodes[meta.x].shape.dims.view_of()
+    let yd = nodes[idx].shape.dims.view_of()
+    let dx = managed_max_pool2d_bwd(mut s, g_slot, rarg, xd[0], xd[1], xd[2], xd[3], yd[2], yd[3])?
+    accum_dev_grad(mut s, mut nodes, meta.x, dx, epoch)?
+}
+
+priv fn backward_cuda_embedding(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    w: u64,
+    ids: u64,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let .Some(ri) = nodes[ids].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let num_idx = nodes[ids].shape.numel()
+    let vocab = nodes[w].rows
+    let dim = nodes[w].cols
+    let dw = managed_embedding_bwd(mut s, g_slot, ri, num_idx, vocab, dim)?
+    accum_dev_grad(mut s, mut nodes, w, dw, epoch)?
+}
+
+priv fn backward_cuda_dropout(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    meta: DropoutOpMeta,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let dx = if meta.is_train {
+        let kp = std.f32.from_bits(meta.keep_bits)
+        let ik = std.f32.from_bits(meta.inv_keep_bits)
+        managed_philox_dropout(mut s, g_slot, meta.seed, meta.offset, kp, ik)?
+    } else {
+        managed_clone(mut s, g_slot)?
+    }
+    accum_dev_grad(mut s, mut nodes, meta.x, dx, epoch)?
+}
+
+priv fn backward_cuda_sdpa(
+    mut s: Session,
+    mut nodes: Vec<GpuNode>,
+    idx: u64,
+    meta: SdpaOpMeta,
+    g_slot: ManagedId,
+    epoch: u64,
+) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let .Some(rq) = nodes[meta.q].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(rk) = nodes[meta.k].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(rv) = nodes[meta.v].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(ro) = nodes[idx].val_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(rlse) = nodes[idx].aux0_dev else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let (dq, dk, dv) = managed_sdpa_bwd(
+        mut s, rq, rk, rv, ro, g_slot, rlse,
+        meta.bh.to_u64(), meta.s_q.to_u64(), meta.s_k.to_u64(), meta.d_k.to_u64(), meta.d_v.to_u64(), meta.causal,
+    )?
+    let res_q: Result<(), bml.core.Error> = try {
+        accum_dev_grad(mut s, mut nodes, meta.q, dq, epoch)?
+        Result.Ok(())
+    } catch {
+        e => { free_managed(mut s, dk); free_managed(mut s, dv); Result.Err(e) }
+    }
+    match res_q { .Ok(_) => {}, .Err(e) => fail e }
+    let res_k: Result<(), bml.core.Error> = try {
+        accum_dev_grad(mut s, mut nodes, meta.k, dk, epoch)?
+        Result.Ok(())
+    } catch {
+        e => { free_managed(mut s, dv); Result.Err(e) }
+    }
+    match res_k { .Ok(_) => {}, .Err(e) => fail e }
+    accum_dev_grad(mut s, mut nodes, meta.v, dv, epoch)?
+}
+
+// CPU fallback backward helpers
+
+priv fn backward_cpu_reshape(
+    mut nodes: Vec<GpuNode>,
+    x: u64,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let dx = bml.array.Array.from_vec_f32(nodes[x].rows, nodes[x].cols, g.to_f32_vec())?
+    accum_cpu_grad(mut nodes, x, move dx, epoch)?
+}
+
+priv fn backward_cpu_conv2d(
+    mut nodes: Vec<GpuNode>,
+    idx: u64,
+    meta: Conv2dOpMeta,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let .Some(xv_arr) = nodes[meta.x].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(wv_arr) = nodes[meta.w].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let xd = nodes[meta.x].shape.dims.view_of()
+    let wd = nodes[meta.w].shape.dims.view_of()
+    let yd = nodes[idx].shape.dims.view_of()
+    let (n_batch, c_in, h_in, w_in, c_out, kh, kw, h_out, w_out) = if meta.is_1d {
+        (xd[0], xd[1], 1u64, xd[2], wd[0], 1u64, wd[2], 1u64, yd[2])
+    } else {
+        (xd[0], xd[1], xd[2], xd[3], wd[0], wd[2], wd[3], yd[2], yd[3])
+    }
+    let (dx_v, dw_v, db_opt) = cpu_conv2d_bwd_f32(
+        xv_arr.to_f32_vec(), wv_arr.to_f32_vec(), g.to_f32_vec(), meta.has_bias,
+        n_batch, c_in, h_in, w_in, c_out, kh, kw,
+        meta.sh.to_u64(), meta.sw.to_u64(), meta.ph.to_u64(), meta.pw.to_u64(),
+        meta.dh.to_u64(), meta.dw.to_u64(), meta.groups.to_u64(),
+        h_out, w_out,
+    )
+    let dx = bml.array.Array.from_vec_f32(nodes[meta.x].rows, nodes[meta.x].cols, move dx_v)?
+    let dw = bml.array.Array.from_vec_f32(nodes[meta.w].rows, nodes[meta.w].cols, move dw_v)?
+    accum_cpu_grad(mut nodes, meta.x, move dx, epoch)?
+    accum_cpu_grad(mut nodes, meta.w, move dw, epoch)?
+    if db_opt is .Some(db_v) {
+        let db = bml.array.Array.from_vec_f32(nodes[meta.bias].rows, nodes[meta.bias].cols, move db_v)?
+        accum_cpu_grad(mut nodes, meta.bias, move db, epoch)?
+    }
+}
+
+priv fn backward_cpu_bn2d_train(
+    mut nodes: Vec<GpuNode>,
+    idx: u64,
+    meta: BatchNorm2dOpMeta,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let .Some(xv_arr) = nodes[meta.x].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(gv_arr) = nodes[meta.gamma].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(sm) = nodes[idx].aux0_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(si) = nodes[idx].aux1_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let xd = nodes[meta.x].shape.dims.view_of()
+    let (dx_v, dg_v, db_v) = cpu_bn2d_train_bwd_f32(
+        xv_arr.to_f32_vec(), gv_arr.to_f32_vec(), g.to_f32_vec(), sm, si,
+        xd[0], xd[1], xd[2] * xd[3],
+    )
+    let dx = bml.array.Array.from_vec_f32(nodes[meta.x].rows, nodes[meta.x].cols, move dx_v)?
+    let dg = bml.array.Array.from_vec_f32(nodes[meta.gamma].rows, nodes[meta.gamma].cols, move dg_v)?
+    let db = bml.array.Array.from_vec_f32(nodes[meta.beta].rows, nodes[meta.beta].cols, move db_v)?
+    accum_cpu_grad(mut nodes, meta.x, move dx, epoch)?
+    accum_cpu_grad(mut nodes, meta.gamma, move dg, epoch)?
+    accum_cpu_grad(mut nodes, meta.beta, move db, epoch)?
+}
+
+@overflow(wrap)
+priv fn backward_cpu_bn2d_infer(
+    mut nodes: Vec<GpuNode>,
+    meta: BatchNorm2dOpMeta,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let .Some(xv_arr) = nodes[meta.x].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(gv_arr) = nodes[meta.gamma].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(rm_arr) = nodes[meta.run_mean].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(rv_arr) = nodes[meta.run_var].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let xd = nodes[meta.x].shape.dims.view_of()
+    let (n_batch, channels, hw) = (xd[0], xd[1], xd[2] * xd[3])
+    let xv = xv_arr.to_f32_vec()
+    let gv = gv_arr.to_f32_vec()
+    let rm = rm_arr.to_f32_vec()
+    let rv = rv_arr.to_f32_vec()
+    let dy = g.to_f32_vec()
+    let eps64 = std.f32.from_bits(meta.eps_bits).to_f64()
+    let dx_v = std.Vec.filled<f32>(n_batch * channels * hw, 0.0f32)
+    let dg_v = std.Vec.filled<f32>(channels, 0.0f32)
+    let db_v = std.Vec.filled<f32>(channels, 0.0f32)
+    for c in 0..channels {
+        let inv_std = 1.0 / (rv[c].to_f64() + eps64).sqrt()
+        let scale = gv[c].to_f64() * inv_std
+        let mu = rm[c].to_f64()
+        let acc_g: f64 = 0.0
+        let acc_b: f64 = 0.0
+        for nb in 0..n_batch {
+            let base = (nb * channels + c) * hw
+            for p in 0..hw {
+                let dyv = dy[base + p].to_f64()
+                dx_v[base + p] = (dyv * scale).to_f32()
+                acc_g += dyv * (xv[base + p].to_f64() - mu) * inv_std
+                acc_b += dyv
+            }
+        }
+        dg_v[c] = acc_g.to_f32()
+        db_v[c] = acc_b.to_f32()
+    }
+    let dx = bml.array.Array.from_vec_f32(nodes[meta.x].rows, nodes[meta.x].cols, move dx_v)?
+    let dg = bml.array.Array.from_vec_f32(nodes[meta.gamma].rows, nodes[meta.gamma].cols, move dg_v)?
+    let db = bml.array.Array.from_vec_f32(nodes[meta.beta].rows, nodes[meta.beta].cols, move db_v)?
+    accum_cpu_grad(mut nodes, meta.x, move dx, epoch)?
+    accum_cpu_grad(mut nodes, meta.gamma, move dg, epoch)?
+    accum_cpu_grad(mut nodes, meta.beta, move db, epoch)?
+}
+
+@overflow(wrap)
+priv fn backward_cpu_max_pool2d(
+    mut nodes: Vec<GpuNode>,
+    idx: u64,
+    meta: MaxPool2dOpMeta,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let .Some(arg) = nodes[idx].aux_u32_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let xd = nodes[meta.x].shape.dims.view_of()
+    let yd = nodes[idx].shape.dims.view_of()
+    let (n_batch, channels, hw_in, hw_out) = (xd[0], xd[1], xd[2] * xd[3], yd[2] * yd[3])
+    let dy = g.to_f32_vec()
+    let dx64 = std.Vec.filled<f64>(n_batch * channels * hw_in, 0.0)
+    for nc in 0..(n_batch * channels) {
+        let p_base = nc * hw_in
+        let o_base = nc * hw_out
+        for k in 0..hw_out {
+            let loc = arg[o_base + k].to_u64()
+            dx64[p_base + loc] += dy[o_base + k].to_f64()
+        }
+    }
+    let dx_v = std.Vec.with_capacity<f32>(dx64.len())
+    for v in dx64 { dx_v.push(v.to_f32()) }
+    let dx = bml.array.Array.from_vec_f32(nodes[meta.x].rows, nodes[meta.x].cols, move dx_v)?
+    accum_cpu_grad(mut nodes, meta.x, move dx, epoch)?
+}
+
+@overflow(wrap)
+priv fn backward_cpu_embedding(
+    mut nodes: Vec<GpuNode>,
+    w: u64,
+    ids_node: u64,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let .Some(ids) = nodes[ids_node].aux_u32_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let num_idx = nodes[ids_node].shape.numel()
+    let vocab = nodes[w].rows
+    let dim = nodes[w].cols
+    let dy = g.to_f32_vec()
+    let dw64 = std.Vec.filled<f64>(vocab * dim, 0.0)
+    for i in 0..num_idx {
+        let tok = ids[i].to_u64()
+        if tok < vocab {
+            for d in 0..dim {
+                dw64[tok * dim + d] += dy[i * dim + d].to_f64()
+            }
+        }
+    }
+    let dw_v = std.Vec.with_capacity<f32>(dw64.len())
+    for v in dw64 { dw_v.push(v.to_f32()) }
+    let dw = bml.array.Array.from_vec_f32(vocab, dim, move dw_v)?
+    accum_cpu_grad(mut nodes, w, move dw, epoch)?
+}
+
+priv fn backward_cpu_dropout(
+    mut nodes: Vec<GpuNode>,
+    meta: DropoutOpMeta,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let dx = if meta.is_train {
+        let kp = std.f32.from_bits(meta.keep_bits)
+        let ik = std.f32.from_bits(meta.inv_keep_bits)
+        let v = cpu_philox_dropout_f32(g.to_f32_vec(), meta.seed, meta.offset, kp, ik)
+        bml.array.Array.from_vec_f32(g.rows(), g.cols(), move v)?
+    } else {
+        g
+    }
+    accum_cpu_grad(mut nodes, meta.x, move dx, epoch)?
+}
+
+priv fn backward_cpu_sdpa(
+    mut nodes: Vec<GpuNode>,
+    idx: u64,
+    meta: SdpaOpMeta,
+    g: bml.array.Array,
+    epoch: u64,
+) -> () fails { bml.core.Error } {
+    let .Some(q_arr) = nodes[meta.q].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(k_arr) = nodes[meta.k].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(v_arr) = nodes[meta.v].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(o_arr) = nodes[idx].val_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let .Some(lse) = nodes[idx].aux0_cpu else { fail bml.core.Error.InvalidConfig { code: ERR_AUTOGRAD_CONFIG } }
+    let (dq_v, dk_v, dv_v) = cpu_sdpa_bwd_f32(
+        q_arr.to_f32_vec(), k_arr.to_f32_vec(), v_arr.to_f32_vec(),
+        o_arr.to_f32_vec(), g.to_f32_vec(), lse,
+        meta.bh.to_u64(), meta.s_q.to_u64(), meta.s_k.to_u64(), meta.d_k.to_u64(), meta.d_v.to_u64(), meta.causal,
+    )
+    let dq = bml.array.Array.from_vec_f32(nodes[meta.q].rows, nodes[meta.q].cols, move dq_v)?
+    let dk = bml.array.Array.from_vec_f32(nodes[meta.k].rows, nodes[meta.k].cols, move dk_v)?
+    let dv = bml.array.Array.from_vec_f32(nodes[meta.v].rows, nodes[meta.v].cols, move dv_v)?
+    accum_cpu_grad(mut nodes, meta.q, move dq, epoch)?
+    accum_cpu_grad(mut nodes, meta.k, move dk, epoch)?
+    accum_cpu_grad(mut nodes, meta.v, move dv, epoch)?
+}

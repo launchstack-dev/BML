@@ -338,7 +338,7 @@ pub fn KernelBuilder.selp(mut kb: KernelBuilder, ty: Type, dst: VReg, a: VReg, b
 
 pub fn KernelBuilder.cvt_u64_u32(mut kb: KernelBuilder, src: VReg) -> VReg {
     let dst = kb.reg(.B64)
-    kb.insts.push(Inst.Cvt { rm: .None, satfinite: false, dst_ty: .U64, src_ty: .U32, dst, src })
+    kb.insts.push(Inst.Cvt { rm: .Implicit, satfinite: false, dst_ty: .U64, src_ty: .U32, dst, src })
     dst
 }
 

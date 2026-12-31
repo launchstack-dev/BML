@@ -654,3 +654,521 @@ test "Autograd explicit CPU fallback runs full parity and training without libcu
         assert decoded.entries[0].name == "p"
     }
 }
+
+priv fn ag_rand_vec_f32(n: u64, scale: f32, mut rng: bml.core.SplitMix64) -> Vec<f32> {
+    let vals = std.Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        vals.push((rng.next_f32() * 2.0f32 - 1.0f32) * scale)
+    }
+    vals
+}
+
+priv fn ag_f32_to_f64_vec(xs: [f32]) -> Vec<f64> {
+    let out = std.Vec.with_capacity<f64>(xs.len())
+    for v in xs { out.push(v.to_f64()) }
+    out
+}
+
+priv fn ag_assert_vecs_close(actual: [f32], expected: [f64], atol: f64, rtol: f64) {
+    assert actual.len() == expected.len()
+    for i in 0..expected.len() {
+        assert actual[i].is_finite()
+        let diff = (actual[i].to_f64() - expected[i]).abs()
+        let bound = atol + rtol * expected[i].abs()
+        assert diff <= bound
+    }
+}
+
+priv fn run_nd_ops_parity_suite(mut ag: Autograd) -> () needs { CudaDriver } fails { bml.core.Error } {
+    let rng = bml.core.SplitMix64.new(90210)
+
+    // 1. Conv2d with groups=2, stride=(1,2), pad=(1,1), dilation=(2,1), bias
+    let x2d_v = ag_rand_vec_f32(2u64 * 4u64 * 7u64 * 8u64, 0.9f32, mut rng)
+    let w2d_v = ag_rand_vec_f32(6u64 * 2u64 * 3u64 * 3u64, 0.4f32, mut rng)
+    let b2d_v = ag_rand_vec_f32(6u64, 0.2f32, mut rng)
+    let gx2 = ag.input_4d(2u64, 4u64, 7u64, 8u64, x2d_v)?
+    let gw2 = ag.param_4d(6u64, 2u64, 3u64, 3u64, w2d_v)?
+    let gb2 = ag.param(bml.array.Array.from_f32(1u64, 6u64, b2d_v)?)?
+    let t2_arr = ag_rand_f32(2u64, 6u64 * 5u64 * 4u64, 0.5f32, mut rng)?
+    let gt2 = ag.input(t2_arr)?
+
+    ag.reset_pci_counters()
+    let gy2 = ag.conv2d(gx2, gw2, .Some(gb2), 1u64, 2u64, 1u64, 1u64, 2u64, 1u64, 2u64)?
+    assert ag.shape(gy2)? == bml.torch.TensorShape.d4(2u64, 6u64, 5u64, 4u64)?
+    let gl2 = ag.mse(gy2, gt2)?
+    ag.backward(gl2)?
+    assert ag.h2d_count() == 0u64 && ag.d2h_count() == 0u64
+
+    let ts2 = bml.torch.Session.new()
+    let tx2 = bml.torch.Session.leaf_4d(mut ts2, 2u64, 4u64, 7u64, 8u64, ag_f32_to_f64_vec(x2d_v))?
+    let tw2 = bml.torch.Session.param_4d(mut ts2, 6u64, 2u64, 3u64, 3u64, ag_f32_to_f64_vec(w2d_v))?
+    let tb2 = bml.torch.Session.param(mut ts2, bml.array.Array.from_f64(1u64, 6u64, ag_f32_to_f64_vec(b2d_v))?)?
+    let tt2 = bml.torch.Session.leaf(mut ts2, t2_arr)?
+    let ty2 = bml.torch.conv2d_ex(mut ts2, tx2, tw2, .Some(tb2), 1u64, 2u64, 1u64, 1u64, 2u64, 1u64, 2u64)?
+    let tl2 = bml.torch.mse(mut ts2, ty2, tt2)?
+    bml.torch.Session.backward(mut ts2, tl2)?
+
+    ag_assert_close_vs_f64(ag.value(gy2)?, bml.torch.Session.tensor(ts2, ty2)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.grad(gx2)?, bml.torch.Session.grad(ts2, tx2)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.grad(gw2)?, bml.torch.Session.grad(ts2, tw2)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.grad(gb2)?, bml.torch.Session.grad(ts2, tb2)?, 5.0e-4, 5.0e-4)
+
+    // 2. Conv1d with groups=2, stride=2, pad=1, dilation=2, bias
+    let x1d_v = ag_rand_vec_f32(2u64 * 4u64 * 11u64, 0.8f32, mut rng)
+    let w1d_v = ag_rand_vec_f32(6u64 * 2u64 * 3u64, 0.4f32, mut rng)
+    let b1d_v = ag_rand_vec_f32(6u64, 0.2f32, mut rng)
+    let gx1 = ag.input_3d(2u64, 4u64, 11u64, x1d_v)?
+    let gw1 = ag.param_3d(6u64, 2u64, 3u64, w1d_v)?
+    let gb1 = ag.param(bml.array.Array.from_f32(1u64, 6u64, b1d_v)?)?
+    let t1_arr = ag_rand_f32(2u64, 6u64 * 5u64, 0.5f32, mut rng)?
+    let gt1 = ag.input(t1_arr)?
+
+    ag.reset_pci_counters()
+    let gy1 = ag.conv1d(gx1, gw1, .Some(gb1), 2u64, 1u64, 2u64, 2u64)?
+    assert ag.shape(gy1)? == bml.torch.TensorShape.d3(2u64, 6u64, 5u64)?
+    let gl1 = ag.mse(gy1, gt1)?
+    ag.backward(gl1)?
+    assert ag.h2d_count() == 0u64 && ag.d2h_count() == 0u64
+
+    let ts1 = bml.torch.Session.new()
+    let tx1 = bml.torch.Session.leaf_3d(mut ts1, 2u64, 4u64, 11u64, ag_f32_to_f64_vec(x1d_v))?
+    let tw1 = bml.torch.Session.param_3d(mut ts1, 6u64, 2u64, 3u64, ag_f32_to_f64_vec(w1d_v))?
+    let tb1 = bml.torch.Session.param(mut ts1, bml.array.Array.from_f64(1u64, 6u64, ag_f32_to_f64_vec(b1d_v))?)?
+    let tt1 = bml.torch.Session.leaf(mut ts1, t1_arr)?
+    let ty1 = bml.torch.conv1d_ex(mut ts1, tx1, tw1, .Some(tb1), 2u64, 1u64, 2u64, 2u64)?
+    let tl1 = bml.torch.mse(mut ts1, ty1, tt1)?
+    bml.torch.Session.backward(mut ts1, tl1)?
+
+    ag_assert_close_vs_f64(ag.value(gy1)?, bml.torch.Session.tensor(ts1, ty1)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.grad(gx1)?, bml.torch.Session.grad(ts1, tx1)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.grad(gw1)?, bml.torch.Session.grad(ts1, tw1)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.grad(gb1)?, bml.torch.Session.grad(ts1, tb1)?, 5.0e-4, 5.0e-4)
+
+    // 3. BatchNorm2d train + Bessel running stats + infer + MaxPool2d (overlapping 3x3 stride 2 pad 1)
+    let xbn_v = ag_rand_vec_f32(3u64 * 4u64 * 6u64 * 6u64, 1.1f32, mut rng)
+    let gam_v = ag_rand_vec_f32(4u64, 0.8f32, mut rng)
+    let bet_v = ag_rand_vec_f32(4u64, 0.3f32, mut rng)
+    let gxbn = ag.input_4d(3u64, 4u64, 6u64, 6u64, xbn_v)?
+    let ggam = ag.param(bml.array.Array.from_f32(1u64, 4u64, gam_v)?)?
+    let gbet = ag.param(bml.array.Array.from_f32(1u64, 4u64, bet_v)?)?
+    let grm = ag.input(bml.array.Array.zeros(.F32, 1u64, 4u64)?)?
+    let grv = ag.input(bml.array.Array.filled(.F32, 1u64, 4u64, 1.0)?)?
+    let tbn_arr = ag_rand_f32(3u64, 4u64 * 3u64 * 3u64, 0.6f32, mut rng)?
+    let gtbn = ag.input(tbn_arr)?
+
+    ag.reset_pci_counters()
+    let gbn = ag.batch_norm2d_train_running(gxbn, ggam, gbet, grm, grv, 1.0e-5f32, 0.2f32)?
+    let gmp = ag.max_pool2d(gbn, 3u64, 3u64, 2u64, 2u64, 1u64, 1u64)?
+    assert ag.shape(gmp)? == bml.torch.TensorShape.d4(3u64, 4u64, 3u64, 3u64)?
+    let glbn = ag.mse(gmp, gtbn)?
+    ag.backward(glbn)?
+    let gbn_inf = ag.batch_norm2d_infer(gxbn, ggam, gbet, grm, grv, 1.0e-5f32)?
+    assert ag.h2d_count() == 0u64 && ag.d2h_count() == 0u64
+
+    // Verify Bessel N/(N-1) running stats match exact analytical calculation
+    let m_bn: f64 = (3u64 * 6u64 * 6u64).to_f64()
+    let bessel = m_bn / (m_bn - 1.0)
+    let exp_rm = std.Vec.filled<f64>(4u64, 0.0)
+    let exp_rv = std.Vec.filled<f64>(4u64, 1.0)
+    for c in 0..4u64 {
+        let sum: f64 = 0.0
+        for n in 0..3u64 {
+            for p in 0..36u64 { sum += xbn_v[(n * 4u64 + c) * 36u64 + p].to_f64() }
+        }
+        let mu = sum / m_bn
+        let sq: f64 = 0.0
+        for n in 0..3u64 {
+            for p in 0..36u64 {
+                let d = xbn_v[(n * 4u64 + c) * 36u64 + p].to_f64() - mu
+                sq += d * d
+            }
+        }
+        exp_rm[c] = 0.2 * mu
+        exp_rv[c] = 0.8 * 1.0 + 0.2 * (sq / m_bn) * bessel
+    }
+    ag_assert_vecs_close(ag.value(grm)?.to_f32_vec(), exp_rm, 1.0e-4, 1.0e-4)
+    ag_assert_vecs_close(ag.value(grv)?.to_f32_vec(), exp_rv, 1.0e-4, 1.0e-4)
+
+    let ts3 = bml.torch.Session.new()
+    let tx3 = bml.torch.Session.leaf_4d(mut ts3, 3u64, 4u64, 6u64, 6u64, ag_f32_to_f64_vec(xbn_v))?
+    let tgam3 = bml.torch.Session.param(mut ts3, bml.array.Array.from_f64(1u64, 4u64, ag_f32_to_f64_vec(gam_v))?)?
+    let tbet3 = bml.torch.Session.param(mut ts3, bml.array.Array.from_f64(1u64, 4u64, ag_f32_to_f64_vec(bet_v))?)?
+    let tt3 = bml.torch.Session.leaf(mut ts3, tbn_arr)?
+    let tbn3 = bml.torch.batch_norm2d_train(mut ts3, tx3, tgam3, tbet3, 1.0e-5)?
+    let tmp3 = bml.torch.max_pool2d(mut ts3, tbn3, 3u64, 3u64, 2u64, 2u64, 1u64, 1u64)?
+    let tl3 = bml.torch.mse(mut ts3, tmp3, tt3)?
+    bml.torch.Session.backward(mut ts3, tl3)?
+    let trm3 = bml.torch.Session.leaf(mut ts3, bml.array.Array.from_f64(1u64, 4u64, exp_rm)?)?
+    let trv3 = bml.torch.Session.leaf(mut ts3, bml.array.Array.from_f64(1u64, 4u64, exp_rv)?)?
+    let tinf3 = bml.torch.batch_norm2d_infer(mut ts3, tx3, tgam3, tbet3, trm3, trv3, 1.0e-5)?
+
+    ag_assert_close_vs_f64(ag.value(gmp)?, bml.torch.Session.tensor(ts3, tmp3)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.value(gbn_inf)?, bml.torch.Session.tensor(ts3, tinf3)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.grad(gxbn)?, bml.torch.Session.grad(ts3, tx3)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.grad(ggam)?, bml.torch.Session.grad(ts3, tgam3)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.grad(gbet)?, bml.torch.Session.grad(ts3, tbet3)?, 5.0e-4, 5.0e-4)
+
+    // 4. Embedding (repeated token IDs) + Philox Dropout (Train & Eval)
+    let emb_w = ag_rand_f32(10u64, 8u64, 0.7f32, mut rng)?
+    let tok_ids: Vec<u64> = [3u64, 1u64, 3u64, 7u64, 1u64, 3u64]
+    let g_ew = ag.param(emb_w)?
+    let g_ids = ag.indices_2d(2u64, 3u64, tok_ids)?
+    let g_et = ag.input(ag_rand_f32(2u64, 3u64 * 8u64, 0.5f32, mut rng)?)?
+    ag.reset_pci_counters()
+    let g_emb = ag.embedding(g_ew, g_ids)?
+    assert ag.shape(g_emb)? == bml.torch.TensorShape.d3(2u64, 3u64, 8u64)?
+    let g_eval_drop = ag.dropout(g_emb, 0.4f32, .Eval, 777u64, 3u64)?
+    let g_train_drop = ag.dropout(g_emb, 0.4f32, .Train, 777u64, 3u64)?
+    let g_eloss = ag.mse(g_eval_drop, g_et)?
+    ag.backward(g_eloss)?
+    assert ag.h2d_count() == 0u64 && ag.d2h_count() == 0u64
+
+    let ts4 = bml.torch.Session.new()
+    let t_ew = bml.torch.Session.param(mut ts4, emb_w)?
+    let t_emb = bml.torch.embedding_batch(mut ts4, t_ew, 2u64, 3u64, tok_ids)?
+    let t_et = bml.torch.Session.leaf(mut ts4, ag.value(g_et)?)?
+    let t_eloss = bml.torch.mse(mut ts4, t_emb, t_et)?
+    bml.torch.Session.backward(mut ts4, t_eloss)?
+    ag_assert_close_vs_f64(ag.value(g_eval_drop)?, bml.torch.Session.tensor(ts4, t_emb)?, 1.0e-5, 1.0e-5)
+    ag_assert_close_vs_f64(ag.grad(g_ew)?, bml.torch.Session.grad(ts4, t_ew)?, 5.0e-4, 5.0e-4)
+
+    // Verify Philox GPU dropout output is bit-identical to host Philox reference
+    let emb_vals = ag.value(g_emb)?.to_f32_vec()
+    let drop_vals = ag.value(g_train_drop)?.to_f32_vec()
+    let kp = 0.6f32
+    let ik = 1.0f32 / kp
+    let ref_drop = cpu_philox_dropout_f32(emb_vals, 777u64, 3u64, kp, ik)
+    assert drop_vals == ref_drop
+
+    // 5. Tiled SDPA: 4D causal with S_q=20 (>16 tile), S_k=20, D_k=40 (>32 tile), D_v=36 (>32 tile)
+    let (b_s, h_s, sq, sk, dk, dv) = (2u64, 2u64, 20u64, 20u64, 40u64, 36u64)
+    let q_v = ag_rand_vec_f32(b_s * h_s * sq * dk, 0.5f32, mut rng)
+    let k_v = ag_rand_vec_f32(b_s * h_s * sk * dk, 0.5f32, mut rng)
+    let v_v = ag_rand_vec_f32(b_s * h_s * sk * dv, 0.5f32, mut rng)
+    let tgt_o = ag_rand_f32(b_s, h_s * sq * dv, 0.4f32, mut rng)?
+
+    let gq = ag.param_4d(b_s, h_s, sq, dk, q_v)?
+    let gk = ag.param_4d(b_s, h_s, sk, dk, k_v)?
+    let gv = ag.param_4d(b_s, h_s, sk, dv, v_v)?
+    let gto = ag.input(tgt_o)?
+
+    ag.reset_pci_counters()
+    let go = ag.sdpa(gq, gk, gv, true)?
+    assert ag.shape(go)? == bml.torch.TensorShape.d4(b_s, h_s, sq, dv)?
+    let gls = ag.mse(go, gto)?
+    ag.backward(gls)?
+    assert ag.h2d_count() == 0u64 && ag.d2h_count() == 0u64
+
+    let ts5 = bml.torch.Session.new()
+    let tq = bml.torch.Session.param_4d(mut ts5, b_s, h_s, sq, dk, ag_f32_to_f64_vec(q_v))?
+    let tk = bml.torch.Session.param_4d(mut ts5, b_s, h_s, sk, dk, ag_f32_to_f64_vec(k_v))?
+    let tv = bml.torch.Session.param_4d(mut ts5, b_s, h_s, sk, dv, ag_f32_to_f64_vec(v_v))?
+    let tto = bml.torch.Session.leaf(mut ts5, tgt_o)?
+    let to = bml.torch.scaled_dot_product_attention(mut ts5, tq, tk, tv, .Causal)?
+    let tls = bml.torch.mse(mut ts5, to, tto)?
+    bml.torch.Session.backward(mut ts5, tls)?
+
+    ag_assert_close_vs_f64(ag.value(go)?, bml.torch.Session.tensor(ts5, to)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.grad(gq)?, bml.torch.Session.grad(ts5, tq)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.grad(gk)?, bml.torch.Session.grad(ts5, tk)?, 5.0e-4, 5.0e-4)
+    ag_assert_close_vs_f64(ag.grad(gv)?, bml.torch.Session.grad(ts5, tv)?, 5.0e-4, 5.0e-4)
+}
+
+test "Autograd N-D Conv1d/Conv2d/BN2d/MaxPool2d/Embedding/PhiloxDropout/SDPA parity vs bml.torch" {
+    provide { LiveCuda } {
+        let ag = Autograd.new()?
+        defer Autograd.close(move ag)
+        run_nd_ops_parity_suite(mut ag)?
+    }
+    provide { CudaDriver.Disabled } {
+        let ag_cpu = Autograd.new_cpu()
+        defer Autograd.close(move ag_cpu)
+        run_nd_ops_parity_suite(mut ag_cpu)?
+    }
+}
+
+test "Live GPU 2-stage CNN (Conv2d->BN2d->ReLU->MaxPool2d->Linear) 5-step training with 0 PCIe and bml.torch parity" {
+    provide { LiveCuda } {
+        let rng = bml.core.SplitMix64.new(20260101)
+        let n_batch: u64 = 8
+        let x_v = ag_rand_vec_f32(n_batch * 2u64 * 8u64 * 8u64, 1.0f32, mut rng)
+        // Stage 1: Conv2d(2->4, 3x3, pad=1) -> BN2d(4) -> ReLU -> MaxPool2d(2x2, stride=2) => (N, 4, 4, 4)
+        // Stage 2: Conv2d(4->6, 3x3, pad=1) -> BN2d(6) -> ReLU -> MaxPool2d(2x2, stride=2) => (N, 6, 2, 2) -> Flatten(N, 24) -> Linear(24->4)
+        let w1_v = ag_rand_vec_f32(4u64 * 2u64 * 3u64 * 3u64, 0.35f32, mut rng)
+        let b1_v = std.Vec.filled<f32>(4u64, 0.0f32)
+        let g1_v = std.Vec.filled<f32>(4u64, 1.0f32)
+        let bt1_v = std.Vec.filled<f32>(4u64, 0.0f32)
+        let w2_v = ag_rand_vec_f32(6u64 * 4u64 * 3u64 * 3u64, 0.30f32, mut rng)
+        let b2_v = std.Vec.filled<f32>(6u64, 0.0f32)
+        let g2_v = std.Vec.filled<f32>(6u64, 1.0f32)
+        let bt2_v = std.Vec.filled<f32>(6u64, 0.0f32)
+        let fc_w = ag_rand_f32(24u64, 4u64, 0.30f32, mut rng)?
+        let fc_b = bml.array.Array.zeros(.F32, 1u64, 4u64)?
+
+        let t_vals = std.Vec.filled<f32>(n_batch * 4u64, 0.0f32)
+        for r in 0..n_batch {
+            t_vals[r * 4u64 + (r % 4u64)] = 1.0f32
+        }
+        let targets = bml.array.Array.from_vec_f32(n_batch, 4u64, move t_vals)?
+
+        let lr: f32 = 0.05f32
+        let bn_eps: f32 = 1.0e-5f32
+        let bn_mom: f32 = 0.1f32
+
+        let ag = Autograd.new()?
+        defer Autograd.close(move ag)
+        let w1 = ag.param_4d(4u64, 2u64, 3u64, 3u64, w1_v)?
+        let b1 = ag.param(bml.array.Array.from_f32(1u64, 4u64, b1_v)?)?
+        let g1 = ag.param(bml.array.Array.from_f32(1u64, 4u64, g1_v)?)?
+        let bt1 = ag.param(bml.array.Array.from_f32(1u64, 4u64, bt1_v)?)?
+        let w2 = ag.param_4d(6u64, 4u64, 3u64, 3u64, w2_v)?
+        let b2 = ag.param(bml.array.Array.from_f32(1u64, 6u64, b2_v)?)?
+        let g2 = ag.param(bml.array.Array.from_f32(1u64, 6u64, g2_v)?)?
+        let bt2 = ag.param(bml.array.Array.from_f32(1u64, 6u64, bt2_v)?)?
+        let fw = ag.param(fc_w)?
+        let fb = ag.param(fc_b)?
+        let params: Vec<u64> = [w1, b1, g1, bt1, w2, b2, g2, bt2, fw, fb]
+
+        // Resident running stats + batch inputs uploaded ONCE
+        let rm1 = ag.input(bml.array.Array.zeros(.F32, 1u64, 4u64)?)?
+        let rv1 = ag.input(bml.array.Array.filled(.F32, 1u64, 4u64, 1.0)?)?
+        let rm2 = ag.input(bml.array.Array.zeros(.F32, 1u64, 6u64)?)?
+        let rv2 = ag.input(bml.array.Array.filled(.F32, 1u64, 6u64, 1.0)?)?
+        let x_id = ag.input_4d(n_batch, 2u64, 8u64, 8u64, x_v)?
+        let t_id = ag.input(targets)?
+
+        let mark = ag.mark_tape()
+        ag.reset_pci_counters()
+        let loss_ids: Vec<u64> = []
+        for _ in 0..5u64 {
+            ag.zero_grad()
+            let c1 = ag.conv2d(x_id, w1, .Some(b1), 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64)?
+            let n1 = ag.batch_norm2d_train_running(c1, g1, bt1, rm1, rv1, bn_eps, bn_mom)?
+            let a1 = ag.relu(n1)?
+            let p1 = ag.max_pool2d(a1, 2u64, 2u64, 2u64, 2u64, 0u64, 0u64)?
+            let c2 = ag.conv2d(p1, w2, .Some(b2), 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64)?
+            let n2 = ag.batch_norm2d_train_running(c2, g2, bt2, rm2, rv2, bn_eps, bn_mom)?
+            let a2 = ag.relu(n2)?
+            let p2 = ag.max_pool2d(a2, 2u64, 2u64, 2u64, 2u64, 0u64, 0u64)?
+            let fl = ag.flatten(p2)?
+            let logits = ag.linear(fl, fw, fb)?
+            let loss_id = ag.cross_entropy_logits(logits, t_id)?
+            loss_ids.push(loss_id)
+            ag.backward(loss_id)?
+            ag.adamw_step(params, lr, 0.9f32, 0.999f32, 1.0e-8f32, 0.0f32)?
+        }
+
+        // HARD ASSERTION: ZERO PCIe transfers across all 5 full CNN training steps!
+        assert ag.h2d_count() == 0u64
+        assert ag.d2h_count() == 0u64
+        assert ag.pci_transfer_count() == 0u64
+
+        let gpu_losses = std.Vec.with_capacity<f64>(5u64)
+        for i in 0..5u64 {
+            let lv = ag.value(loss_ids[i])?.get(0u64, 0u64)?
+            assert lv.is_finite()
+            gpu_losses.push(lv)
+        }
+        // Strictly monotonically decreasing loss across all 5 steps
+        for i in 1..5u64 {
+            assert gpu_losses[i] < gpu_losses[i - 1u64]
+        }
+
+        // Verify running stats were mutated on device
+        let rv1_after = ag.value(rv1)?.to_f32_vec()
+        let rv1_changed = false
+        for v in rv1_after {
+            if (v - 1.0f32).abs() > 1.0e-4f32 { rv1_changed = true }
+        }
+        assert rv1_changed
+
+        // Exact matching 5-step CPU bml.torch.Session reference
+        let ts = bml.torch.Session.new()
+        let tw1 = bml.torch.Session.param_4d(mut ts, 4u64, 2u64, 3u64, 3u64, ag_f32_to_f64_vec(w1_v))?
+        let tb1 = bml.torch.Session.param(mut ts, bml.array.Array.from_f64(1u64, 4u64, ag_f32_to_f64_vec(b1_v))?)?
+        let tg1 = bml.torch.Session.param(mut ts, bml.array.Array.from_f64(1u64, 4u64, ag_f32_to_f64_vec(g1_v))?)?
+        let tbt1 = bml.torch.Session.param(mut ts, bml.array.Array.from_f64(1u64, 4u64, ag_f32_to_f64_vec(bt1_v))?)?
+        let tw2 = bml.torch.Session.param_4d(mut ts, 6u64, 4u64, 3u64, 3u64, ag_f32_to_f64_vec(w2_v))?
+        let tb2 = bml.torch.Session.param(mut ts, bml.array.Array.from_f64(1u64, 6u64, ag_f32_to_f64_vec(b2_v))?)?
+        let tg2 = bml.torch.Session.param(mut ts, bml.array.Array.from_f64(1u64, 6u64, ag_f32_to_f64_vec(g2_v))?)?
+        let tbt2 = bml.torch.Session.param(mut ts, bml.array.Array.from_f64(1u64, 6u64, ag_f32_to_f64_vec(bt2_v))?)?
+        let tfw = bml.torch.Session.param(mut ts, fc_w)?
+        let tfb = bml.torch.Session.param(mut ts, fc_b)?
+        let tparams: Vec<u64> = [tw1, tb1, tg1, tbt1, tw2, tb2, tg2, tbt2, tfw, tfb]
+        let t_opt = bml.torch.AdamW { lr: lr.to_f64(), beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+        let t_state = t_opt.init(ts, tparams)
+        let x64 = ag_f32_to_f64_vec(x_v)
+        for step in 0..5u64 {
+            bml.torch.Session.zero_grad(mut ts)
+            let tx = bml.torch.Session.leaf_4d(mut ts, n_batch, 2u64, 8u64, 8u64, x64)?
+            let tt = bml.torch.Session.leaf(mut ts, targets)?
+            let tc1 = bml.torch.conv2d_ex(mut ts, tx, tw1, .Some(tb1), 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64)?
+            let tn1 = bml.torch.batch_norm2d_train(mut ts, tc1, tg1, tbt1, bn_eps.to_f64())?
+            let ta1 = bml.torch.relu(mut ts, tn1)?
+            let tp1 = bml.torch.max_pool2d(mut ts, ta1, 2u64, 2u64, 2u64, 2u64, 0u64, 0u64)?
+            let tc2 = bml.torch.conv2d_ex(mut ts, tp1, tw2, .Some(tb2), 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64)?
+            let tn2 = bml.torch.batch_norm2d_train(mut ts, tc2, tg2, tbt2, bn_eps.to_f64())?
+            let ta2 = bml.torch.relu(mut ts, tn2)?
+            let tp2 = bml.torch.max_pool2d(mut ts, ta2, 2u64, 2u64, 2u64, 2u64, 0u64, 0u64)?
+            let tfl = bml.torch.reshape_nd(mut ts, tp2, bml.torch.TensorShape.d2(n_batch, 24u64)?)?
+            let tlog = bml.torch.add(mut ts, bml.torch.matmul(mut ts, tfl, tfw)?, tfb)?
+            let tloss = bml.torch.cross_entropy_logits(mut ts, tlog, tt)?
+            let ref_l = bml.torch.Session.tensor(ts, tloss)?.get(0u64, 0u64)?
+            assert (gpu_losses[step] - ref_l).abs() <= 2.0e-3 + 2.0e-3 * ref_l.abs()
+            bml.torch.Session.backward(mut ts, tloss)?
+            bml.torch.AdamW.step(t_opt, mut ts, tparams, mut t_state)?
+        }
+
+        // Verify truncate_tape keeps constant VRAM buffer count with zero leaks
+        ag.truncate_tape(mark)
+        if ag.is_cuda() {
+            // 10 params + 4 running stats + 2 batch leaves + 20 AdamW (m, v) = 36
+            assert ag.live_buffer_count() == 36u64
+        }
+    }
+}
+
+test "Live GPU SDPA attention block (Embedding->QKV->Causal SDPA->Linear) 5-step training with 0 PCIe and bml.torch parity" {
+    provide { LiveCuda } {
+        let rng = bml.core.SplitMix64.new(20260202)
+        let batch: u64 = 2
+        let seq_len: u64 = 8
+        let d_model: u64 = 16
+        let vocab: u64 = 12
+        let n_classes: u64 = 4
+        let tok_ids: Vec<u64> = [
+            1u64, 4u64, 2u64, 7u64, 3u64, 9u64, 4u64, 0u64,
+            5u64, 2u64, 8u64, 1u64, 6u64, 3u64, 10u64, 11u64,
+        ]
+
+        let emb_init = ag_rand_f32(vocab, d_model, 0.5f32, mut rng)?
+        let wq_init = ag_rand_f32(d_model, d_model, 0.35f32, mut rng)?
+        let wk_init = ag_rand_f32(d_model, d_model, 0.35f32, mut rng)?
+        let wv_init = ag_rand_f32(d_model, d_model, 0.35f32, mut rng)?
+        let wo_init = ag_rand_f32(d_model, n_classes, 0.35f32, mut rng)?
+        let bo_init = bml.array.Array.zeros(.F32, 1u64, n_classes)?
+
+        let bt = batch * seq_len
+        let t_vals = std.Vec.filled<f32>(bt * n_classes, 0.0f32)
+        for r in 0..bt {
+            t_vals[r * n_classes + ((tok_ids[r] + r) % n_classes)] = 1.0f32
+        }
+        let targets = bml.array.Array.from_vec_f32(bt, n_classes, move t_vals)?
+
+        let lr: f32 = 0.05f32
+        let ag = Autograd.new()?
+        defer Autograd.close(move ag)
+        let ew = ag.param(emb_init)?
+        let wq = ag.param(wq_init)?
+        let wk = ag.param(wk_init)?
+        let wv = ag.param(wv_init)?
+        let wo = ag.param(wo_init)?
+        let bo = ag.param(bo_init)?
+        let params: Vec<u64> = [ew, wq, wk, wv, wo, bo]
+
+        let ids_node = ag.indices_2d(batch, seq_len, tok_ids)?
+        let t_node = ag.input(targets)?
+
+        let mark = ag.mark_tape()
+        ag.reset_pci_counters()
+        let loss_ids: Vec<u64> = []
+        for _ in 0..5u64 {
+            ag.zero_grad()
+            let x3 = ag.embedding(ew, ids_node)?
+            let x2 = ag.reshape(x3, bml.torch.TensorShape.d2(bt, d_model)?)?
+            let q2 = ag.matmul(x2, wq)?
+            let k2 = ag.matmul(x2, wk)?
+            let v2 = ag.matmul(x2, wv)?
+            let q3 = ag.reshape(q2, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let k3 = ag.reshape(k2, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let v3 = ag.reshape(v2, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let attn = ag.sdpa(q3, k3, v3, true)?
+            let attn2 = ag.reshape(attn, bml.torch.TensorShape.d2(bt, d_model)?)?
+            let logits = ag.linear(attn2, wo, bo)?
+            let loss_id = ag.cross_entropy_logits(logits, t_node)?
+            loss_ids.push(loss_id)
+            ag.backward(loss_id)?
+            ag.adamw_step(params, lr, 0.9f32, 0.999f32, 1.0e-8f32, 0.0f32)?
+        }
+
+        // HARD ASSERTION: ZERO PCIe transfers across all 5 full SDPA attention training steps!
+        assert ag.h2d_count() == 0u64
+        assert ag.d2h_count() == 0u64
+        assert ag.pci_transfer_count() == 0u64
+
+        let gpu_losses = std.Vec.with_capacity<f64>(5u64)
+        for i in 0..5u64 {
+            let lv = ag.value(loss_ids[i])?.get(0u64, 0u64)?
+            assert lv.is_finite()
+            gpu_losses.push(lv)
+        }
+        for i in 1..5u64 {
+            assert gpu_losses[i] < gpu_losses[i - 1u64]
+        }
+
+        // Exact matching 5-step CPU bml.torch.Session reference
+        let ts = bml.torch.Session.new()
+        let tew = bml.torch.Session.param(mut ts, emb_init)?
+        let twq = bml.torch.Session.param(mut ts, wq_init)?
+        let twk = bml.torch.Session.param(mut ts, wk_init)?
+        let twv = bml.torch.Session.param(mut ts, wv_init)?
+        let two = bml.torch.Session.param(mut ts, wo_init)?
+        let tbo = bml.torch.Session.param(mut ts, bo_init)?
+        let tparams: Vec<u64> = [tew, twq, twk, twv, two, tbo]
+        let t_opt = bml.torch.AdamW { lr: lr.to_f64(), beta1: 0.9, beta2: 0.999, eps: 1.0e-8, weight_decay: 0.0 }
+        let t_state = t_opt.init(ts, tparams)
+        for step in 0..5u64 {
+            bml.torch.Session.zero_grad(mut ts)
+            let tt = bml.torch.Session.leaf(mut ts, targets)?
+            let tx3 = bml.torch.embedding_batch(mut ts, tew, batch, seq_len, tok_ids)?
+            let tx2 = bml.torch.reshape_nd(mut ts, tx3, bml.torch.TensorShape.d2(bt, d_model)?)?
+            let tq3 = bml.torch.reshape_nd(mut ts, bml.torch.matmul(mut ts, tx2, twq)?, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let tk3 = bml.torch.reshape_nd(mut ts, bml.torch.matmul(mut ts, tx2, twk)?, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let tv3 = bml.torch.reshape_nd(mut ts, bml.torch.matmul(mut ts, tx2, twv)?, bml.torch.TensorShape.d3(batch, seq_len, d_model)?)?
+            let tattn = bml.torch.scaled_dot_product_attention(mut ts, tq3, tk3, tv3, .Causal)?
+            let tattn2 = bml.torch.reshape_nd(mut ts, tattn, bml.torch.TensorShape.d2(bt, d_model)?)?
+            let tlog = bml.torch.add(mut ts, bml.torch.matmul(mut ts, tattn2, two)?, tbo)?
+            let tloss = bml.torch.cross_entropy_logits(mut ts, tlog, tt)?
+            let ref_l = bml.torch.Session.tensor(ts, tloss)?.get(0u64, 0u64)?
+            assert (gpu_losses[step] - ref_l).abs() <= 2.0e-3 + 2.0e-3 * ref_l.abs()
+            bml.torch.Session.backward(mut ts, tloss)?
+            bml.torch.AdamW.step(t_opt, mut ts, tparams, mut t_state)?
+        }
+
+        ag.truncate_tape(mark)
+        if ag.is_cuda() {
+            // 6 params + 2 resident batch leaves + 12 AdamW (m, v) = 20
+            assert ag.live_buffer_count() == 20u64
+        }
+    }
+}
+
+test "Session DeviceTensor N-D upload, zero-copy reshape, download, and linear cleanup" {
+    provide { LiveCuda } {
+        let info = probe_cuda()
+        if !info.available { return }
+        let s = Session.new()?
+        defer Session.close(move s)
+        let sh4 = bml.torch.TensorShape.d4(2u64, 3u64, 2u64, 2u64)?
+        let sh3 = bml.torch.TensorShape.d3(2u64, 3u64, 4u64)?
+        let vals = std.Vec.with_capacity<f32>(24u64)
+        for i in 0..24u64 { vals.push((i.to_f32() + 1.0f32) * 0.25f32) }
+        let dt = s.upload_tensor(sh4, vals)?
+        assert dt.ndim() == 4u64 && dt.numel() == 24u64
+        assert dt.shape() == sh4
+        let dt2 = s.reshape_tensor(move dt, sh3)?
+        assert dt2.ndim() == 3u64 && dt2.numel() == 24u64
+        let out_res: Result<Vec<f32>, bml.core.Error> = try {
+            Result.Ok(s.download_tensor_f32(dt2)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        s.destroy_tensor(move dt2)
+        let out = match out_res {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+        assert out == vals
+        assert s.live_buffer_count() == 0u64
+    }
+}

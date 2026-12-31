@@ -1,0 +1,870 @@
+namespace bml.vision
+
+// Video clip container, 5D bml.torch Conv3d bridges, official RFC 9043 FFV1 v3
+// lossless video codec (via locked `ffv1@v0.0.26`), and pure-Blood YUV4MPEG2 (`.y4m`)
+// planar video container reader/writer. Pure Blood, caps: [], zero FFI.
+
+priv const ERR_VIDEO_CONFIG: u64 = 703
+priv const BMFV_VERSION: u32 = 1u32
+priv const BMFV_HEADER_BYTES: u64 = 52
+
+/// Multi-frame video clip holding identically shaped `[C, H, W]` frames and rational
+/// frame rate `fps_num / fps_den`.
+pub struct VideoClip {
+    pub frames: Vec<ImageTensor>
+    pub fps_num: u64
+    pub fps_den: u64
+}
+
+priv fn gcd_u64(a_in: u64, b_in: u64) -> u64 {
+    let a = a_in
+    let b = b_in
+    while b != 0 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    a
+}
+
+priv fn clone_image(img: ImageTensor) -> ImageTensor {
+    ImageTensor {
+        channels: img.channels,
+        height: img.height,
+        width: img.width,
+        data: img.data.clone(),
+    }
+}
+
+priv fn validate_clip(clip: VideoClip) -> (u64, u64, u64, u64) fails { bml.core.Error } {
+    if clip.frames.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if clip.fps_num == 0 || clip.fps_den == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+    }
+    let c = clip.frames[0].channels
+    let h = clip.frames[0].height
+    let w = clip.frames[0].width
+    let chw = checked_chw_len(c, h, w)?
+    let n = clip.frames.len()
+    for i in 0..n {
+        let f = clip.frames[i]
+        if f.channels != c || f.height != h || f.width != w {
+            fail bml.core.Error.DimensionMismatch { lhs: chw, rhs: f.data.len() }
+        }
+        let _ = validate_image(f)?
+    }
+    (n, c, h, w)
+}
+
+/// Construct a validated `VideoClip` from identically shaped `[C, H, W]` frames
+/// and a positive rational frame rate `fps_num / fps_den`.
+pub fn VideoClip.new(frames: [ImageTensor], fps_num: u64, fps_den: u64) -> VideoClip fails { bml.core.Error } {
+    if frames.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    if fps_num == 0 || fps_den == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+    }
+    let c = frames[0].channels
+    let h = frames[0].height
+    let w = frames[0].width
+    let chw = checked_chw_len(c, h, w)?
+    let out: Vec<ImageTensor> = []
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if f.channels != c || f.height != h || f.width != w {
+            fail bml.core.Error.DimensionMismatch { lhs: chw, rhs: f.data.len() }
+        }
+        let _ = validate_image(f)?
+        out.push(clone_image(f))
+    }
+    VideoClip { frames: move out, fps_num, fps_den }
+}
+
+/// Number of frames `T` in `clip`.
+pub fn VideoClip.num_frames(clip: VideoClip) -> u64 {
+    clip.frames.len()
+}
+
+/// Channel count `C` of each frame in `clip` (`0` if empty).
+pub fn VideoClip.channels(clip: VideoClip) -> u64 {
+    if clip.frames.is_empty() { 0 } else { clip.frames[0].channels }
+}
+
+/// Frame height `H` in pixels (`0` if empty).
+pub fn VideoClip.height(clip: VideoClip) -> u64 {
+    if clip.frames.is_empty() { 0 } else { clip.frames[0].height }
+}
+
+/// Frame width `W` in pixels (`0` if empty).
+pub fn VideoClip.width(clip: VideoClip) -> u64 {
+    if clip.frames.is_empty() { 0 } else { clip.frames[0].width }
+}
+
+/// Read frame at index `idx`.
+pub fn VideoClip.frame(clip: VideoClip, idx: u64) -> ImageTensor fails { bml.core.Error } {
+    if idx >= clip.frames.len() {
+        fail bml.core.Error.IndexOutOfBounds { index: idx, len: clip.frames.len() }
+    }
+    clone_image(clip.frames[idx])
+}
+
+/// Extract contiguous frame slice `[start, end)` preserving frame rate.
+pub fn VideoClip.slice_frames(clip: VideoClip, start: u64, end: u64) -> VideoClip fails { bml.core.Error } {
+    let (n, _c, _h, _w) = validate_clip(clip)?
+    if end > n {
+        fail bml.core.Error.IndexOutOfBounds { index: end, len: n }
+    }
+    if start >= end {
+        fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+    }
+    let out: Vec<ImageTensor> = []
+    for i in start..end {
+        out.push(clone_image(clip.frames[i]))
+    }
+    VideoClip { frames: move out, fps_num: clip.fps_num, fps_den: clip.fps_den }
+}
+
+/// Uniformly subsample `clip` to `target_frames` frames via rounded linear index spacing
+/// over `[0, T - 1]`, updating rational FPS proportionally when overflow-safe.
+pub fn VideoClip.temporal_subsample(clip: VideoClip, target_frames: u64) -> VideoClip fails { bml.core.Error } {
+    let (n, _c, _h, _w) = validate_clip(clip)?
+    if target_frames == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+    }
+    let out: Vec<ImageTensor> = []
+    if target_frames == 1 {
+        out.push(clone_image(clip.frames[0]))
+    } else {
+        let last = (n - 1).to_f64()
+        let denom = (target_frames - 1).to_f64()
+        for i in 0..target_frames {
+            let pos = (i.to_f64() * last) / denom
+            let idx = (pos + 0.5).floor().to_u64()
+            let clamped = if idx >= n { n - 1 } else { idx }
+            out.push(clone_image(clip.frames[clamped]))
+        }
+    }
+    let raw_num = clip.fps_num.checked_mul(target_frames) ?? 0
+    let raw_den = clip.fps_den.checked_mul(n) ?? 0
+    let (new_num, new_den) = if raw_num != 0 && raw_den != 0 && raw_num / clip.fps_num == target_frames && raw_den / clip.fps_den == n {
+        let g = gcd_u64(raw_num, raw_den)
+        (raw_num / g, raw_den / g)
+    } else {
+        (clip.fps_num, clip.fps_den)
+    }
+    VideoClip { frames: move out, fps_num: new_num, fps_den: new_den }
+}
+
+/// Bilinearly resize every frame in `clip` to `(out_h, out_w)`.
+pub fn VideoClip.resize_bilinear(clip: VideoClip, out_h: u64, out_w: u64) -> VideoClip fails { bml.core.Error } {
+    let (n, _c, _h, _w) = validate_clip(clip)?
+    let out: Vec<ImageTensor> = []
+    for i in 0..n {
+        out.push(resize_bilinear(clip.frames[i], out_h, out_w)?)
+    }
+    VideoClip { frames: move out, fps_num: clip.fps_num, fps_den: clip.fps_den }
+}
+
+/// Convert `clip` into a 5D `(1, C, T, H, W)` NCTHW non-parameter leaf on a `bml.torch.Session`
+/// suitable for direct input to `bml.torch.Conv3d`.
+pub fn VideoClip.to_ncthw_leaf(clip: VideoClip, mut s: bml.torch.Session) -> u64 fails { bml.core.Error } {
+    let (t, c, h, w) = validate_clip(clip)?
+    let hw = h * w
+    let total = t.checked_mul(c * hw) ?? 0
+    if total / t != c * hw {
+        fail bml.core.Error.InvalidShape { rows: t, cols: c * hw }
+    }
+    let flat = std.Vec.with_capacity<f64>(total)
+    for ch in 0..c {
+        let c_base = ch * hw
+        for f_idx in 0..t {
+            let src = clip.frames[f_idx].data.view_of()
+            for k in 0..hw {
+                flat.push(src[c_base + k])
+            }
+        }
+    }
+    bml.torch.Session.leaf_5d(mut s, 1, c, t, h, w, flat)?
+}
+
+/// Convert `clip` into a 5D `(1, T, C, H, W)` NTCHW non-parameter leaf on a `bml.torch.Session`.
+pub fn VideoClip.to_ntchw_leaf(clip: VideoClip, mut s: bml.torch.Session) -> u64 fails { bml.core.Error } {
+    let (t, c, h, w) = validate_clip(clip)?
+    let chw = c * h * w
+    let total = t.checked_mul(chw) ?? 0
+    if total / t != chw {
+        fail bml.core.Error.InvalidShape { rows: t, cols: chw }
+    }
+    let flat = std.Vec.with_capacity<f64>(total)
+    for f_idx in 0..t {
+        let src = clip.frames[f_idx].data.view_of()
+        for k in 0..chw {
+            flat.push(src[k])
+        }
+    }
+    bml.torch.Session.leaf_5d(mut s, 1, t, c, h, w, flat)?
+}
+
+// ============================================================================
+// Color-space conversion helpers (full-range ITU-R BT.601 / JPEG)
+// ============================================================================
+
+priv fn clamp_u8_f64(v: f64) -> u8 {
+    if v <= 0.0 {
+        0u8
+    } else if v >= 255.0 {
+        255u8
+    } else {
+        (v + 0.5).floor().to_u64().to_u8()
+    }
+}
+
+priv fn unit_to_u8(v: f64) -> u8 {
+    let clamped = if v <= 0.0 { 0.0 } else if v >= 1.0 { 1.0 } else { v }
+    let q = (clamped * 255.0 + 0.5).floor().to_u64()
+    if q > 255 { 255u8 } else { q.to_u8() }
+}
+
+priv fn rgb_u8_to_ycbcr_f64(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let y = 0.299 * r + 0.587 * g + 0.114 * b
+    let cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b
+    let cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b
+    (y, cb, cr)
+}
+
+priv fn ycbcr_u8_to_rgb_unit(y_u8: u8, cb_u8: u8, cr_u8: u8) -> (f64, f64, f64) {
+    let y = y_u8.to_u64().to_f64()
+    let cb = cb_u8.to_u64().to_f64() - 128.0
+    let cr = cr_u8.to_u64().to_f64() - 128.0
+    let r = clamp_u8_f64(y + 1.402 * cr).to_u64().to_f64() / 255.0
+    let g = clamp_u8_f64(y - 0.344136 * cb - 0.714136 * cr).to_u64().to_f64() / 255.0
+    let b = clamp_u8_f64(y + 1.772 * cb).to_u64().to_f64() / 255.0
+    (r, g, b)
+}
+
+priv fn image_to_yuv420p(img: ImageTensor) -> Vec<u8> fails { bml.core.Error } {
+    if img.channels != 3 || img.height % 2 != 0 || img.width % 2 != 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+    }
+    let h = img.height
+    let w = img.width
+    let hw = h * w
+    let cw = w / 2
+    let ch = h / 2
+    let out = std.Vec.filled<u8>(hw + 2 * ch * cw, 0u8)
+    let cb_full = std.Vec.filled<f64>(hw, 0.0)
+    let cr_full = std.Vec.filled<f64>(hw, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            let k = y * w + x
+            let r = unit_to_u8(img.data[k]).to_u64().to_f64()
+            let g = unit_to_u8(img.data[hw + k]).to_u64().to_f64()
+            let b = unit_to_u8(img.data[2 * hw + k]).to_u64().to_f64()
+            let (yv, cb, cr) = rgb_u8_to_ycbcr_f64(r, g, b)
+            out[k] = clamp_u8_f64(yv)
+            cb_full[k] = cb
+            cr_full[k] = cr
+        }
+    }
+    let u_off = hw
+    let v_off = hw + ch * cw
+    for cy in 0..ch {
+        let y0 = cy * 2
+        let y1 = y0 + 1
+        for cx in 0..cw {
+            let x0 = cx * 2
+            let x1 = x0 + 1
+            let k00 = y0 * w + x0
+            let k01 = y0 * w + x1
+            let k10 = y1 * w + x0
+            let k11 = y1 * w + x1
+            let cb_avg = 0.25 * (cb_full[k00] + cb_full[k01] + cb_full[k10] + cb_full[k11])
+            let cr_avg = 0.25 * (cr_full[k00] + cr_full[k01] + cr_full[k10] + cr_full[k11])
+            let c_idx = cy * cw + cx
+            out[u_off + c_idx] = clamp_u8_f64(cb_avg)
+            out[v_off + c_idx] = clamp_u8_f64(cr_avg)
+        }
+    }
+    out
+}
+
+priv fn yuv420p_to_image(height: u64, width: u64, raw: [u8]) -> ImageTensor fails { bml.core.Error } {
+    if height == 0 || width == 0 || height % 2 != 0 || width % 2 != 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let hw = height * width
+    let cw = width / 2
+    let ch = height / 2
+    let expected = hw + 2 * ch * cw
+    if raw.len() != expected {
+        fail bml.core.Error.InvalidFormat
+    }
+    let u_off = hw
+    let v_off = hw + ch * cw
+    let out = std.Vec.filled<f64>(3 * hw, 0.0)
+    for y in 0..height {
+        let cy = y / 2
+        for x in 0..width {
+            let cx = x / 2
+            let k = y * width + x
+            let c_idx = cy * cw + cx
+            let (r, g, b) = ycbcr_u8_to_rgb_unit(raw[k], raw[u_off + c_idx], raw[v_off + c_idx])
+            out[k] = r
+            out[hw + k] = g
+            out[2 * hw + k] = b
+        }
+    }
+    ImageTensor { channels: 3, height, width, data: move out }
+}
+
+priv fn image_to_yuv444p(img: ImageTensor) -> Vec<u8> fails { bml.core.Error } {
+    if img.channels != 3 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+    }
+    let hw = img.height * img.width
+    let out = std.Vec.filled<u8>(3 * hw, 0u8)
+    for k in 0..hw {
+        let r = unit_to_u8(img.data[k]).to_u64().to_f64()
+        let g = unit_to_u8(img.data[hw + k]).to_u64().to_f64()
+        let b = unit_to_u8(img.data[2 * hw + k]).to_u64().to_f64()
+        let (yv, cb, cr) = rgb_u8_to_ycbcr_f64(r, g, b)
+        out[k] = clamp_u8_f64(yv)
+        out[hw + k] = clamp_u8_f64(cb)
+        out[2 * hw + k] = clamp_u8_f64(cr)
+    }
+    out
+}
+
+priv fn yuv444p_to_image(height: u64, width: u64, raw: [u8]) -> ImageTensor fails { bml.core.Error } {
+    let hw = height * width
+    if raw.len() != 3 * hw {
+        fail bml.core.Error.InvalidFormat
+    }
+    let out = std.Vec.filled<f64>(3 * hw, 0.0)
+    for k in 0..hw {
+        let (r, g, b) = ycbcr_u8_to_rgb_unit(raw[k], raw[hw + k], raw[2 * hw + k])
+        out[k] = r
+        out[hw + k] = g
+        out[2 * hw + k] = b
+    }
+    ImageTensor { channels: 3, height, width, data: move out }
+}
+
+priv fn image_to_gray8(img: ImageTensor) -> Vec<u8> fails { bml.core.Error } {
+    if img.channels != 1 {
+        fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+    }
+    let hw = img.height * img.width
+    let out = std.Vec.with_capacity<u8>(hw)
+    for k in 0..hw {
+        out.push(unit_to_u8(img.data[k]))
+    }
+    out
+}
+
+priv fn gray8_to_image(height: u64, width: u64, raw: [u8]) -> ImageTensor fails { bml.core.Error } {
+    let hw = height * width
+    if raw.len() != hw {
+        fail bml.core.Error.InvalidFormat
+    }
+    let inv255 = 1.0 / 255.0
+    let out = std.Vec.with_capacity<f64>(hw)
+    for k in 0..hw {
+        out.push(raw[k].to_u64().to_f64() * inv255)
+    }
+    ImageTensor { channels: 1, height, width, data: move out }
+}
+
+// ============================================================================
+// Official RFC 9043 lossless FFV1 v3 video stream codec (CRC-32 sealed `BMFV`)
+// ============================================================================
+
+/// Pixel layout for RFC 9043 FFV1 v3 video streams in `BMFV` containers.
+@derive(Copy, Eq, Show)
+pub enum Ffv1PixelFormat {
+    Gray8
+    Rgb8
+    Rgba8
+    Yuv420p
+}
+
+priv fn map_ffv1_err(e: ffv1.Error) -> bml.core.Error {
+    match e {
+        .ChecksumMismatch => bml.core.Error.ChecksumMismatch,
+        .InvalidSize => bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG },
+        _ => bml.core.Error.InvalidFormat,
+    }
+}
+
+priv fn ffv1_format_to_pkg(fmt: Ffv1PixelFormat) -> ffv1.PixelFormat {
+    match fmt {
+        .Gray8 => .Gray8,
+        .Rgb8 => .Rgb8,
+        .Rgba8 => .Rgba8,
+        .Yuv420p => .Yuv420p,
+    }
+}
+
+priv fn ffv1_format_tag(fmt: Ffv1PixelFormat) -> u32 {
+    match fmt {
+        .Gray8 => 1u32,
+        .Rgb8 => 2u32,
+        .Rgba8 => 3u32,
+        .Yuv420p => 4u32,
+    }
+}
+
+priv fn ffv1_format_from_tag(tag: u32) -> Ffv1PixelFormat fails { bml.core.Error } {
+    if tag == 1u32 {
+        .Gray8
+    } else if tag == 2u32 {
+        .Rgb8
+    } else if tag == 3u32 {
+        .Rgba8
+    } else if tag == 4u32 {
+        .Yuv420p
+    } else {
+        fail bml.core.Error.InvalidFormat
+    }
+}
+
+/// Encode a `VideoClip` as an RFC 9043 lossless FFV1 v3 stream wrapped in a
+/// CRC-32 sealed `BMFV` container.
+///
+/// Supports intra-only (`gop == 1`) and stateful inter-frame (`gop > 1`) streams across
+/// `Gray8` (1ch), `Rgb8` (3ch), `Rgba8` (4ch), and `Yuv420p` (3ch, even dimensions).
+/// Frame width and height must be in `16..=4096` per `ffv1` requirements.
+pub fn encode_ffv1_video(
+    clip: VideoClip,
+    format: Ffv1PixelFormat,
+    gop: u64,
+) -> Vec<u8> fails { bml.core.Error } {
+    let (n_frames, c, h, w) = validate_clip(clip)?
+    if gop == 0 || gop > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+    }
+    let expected_c: u64 = match format {
+        .Gray8 => 1,
+        .Rgb8 => 3,
+        .Rgba8 => 4,
+        .Yuv420p => 3,
+    }
+    if c != expected_c {
+        fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+    }
+    let size = ffv1.Size { width: w, height: h }
+    let opts = ffv1.EncoderOptions {
+        format: ffv1_format_to_pkg(format),
+        cols: 2,
+        rows: 2,
+        crc: true,
+        gop,
+    }
+    let enc = try {
+        ffv1.Encoder.new(size, opts)?
+    } catch {
+        e => fail map_ffv1_err(e)
+    }
+    let cfg = enc.configuration()
+    if cfg.len() > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let out: Vec<u8> = []
+    out.push('B')
+    out.push('M')
+    out.push('F')
+    out.push('V')
+    bml.core.push_u32_le(mut out, BMFV_VERSION)
+    bml.core.push_u32_le(mut out, ffv1_format_tag(format))
+    bml.core.push_u32_le(mut out, w.to_u32())
+    bml.core.push_u32_le(mut out, h.to_u32())
+    bml.core.push_u64_le(mut out, clip.fps_num)
+    bml.core.push_u64_le(mut out, clip.fps_den)
+    bml.core.push_u64_le(mut out, n_frames)
+    bml.core.push_u32_le(mut out, gop.to_u32())
+    bml.core.push_u32_le(mut out, cfg.len().to_u32())
+    out.push_bytes(cfg.view_of())
+
+    let pkt: Vec<u8> = []
+    for i in 0..n_frames {
+        let raw = match format {
+            .Gray8 => image_to_gray8(clip.frames[i])?,
+            .Rgb8 => ImageTensor.to_u8_hwc(clip.frames[i]),
+            .Rgba8 => ImageTensor.to_u8_hwc(clip.frames[i]),
+            .Yuv420p => image_to_yuv420p(clip.frames[i])?,
+        }
+        try {
+            enc.encode_into(raw.view_of(), mut pkt)?
+        } catch {
+            e => fail map_ffv1_err(e)
+        }
+        if pkt.len() > 0xFFFFFFFF {
+            fail bml.core.Error.InvalidFormat
+        }
+        bml.core.push_u32_le(mut out, pkt.len().to_u32())
+        out.push_bytes(pkt.view_of())
+    }
+
+    let crc = bml.core.crc32(out.view_of())
+    bml.core.push_u32_le(mut out, crc)
+    out
+}
+
+/// Decode a CRC-32 sealed `BMFV` RFC 9043 FFV1 v3 video stream into a `VideoClip`.
+/// Verifies container CRC-32, FFV1 configuration record, and per-slice CRCs.
+pub fn decode_ffv1_video(bytes: [u8]) -> VideoClip fails { bml.core.Error } {
+    if bytes.len() < BMFV_HEADER_BYTES + 4 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if bytes[0] != 'B' || bytes[1] != 'M' || bytes[2] != 'F' || bytes[3] != 'V' {
+        fail bml.core.Error.InvalidFormat
+    }
+    let payload_end = bytes.len() - 4
+    let expected_crc = bml.core.read_u32_le(bytes, payload_end)
+    let actual_crc = bml.core.crc32(bytes[0..payload_end])
+    if actual_crc != expected_crc {
+        fail bml.core.Error.ChecksumMismatch
+    }
+
+    let version = bml.core.read_u32_le(bytes, 4)
+    if version != BMFV_VERSION {
+        fail bml.core.Error.InvalidFormat
+    }
+    let format = ffv1_format_from_tag(bml.core.read_u32_le(bytes, 8))?
+    let w = bml.core.read_u32_le(bytes, 12).to_u64()
+    let h = bml.core.read_u32_le(bytes, 16).to_u64()
+    let fps_num = bml.core.read_u64_le(bytes, 20)
+    let fps_den = bml.core.read_u64_le(bytes, 28)
+    let n_frames = bml.core.read_u64_le(bytes, 36)
+    let gop = bml.core.read_u32_le(bytes, 44).to_u64()
+    let cfg_len = bml.core.read_u32_le(bytes, 48).to_u64()
+
+    if fps_num == 0 || fps_den == 0 || n_frames == 0 || gop == 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    if cfg_len == 0 || cfg_len > payload_end - BMFV_HEADER_BYTES {
+        fail bml.core.Error.InvalidFormat
+    }
+    let pos = BMFV_HEADER_BYTES
+    let cfg = bytes[pos..(pos + cfg_len)]
+    pos += cfg_len
+
+    let size = ffv1.Size { width: w, height: h }
+    let dec = try {
+        ffv1.Decoder.new(size, cfg)?
+    } catch {
+        e => fail map_ffv1_err(e)
+    }
+    if dec.format() != ffv1_format_to_pkg(format) {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let frames: Vec<ImageTensor> = []
+    for _ in 0..n_frames {
+        if payload_end - pos < 4 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let pkt_len = bml.core.read_u32_le(bytes, pos).to_u64()
+        pos += 4
+        if pkt_len == 0 || pkt_len > payload_end - pos {
+            fail bml.core.Error.InvalidFormat
+        }
+        let pkt = bytes[pos..(pos + pkt_len)]
+        pos += pkt_len
+        let raw = try {
+            dec.decode(pkt)?
+        } catch {
+            e => fail map_ffv1_err(e)
+        }
+        let img = match format {
+            .Gray8 => gray8_to_image(h, w, raw.view_of())?,
+            .Rgb8 => ImageTensor.from_u8_hwc(h, w, 3, raw.view_of())?,
+            .Rgba8 => ImageTensor.from_u8_hwc(h, w, 4, raw.view_of())?,
+            .Yuv420p => yuv420p_to_image(h, w, raw.view_of())?,
+        }
+        frames.push(img)
+    }
+    if pos != payload_end {
+        fail bml.core.Error.InvalidFormat
+    }
+    VideoClip.new(frames, fps_num, fps_den)?
+}
+
+// ============================================================================
+// Pure-Blood YUV4MPEG2 (`.y4m`) planar video container reader/writer
+// ============================================================================
+
+/// Planar colorspace tags supported by the pure-Blood `YUV4MPEG2` (`.y4m`) codec.
+@derive(Copy, Eq, Show)
+pub enum Y4mColorSpace {
+    C420
+    C420jpeg
+    C444
+    Cmono
+}
+
+priv fn y4m_tag_str(cs: Y4mColorSpace) -> str {
+    match cs {
+        .C420 => "C420",
+        .C420jpeg => "C420jpeg",
+        .C444 => "C444",
+        .Cmono => "Cmono",
+    }
+}
+
+priv fn parse_ascii_u64_slice(bytes: [u8]) -> u64 fails { bml.core.Error } {
+    if bytes.is_empty() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let acc: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b < '0' || b > '9' {
+            fail bml.core.Error.InvalidFormat
+        }
+        let d = (b - '0').to_u64()
+        let mul10 = acc.checked_mul(10) ?? 0
+        if acc != 0 && mul10 / 10 != acc {
+            fail bml.core.Error.InvalidFormat
+        }
+        let next = mul10.checked_add(d) ?? 0
+        if next < mul10 {
+            fail bml.core.Error.InvalidFormat
+        }
+        acc = next
+    }
+    acc
+}
+
+priv fn parse_y4m_ratio(bytes: [u8]) -> (u64, u64) fails { bml.core.Error } {
+    let colon: u64 = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] == ':' {
+            colon = i
+            break
+        }
+    }
+    if colon == 0 || colon + 1 >= bytes.len() {
+        fail bml.core.Error.InvalidFormat
+    }
+    let num = parse_ascii_u64_slice(bytes[0..colon])?
+    let den = parse_ascii_u64_slice(bytes[(colon + 1)..bytes.len()])?
+    (num, den)
+}
+
+priv fn bytes_eq_str(slice: [u8], target: str) -> bool {
+    let tb = std.bytes.of_str(target)
+    if slice.len() != tb.len() {
+        return false
+    }
+    for i in 0..slice.len() {
+        if slice[i] != tb[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Encode a `VideoClip` into a standard `YUV4MPEG2` (`.y4m`) planar byte stream.
+/// Supports `C420` / `C420jpeg` (3-channel RGB, even width and height), `C444` (3-channel RGB),
+/// and `Cmono` (1-channel grayscale).
+pub fn encode_y4m(clip: VideoClip, colorspace: Y4mColorSpace) -> Vec<u8> fails { bml.core.Error } {
+    let (n_frames, c, h, w) = validate_clip(clip)?
+    match colorspace {
+        .Cmono => {
+            if c != 1 {
+                fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+            }
+        }
+        .C444 => {
+            if c != 3 {
+                fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+            }
+        }
+        .C420 => {
+            if c != 3 || h % 2 != 0 || w % 2 != 0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+            }
+        }
+        .C420jpeg => {
+            if c != 3 || h % 2 != 0 || w % 2 != 0 {
+                fail bml.core.Error.InvalidConfig { code: ERR_VIDEO_CONFIG }
+            }
+        }
+    }
+
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str("YUV4MPEG2 W"))
+    push_ascii_u64(mut out, w)
+    out.push_bytes(std.bytes.of_str(" H"))
+    push_ascii_u64(mut out, h)
+    out.push_bytes(std.bytes.of_str(" F"))
+    push_ascii_u64(mut out, clip.fps_num)
+    out.push(':')
+    push_ascii_u64(mut out, clip.fps_den)
+    out.push_bytes(std.bytes.of_str(" Ip A1:1 "))
+    out.push_bytes(std.bytes.of_str(y4m_tag_str(colorspace)))
+    out.push('\n')
+
+    for i in 0..n_frames {
+        out.push_bytes(std.bytes.of_str("FRAME\n"))
+        let raw = match colorspace {
+            .Cmono => image_to_gray8(clip.frames[i])?,
+            .C444 => image_to_yuv444p(clip.frames[i])?,
+            .C420 => image_to_yuv420p(clip.frames[i])?,
+            .C420jpeg => image_to_yuv420p(clip.frames[i])?,
+        }
+        out.push_bytes(raw.view_of())
+    }
+    out
+}
+
+/// Decode a `YUV4MPEG2` (`.y4m`) planar video stream supporting `C420`, `C420jpeg`,
+/// `C444`, and `Cmono` (defaulting to `C420` when the `C` tag is omitted per spec).
+pub fn decode_y4m(bytes: [u8]) -> VideoClip fails { bml.core.Error } {
+    let n = bytes.len()
+    let nl: u64 = n
+    for i in 0..n {
+        if bytes[i] == '\n' {
+            nl = i
+            break
+        }
+    }
+    if nl == n || nl < 10 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let header = bytes[0..nl]
+    if !bytes_eq_str(header[0..9], "YUV4MPEG2") || header[9] != ' ' {
+        fail bml.core.Error.InvalidFormat
+    }
+
+    let w: u64 = 0
+    let h: u64 = 0
+    let fps_num: u64 = 30
+    let fps_den: u64 = 1
+    let cs = Y4mColorSpace.C420
+
+    let pos: u64 = 10
+    while pos < nl {
+        while pos < nl && header[pos] == ' ' {
+            pos += 1
+        }
+        if pos >= nl {
+            break
+        }
+        let tok_start = pos
+        while pos < nl && header[pos] != ' ' {
+            pos += 1
+        }
+        let tok = header[tok_start..pos]
+        if tok.len() < 2 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let tag = tok[0]
+        let rest = tok[1..tok.len()]
+        if tag == 'W' {
+            w = parse_ascii_u64_slice(rest)?
+        } else if tag == 'H' {
+            h = parse_ascii_u64_slice(rest)?
+        } else if tag == 'F' {
+            let (fn_v, fd_v) = parse_y4m_ratio(rest)?
+            if fn_v > 0 && fd_v > 0 {
+                fps_num = fn_v
+                fps_den = fd_v
+            }
+        } else if tag == 'I' {
+            if rest.len() != 1 {
+                fail bml.core.Error.InvalidFormat
+            }
+            let mode = rest[0]
+            if mode != 'p' && mode != 't' && mode != 'b' && mode != 'm' {
+                fail bml.core.Error.InvalidFormat
+            }
+        } else if tag == 'A' {
+            let _ = parse_y4m_ratio(rest)?
+        } else if tag == 'C' {
+            if bytes_eq_str(rest, "420") {
+                cs = .C420
+            } else if bytes_eq_str(rest, "420jpeg") || bytes_eq_str(rest, "420mpeg2") || bytes_eq_str(rest, "420paldv") {
+                cs = .C420jpeg
+            } else if bytes_eq_str(rest, "444") {
+                cs = .C444
+            } else if bytes_eq_str(rest, "mono") {
+                cs = .Cmono
+            } else {
+                fail bml.core.Error.InvalidFormat
+            }
+        } else if tag == 'X' {
+            // Vendor extension metadata; safely ignored.
+        } else {
+            fail bml.core.Error.InvalidFormat
+        }
+    }
+
+    if w == 0 || h == 0 {
+        fail bml.core.Error.InvalidFormat
+    }
+    let hw = h.checked_mul(w) ?? 0
+    if hw == 0 || hw / h != w {
+        fail bml.core.Error.InvalidFormat
+    }
+    let frame_bytes: u64 = match cs {
+        .Cmono => hw,
+        .C444 => {
+            let b3 = hw.checked_mul(3) ?? 0
+            if b3 / 3 != hw { fail bml.core.Error.InvalidFormat }
+            b3
+        }
+        .C420 => {
+            if h % 2 != 0 || w % 2 != 0 { fail bml.core.Error.InvalidFormat }
+            hw + 2 * (h / 2) * (w / 2)
+        }
+        .C420jpeg => {
+            if h % 2 != 0 || w % 2 != 0 { fail bml.core.Error.InvalidFormat }
+            hw + 2 * (h / 2) * (w / 2)
+        }
+    }
+
+    let cursor = nl + 1
+    let frames: Vec<ImageTensor> = []
+    while cursor < n {
+        let fnl: u64 = n
+        for i in cursor..n {
+            if bytes[i] == '\n' {
+                fnl = i
+                break
+            }
+        }
+        if fnl == n || fnl - cursor < 5 {
+            fail bml.core.Error.InvalidFormat
+        }
+        if !bytes_eq_str(bytes[cursor..(cursor + 5)], "FRAME") {
+            fail bml.core.Error.InvalidFormat
+        }
+        if fnl > cursor + 5 && bytes[cursor + 5] != ' ' {
+            fail bml.core.Error.InvalidFormat
+        }
+        let data_start = fnl + 1
+        if n - data_start < frame_bytes {
+            fail bml.core.Error.InvalidFormat
+        }
+        let raw = bytes[data_start..(data_start + frame_bytes)]
+        let img = match cs {
+            .Cmono => gray8_to_image(h, w, raw)?,
+            .C444 => yuv444p_to_image(h, w, raw)?,
+            .C420 => yuv420p_to_image(h, w, raw)?,
+            .C420jpeg => yuv420p_to_image(h, w, raw)?,
+        }
+        frames.push(img)
+        cursor = data_start + frame_bytes
+    }
+
+    if frames.is_empty() {
+        fail bml.core.Error.InvalidFormat
+    }
+    VideoClip.new(frames, fps_num, fps_den)?
+}

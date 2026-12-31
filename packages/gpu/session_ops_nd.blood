@@ -1,0 +1,875 @@
+/// Resident `sm_70+` N-D CNN (`conv1d`/`conv2d`), fused `batch_norm2d` (with
+/// on-device Bessel running stats), argmax-indexed `max_pool2d`, `embedding`,
+/// stateless Philox `dropout`, and tiled FlashAttention-style `sdpa` launchers
+/// on `Session`.
+namespace bml.gpu
+
+priv fn slice_buf_meta_f32(base: BufMeta, elem_off: u64, rows: u64, cols: u64) -> BufMeta fails { bml.core.Error } {
+    let elems = checked_shape_len(rows, cols)?
+    let nbytes = match session_checked_mul_u64(elems, 4u64) {
+        .Some(v) => v,
+        .None => fail bml.core.Error.InvalidShape { rows, cols },
+    }
+    let byte_off = match session_checked_mul_u64(elem_off, 4u64) {
+        .Some(v) => v,
+        .None => fail bml.core.Error.InvalidShape { rows, cols },
+    }
+    if byte_off > base.dev_buf.cap || nbytes > base.dev_buf.cap - byte_off {
+        fail bml.core.Error.InvalidConfig { code: ERR_CUDA_DRIVER }
+    }
+    BufMeta {
+        resource: base.resource,
+        dev_buf: DeviceBuffer { raw: base.dev_buf.raw + byte_off, cap: nbytes },
+        rows,
+        cols,
+        dtype: .F32,
+        dev_dtype: .F32,
+        scale: 1.0f32,
+        nbytes,
+    }
+}
+
+priv fn managed_upload_u32(mut s: Session, ids: [u32]) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let da = session_upload_u32_raw(mut s, ids)?
+    store_managed(mut s, move da)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Conv2d / Conv1d Forward + Backward (im2col + tiled GPU GEMM + col2im)
+// ---------------------------------------------------------------------------
+
+priv fn managed_conv2d_fwd(
+    mut s: Session,
+    x_id: ManagedId,
+    w_id: ManagedId,
+    bias_opt: Option<ManagedId>,
+    n_batch: u64,
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    c_out: u64,
+    kh: u64,
+    kw: u64,
+    sh: u64,
+    sw: u64,
+    ph: u64,
+    pw: u64,
+    dh: u64,
+    dw: u64,
+    groups: u64,
+    h_out: u64,
+    w_out: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x_id)?
+    let wm = managed_meta(s, w_id)?
+    let bias_dev = match bias_opt {
+        .Some(bid) => managed_meta(s, bid)?.dev_buf,
+        .None => DeviceBuffer.null(),
+    }
+    let c_in_g = c_in / groups
+    let c_out_g = c_out / groups
+    let k_col = c_in_g * kh * kw
+    let hw_out = h_out * w_out
+    let m_cols = n_batch * hw_out
+
+    let out_id = managed_new_f32(mut s, n_batch, c_out * hw_out)?
+    let col_id = try {
+        managed_new_f32(mut s, k_col, m_cols)?
+    } catch {
+        e => {
+            free_managed(mut s, out_id)
+            fail e
+        }
+    }
+    let yg_id = try {
+        managed_new_f32(mut s, c_out_g, m_cols)?
+    } catch {
+        e => {
+            free_managed(mut s, col_id)
+            free_managed(mut s, out_id)
+            fail e
+        }
+    }
+
+    let run_res: Result<(), bml.core.Error> = try {
+        let out_m = managed_meta(s, out_id)?
+        let col_m = managed_meta(s, col_id)?
+        let yg_m = managed_meta(s, yg_id)?
+        let im2col_slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_IM2COL_2D_F32, c"im2col_2d_f32")?
+        let scatter_slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_SCATTER_NCHW_BIAS_F32, c"scatter_nchw_bias_f32")?
+        for g in 0..groups {
+            let cin_off = g * c_in_g
+            let cout_off = g * c_out_g
+            CudaDriver.launch_im2col_col2im(
+                im2col_slot, s.stream, xm.dev_buf, col_m.dev_buf,
+                n_batch, c_in, h_in, w_in, c_in_g, cin_off,
+                kh, kw, sh, sw, ph, pw, dh, dw, h_out, w_out, k_col * m_cols,
+            )?
+            record_pending_use(mut s, xm.resource)?
+            record_pending_use(mut s, col_m.resource)?
+
+            let wg_m = slice_buf_meta_f32(wm, cout_off * k_col, c_out_g, k_col)?
+            raw_matmul_f32(mut s, wg_m, col_m, yg_m)?
+
+            CudaDriver.launch_nchw_group_xfer(
+                scatter_slot, s.stream, yg_m.dev_buf, bias_dev, out_m.dev_buf,
+                n_batch, c_out, c_out_g, cout_off, hw_out,
+            )?
+            record_pending_use(mut s, yg_m.resource)?
+            if bias_opt is .Some(bid) {
+                record_pending_use(mut s, managed_meta(s, bid)?.resource)?
+            }
+            record_pending_use(mut s, out_m.resource)?
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+
+    free_managed(mut s, yg_id)
+    free_managed(mut s, col_id)
+    match run_res {
+        .Ok(_) => out_id,
+        .Err(e) => {
+            free_managed(mut s, out_id)
+            fail e
+        }
+    }
+}
+
+priv fn managed_conv2d_bwd(
+    mut s: Session,
+    x_id: ManagedId,
+    w_id: ManagedId,
+    dy_id: ManagedId,
+    has_bias: bool,
+    n_batch: u64,
+    c_in: u64,
+    h_in: u64,
+    w_in: u64,
+    c_out: u64,
+    kh: u64,
+    kw: u64,
+    sh: u64,
+    sw: u64,
+    ph: u64,
+    pw: u64,
+    dh: u64,
+    dw: u64,
+    groups: u64,
+    h_out: u64,
+    w_out: u64,
+) -> (ManagedId, ManagedId, Option<ManagedId>) needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x_id)?
+    let wm = managed_meta(s, w_id)?
+    let dym = managed_meta(s, dy_id)?
+    let c_in_g = c_in / groups
+    let c_out_g = c_out / groups
+    let k_col = c_in_g * kh * kw
+    let hw_in = h_in * w_in
+    let hw_out = h_out * w_out
+    let m_cols = n_batch * hw_out
+
+    let dx_id = managed_new_f32(mut s, xm.rows, xm.cols)?
+    let dw_id = try {
+        managed_new_f32(mut s, wm.rows, wm.cols)?
+    } catch {
+        e => {
+            free_managed(mut s, dx_id)
+            fail e
+        }
+    }
+    let db_opt: Option<ManagedId> = if has_bias {
+        let db = try {
+            managed_new_f32(mut s, 1u64, c_out)?
+        } catch {
+            e => {
+                free_managed(mut s, dw_id)
+                free_managed(mut s, dx_id)
+                fail e
+            }
+        }
+        .Some(db)
+    } else {
+        .None
+    }
+
+    let col_id = try {
+        managed_new_f32(mut s, k_col, m_cols)?
+    } catch {
+        e => {
+            if db_opt is .Some(db) { free_managed(mut s, db) }
+            free_managed(mut s, dw_id)
+            free_managed(mut s, dx_id)
+            fail e
+        }
+    }
+    let dyg_id = try {
+        managed_new_f32(mut s, c_out_g, m_cols)?
+    } catch {
+        e => {
+            free_managed(mut s, col_id)
+            if db_opt is .Some(db) { free_managed(mut s, db) }
+            free_managed(mut s, dw_id)
+            free_managed(mut s, dx_id)
+            fail e
+        }
+    }
+    let dcol_id = try {
+        managed_new_f32(mut s, k_col, m_cols)?
+    } catch {
+        e => {
+            free_managed(mut s, dyg_id)
+            free_managed(mut s, col_id)
+            if db_opt is .Some(db) { free_managed(mut s, db) }
+            free_managed(mut s, dw_id)
+            free_managed(mut s, dx_id)
+            fail e
+        }
+    }
+
+    let run_res: Result<(), bml.core.Error> = try {
+        let dxm = managed_meta(s, dx_id)?
+        let dwm = managed_meta(s, dw_id)?
+        let col_m = managed_meta(s, col_id)?
+        let dyg_m = managed_meta(s, dyg_id)?
+        let dcol_m = managed_meta(s, dcol_id)?
+
+        let im2col_slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_IM2COL_2D_F32, c"im2col_2d_f32")?
+        let col2im_slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_COL2IM_2D_F32, c"col2im_2d_f32")?
+        let gather_slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_GATHER_NCHW_GROUP_F32, c"gather_nchw_group_f32")?
+
+        for g in 0..groups {
+            let cin_off = g * c_in_g
+            let cout_off = g * c_out_g
+
+            // 1. Recompute Col_g from X
+            CudaDriver.launch_im2col_col2im(
+                im2col_slot, s.stream, xm.dev_buf, col_m.dev_buf,
+                n_batch, c_in, h_in, w_in, c_in_g, cin_off,
+                kh, kw, sh, sw, ph, pw, dh, dw, h_out, w_out, k_col * m_cols,
+            )?
+            record_pending_use(mut s, xm.resource)?
+            record_pending_use(mut s, col_m.resource)?
+
+            // 2. Gather dY_g: (C_out_g, N * HW_out)
+            CudaDriver.launch_nchw_group_xfer(
+                gather_slot, s.stream, dym.dev_buf, DeviceBuffer.null(), dyg_m.dev_buf,
+                n_batch, c_out, c_out_g, cout_off, hw_out,
+            )?
+            record_pending_use(mut s, dym.resource)?
+            record_pending_use(mut s, dyg_m.resource)?
+
+            // 3. dW_g = dY_g @ Col_g^T -> (C_out_g, K_col)
+            let dwg_m = slice_buf_meta_f32(dwm, cout_off * k_col, c_out_g, k_col)?
+            raw_matmul_nt_f32(mut s, dyg_m, col_m, dwg_m)?
+
+            // 4. dCol_g = W_g^T @ dY_g -> (K_col, N * HW_out)
+            let wg_m = slice_buf_meta_f32(wm, cout_off * k_col, c_out_g, k_col)?
+            raw_matmul_tn_f32(mut s, wg_m, dyg_m, dcol_m)?
+
+            // 5. col2im dCol_g -> dX[:, cin_off..cin_off+c_in_g, :, :]
+            CudaDriver.launch_im2col_col2im(
+                col2im_slot, s.stream, dcol_m.dev_buf, dxm.dev_buf,
+                n_batch, c_in, h_in, w_in, c_in_g, cin_off,
+                kh, kw, sh, sw, ph, pw, dh, dw, h_out, w_out, n_batch * c_in_g * hw_in,
+            )?
+            record_pending_use(mut s, dcol_m.resource)?
+            record_pending_use(mut s, dxm.resource)?
+        }
+
+        if db_opt is .Some(db_id) {
+            let dbm = managed_meta(s, db_id)?
+            let sum_slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_SUM_NCHW_CHANNEL_F32, c"sum_nchw_channel_f32")?
+            CudaDriver.launch_sum_nchw_channel(sum_slot, s.stream, dym.dev_buf, dbm.dev_buf, n_batch, c_out, hw_out)?
+            record_pending_use(mut s, dym.resource)?
+            record_pending_use(mut s, dbm.resource)?
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+
+    free_managed(mut s, dcol_id)
+    free_managed(mut s, dyg_id)
+    free_managed(mut s, col_id)
+    match run_res {
+        .Ok(_) => (dx_id, dw_id, db_opt),
+        .Err(e) => {
+            if db_opt is .Some(db) { free_managed(mut s, db) }
+            free_managed(mut s, dw_id)
+            free_managed(mut s, dx_id)
+            fail e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Fused BatchNorm2d (Train + Bessel Running Stats, Train Bwd, Infer)
+// ---------------------------------------------------------------------------
+
+priv fn managed_bn2d_train_fwd(
+    mut s: Session,
+    x_id: ManagedId,
+    gamma_id: ManagedId,
+    beta_id: ManagedId,
+    rmean_opt: Option<ManagedId>,
+    rvar_opt: Option<ManagedId>,
+    n_batch: u64,
+    channels: u64,
+    hw: u64,
+    eps: f32,
+    momentum: f32,
+) -> (ManagedId, ManagedId, ManagedId) needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x_id)?
+    let gm = managed_meta(s, gamma_id)?
+    let bm = managed_meta(s, beta_id)?
+    let rm_dev = match rmean_opt { .Some(id) => managed_meta(s, id)?.dev_buf, .None => DeviceBuffer.null() }
+    let rv_dev = match rvar_opt { .Some(id) => managed_meta(s, id)?.dev_buf, .None => DeviceBuffer.null() }
+
+    let out_id = managed_new_f32(mut s, xm.rows, xm.cols)?
+    let sm_id = try {
+        managed_new_f32(mut s, 1u64, channels)?
+    } catch {
+        e => { free_managed(mut s, out_id); fail e }
+    }
+    let si_id = try {
+        managed_new_f32(mut s, 1u64, channels)?
+    } catch {
+        e => { free_managed(mut s, sm_id); free_managed(mut s, out_id); fail e }
+    }
+
+    let run_res: Result<(), bml.core.Error> = try {
+        let out_m = managed_meta(s, out_id)?
+        let sm_m = managed_meta(s, sm_id)?
+        let si_m = managed_meta(s, si_id)?
+        let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_BN2D_TRAIN_FWD_F32, c"batch_norm2d_train_fwd_f32")?
+        CudaDriver.launch_bn2d_train_fwd(
+            slot, s.stream,
+            xm.dev_buf, gm.dev_buf, bm.dev_buf, rm_dev, rv_dev,
+            out_m.dev_buf, sm_m.dev_buf, si_m.dev_buf,
+            n_batch, channels, hw, eps, momentum,
+        )?
+        record_pending_use(mut s, xm.resource)?
+        record_pending_use(mut s, gm.resource)?
+        record_pending_use(mut s, bm.resource)?
+        if rmean_opt is .Some(id) { record_pending_use(mut s, managed_meta(s, id)?.resource)? }
+        if rvar_opt is .Some(id) { record_pending_use(mut s, managed_meta(s, id)?.resource)? }
+        record_pending_use(mut s, out_m.resource)?
+        record_pending_use(mut s, sm_m.resource)?
+        record_pending_use(mut s, si_m.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+
+    match run_res {
+        .Ok(_) => (out_id, sm_id, si_id),
+        .Err(e) => {
+            free_managed(mut s, si_id)
+            free_managed(mut s, sm_id)
+            free_managed(mut s, out_id)
+            fail e
+        }
+    }
+}
+
+priv fn managed_bn2d_train_bwd(
+    mut s: Session,
+    x_id: ManagedId,
+    gamma_id: ManagedId,
+    dy_id: ManagedId,
+    smean_id: ManagedId,
+    sinv_id: ManagedId,
+    n_batch: u64,
+    channels: u64,
+    hw: u64,
+) -> (ManagedId, ManagedId, ManagedId) needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x_id)?
+    let gm = managed_meta(s, gamma_id)?
+    let dym = managed_meta(s, dy_id)?
+    let sm = managed_meta(s, smean_id)?
+    let si = managed_meta(s, sinv_id)?
+
+    let dx_id = managed_new_f32(mut s, xm.rows, xm.cols)?
+    let dg_id = try {
+        managed_new_f32(mut s, 1u64, channels)?
+    } catch {
+        e => { free_managed(mut s, dx_id); fail e }
+    }
+    let db_id = try {
+        managed_new_f32(mut s, 1u64, channels)?
+    } catch {
+        e => { free_managed(mut s, dg_id); free_managed(mut s, dx_id); fail e }
+    }
+
+    let run_res: Result<(), bml.core.Error> = try {
+        let dxm = managed_meta(s, dx_id)?
+        let dgm = managed_meta(s, dg_id)?
+        let dbm = managed_meta(s, db_id)?
+        let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_BN2D_TRAIN_BWD_F32, c"batch_norm2d_train_bwd_f32")?
+        CudaDriver.launch_bn2d_train_bwd(
+            slot, s.stream,
+            xm.dev_buf, gm.dev_buf, dym.dev_buf, sm.dev_buf, si.dev_buf,
+            dxm.dev_buf, dgm.dev_buf, dbm.dev_buf,
+            n_batch, channels, hw,
+        )?
+        record_pending_use(mut s, xm.resource)?
+        record_pending_use(mut s, gm.resource)?
+        record_pending_use(mut s, dym.resource)?
+        record_pending_use(mut s, sm.resource)?
+        record_pending_use(mut s, si.resource)?
+        record_pending_use(mut s, dxm.resource)?
+        record_pending_use(mut s, dgm.resource)?
+        record_pending_use(mut s, dbm.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+
+    match run_res {
+        .Ok(_) => (dx_id, dg_id, db_id),
+        .Err(e) => {
+            free_managed(mut s, db_id)
+            free_managed(mut s, dg_id)
+            free_managed(mut s, dx_id)
+            fail e
+        }
+    }
+}
+
+priv fn managed_bn2d_infer_fwd(
+    mut s: Session,
+    x_id: ManagedId,
+    gamma_id: ManagedId,
+    beta_id: ManagedId,
+    rmean_id: ManagedId,
+    rvar_id: ManagedId,
+    n_batch: u64,
+    channels: u64,
+    hw: u64,
+    eps: f32,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x_id)?
+    let gm = managed_meta(s, gamma_id)?
+    let bm = managed_meta(s, beta_id)?
+    let rm = managed_meta(s, rmean_id)?
+    let rv = managed_meta(s, rvar_id)?
+    let out_id = managed_new_f32(mut s, xm.rows, xm.cols)?
+    let run_res: Result<(), bml.core.Error> = try {
+        let out_m = managed_meta(s, out_id)?
+        let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_BN2D_INFER_FWD_F32, c"batch_norm2d_infer_fwd_f32")?
+        CudaDriver.launch_bn2d_infer_fwd(
+            slot, s.stream,
+            xm.dev_buf, gm.dev_buf, bm.dev_buf, rm.dev_buf, rv.dev_buf, out_m.dev_buf,
+            n_batch, channels, hw, eps,
+        )?
+        record_pending_use(mut s, xm.resource)?
+        record_pending_use(mut s, gm.resource)?
+        record_pending_use(mut s, bm.resource)?
+        record_pending_use(mut s, rm.resource)?
+        record_pending_use(mut s, rv.resource)?
+        record_pending_use(mut s, out_m.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match run_res {
+        .Ok(_) => out_id,
+        .Err(e) => { free_managed(mut s, out_id); fail e }
+    }
+}
+
+priv fn managed_bn2d_infer_bwd(
+    mut s: Session,
+    x_id: ManagedId,
+    gamma_id: ManagedId,
+    rmean_id: ManagedId,
+    rvar_id: ManagedId,
+    dy_id: ManagedId,
+    n_batch: u64,
+    channels: u64,
+    hw: u64,
+    eps: f32,
+) -> (ManagedId, ManagedId, ManagedId) needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x_id)?
+    let gm = managed_meta(s, gamma_id)?
+    let rm = managed_meta(s, rmean_id)?
+    let rv = managed_meta(s, rvar_id)?
+    let dym = managed_meta(s, dy_id)?
+
+    let dx_id = managed_new_f32(mut s, xm.rows, xm.cols)?
+    let dg_id = try {
+        managed_new_f32(mut s, 1u64, channels)?
+    } catch {
+        e => { free_managed(mut s, dx_id); fail e }
+    }
+    let db_id = try {
+        managed_new_f32(mut s, 1u64, channels)?
+    } catch {
+        e => { free_managed(mut s, dg_id); free_managed(mut s, dx_id); fail e }
+    }
+
+    let run_res: Result<(), bml.core.Error> = try {
+        let dxm = managed_meta(s, dx_id)?
+        let dgm = managed_meta(s, dg_id)?
+        let dbm = managed_meta(s, db_id)?
+        let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_BN2D_INFER_BWD_F32, c"batch_norm2d_infer_bwd_f32")?
+        CudaDriver.launch_bn2d_infer_bwd(
+            slot, s.stream,
+            xm.dev_buf, gm.dev_buf, rm.dev_buf, rv.dev_buf, dym.dev_buf,
+            dxm.dev_buf, dgm.dev_buf, dbm.dev_buf,
+            n_batch, channels, hw, eps,
+        )?
+        record_pending_use(mut s, xm.resource)?
+        record_pending_use(mut s, gm.resource)?
+        record_pending_use(mut s, rm.resource)?
+        record_pending_use(mut s, rv.resource)?
+        record_pending_use(mut s, dym.resource)?
+        record_pending_use(mut s, dxm.resource)?
+        record_pending_use(mut s, dgm.resource)?
+        record_pending_use(mut s, dbm.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+
+    match run_res {
+        .Ok(_) => (dx_id, dg_id, db_id),
+        .Err(e) => {
+            free_managed(mut s, db_id)
+            free_managed(mut s, dg_id)
+            free_managed(mut s, dx_id)
+            fail e
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Argmax-indexed MaxPool2d Forward + Backward
+// ---------------------------------------------------------------------------
+
+priv fn managed_max_pool2d_fwd(
+    mut s: Session,
+    x_id: ManagedId,
+    n_batch: u64,
+    channels: u64,
+    h_in: u64,
+    w_in: u64,
+    kh: u64,
+    kw: u64,
+    sh: u64,
+    sw: u64,
+    ph: u64,
+    pw: u64,
+    h_out: u64,
+    w_out: u64,
+) -> (ManagedId, ManagedId) needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x_id)?
+    let out_cols = channels * h_out * w_out
+    let out_id = managed_new_f32(mut s, n_batch, out_cols)?
+    let arg_id = try {
+        managed_new_f32(mut s, n_batch, out_cols)?
+    } catch {
+        e => { free_managed(mut s, out_id); fail e }
+    }
+    let run_res: Result<(), bml.core.Error> = try {
+        let out_m = managed_meta(s, out_id)?
+        let arg_m = managed_meta(s, arg_id)?
+        let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_MAX_POOL2D_FWD_F32, c"max_pool2d_fwd_f32")?
+        CudaDriver.launch_max_pool2d_fwd(
+            slot, s.stream, xm.dev_buf, out_m.dev_buf, arg_m.dev_buf,
+            n_batch, channels, h_in, w_in, kh, kw, sh, sw, ph, pw, h_out, w_out,
+        )?
+        record_pending_use(mut s, xm.resource)?
+        record_pending_use(mut s, out_m.resource)?
+        record_pending_use(mut s, arg_m.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match run_res {
+        .Ok(_) => (out_id, arg_id),
+        .Err(e) => {
+            free_managed(mut s, arg_id)
+            free_managed(mut s, out_id)
+            fail e
+        }
+    }
+}
+
+priv fn managed_max_pool2d_bwd(
+    mut s: Session,
+    dy_id: ManagedId,
+    argmax_id: ManagedId,
+    n_batch: u64,
+    channels: u64,
+    h_in: u64,
+    w_in: u64,
+    h_out: u64,
+    w_out: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let dym = managed_meta(s, dy_id)?
+    let argm = managed_meta(s, argmax_id)?
+    let dx_id = managed_alloc_zeros_f32(mut s, n_batch, channels * h_in * w_in)?
+    let run_res: Result<(), bml.core.Error> = try {
+        let dxm = managed_meta(s, dx_id)?
+        let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_MAX_POOL2D_BWD_F32, c"max_pool2d_bwd_f32")?
+        CudaDriver.launch_max_pool2d_bwd(
+            slot, s.stream, dym.dev_buf, argm.dev_buf, dxm.dev_buf,
+            n_batch, channels, h_in, w_in, h_out, w_out,
+        )?
+        record_pending_use(mut s, dym.resource)?
+        record_pending_use(mut s, argm.resource)?
+        record_pending_use(mut s, dxm.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match run_res {
+        .Ok(_) => dx_id,
+        .Err(e) => { free_managed(mut s, dx_id); fail e }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Embedding Forward + Atomic-Add Scatter Backward
+// ---------------------------------------------------------------------------
+
+priv fn managed_embedding_fwd(
+    mut s: Session,
+    w_id: ManagedId,
+    idx_id: ManagedId,
+    num_idx: u64,
+    vocab: u64,
+    dim: u64,
+    out_rows: u64,
+    out_cols: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let wm = managed_meta(s, w_id)?
+    let im = managed_meta(s, idx_id)?
+    let out_id = managed_new_f32(mut s, out_rows, out_cols)?
+    let run_res: Result<(), bml.core.Error> = try {
+        let out_m = managed_meta(s, out_id)?
+        let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_EMBEDDING_FWD_F32, c"embedding_fwd_f32")?
+        CudaDriver.launch_embedding(slot, s.stream, wm.dev_buf, im.dev_buf, out_m.dev_buf, num_idx, vocab, dim)?
+        record_pending_use(mut s, wm.resource)?
+        record_pending_use(mut s, im.resource)?
+        record_pending_use(mut s, out_m.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match run_res {
+        .Ok(_) => out_id,
+        .Err(e) => { free_managed(mut s, out_id); fail e }
+    }
+}
+
+priv fn managed_embedding_bwd(
+    mut s: Session,
+    dy_id: ManagedId,
+    idx_id: ManagedId,
+    num_idx: u64,
+    vocab: u64,
+    dim: u64,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let dym = managed_meta(s, dy_id)?
+    let im = managed_meta(s, idx_id)?
+    let dw_id = managed_alloc_zeros_f32(mut s, vocab, dim)?
+    let run_res: Result<(), bml.core.Error> = try {
+        let dwm = managed_meta(s, dw_id)?
+        let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_EMBEDDING_BWD_F32, c"embedding_bwd_f32")?
+        CudaDriver.launch_embedding(slot, s.stream, dym.dev_buf, im.dev_buf, dwm.dev_buf, num_idx, vocab, dim)?
+        record_pending_use(mut s, dym.resource)?
+        record_pending_use(mut s, im.resource)?
+        record_pending_use(mut s, dwm.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match run_res {
+        .Ok(_) => dw_id,
+        .Err(e) => { free_managed(mut s, dw_id); fail e }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Counter-Based Philox Dropout (Forward & Backward)
+// ---------------------------------------------------------------------------
+
+priv fn managed_philox_dropout(
+    mut s: Session,
+    x_id: ManagedId,
+    seed: u64,
+    offset: u64,
+    keep_prob: f32,
+    inv_keep: f32,
+) -> ManagedId needs { CudaDriver } fails { bml.core.Error } {
+    let xm = managed_meta(s, x_id)?
+    let count = checked_shape_len(xm.rows, xm.cols)?
+    let out_id = managed_new_f32(mut s, xm.rows, xm.cols)?
+    let run_res: Result<(), bml.core.Error> = try {
+        let out_m = managed_meta(s, out_id)?
+        let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_PHILOX_DROPOUT_F32, c"philox_dropout_f32")?
+        CudaDriver.launch_philox_dropout(slot, s.stream, xm.dev_buf, out_m.dev_buf, count, seed, offset, keep_prob, inv_keep)?
+        record_pending_use(mut s, xm.resource)?
+        record_pending_use(mut s, out_m.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match run_res {
+        .Ok(_) => out_id,
+        .Err(e) => { free_managed(mut s, out_id); fail e }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Tiled FlashAttention-Style SDPA Forward + Backward
+// ---------------------------------------------------------------------------
+
+priv fn managed_sdpa_fwd(
+    mut s: Session,
+    q_id: ManagedId,
+    k_id: ManagedId,
+    v_id: ManagedId,
+    bh: u64,
+    s_q: u64,
+    s_k: u64,
+    d_k: u64,
+    d_v: u64,
+    causal: bool,
+    out_rows: u64,
+    out_cols: u64,
+) -> (ManagedId, ManagedId) needs { CudaDriver } fails { bml.core.Error } {
+    let qm = managed_meta(s, q_id)?
+    let km = managed_meta(s, k_id)?
+    let vm = managed_meta(s, v_id)?
+    let out_id = managed_new_f32(mut s, out_rows, out_cols)?
+    let lse_id = try {
+        managed_new_f32(mut s, bh, s_q)?
+    } catch {
+        e => { free_managed(mut s, out_id); fail e }
+    }
+    let scale = (1.0 / d_k.to_f64().sqrt()).to_f32()
+    let causal_u: u64 = if causal { 1u64 } else { 0u64 }
+    let run_res: Result<(), bml.core.Error> = try {
+        let om = managed_meta(s, out_id)?
+        let lm = managed_meta(s, lse_id)?
+        let slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_SDPA_FWD_F32, c"sdpa_fwd_f32")?
+        CudaDriver.launch_sdpa_fwd(
+            slot, s.stream,
+            qm.dev_buf, km.dev_buf, vm.dev_buf, om.dev_buf, lm.dev_buf,
+            bh, s_q, s_k, d_k, d_v, causal_u, scale,
+        )?
+        record_pending_use(mut s, qm.resource)?
+        record_pending_use(mut s, km.resource)?
+        record_pending_use(mut s, vm.resource)?
+        record_pending_use(mut s, om.resource)?
+        record_pending_use(mut s, lm.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match run_res {
+        .Ok(_) => (out_id, lse_id),
+        .Err(e) => {
+            free_managed(mut s, lse_id)
+            free_managed(mut s, out_id)
+            fail e
+        }
+    }
+}
+
+priv fn managed_sdpa_bwd(
+    mut s: Session,
+    q_id: ManagedId,
+    k_id: ManagedId,
+    v_id: ManagedId,
+    o_id: ManagedId,
+    do_id: ManagedId,
+    lse_id: ManagedId,
+    bh: u64,
+    s_q: u64,
+    s_k: u64,
+    d_k: u64,
+    d_v: u64,
+    causal: bool,
+) -> (ManagedId, ManagedId, ManagedId) needs { CudaDriver } fails { bml.core.Error } {
+    let qm = managed_meta(s, q_id)?
+    let km = managed_meta(s, k_id)?
+    let vm = managed_meta(s, v_id)?
+    let om = managed_meta(s, o_id)?
+    let dom = managed_meta(s, do_id)?
+    let lm = managed_meta(s, lse_id)?
+
+    let dq_id = managed_alloc_zeros_f32(mut s, qm.rows, qm.cols)?
+    let dk_id = try {
+        managed_alloc_zeros_f32(mut s, km.rows, km.cols)?
+    } catch {
+        e => { free_managed(mut s, dq_id); fail e }
+    }
+    let dv_id = try {
+        managed_alloc_zeros_f32(mut s, vm.rows, vm.cols)?
+    } catch {
+        e => { free_managed(mut s, dk_id); free_managed(mut s, dq_id); fail e }
+    }
+    let del_id = try {
+        managed_new_f32(mut s, bh, s_q)?
+    } catch {
+        e => {
+            free_managed(mut s, dv_id)
+            free_managed(mut s, dk_id)
+            free_managed(mut s, dq_id)
+            fail e
+        }
+    }
+
+    let scale = (1.0 / d_k.to_f64().sqrt()).to_f32()
+    let causal_u: u64 = if causal { 1u64 } else { 0u64 }
+
+    let run_res: Result<(), bml.core.Error> = try {
+        let dqm = managed_meta(s, dq_id)?
+        let dkm = managed_meta(s, dk_id)?
+        let dvm = managed_meta(s, dv_id)?
+        let delm = managed_meta(s, del_id)?
+
+        let pre_slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_SDPA_BWD_PRE_F32, c"sdpa_bwd_pre_f32")?
+        CudaDriver.launch_row_binary(pre_slot, s.stream, om.dev_buf, dom.dev_buf, delm.dev_buf, bh * s_q, d_v)?
+        record_pending_use(mut s, om.resource)?
+        record_pending_use(mut s, dom.resource)?
+        record_pending_use(mut s, delm.resource)?
+
+        let bwd_slot = ensure_sm70_training_kernel(mut s, bml.ptx.KERNEL_SDPA_BWD_F32, c"sdpa_bwd_f32")?
+        CudaDriver.launch_sdpa_bwd(
+            bwd_slot, s.stream,
+            qm.dev_buf, km.dev_buf, vm.dev_buf, dom.dev_buf, lm.dev_buf, delm.dev_buf,
+            dqm.dev_buf, dkm.dev_buf, dvm.dev_buf,
+            bh, s_q, s_k, d_k, d_v, causal_u, scale,
+        )?
+        record_pending_use(mut s, qm.resource)?
+        record_pending_use(mut s, km.resource)?
+        record_pending_use(mut s, vm.resource)?
+        record_pending_use(mut s, dom.resource)?
+        record_pending_use(mut s, lm.resource)?
+        record_pending_use(mut s, delm.resource)?
+        record_pending_use(mut s, dqm.resource)?
+        record_pending_use(mut s, dkm.resource)?
+        record_pending_use(mut s, dvm.resource)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+
+    free_managed(mut s, del_id)
+    match run_res {
+        .Ok(_) => (dq_id, dk_id, dv_id),
+        .Err(e) => {
+            free_managed(mut s, dv_id)
+            free_managed(mut s, dk_id)
+            free_managed(mut s, dq_id)
+            fail e
+        }
+    }
+}

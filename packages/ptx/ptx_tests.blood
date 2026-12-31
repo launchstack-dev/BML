@@ -190,6 +190,15 @@ test "build_sm70_small_f32_module and build_sm89_tensor_module compile cleanly" 
     assert contains_sub(sm89, "cvt.rn.f16x2.e4m3x2")
     assert contains_sub(sm89, "matmul_nt_bias_relu_fp8_e4m3_f16acc_128")
     assert contains_sub(sm89, "matmul_nt_bias_fp8_e4m3_f32acc_64")
+    assert contains_sub(sm89, "matmul_nt_f16_f32acc_64")
+    assert contains_sub(sm89, "matmul_tn_f16_f32acc_64")
+    assert contains_sub(sm89, "matmul_nt_f16_f32acc_128")
+    assert contains_sub(sm89, "matmul_tn_f16_f32acc_128")
+    assert contains_sub(sm89, "matmul_nt_bf16_f32acc_64")
+    assert contains_sub(sm89, "matmul_tn_bf16_f32acc_64")
+    assert contains_sub(sm89, "matmul_nt_bf16_f32acc_128")
+    assert contains_sub(sm89, "matmul_tn_bf16_f32acc_128")
+    assert contains_sub(sm89, "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16")
 
     let sm70_train = build_sm70_training_module()?
     assert contains_sub(sm70_train, ".version 7.0")
@@ -219,10 +228,38 @@ test "build_sm70_small_f32_module and build_sm89_tensor_module compile cleanly" 
     assert contains_sub(sm70_train, KERNEL_CLIP_SCALE_F32)
     assert contains_sub(sm70_train, KERNEL_SGD_STEP_F32)
     assert contains_sub(sm70_train, KERNEL_ADAMW_STEP_F32)
+    assert contains_sub(sm70_train, KERNEL_IM2COL_2D_F32)
+    assert contains_sub(sm70_train, KERNEL_COL2IM_2D_F32)
+    assert contains_sub(sm70_train, KERNEL_SCATTER_NCHW_BIAS_F32)
+    assert contains_sub(sm70_train, KERNEL_GATHER_NCHW_GROUP_F32)
+    assert contains_sub(sm70_train, KERNEL_SUM_NCHW_CHANNEL_F32)
+    assert contains_sub(sm70_train, KERNEL_BN2D_TRAIN_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_BN2D_TRAIN_BWD_F32)
+    assert contains_sub(sm70_train, KERNEL_BN2D_INFER_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_BN2D_INFER_BWD_F32)
+    assert contains_sub(sm70_train, KERNEL_MAX_POOL2D_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_MAX_POOL2D_BWD_F32)
+    assert contains_sub(sm70_train, KERNEL_EMBEDDING_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_EMBEDDING_BWD_F32)
+    assert contains_sub(sm70_train, KERNEL_PHILOX_DROPOUT_F32)
+    assert contains_sub(sm70_train, KERNEL_SDPA_FWD_F32)
+    assert contains_sub(sm70_train, KERNEL_SDPA_BWD_PRE_F32)
+    assert contains_sub(sm70_train, KERNEL_SDPA_BWD_F32)
     assert contains_sub(sm70_train, "shfl.sync.down.b32")
     assert contains_sub(sm70_train, "atom.global.add.f32")
     assert contains_sub(sm70_train, "ex2.approx.f32")
     assert contains_sub(sm70_train, "lg2.approx.f32")
+    assert contains_sub(sm70_train, "mul.hi.u32")
+    assert contains_sub(sm70_train, "rem.u64")
+
+    // Verify host Philox-4x32-10 produces well-distributed uniforms in [0, 1)
+    let u0 = philox_u32_to_uniform_f32(philox4x32_10_u32(12345u64, 0u64, 0u64))
+    let u1 = philox_u32_to_uniform_f32(philox4x32_10_u32(12345u64, 0u64, 1u64))
+    let u2 = philox_u32_to_uniform_f32(philox4x32_10_u32(12345u64, 1u64, 0u64))
+    assert u0 >= 0.0f32 && u0 < 1.0f32
+    assert u1 >= 0.0f32 && u1 < 1.0f32
+    assert u2 >= 0.0f32 && u2 < 1.0f32
+    assert u0 != u1 && u0 != u2
 }
 
 test "freestanding pure-Blood GPU kernels execute correctly on CPU" {

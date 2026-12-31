@@ -1356,7 +1356,7 @@ pub fn Transformer.forward_mode(
             vit.blocks[i],
             mut s,
             h,
-            bml.torch.AttentionMask.None,
+            bml.torch.AttentionMask.Unmasked,
             mode,
             blk_seed,
         )?

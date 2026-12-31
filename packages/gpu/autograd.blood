@@ -20,8 +20,71 @@ pub const ERR_AUTOGRAD_TARGET_RANGE: u64 = 6104
 pub const ERR_AUTOGRAD_CLOSED: u64 = 6105
 
 @derive(Copy, Eq)
+priv struct Conv2dOpMeta {
+    priv x: u64
+    priv w: u64
+    priv bias: u64
+    priv sh: u32
+    priv sw: u32
+    priv ph: u32
+    priv pw: u32
+    priv dh: u32
+    priv dw: u32
+    priv groups: u32
+    priv has_bias: bool
+    priv is_1d: bool
+}
+
+@derive(Copy, Eq)
+priv struct BatchNorm2dOpMeta {
+    priv x: u64
+    priv gamma: u64
+    priv beta: u64
+    priv has_running: bool
+    priv run_mean: u64
+    priv run_var: u64
+    priv eps_bits: u32
+}
+
+@derive(Copy, Eq)
+priv struct MaxPool2dOpMeta {
+    priv x: u64
+    priv kh: u64
+    priv kw: u64
+    priv sh: u64
+    priv sw: u64
+    priv ph: u64
+    priv pw: u64
+}
+
+@derive(Copy, Eq)
+priv struct DropoutOpMeta {
+    priv x: u64
+    priv is_train: bool
+    priv keep_bits: u32
+    priv inv_keep_bits: u32
+    priv seed: u64
+    priv offset: u64
+}
+
+@derive(Copy, Eq)
+priv struct SdpaOpMeta {
+    priv q: u64
+    priv k: u64
+    priv v: u64
+    priv bh: u32
+    priv s_q: u32
+    priv s_k: u32
+    priv d_k: u32
+    priv d_v: u32
+    priv causal: bool
+}
+
+@derive(Copy, Eq)
 priv enum GpuOp {
     Leaf
+    Indices
+    Reshape(u64)
     Add(u64, u64)
     Mul(u64, u64)
     Matmul(u64, u64)
@@ -34,17 +97,30 @@ priv enum GpuOp {
     SoftmaxRows(u64)
     Mse(u64, u64)
     CrossEntropyLogits(u64, u64, u32)
+    Conv2d(Conv2dOpMeta)
+    BatchNorm2dTrain(BatchNorm2dOpMeta)
+    BatchNorm2dInfer(BatchNorm2dOpMeta)
+    MaxPool2d(MaxPool2dOpMeta)
+    Embedding(u64, u64)
+    Dropout(DropoutOpMeta)
+    Sdpa(SdpaOpMeta)
 }
 
 priv struct GpuNode {
     priv rows: u64
     priv cols: u64
+    priv shape: bml.torch.TensorShape
     priv is_param: bool
     priv op: GpuOp
     priv val_dev: Option<ManagedId>
     priv grad_dev: Option<ManagedId>
+    priv aux0_dev: Option<ManagedId>
+    priv aux1_dev: Option<ManagedId>
     priv val_cpu: Option<bml.array.Array>
     priv grad_cpu: Option<bml.array.Array>
+    priv aux_u32_cpu: Option<Vec<u32>>
+    priv aux0_cpu: Option<Vec<f32>>
+    priv aux1_cpu: Option<Vec<f32>>
     priv stamp: u64
     priv sgd_v_dev: Option<ManagedId>
     priv adam_m_dev: Option<ManagedId>
@@ -684,6 +760,8 @@ pub fn Autograd.close(move ag: Autograd) needs { CudaDriver } {
             for node in nodes {
                 if node.val_dev is .Some(rv) { free_managed(mut s, rv) }
                 if node.grad_dev is .Some(rg) { free_managed(mut s, rg) }
+                if node.aux0_dev is .Some(r0) { free_managed(mut s, r0) }
+                if node.aux1_dev is .Some(r1) { free_managed(mut s, r1) }
                 if node.sgd_v_dev is .Some(rv) { free_managed(mut s, rv) }
                 if node.adam_m_dev is .Some(rm) { free_managed(mut s, rm) }
                 if node.adam_v_dev is .Some(rv) { free_managed(mut s, rv) }
@@ -746,7 +824,18 @@ pub fn Autograd.truncate_tape(mut ag: Autograd, mark: u64) needs { CudaDriver } 
                     node.val_dev = .None
                     free_managed(mut s, rv)
                 }
+                if node.aux0_dev is .Some(r0) {
+                    node.aux0_dev = .None
+                    free_managed(mut s, r0)
+                }
+                if node.aux1_dev is .Some(r1) {
+                    node.aux1_dev = .None
+                    free_managed(mut s, r1)
+                }
                 node.val_cpu = .None
+                node.aux_u32_cpu = .None
+                node.aux0_cpu = .None
+                node.aux1_cpu = .None
             }
             i += 1u64
         }
@@ -770,6 +859,48 @@ pub fn Autograd.clear_tape(mut ag: Autograd) needs { CudaDriver } {
 // Internal node creation & value/grad accessors
 // ---------------------------------------------------------------------------
 
+priv fn push_dev_node_nd(
+    mut ag: Autograd,
+    rows: u64,
+    cols: u64,
+    shape: bml.torch.TensorShape,
+    is_param: bool,
+    op: GpuOp,
+    slot: ManagedId,
+    aux0: Option<ManagedId>,
+    aux1: Option<ManagedId>,
+) -> u64 {
+    let id = ag.nodes.len()
+    ag.nodes.push(GpuNode {
+        rows,
+        cols,
+        shape: shape.clone(),
+        is_param,
+        op,
+        val_dev: .Some(slot),
+        grad_dev: .None,
+        aux0_dev: aux0,
+        aux1_dev: aux1,
+        val_cpu: .None,
+        grad_cpu: .None,
+        aux_u32_cpu: .None,
+        aux0_cpu: .None,
+        aux1_cpu: .None,
+        stamp: 0u64,
+        sgd_v_dev: .None,
+        adam_m_dev: .None,
+        adam_v_dev: .None,
+        sgd_v_cpu: .None,
+        adam_m_cpu: .None,
+        adam_v_cpu: .None,
+        adam_step: 0u64,
+    })
+    if is_param {
+        ag.params.push(id)
+    }
+    id
+}
+
 priv fn push_dev_node(
     mut ag: Autograd,
     rows: u64,
@@ -778,16 +909,37 @@ priv fn push_dev_node(
     op: GpuOp,
     slot: ManagedId,
 ) -> u64 {
+    push_dev_node_nd(mut ag, rows, cols, bml.torch.TensorShape { dims: [rows, cols] }, is_param, op, slot, .None, .None)
+}
+
+priv fn push_cpu_node_nd(
+    mut ag: Autograd,
+    shape: bml.torch.TensorShape,
+    is_param: bool,
+    op: GpuOp,
+    move arr: bml.array.Array,
+    aux_u32: Option<Vec<u32>>,
+    aux0: Option<Vec<f32>>,
+    aux1: Option<Vec<f32>>,
+) -> u64 {
     let id = ag.nodes.len()
+    let rows = arr.rows()
+    let cols = arr.cols()
     ag.nodes.push(GpuNode {
         rows,
         cols,
+        shape: shape.clone(),
         is_param,
         op,
-        val_dev: .Some(slot),
+        val_dev: .None,
         grad_dev: .None,
-        val_cpu: .None,
+        aux0_dev: .None,
+        aux1_dev: .None,
+        val_cpu: .Some(move arr),
         grad_cpu: .None,
+        aux_u32_cpu: aux_u32.clone(),
+        aux0_cpu: aux0.clone(),
+        aux1_cpu: aux1.clone(),
         stamp: 0u64,
         sgd_v_dev: .None,
         adam_m_dev: .None,
@@ -809,31 +961,9 @@ priv fn push_cpu_node(
     op: GpuOp,
     move arr: bml.array.Array,
 ) -> u64 {
-    let id = ag.nodes.len()
     let rows = arr.rows()
     let cols = arr.cols()
-    ag.nodes.push(GpuNode {
-        rows,
-        cols,
-        is_param,
-        op,
-        val_dev: .None,
-        grad_dev: .None,
-        val_cpu: .Some(move arr),
-        grad_cpu: .None,
-        stamp: 0u64,
-        sgd_v_dev: .None,
-        adam_m_dev: .None,
-        adam_v_dev: .None,
-        sgd_v_cpu: .None,
-        adam_m_cpu: .None,
-        adam_v_cpu: .None,
-        adam_step: 0u64,
-    })
-    if is_param {
-        ag.params.push(id)
-    }
-    id
+    push_cpu_node_nd(mut ag, bml.torch.TensorShape { dims: [rows, cols] }, is_param, op, move arr, .None, .None, .None)
 }
 
 priv fn node_dev_val(ag: Autograd, id: u64) -> ManagedId fails { bml.core.Error } {
@@ -1113,11 +1243,12 @@ pub fn Autograd.linear(
     }
 }
 
-/// Elementwise ReLU activation `max(x, 0)`.
+/// Elementwise ReLU activation `max(x, 0)` (preserves N-D shape).
 pub fn Autograd.relu(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
     ensure_valid_node(ag, x_id)?
     let rows = ag.nodes[x_id].rows
     let cols = ag.nodes[x_id].cols
+    let sh = ag.nodes[x_id].shape.clone()
     if ag.use_cuda {
         let rx = node_dev_val(ag, x_id)?
         let s = take_session(mut ag)?
@@ -1131,19 +1262,20 @@ pub fn Autograd.relu(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fa
             .Ok(v) => v,
             .Err(e) => fail e,
         }
-        push_dev_node(mut ag, rows, cols, false, .Relu(x_id), slot)
+        push_dev_node_nd(mut ag, rows, cols, sh, false, .Relu(x_id), slot, .None, .None)
     } else {
         let x = node_cpu_val(ag, x_id)?
         let out = cpu_relu(x)?
-        push_cpu_node(mut ag, false, .Relu(x_id), move out)
+        push_cpu_node_nd(mut ag, sh, false, .Relu(x_id), move out, .None, .None, .None)
     }
 }
 
-/// Tanh-approximation GELU activation (on-device across `sm_70+` and `sm_89+`).
+/// Tanh-approximation GELU activation (on-device across `sm_70+` and `sm_89+`, preserves N-D shape).
 pub fn Autograd.gelu(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
     ensure_valid_node(ag, x_id)?
     let rows = ag.nodes[x_id].rows
     let cols = ag.nodes[x_id].cols
+    let sh = ag.nodes[x_id].shape.clone()
     if ag.use_cuda {
         let rx = node_dev_val(ag, x_id)?
         let s = take_session(mut ag)?
@@ -1157,19 +1289,20 @@ pub fn Autograd.gelu(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fa
             .Ok(v) => v,
             .Err(e) => fail e,
         }
-        push_dev_node(mut ag, rows, cols, false, .Gelu(x_id), slot)
+        push_dev_node_nd(mut ag, rows, cols, sh, false, .Gelu(x_id), slot, .None, .None)
     } else {
         let x = node_cpu_val(ag, x_id)?
         let out = cpu_gelu_f32(x)?
-        push_cpu_node(mut ag, false, .Gelu(x_id), move out)
+        push_cpu_node_nd(mut ag, sh, false, .Gelu(x_id), move out, .None, .None, .None)
     }
 }
 
-/// SiLU (Swish) activation `x * sigmoid(x)` (on-device across `sm_70+`).
+/// SiLU (Swish) activation `x * sigmoid(x)` (on-device across `sm_70+`, preserves N-D shape).
 pub fn Autograd.silu(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fails { bml.core.Error } {
     ensure_valid_node(ag, x_id)?
     let rows = ag.nodes[x_id].rows
     let cols = ag.nodes[x_id].cols
+    let sh = ag.nodes[x_id].shape.clone()
     if ag.use_cuda {
         let rx = node_dev_val(ag, x_id)?
         let s = take_session(mut ag)?
@@ -1183,11 +1316,11 @@ pub fn Autograd.silu(mut ag: Autograd, x_id: u64) -> u64 needs { CudaDriver } fa
             .Ok(v) => v,
             .Err(e) => fail e,
         }
-        push_dev_node(mut ag, rows, cols, false, .Silu(x_id), slot)
+        push_dev_node_nd(mut ag, rows, cols, sh, false, .Silu(x_id), slot, .None, .None)
     } else {
         let x = node_cpu_val(ag, x_id)?
         let out = cpu_silu_f32(x)?
-        push_cpu_node(mut ag, false, .Silu(x_id), move out)
+        push_cpu_node_nd(mut ag, sh, false, .Silu(x_id), move out, .None, .None, .None)
     }
 }
 
@@ -1638,6 +1771,31 @@ priv fn backward_cuda_pass(
                     match res_z { .Ok(_) => {}, .Err(e) => fail e }
                     accum_dev_grad(mut s, mut nodes, t, dt, epoch)?
                 }
+                .Indices => {}
+                .Reshape(x) => {
+                    backward_cuda_reshape(mut s, mut nodes, x, g_slot, epoch)?
+                }
+                .Conv2d(meta) => {
+                    backward_cuda_conv2d(mut s, mut nodes, idx, meta, g_slot, epoch)?
+                }
+                .BatchNorm2dTrain(meta) => {
+                    backward_cuda_bn2d_train(mut s, mut nodes, idx, meta, g_slot, epoch)?
+                }
+                .BatchNorm2dInfer(meta) => {
+                    backward_cuda_bn2d_infer(mut s, mut nodes, meta, g_slot, epoch)?
+                }
+                .MaxPool2d(meta) => {
+                    backward_cuda_max_pool2d(mut s, mut nodes, idx, meta, g_slot, epoch)?
+                }
+                .Embedding(w, ids) => {
+                    backward_cuda_embedding(mut s, mut nodes, w, ids, g_slot, epoch)?
+                }
+                .Dropout(meta) => {
+                    backward_cuda_dropout(mut s, mut nodes, meta, g_slot, epoch)?
+                }
+                .Sdpa(meta) => {
+                    backward_cuda_sdpa(mut s, mut nodes, idx, meta, g_slot, epoch)?
+                }
             }
         }
         if idx == 0u64 {
@@ -1748,6 +1906,31 @@ priv fn backward_cpu_pass(
                     let (dz, dt) = cpu_ce_bwd_f32(zv, tv, gw, ls)?
                     accum_cpu_grad(mut nodes, z, move dz, epoch)?
                     accum_cpu_grad(mut nodes, t, move dt, epoch)?
+                }
+                .Indices => {}
+                .Reshape(x) => {
+                    backward_cpu_reshape(mut nodes, x, g, epoch)?
+                }
+                .Conv2d(meta) => {
+                    backward_cpu_conv2d(mut nodes, idx, meta, g, epoch)?
+                }
+                .BatchNorm2dTrain(meta) => {
+                    backward_cpu_bn2d_train(mut nodes, idx, meta, g, epoch)?
+                }
+                .BatchNorm2dInfer(meta) => {
+                    backward_cpu_bn2d_infer(mut nodes, meta, g, epoch)?
+                }
+                .MaxPool2d(meta) => {
+                    backward_cpu_max_pool2d(mut nodes, idx, meta, g, epoch)?
+                }
+                .Embedding(w, ids) => {
+                    backward_cpu_embedding(mut nodes, w, ids, g, epoch)?
+                }
+                .Dropout(meta) => {
+                    backward_cpu_dropout(mut nodes, meta, g, epoch)?
+                }
+                .Sdpa(meta) => {
+                    backward_cpu_sdpa(mut nodes, idx, meta, g, epoch)?
                 }
             }
         }
@@ -2109,7 +2292,7 @@ pub fn Autograd.to_param_map(
     for i in 0..n {
         let id = param_ids[i]
         let arr = ag.value(id)?
-        let sh = bml.torch.TensorShape.d2(arr.rows(), arr.cols())?
+        let sh = ag.nodes[id].shape.clone()
         let vals = arr.to_f64_vec()
         entries.push(bml.torch.ParamEntry {
             name: names[i].clone(),
@@ -2153,7 +2336,7 @@ pub fn Autograd.load_param_map(
         if entry.name != expected_names[i] {
             fail bml.core.Error.InvalidFormat
         }
-        let target_shape = bml.torch.TensorShape.d2(rows, cols)?
+        let target_shape = ag.nodes[id].shape.clone()
         if entry.shape != target_shape || entry.values.len() != rows * cols {
             fail bml.core.Error.ShapeMismatch { rows, cols, len: entry.values.len() }
         }

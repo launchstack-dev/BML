@@ -214,7 +214,7 @@ test "ConformerEncoder forward shapes, CTC training loss decrease, and bit-exact
     // Check 3D `(B, T, input_dim)` and 2D `(T, input_dim)` forward shapes.
     let x_vals = make_speech_features(batch * seq_len * input_dim, 5150)
     let x_3d = bml.torch.Session.leaf_3d(mut s, batch, seq_len, input_dim, x_vals.view_of())?
-    let out_3d = ConformerEncoder.forward(enc, mut s, x_3d, .None)?
+    let out_3d = ConformerEncoder.forward(enc, mut s, x_3d, .Unmasked)?
     assert bml.torch.Session.shape_3d(s, out_3d)? == (batch, seq_len, d_model)
 
     let x_2d_vals = make_speech_features(seq_len * input_dim, 6160)
@@ -237,7 +237,7 @@ test "ConformerEncoder forward shapes, CTC training loss decrease, and bit-exact
     for step in 0..18 {
         bml.torch.Session.zero_grad(mut s)
         let x_leaf = bml.torch.Session.leaf_3d(mut s, batch, seq_len, input_dim, x_vals.view_of())?
-        let h_3d = ConformerEncoder.forward(enc, mut s, x_leaf, .None)?
+        let h_3d = ConformerEncoder.forward(enc, mut s, x_leaf, .Unmasked)?
         let h_2d = bml.torch.reshape(mut s, h_3d, batch * seq_len, d_model)?
         let logits_2d = bml.torch.Linear.forward(ctc_head, mut s, h_2d)?
         let logits_3d = bml.torch.reshape_3d(mut s, logits_2d, batch, seq_len, vocab_size)?
@@ -271,7 +271,7 @@ test "ConformerEncoder forward shapes, CTC training loss decrease, and bit-exact
 
     // Compute reference output from trained ConformerEncoder.
     let x_ref = bml.torch.Session.leaf_3d(mut s, batch, seq_len, input_dim, x_vals.view_of())?
-    let ref_out = bml.torch.Session.tensor_vec(s, ConformerEncoder.forward(enc, mut s, x_ref, .None)?)?
+    let ref_out = bml.torch.Session.tensor_vec(s, ConformerEncoder.forward(enc, mut s, x_ref, .Unmasked)?)?
 
     // BMT2 save/load round-trip on ConformerEncoder + standalone ConformerBlock.
     let blob = ConformerEncoder.encode(enc, s)?
@@ -292,7 +292,7 @@ test "ConformerEncoder forward shapes, CTC training loss decrease, and bit-exact
     }
 
     let x_ref2 = bml.torch.Session.leaf_3d(mut s2, batch, seq_len, input_dim, x_vals.view_of())?
-    let reload_out = bml.torch.Session.tensor_vec(s2, ConformerEncoder.forward(enc2, mut s2, x_ref2, .None)?)?
+    let reload_out = bml.torch.Session.tensor_vec(s2, ConformerEncoder.forward(enc2, mut s2, x_ref2, .Unmasked)?)?
     assert reload_out.len() == ref_out.len()
     for k in 0..ref_out.len() {
         assert std.f64.to_bits(reload_out[k]) == std.f64.to_bits(ref_out[k])
@@ -306,8 +306,8 @@ test "ConformerEncoder forward shapes, CTC training loss decrease, and bit-exact
     let b_in = make_speech_features(seq_len * d_model, 7171)
     let bx1 = bml.torch.Session.leaf(mut s, bml.array.Array.from_f64(seq_len, d_model, b_in.clone())?)?
     let bx2 = bml.torch.Session.leaf(mut s_blk, bml.array.Array.from_f64(seq_len, d_model, b_in)?)?
-    let by1 = bml.torch.Session.tensor_vec(s, ConformerBlock.forward(enc.blocks[0], mut s, bx1, .None)?)?
-    let by2 = bml.torch.Session.tensor_vec(s_blk, ConformerBlock.forward(blk2, mut s_blk, bx2, .None)?)?
+    let by1 = bml.torch.Session.tensor_vec(s, ConformerBlock.forward(enc.blocks[0], mut s, bx1, .Unmasked)?)?
+    let by2 = bml.torch.Session.tensor_vec(s_blk, ConformerBlock.forward(blk2, mut s_blk, bx2, .Unmasked)?)?
     assert by1.len() == by2.len()
     for k in 0..by1.len() {
         assert std.f64.to_bits(by1[k]) == std.f64.to_bits(by2[k])
@@ -520,7 +520,7 @@ test "Audio P0b non-toy linear scaling: ConformerEncoder O(1) nodes in D and T, 
     let enc_d64 = ConformerEncoder.new(mut s_d64, 7001, 40, 64, 4, 128, 7, 2)?
     let x_d64 = bml.torch.Session.leaf_3d(mut s_d64, 2, 64, 40, make_speech_features(2 * 64 * 40, 11))?
     let m_d64 = bml.torch.Session.node_count(s_d64)
-    let y_d64 = ConformerEncoder.forward(enc_d64, mut s_d64, x_d64, .None)?
+    let y_d64 = ConformerEncoder.forward(enc_d64, mut s_d64, x_d64, .Unmasked)?
     let nodes_d64_t64 = bml.torch.Session.node_count(s_d64) - m_d64
     assert bml.torch.Session.shape_3d(s_d64, y_d64)? == (2, 64, 64)
 
@@ -540,7 +540,7 @@ test "Audio P0b non-toy linear scaling: ConformerEncoder O(1) nodes in D and T, 
     let enc_d128 = ConformerEncoder.new(mut s_d128, 7002, 40, 128, 4, 256, 7, 2)?
     let x_d128 = bml.torch.Session.leaf_3d(mut s_d128, 2, 64, 40, make_speech_features(2 * 64 * 40, 12))?
     let m_d128 = bml.torch.Session.node_count(s_d128)
-    let y_d128 = ConformerEncoder.forward(enc_d128, mut s_d128, x_d128, .None)?
+    let y_d128 = ConformerEncoder.forward(enc_d128, mut s_d128, x_d128, .Unmasked)?
     let nodes_d128_t64 = bml.torch.Session.node_count(s_d128) - m_d128
     assert bml.torch.Session.shape_3d(s_d128, y_d128)? == (2, 64, 128)
 
@@ -548,7 +548,7 @@ test "Audio P0b non-toy linear scaling: ConformerEncoder O(1) nodes in D and T, 
     let enc_t100 = ConformerEncoder.new(mut s_t100, 7001, 40, 64, 4, 128, 7, 2)?
     let x_t100 = bml.torch.Session.leaf_3d(mut s_t100, 2, 100, 40, make_speech_features(2 * 100 * 40, 13))?
     let m_t100 = bml.torch.Session.node_count(s_t100)
-    let y_t100 = ConformerEncoder.forward(enc_t100, mut s_t100, x_t100, .None)?
+    let y_t100 = ConformerEncoder.forward(enc_t100, mut s_t100, x_t100, .Unmasked)?
     let nodes_d64_t100 = bml.torch.Session.node_count(s_t100) - m_t100
     assert bml.torch.Session.shape_3d(s_t100, y_t100)? == (2, 100, 64)
 

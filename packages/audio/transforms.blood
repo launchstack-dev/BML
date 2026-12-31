@@ -1032,3 +1032,234 @@ pub fn add_noise(wf: Waveform, snr_db: f64, seed: u64) -> Waveform fails { bml.c
     }
     add_noise_injected(wf, noise, snr_db)?
 }
+
+/// Per-utterance Cepstral Mean and Variance Normalization (CMVN) over a `(n_feats, n_frames)`
+/// feature matrix (e.g. MFCC or log-mel spectrogram).
+/// Subtracts each feature row's mean across time frames and, when `norm_vars` is `true`,
+/// divides by `sqrt(var + eps)` (population variance; constant rows map cleanly to `0.0`).
+pub fn cmvn(
+    features: bml.array.Array,
+    norm_vars: bool,
+    eps: f64,
+) -> bml.array.Array fails { bml.core.Error } {
+    if features.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    features.require_finite()?
+    if !eps.is_finite() || eps <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let rows = features.rows()
+    let cols = features.cols()
+    let src = features.to_f64_vec()
+    let out = std.Vec.filled<f64>(rows * cols, 0.0)
+    let inv_t = 1.0 / cols.to_f64()
+
+    for r in 0..rows {
+        let base = r * cols
+        let sum: f64 = 0.0
+        for t in 0..cols {
+            sum += src[base + t]
+        }
+        let mean = sum * inv_t
+        if !norm_vars {
+            for t in 0..cols {
+                out[base + t] = src[base + t] - mean
+            }
+        } else {
+            let var_acc: f64 = 0.0
+            for t in 0..cols {
+                let d = src[base + t] - mean
+                var_acc += d * d
+            }
+            let inv_std = 1.0 / (var_acc * inv_t + eps).sqrt()
+            for t in 0..cols {
+                out[base + t] = (src[base + t] - mean) * inv_std
+            }
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, cols, move out)?
+}
+
+/// Per-utterance CMVN computing feature mean and variance exclusively over active/valid frames
+/// where `active_mask[t] == true`, then applying that normalization across all frames.
+pub fn cmvn_active(
+    features: bml.array.Array,
+    active_mask: [bool],
+    norm_vars: bool,
+    eps: f64,
+) -> bml.array.Array fails { bml.core.Error } {
+    if features.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    features.require_finite()?
+    if !eps.is_finite() || eps <= 0.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let rows = features.rows()
+    let cols = features.cols()
+    if active_mask.len() != cols {
+        fail bml.core.Error.DimensionMismatch { lhs: cols, rhs: active_mask.len() }
+    }
+    let active_count: u64 = 0
+    for t in 0..cols {
+        if active_mask[t] {
+            active_count += 1
+        }
+    }
+    if active_count == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let src = features.to_f64_vec()
+    let out = std.Vec.filled<f64>(rows * cols, 0.0)
+    let inv_active = 1.0 / active_count.to_f64()
+
+    for r in 0..rows {
+        let base = r * cols
+        let sum: f64 = 0.0
+        for t in 0..cols {
+            if active_mask[t] {
+                sum += src[base + t]
+            }
+        }
+        let mean = sum * inv_active
+        if !norm_vars {
+            for t in 0..cols {
+                out[base + t] = src[base + t] - mean
+            }
+        } else {
+            let var_acc: f64 = 0.0
+            for t in 0..cols {
+                if active_mask[t] {
+                    let d = src[base + t] - mean
+                    var_acc += d * d
+                }
+            }
+            let inv_std = 1.0 / (var_acc * inv_active + eps).sqrt()
+            for t in 0..cols {
+                out[base + t] = (src[base + t] - mean) * inv_std
+            }
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, cols, move out)?
+}
+
+/// Compute delta coefficients (Savitzky-Golay first-order regression derivatives along time)
+/// on a `(n_feats, n_frames)` feature matrix, matching `torchaudio.functional.compute_deltas`
+/// with replicate edge padding and denominator `2 * sum_{n=1}^{N} n^2` (`N = (win_length - 1) / 2`).
+/// Apply twice for delta-delta (acceleration) coefficients.
+pub fn compute_deltas(
+    spec: bml.array.Array,
+    win_length: u64,
+) -> bml.array.Array fails { bml.core.Error } {
+    if spec.is_empty() {
+        fail bml.core.Error.EmptyInput
+    }
+    spec.require_finite()?
+    if win_length < 3 || win_length % 2 == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let rows = spec.rows()
+    let cols = spec.cols()
+    let half = (win_length - 1) / 2
+    let denom_acc: u64 = 0
+    for k in 1..(half + 1) {
+        denom_acc += k * k
+    }
+    let inv_denom = 1.0 / (2.0 * denom_acc.to_f64())
+
+    let src = spec.to_f64_vec()
+    let out = std.Vec.filled<f64>(rows * cols, 0.0)
+    let last_col = cols - 1
+
+    for r in 0..rows {
+        let base = r * cols
+        for t in 0..cols {
+            let acc: f64 = 0.0
+            for k in 1..(half + 1) {
+                let hi = if t + k > last_col { last_col } else { t + k }
+                let lo = if t < k { 0 } else { t - k }
+                acc += k.to_f64() * (src[base + hi] - src[base + lo])
+            }
+            out[base + t] = acc * inv_denom
+        }
+    }
+    bml.array.Array.from_vec_f64(rows, cols, move out)?
+}
+
+/// Energy-based leading and trailing silence trimmer on a `[C, T]` `Waveform`.
+/// Evaluates RMS energy in dBFS (`10 * log10(mean_square)`) across overlapping frames of
+/// length `frame_length` stepping by `hop_length`. Returns `.Some(trimmed)` spanning from the
+/// first active frame (`>= threshold_db`) through the last active frame, or `.None` when all
+/// frames fall below `threshold_db`.
+pub fn trim_silence(
+    wf: Waveform,
+    threshold_db: f64,
+    frame_length: u64,
+    hop_length: u64,
+) -> Option<Waveform> fails { bml.core.Error } {
+    let total_frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if !threshold_db.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if frame_length == 0 || hop_length == 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+
+    let first_start: u64 = 0
+    let last_end: u64 = 0
+    let found = false
+
+    let start: u64 = 0
+    while start < total_frames {
+        let end = if start + frame_length < total_frames {
+            start + frame_length
+        } else {
+            total_frames
+        }
+        let span = end - start
+        let energy: f64 = 0.0
+        for c in 0..wf.channels {
+            let c_base = c * total_frames
+            for t in start..end {
+                let s = wf.samples[c_base + t]
+                energy += s * s
+            }
+        }
+        let ms = energy / (wf.channels.to_f64() * span.to_f64())
+        let active = if ms > 0.0 {
+            let db = 10.0 * (ms.ln() / LN_10)
+            db >= threshold_db
+        } else {
+            false
+        }
+        if active {
+            if !found {
+                first_start = start
+                found = true
+            }
+            last_end = end
+        }
+        if end == total_frames {
+            break
+        }
+        start += hop_length
+    }
+
+    if !found || last_end <= first_start {
+        return .None
+    }
+    let out_len = last_end - first_start
+    let out = std.Vec.with_capacity<f64>(wf.channels * out_len)
+    for c in 0..wf.channels {
+        let c_base = c * total_frames
+        for t in first_start..last_end {
+            out.push(wf.samples[c_base + t])
+        }
+    }
+    .Some(Waveform {
+        sample_rate: wf.sample_rate,
+        channels: wf.channels,
+        samples: move out,
+    })
+}

@@ -1,0 +1,374 @@
+namespace bml.audio
+
+// Official `audio` (anomalyco/blood@v0.0.26) multi-format WAV codecs, polyphase
+// Blackman-sinc resampling, and speech DSP augmentations (phase-vocoder time-stretch,
+// pitch-shift, and Silero-style hysteresis VAD segmentation/trimming).
+// Pure Blood, caps: [], zero FFI.
+
+priv fn map_audio_err(_e: audio.Error) -> bml.core.Error {
+    bml.core.Error.InvalidFormat
+}
+
+/// Decode RIFF/WAVE bytes in 8/16/24/32-bit PCM, 32-bit IEEE float, or
+/// `WAVE_FORMAT_EXTENSIBLE` via official `audio@v0.0.26`.
+/// Preserves mono (`1` ch) and stereo (`2` ch) layouts; files with `> 2` channels are
+/// folded down to mono via `audio.decode_wav_mono`.
+pub fn decode_wav_any(bytes: [u8]) -> Waveform fails { bml.core.Error } {
+    let mono_clip = try {
+        audio.decode_wav_mono(bytes)?
+    } catch {
+        e => fail map_audio_err(e)
+    }
+    let sr = mono_clip.sample_rate.to_u64()
+    if sr == 0 || mono_clip.samples.is_empty() {
+        fail bml.core.Error.InvalidFormat
+    }
+    if mono_clip.source_channels == 2u16 {
+        let stereo = try {
+            audio.decode_wav(bytes)?
+        } catch {
+            e => fail map_audio_err(e)
+        }
+        let frames = stereo.samples.len() / 2
+        if frames == 0 {
+            fail bml.core.Error.InvalidFormat
+        }
+        let out = std.Vec.filled<f64>(2 * frames, 0.0)
+        for t in 0..frames {
+            out[t] = stereo.samples[2 * t].to_f64()
+            out[frames + t] = stereo.samples[2 * t + 1].to_f64()
+        }
+        return Waveform.new(stereo.sample_rate.to_u64(), 2, out)?
+    }
+    let out = std.Vec.with_capacity<f64>(mono_clip.samples.len())
+    for s in mono_clip.samples {
+        out.push(s.to_f64())
+    }
+    Waveform.new(sr, 1, out)?
+}
+
+/// Encode a mono or stereo `Waveform` as 32-bit IEEE float RIFF/WAVE via official `audio@v0.0.26`.
+pub fn encode_wav_f32(wf: Waveform) -> Vec<u8> fails { bml.core.Error } {
+    let frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if wf.channels > 2 || wf.sample_rate > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let sr = wf.sample_rate.to_u32()
+    if wf.channels == 1 {
+        let mono = std.Vec.with_capacity<f32>(frames)
+        for t in 0..frames {
+            mono.push(wf.samples[t].to_f32())
+        }
+        return try {
+            audio.encode_wav_mono_f32(mono.view_of(), sr)?
+        } catch {
+            e => fail map_audio_err(e)
+        }
+    }
+    let interleaved = std.Vec.with_capacity<f32>(2 * frames)
+    for t in 0..frames {
+        interleaved.push(wf.samples[t].to_f32())
+        interleaved.push(wf.samples[frames + t].to_f32())
+    }
+    let buf = audio.Buffer { sample_rate: sr, samples: move interleaved }
+    try {
+        audio.encode_wav_f32(buf)?
+    } catch {
+        e => fail map_audio_err(e)
+    }
+}
+
+/// Encode a mono or stereo `Waveform` as 24-bit signed PCM RIFF/WAVE with TPDF dither
+/// via official `audio@v0.0.26`.
+pub fn encode_wav_pcm24(wf: Waveform) -> Vec<u8> fails { bml.core.Error } {
+    let frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if wf.channels > 2 || wf.sample_rate > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_WAV_CONFIG }
+    }
+    let sr = wf.sample_rate.to_u32()
+    if wf.channels == 1 {
+        let mono = std.Vec.with_capacity<f32>(frames)
+        for t in 0..frames {
+            mono.push(wf.samples[t].to_f32())
+        }
+        return try {
+            audio.encode_wav_mono_i24(mono.view_of(), sr)?
+        } catch {
+            e => fail map_audio_err(e)
+        }
+    }
+    let interleaved = std.Vec.with_capacity<f32>(2 * frames)
+    for t in 0..frames {
+        interleaved.push(wf.samples[t].to_f32())
+        interleaved.push(wf.samples[frames + t].to_f32())
+    }
+    let buf = audio.Buffer { sample_rate: sr, samples: move interleaved }
+    try {
+        audio.encode_wav_i24(buf)?
+    } catch {
+        e => fail map_audio_err(e)
+    }
+}
+
+/// High-quality polyphase Blackman-windowed sinc resampling via official `audio.PolyphaseResampler`.
+pub fn resample_polyphase(wf: Waveform, new_sample_rate: u64) -> Waveform fails { bml.core.Error } {
+    let in_frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if new_sample_rate == 0 || wf.sample_rate > 0xFFFFFFFF || new_sample_rate > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    if new_sample_rate == wf.sample_rate {
+        return Waveform {
+            sample_rate: wf.sample_rate,
+            channels: wf.channels,
+            samples: wf.samples.clone(),
+        }
+    }
+    let src_sr = wf.sample_rate.to_u32()
+    let dst_sr = new_sample_rate.to_u32()
+    let raw_out = audio.resampled_frames(in_frames, src_sr, dst_sr)
+    let out_frames = if raw_out == 0 { 1 } else { raw_out }
+    let resampler = audio.PolyphaseResampler.new(src_sr, dst_sr)
+    let out = std.Vec.filled<f64>(wf.channels * out_frames, 0.0)
+
+    let c: u64 = 0
+    while c < wf.channels {
+        let has_pair = c + 1 < wf.channels
+        let pair_buf = std.Vec.with_capacity<f32>(2 * in_frames)
+        let base0 = c * in_frames
+        let base1 = if has_pair { (c + 1) * in_frames } else { base0 }
+        for t in 0..in_frames {
+            pair_buf.push(wf.samples[base0 + t].to_f32())
+            pair_buf.push(wf.samples[base1 + t].to_f32())
+        }
+        let pv = pair_buf.view_of()
+        let out_base0 = c * out_frames
+        let out_base1 = (c + 1) * out_frames
+        for j in 0..out_frames {
+            let (l, r) = resampler.sample_stereo(pv, 0, in_frames, j)
+            out[out_base0 + j] = l.to_f64()
+            if has_pair {
+                out[out_base1 + j] = r.to_f64()
+            }
+        }
+        c += if has_pair { 2 } else { 1 }
+    }
+
+    Waveform.new(new_sample_rate, wf.channels, out)?
+}
+
+/// Phase-vocoder time-stretching via official `audio.phase_vocoder_stretch` at constant pitch.
+/// `stretch_factor` must be in `[0.25, 4.0]` (`2.0` doubles duration; `0.5` halves duration).
+pub fn time_stretch(wf: Waveform, stretch_factor: f64) -> Waveform fails { bml.core.Error } {
+    let in_frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if !stretch_factor.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if stretch_factor < 0.25 || stretch_factor > 4.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let out_samples: Vec<f64> = []
+    let expected_len: u64 = 0
+    for c in 0..wf.channels {
+        let ch_f32 = std.Vec.with_capacity<f32>(in_frames)
+        let base = c * in_frames
+        for t in 0..in_frames {
+            ch_f32.push(wf.samples[base + t].to_f32())
+        }
+        let stretched = audio.phase_vocoder_stretch(ch_f32.view_of(), stretch_factor.to_f32())
+        if stretched.is_empty() {
+            fail bml.core.Error.EmptyInput
+        }
+        if c == 0 {
+            expected_len = stretched.len()
+        } else if stretched.len() != expected_len {
+            fail bml.core.Error.DimensionMismatch { lhs: expected_len, rhs: stretched.len() }
+        }
+        for s in stretched {
+            out_samples.push(s.to_f64())
+        }
+    }
+    Waveform.new(wf.sample_rate, wf.channels, out_samples)?
+}
+
+/// Phase-vocoder pitch shifting via official `audio.phase_vocoder_pitch_shift` at constant
+/// duration. `semitones` must be in `[-24.0, 24.0]`.
+pub fn pitch_shift(wf: Waveform, semitones: f64) -> Waveform fails { bml.core.Error } {
+    let in_frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if !semitones.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if semitones < -24.0 || semitones > 24.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let out_samples = std.Vec.with_capacity<f64>(wf.channels * in_frames)
+    for c in 0..wf.channels {
+        let ch_f32 = std.Vec.with_capacity<f32>(in_frames)
+        let base = c * in_frames
+        for t in 0..in_frames {
+            ch_f32.push(wf.samples[base + t].to_f32())
+        }
+        let shifted = audio.phase_vocoder_pitch_shift(ch_f32.view_of(), semitones.to_f32())
+        if shifted.len() != in_frames {
+            fail bml.core.Error.DimensionMismatch { lhs: in_frames, rhs: shifted.len() }
+        }
+        for s in shifted {
+            out_samples.push(s.to_f64())
+        }
+    }
+    Waveform.new(wf.sample_rate, wf.channels, out_samples)?
+}
+
+/// Convert per-frame speech probabilities (at 16 kHz equivalent frame spacing `frame_samples`)
+/// into hysteresis-filtered `[start_sample, end_sample]` speech segments using official
+/// `audio.vad_probs_to_segments` (Silero VAD v6.2.3 hysteresis rules).
+pub fn vad_segments_from_probs(
+    probs: [f64],
+    num_samples: u64,
+    frame_samples: u64,
+    threshold: f64,
+    min_speech_ms: u64,
+    min_silence_ms: u64,
+    speech_pad_ms: u64,
+) -> Vec<(u64, u64)> fails { bml.core.Error } {
+    if !threshold.is_finite() || threshold < 0.0 || threshold > 1.0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    if frame_samples == 0 || min_speech_ms > 0xFFFFFFFF || min_silence_ms > 0xFFFFFFFF || speech_pad_ms > 0xFFFFFFFF {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let probs_f32 = std.Vec.with_capacity<f32>(probs.len())
+    for i in 0..probs.len() {
+        let p = probs[i]
+        if !p.is_finite() || p < 0.0 || p > 1.0 {
+            fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+        }
+        probs_f32.push(p.to_f32())
+    }
+    let params = audio.VadParams {
+        threshold: threshold.to_f32(),
+        neg_threshold: -1.0f32,
+        min_speech_ms: min_speech_ms.to_u32(),
+        min_silence_ms: min_silence_ms.to_u32(),
+        speech_pad_ms: speech_pad_ms.to_u32(),
+        max_speech_ms: 0u32,
+        min_silence_at_max_speech_ms: 98u32,
+        use_max_possible_silence: 1u32,
+    }
+    let cap = probs.len() + 1
+    let out_starts = std.Vec.filled<i64>(cap, 0i64)
+    let out_ends = std.Vec.filled<i64>(cap, 0i64)
+    let sm = out_starts.view_of_mut()
+    let em = out_ends.view_of_mut()
+    let count = audio.vad_probs_to_segments(
+        probs_f32.view_of(),
+        num_samples.to_i64(),
+        frame_samples.to_i64(),
+        params,
+        mut sm,
+        mut em,
+    )
+    if count < 0 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let segs: Vec<(u64, u64)> = []
+    for i in 0..count.to_u64() {
+        let s = if out_starts[i] < 0 { 0u64 } else { out_starts[i].to_u64() }
+        let e = if out_ends[i] < 0 { 0u64 } else { out_ends[i].to_u64() }
+        if e > s {
+            segs.push((s, e))
+        }
+    }
+    segs
+}
+
+/// Trim leading and trailing non-speech from `wf` using energy-derived frame speech
+/// probabilities fed into official `audio.vad_probs_to_segments` hysteresis segmentation.
+/// Returns `.Some(trimmed)` spanning from the first detected speech segment start to the
+/// last detected speech segment end, or `.None` if no speech segment meets `min_speech_ms`.
+pub fn trim_vad(
+    wf: Waveform,
+    threshold_db: f64,
+    frame_ms: u64,
+    min_speech_ms: u64,
+    min_silence_ms: u64,
+    speech_pad_ms: u64,
+) -> Option<Waveform> fails { bml.core.Error } {
+    let total_frames = validate_waveform_fields(wf.sample_rate, wf.channels, wf.samples)?
+    if !threshold_db.is_finite() {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    if frame_ms == 0 || frame_ms > 1000 {
+        fail bml.core.Error.InvalidConfig { code: ERR_AUDIO_TRANSFORM_CONFIG }
+    }
+    let frame_samples_raw = (wf.sample_rate * frame_ms) / 1000
+    let frame_samples = if frame_samples_raw == 0 { 1 } else { frame_samples_raw }
+    let frame_samples_16k_raw = (16000 * frame_ms) / 1000
+    let frame_samples_16k = if frame_samples_16k_raw == 0 { 1 } else { frame_samples_16k_raw }
+
+    let n_windows = (total_frames + frame_samples - 1) / frame_samples
+    let probs = std.Vec.with_capacity<f64>(n_windows)
+    for w_idx in 0..n_windows {
+        let start = w_idx * frame_samples
+        let end = if start + frame_samples < total_frames { start + frame_samples } else { total_frames }
+        let span = end - start
+        let energy: f64 = 0.0
+        for c in 0..wf.channels {
+            let c_base = c * total_frames
+            for t in start..end {
+                let s = wf.samples[c_base + t]
+                energy += s * s
+            }
+        }
+        let ms = energy / (wf.channels.to_f64() * span.to_f64())
+        // Logistic probability centered at threshold_db (slope 0.5 / dB => 0.5 at threshold_db).
+        let p = if ms > 0.0 {
+            let db = 10.0 * (ms.ln() / LN_10)
+            let z = 0.5 * (db - threshold_db)
+            if z >= 30.0 {
+                1.0
+            } else if z <= -30.0 {
+                0.0
+            } else {
+                1.0 / (1.0 + (-z).exp())
+            }
+        } else {
+            0.0
+        }
+        probs.push(p)
+    }
+
+    let n_samples_16k = n_windows * frame_samples_16k
+    let segs = vad_segments_from_probs(
+        probs.view_of(),
+        n_samples_16k,
+        frame_samples_16k,
+        0.5,
+        min_speech_ms,
+        min_silence_ms,
+        speech_pad_ms,
+    )?
+    if segs.is_empty() {
+        return .None
+    }
+    let first_16k = segs[0].0
+    let last_16k = segs[segs.len() - 1].1
+    let start_sample = (first_16k * wf.sample_rate) / 16000
+    let end_sample_raw = (last_16k * wf.sample_rate + 15999) / 16000
+    let end_sample = if end_sample_raw > total_frames { total_frames } else { end_sample_raw }
+    if end_sample <= start_sample {
+        return .None
+    }
+    let out_len = end_sample - start_sample
+    let out = std.Vec.with_capacity<f64>(wf.channels * out_len)
+    for c in 0..wf.channels {
+        let c_base = c * total_frames
+        for t in start_sample..end_sample {
+            out.push(wf.samples[c_base + t])
+        }
+    }
+    .Some(Waveform {
+        sample_rate: wf.sample_rate,
+        channels: wf.channels,
+        samples: move out,
+    })
+}

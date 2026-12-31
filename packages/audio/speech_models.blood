@@ -905,7 +905,7 @@ pub fn ConformerEncoder.forward(
 /// Reduction mode for `ctc_loss` and `rnnt_loss`.
 @derive(Copy, Eq, Show)
 pub enum CtcReduction {
-    None
+    Unreduced
     Sum
     Mean
 }
@@ -980,7 +980,7 @@ pub fn ctc_loss(
     let scale = match reduction {
         .Mean => 1.0 / batch_size.to_f64(),
         .Sum => 1.0,
-        .None => 1.0,
+        .Unreduced => 1.0,
     }
     let grad = std.Vec.filled<f64>(expected, 0.0)
     let per_sample = std.Vec.with_capacity<f64>(batch_size)
@@ -1112,7 +1112,7 @@ pub fn ctc_loss(
     let reduced_loss = match reduction {
         .Mean => total_loss / batch_size.to_f64(),
         .Sum => total_loss,
-        .None => total_loss,
+        .Unreduced => total_loss,
     }
     CtcLossOutput {
         loss: reduced_loss,
@@ -1322,7 +1322,7 @@ pub fn rnnt_loss(
     let scale = match reduction {
         .Mean => 1.0 / batch_size.to_f64(),
         .Sum => 1.0,
-        .None => 1.0,
+        .Unreduced => 1.0,
     }
     let grad = std.Vec.filled<f64>(expected, 0.0)
     let per_sample = std.Vec.with_capacity<f64>(batch_size)
@@ -1444,7 +1444,7 @@ pub fn rnnt_loss(
     let reduced_loss = match reduction {
         .Mean => total_loss / batch_size.to_f64(),
         .Sum => total_loss,
-        .None => total_loss,
+        .Unreduced => total_loss,
     }
     RnntLossOutput {
         loss: reduced_loss,

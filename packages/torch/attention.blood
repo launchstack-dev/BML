@@ -7,7 +7,7 @@ namespace bml.torch
 /// and `TransformerEncoderLayer`.
 @derive(Copy, Eq)
 pub enum AttentionMask {
-    None
+    Unmasked
     Causal
     Additive(u64)
 }
@@ -109,7 +109,7 @@ priv fn resolve_mask_slice(m_idx: u64, mask_slices: u64, total_slices: u64, head
 /// Scaled dot-product attention:
 /// `Attention(Q, K, V) = softmax((Q @ K^T) / sqrt(d_k) + mask) @ V`
 /// Supports 2D `(S, D)`, 3D `(B, S, D)`, and 4D `(B, H, S, D_h)` inputs with
-/// `.None`, `.Causal` (`j > i` masked to `-infinity`), or `.Additive(mask_id)`.
+/// `.Unmasked`, `.Causal` (`j > i` masked to `-infinity`), or `.Additive(mask_id)`.
 @overflow(wrap)
 pub fn scaled_dot_product_attention(
     mut s: Session,
@@ -241,7 +241,7 @@ pub fn scaled_dot_product_attention(
     let out_arr = bml.array.Array.from_vec_f64(storage.0, storage.1, move out_vals)?
     out_arr.require_finite()?
     match mask {
-        .None => push_node_shaped(mut s, move out_arr, move out_shape, Op.Sdpa(q_id, k_id, v_id, 0)),
+        .Unmasked => push_node_shaped(mut s, move out_arr, move out_shape, Op.Sdpa(q_id, k_id, v_id, 0)),
         .Causal => push_node_shaped(mut s, move out_arr, move out_shape, Op.Sdpa(q_id, k_id, v_id, 1)),
         .Additive(mid) => push_node_shaped(mut s, move out_arr, move out_shape, Op.SdpaMasked(q_id, k_id, v_id, mid)),
     }

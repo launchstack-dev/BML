@@ -1,7 +1,7 @@
 namespace bml.vision
 
-// Official `image` (anomalyco/blood@v0.0.25) codecs and Lanczos resampling bridge.
-// Pure Blood, caps: [], zero FFI.
+// Official `image` (anomalyco/blood@v0.0.26) codecs (PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, TIFF)
+// and Lanczos resampling bridge. Pure Blood, caps: [], zero FFI.
 
 priv fn map_image_err(_e: image.Error) -> bml.core.Error {
     bml.core.Error.InvalidFormat
@@ -64,7 +64,7 @@ priv fn rgba_image_to_tensor(src: image.Image, force_rgb: bool) -> ImageTensor f
     ImageTensor.new(ch, h, w, out)?
 }
 
-/// Decode PNG, JPEG, GIF, WebP, BMP, QOI, or PPM bytes via official `image.decode`.
+/// Decode PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, or TIFF bytes via official `image.decode`.
 /// Returns `[3, H, W]` when opaque and `[4, H, W]` when any pixel has alpha < 255.
 pub fn decode_image(bytes: [u8]) -> ImageTensor fails { bml.core.Error } {
     let src = try {

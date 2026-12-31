@@ -4,9 +4,9 @@
 /// Driver API streams, pooled events, and pinned staging memory.
 namespace bml.gpu
 
-priv const SESSION_MAX_RESOURCES: u64 = 1024
+priv const SESSION_MAX_RESOURCES: u64 = 2048
 priv const SESSION_MAX_FLIGHTS: u64 = 128
-priv const SESSION_MAX_USES: u64 = 4096
+priv const SESSION_MAX_USES: u64 = 8192
 priv const SESSION_PENDING_USE_FLUSH: u64 = 256
 priv const SESSION_EVENT_POOL_CAP: u64 = 64
 priv const SESSION_KERNEL_CAP: u32 = 128u32
@@ -2147,4 +2147,142 @@ pub fn Session.row_layernorm_f32_into(
     CudaDriver.launch_row_f32_param(slot, s.stream, x.dev_buf, out.dev_buf, x.rows, x.cols, eps)?
     record_pending_use(mut s, x.resource)?
     record_pending_use(mut s, out.resource)?
+}
+
+// ---------------------------------------------------------------------------
+// N-D DeviceTensor handle & Session helpers (bml.torch.TensorShape metadata)
+// ---------------------------------------------------------------------------
+
+/// Linear handle to a device-resident N-dimensional dense tensor carrying
+/// `bml.torch.TensorShape` metadata. Must be consumed via `Session.destroy_tensor`
+/// or `DeviceTensor.into_array`.
+pub linear struct DeviceTensor {
+    priv inner: DeviceArray
+    priv shape: bml.torch.TensorShape
+}
+
+pub fn DeviceTensor.shape(t: DeviceTensor) -> bml.torch.TensorShape { t.shape.clone() }
+pub fn DeviceTensor.ndim(t: DeviceTensor) -> u64 { t.shape.ndim() }
+pub fn DeviceTensor.numel(t: DeviceTensor) -> u64 { t.shape.numel() }
+pub fn DeviceTensor.dtype(t: DeviceTensor) -> bml.array.DType { t.inner.dtype() }
+pub fn DeviceTensor.device_dtype(t: DeviceTensor) -> DeviceDType { t.inner.device_dtype() }
+pub fn DeviceTensor.byte_size(t: DeviceTensor) -> u64 { t.inner.byte_size() }
+pub fn DeviceTensor.resource_id(t: DeviceTensor) -> gpu.ResourceId { t.inner.resource_id() }
+
+/// Wrap an existing `DeviceArray` with validated N-D shape metadata whose element
+/// product matches `a.len()`, retiring `a` safely on shape mismatch.
+pub fn Session.tensor_from_array(
+    mut s: Session,
+    move a: DeviceArray,
+    shape: bml.torch.TensorShape,
+) -> DeviceTensor needs { CudaDriver } fails { bml.core.Error } {
+    let alen = a.len()
+    let slen = shape.numel()
+    if alen != slen {
+        s.destroy(move a)
+        fail bml.core.Error.DimensionMismatch { lhs: alen, rhs: slen }
+    }
+    DeviceTensor { inner: move a, shape: shape.clone() }
+}
+
+/// Unwrap the underlying 2D storage `DeviceArray`.
+pub fn DeviceTensor.into_array(move t: DeviceTensor) -> DeviceArray {
+    let DeviceTensor { inner, shape: _ } = move t
+    move inner
+}
+
+/// Zero-copy N-D metadata reshape preserving the underlying VRAM buffer,
+/// retiring `t` safely if the element count does not match `new_shape`.
+pub fn Session.reshape_tensor(
+    mut s: Session,
+    move t: DeviceTensor,
+    new_shape: bml.torch.TensorShape,
+) -> DeviceTensor needs { CudaDriver } fails { bml.core.Error } {
+    let cur_n = t.shape.numel()
+    let new_n = new_shape.numel()
+    if cur_n != new_n {
+        s.destroy_tensor(move t)
+        fail bml.core.Error.DimensionMismatch { lhs: cur_n, rhs: new_n }
+    }
+    let DeviceTensor { inner, shape: _ } = move t
+    DeviceTensor { inner: move inner, shape: new_shape.clone() }
+}
+
+/// Upload flat row-major `f32` values with N-D `TensorShape` into a resident `DeviceTensor`.
+pub fn Session.upload_tensor(
+    mut s: Session,
+    shape: bml.torch.TensorShape,
+    values: [f32],
+) -> DeviceTensor needs { CudaDriver } fails { bml.core.Error } {
+    let n = shape.numel()
+    if values.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: values.len() }
+    }
+    let (r, c) = shape.as_2d_storage()
+    let arr = bml.array.Array.from_f32(r, c, values)?
+    let da = s.upload(arr)?
+    DeviceTensor { inner: move da, shape: shape.clone() }
+}
+
+/// Allocate a zero-initialized `F32` N-D `DeviceTensor` on device.
+pub fn Session.alloc_zeros_tensor(
+    mut s: Session,
+    shape: bml.torch.TensorShape,
+) -> DeviceTensor needs { CudaDriver } fails { bml.core.Error } {
+    let (r, c) = shape.as_2d_storage()
+    let da = s.alloc_zeros(.F32, r, c)?
+    DeviceTensor { inner: move da, shape: shape.clone() }
+}
+
+/// Download a resident `DeviceTensor` into a flat `Vec<f32>` (synchronizes stream).
+pub fn Session.download_tensor_f32(
+    mut s: Session,
+    t: DeviceTensor,
+) -> Vec<f32> needs { CudaDriver } fails { bml.core.Error } {
+    let arr = s.download(t.inner)?
+    arr.to_f32_vec()
+}
+
+/// Consume a linear `DeviceTensor` and retire its VRAM allocation safely.
+pub fn Session.destroy_tensor(mut s: Session, move t: DeviceTensor) needs { CudaDriver } {
+    let DeviceTensor { inner, shape: _ } = move t
+    s.destroy(move inner)
+}
+
+/// Internal helper to upload raw little-endian `u32` token indices into a
+/// resident 4-byte-per-element `DeviceArray` (used by `Autograd.indices`).
+priv fn session_upload_u32_raw(
+    mut s: Session,
+    ids: [u32],
+) -> DeviceArray needs { CudaDriver } fails { bml.core.Error } {
+    let count = ids.len()
+    let da = make_device_array_dev(mut s, .F32, 1u64, count, 1.0f32, false)?
+    if da.nbytes == 0u64 {
+        return da
+    }
+    let bytes = std.Vec.with_capacity<u8>(da.nbytes)
+    for v in ids {
+        bml.core.push_u32_le(mut bytes, v)
+    }
+    let _ = try {
+        let stage = alloc_staging_slice(mut s, da.nbytes)?
+        let (pinned_buf, pinned_off) = match stage {
+            .Some(pair) => pair,
+            .None => (PinnedBuffer.null(), 0u64),
+        }
+        CudaDriver.upload_u8_async(da.dev_buf, bytes, s.stream, pinned_buf, pinned_off)?
+        if !pinned_buf.is_null() {
+            record_pending_use(mut s, da.resource)?
+        } else {
+            drain_synced_stream(mut s)
+        }
+        s.h2d_count += 1u64
+        ()
+    } catch {
+        e => {
+            s.destroy(move da)
+            fail e
+        }
+    }
+    da
 }
