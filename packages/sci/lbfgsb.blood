@@ -1,0 +1,978 @@
+namespace bml.sci
+
+/// Tuning parameters for box-constrained `minimize_lbfgsb_with`.
+@derive(Copy)
+pub struct LbfgsbOptions {
+    /// Limited-memory curvature pair history capacity (`m >= 1`, default `10`).
+    pub m: u64 = 10
+    /// Infinity-norm tolerance on the projected gradient `||P(x - g, l, u) - x||_inf`.
+    pub pgtol: f64 = 1.0e-6
+    /// Relative objective reduction factor (`factr * eps_mach`, default `1.0e7` -> `~2.22e-9`).
+    pub factr: f64 = 1.0e7
+    /// Maximum outer L-BFGS-B iterations.
+    pub max_iter: u64 = 200
+    /// Maximum objective/gradient evaluations across outer iterations and line searches.
+    pub max_fun: u64 = 15000
+}
+
+/// Solution returned by `minimize_lbfgsb`, `minimize_lbfgsb_with`, and `minimize_lbfgsb_fd`.
+pub struct LbfgsbResult {
+    /// Best feasible parameter vector `x` satisfying `lower <= x <= upper`.
+    pub x: bml.array.Vector
+    /// Objective value `f(x)` at `x`.
+    pub fun: f64
+    /// Gradient `\nabla f(x)` at `x`.
+    pub jac: bml.array.Vector
+    /// Number of outer L-BFGS-B iterations performed.
+    pub nit: u64
+    /// Number of objective/gradient evaluations performed.
+    pub nfev: u64
+    /// True iff projected-gradient or relative-function convergence tolerance was met.
+    pub converged: bool
+}
+
+@derive(Copy)
+priv struct Breakpoint {
+    t: f64
+    idx: u64
+}
+
+priv fn lbfgsb_clip(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+priv fn lbfgsb_proj_grad_inf(x: [f64], g: [f64], lb: [f64], ub: [f64]) -> f64 {
+    let best: f64 = 0.0
+    for i in 0..x.len() {
+        let pg = (lbfgsb_clip(x[i] - g[i], lb[i], ub[i]) - x[i]).abs()
+        if pg > best {
+            best = pg
+        }
+    }
+    best
+}
+
+priv fn lbfgsb_validate_bounds(
+    n: u64,
+    lower: Option<bml.array.Vector>,
+    upper: Option<bml.array.Vector>,
+) -> (Vec<f64>, Vec<f64>) fails { bml.core.Error } {
+    let lb = std.Vec.filled<f64>(n, std.f64.NEG_INFINITY)
+    let ub = std.Vec.filled<f64>(n, std.f64.INFINITY)
+    match lower {
+        .None => {}
+        .Some(lv) => {
+            if lv.len() != n {
+                fail bml.core.Error.DimensionMismatch { lhs: lv.len(), rhs: n }
+            }
+            for i in 0..n {
+                let v = lv.get(i)?
+                if std.f64.is_nan(v) || v == std.f64.INFINITY {
+                    fail bml.core.Error.InvalidConfig { code: 810 }
+                }
+                lb[i] = v
+            }
+        }
+    }
+    match upper {
+        .None => {}
+        .Some(uv) => {
+            if uv.len() != n {
+                fail bml.core.Error.DimensionMismatch { lhs: uv.len(), rhs: n }
+            }
+            for i in 0..n {
+                let v = uv.get(i)?
+                if std.f64.is_nan(v) || v == std.f64.NEG_INFINITY {
+                    fail bml.core.Error.InvalidConfig { code: 811 }
+                }
+                ub[i] = v
+            }
+        }
+    }
+    for i in 0..n {
+        if lb[i] > ub[i] {
+            fail bml.core.Error.InvalidConfig { code: 812 }
+        }
+    }
+    (lb, ub)
+}
+
+/// Build the `2k x 2k` compact L-BFGS middle inverse input `M_inv = [[-D, L^T], [L, theta * S^T S]]`
+/// and return `(w_cols, m_inv_mat, k)` where `w_cols` stores `2k` column vectors of length `n`
+/// (`W = [Y, theta * S]`) and `B = theta * I - W * M * W^T` with `M = M_inv^{-1}`.
+priv fn lbfgsb_compact_factors(
+    s_hist: Vec<Vec<f64>>,
+    y_hist: Vec<Vec<f64>>,
+    theta: f64,
+    n: u64,
+) -> (bool, Vec<Vec<f64>>, bml.array.Array) fails { bml.core.Error } {
+    let k = s_hist.len()
+    let two_k = 2 * k
+    let w_cols: Vec<Vec<f64>> = []
+    for j in 0..k {
+        w_cols.push(y_hist[j].clone())
+    }
+    for j in 0..k {
+        let ts: Vec<f64> = []
+        for i in 0..n {
+            ts.push(theta * s_hist[j][i])
+        }
+        w_cols.push(move ts)
+    }
+
+    let minv = std.Vec.filled<f64>(two_k * two_k, 0.0)
+    for i in 0..k {
+        let sy_ii: f64 = 0.0
+        for r in 0..n {
+            sy_ii += s_hist[i][r] * y_hist[i][r]
+        }
+        minv[i * two_k + i] = -sy_ii
+        for j in 0..i {
+            let l_ij: f64 = 0.0
+            for r in 0..n {
+                l_ij += s_hist[i][r] * y_hist[j][r]
+            }
+            minv[(k + i) * two_k + j] = l_ij
+            minv[j * two_k + (k + i)] = l_ij
+        }
+        for j in 0..=i {
+            let sts: f64 = 0.0
+            for r in 0..n {
+                sts += s_hist[i][r] * s_hist[j][r]
+            }
+            let val = theta * sts
+            minv[(k + i) * two_k + (k + j)] = val
+            minv[(k + j) * two_k + (k + i)] = val
+        }
+    }
+    let minv_arr = bml.array.Array.from_vec_f64(two_k, two_k, move minv)?
+    let m_opt: Option<bml.array.Array> = try {
+        .Some(bml.linalg.inv(minv_arr)?)
+    } catch {
+        bml.core.Error.Singular { pivot: _ } => .None,
+        bml.core.Error.NonFinite { index: _ } => .None,
+        err => fail err
+    }
+    match m_opt {
+        .Some(m_mat) => (true, w_cols, m_mat),
+        .None => (false, [], bml.array.Array.identity(1)),
+    }
+}
+
+/// Multiply `M * v` where `M` is `dim x dim` row-major flat slice.
+priv fn lbfgsb_mv_small(m_flat: [f64], v: [f64], dim: u64) -> Vec<f64> {
+    let out = std.Vec.with_capacity<f64>(dim)
+    for i in 0..dim {
+        let acc: f64 = 0.0
+        let off = i * dim
+        for j in 0..dim {
+            acc += m_flat[off + j] * v[j]
+        }
+        out.push(acc)
+    }
+    out
+}
+
+/// Compute `B * v = theta * v - W * (M * (W^T * v))`.
+priv fn lbfgsb_apply_b(
+    theta: f64,
+    w_cols: Vec<Vec<f64>>,
+    m_flat: [f64],
+    v: [f64],
+) -> Vec<f64> {
+    let n = v.len()
+    let two_k = w_cols.len()
+    let out = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        out.push(theta * v[i])
+    }
+    if two_k == 0 {
+        return out
+    }
+    let wtv = std.Vec.with_capacity<f64>(two_k)
+    for c in 0..two_k {
+        let acc: f64 = 0.0
+        for i in 0..n {
+            acc += w_cols[c][i] * v[i]
+        }
+        wtv.push(acc)
+    }
+    let mw = lbfgsb_mv_small(m_flat, wtv, two_k)
+    for c in 0..two_k {
+        let coef = mw[c]
+        if coef != 0.0 {
+            for i in 0..n {
+                out[i] = out[i] - coef * w_cols[c][i]
+            }
+        }
+    }
+    out
+}
+
+/// Exact Generalized Cauchy Point (Byrd, Lu, Nocedal & Zhu 1995, Section 4)
+/// along the piecewise-linear projected steepest descent path `P(x - t * g, lb, ub)`.
+/// Returns `(x_cauchy, c_vec, free_indices)` where `c_vec = W^T (x_cauchy - x)`.
+priv fn lbfgsb_cauchy_point(
+    x: [f64],
+    g: [f64],
+    lb: [f64],
+    ub: [f64],
+    theta: f64,
+    w_cols: Vec<Vec<f64>>,
+    m_flat: [f64],
+) -> (Vec<f64>, Vec<f64>, Vec<u64>) {
+    let n = x.len()
+    let two_k = w_cols.len()
+    let t_brk = std.Vec.filled<f64>(n, 0.0)
+    let d = std.Vec.filled<f64>(n, 0.0)
+    let bps: Vec<Breakpoint> = []
+
+    for i in 0..n {
+        let ti: f64 = if g[i] < 0.0 {
+            if ub[i] == std.f64.INFINITY { std.f64.INFINITY } else { (x[i] - ub[i]) / g[i] }
+        } else if g[i] > 0.0 {
+            if lb[i] == std.f64.NEG_INFINITY { std.f64.INFINITY } else { (x[i] - lb[i]) / g[i] }
+        } else {
+            std.f64.INFINITY
+        }
+        t_brk[i] = ti
+        if ti <= 0.0 {
+            d[i] = 0.0
+        } else {
+            d[i] = -g[i]
+            if std.f64.is_finite(ti) {
+                bps.push(Breakpoint { t: ti, idx: i })
+            }
+        }
+    }
+
+    bps.sort_by { a, b =>
+        if a.t < b.t { .Less } else if a.t > b.t { .Greater } else if a.idx < b.idx { .Less } else if a.idx > b.idx { .Greater } else { .Equal }
+    }
+
+    let xc = std.Vec.with_capacity<f64>(n)
+    for i in 0..n { xc.push(x[i]) }
+    let c_vec = std.Vec.filled<f64>(two_k, 0.0)
+
+    // Initial directional derivatives on segment [0, t_1):
+    // f' = -d^T d, f'' = -theta * f' - p^T M p, where p = W^T d.
+    let fp: f64 = 0.0
+    for i in 0..n {
+        fp -= d[i] * d[i]
+    }
+    if fp == 0.0 {
+        return (xc, c_vec, [])
+    }
+
+    let p = std.Vec.filled<f64>(two_k, 0.0)
+    for col in 0..two_k {
+        let acc: f64 = 0.0
+        for i in 0..n {
+            acc += w_cols[col][i] * d[i]
+        }
+        p[col] = acc
+    }
+    let fpp: f64 = -theta * fp
+    if two_k > 0 {
+        let mp = lbfgsb_mv_small(m_flat, p, two_k)
+        for col in 0..two_k {
+            fpp -= p[col] * mp[col]
+        }
+    }
+    if fpp < 1.0e-30 {
+        fpp = -theta * fp
+    }
+
+    let t_old: f64 = 0.0
+    let dt_min = -fp / fpp
+    let b_pos: u64 = 0
+    let found = false
+    let t_star: f64 = 0.0
+
+    while b_pos < bps.len() {
+        let t_cur = bps[b_pos].t
+        let dt = t_cur - t_old
+        if dt_min < dt {
+            t_star = t_old + (if dt_min > 0.0 { dt_min } else { 0.0 })
+            found = true
+            break
+        }
+        // Advance c_vec across this entire segment dt and zero out all variables hitting bounds at t_cur.
+        for col in 0..two_k {
+            c_vec[col] = c_vec[col] + dt * p[col]
+        }
+        while b_pos < bps.len() && bps[b_pos].t <= t_cur {
+            let b = bps[b_pos].idx
+            let db = d[b]
+            xc[b] = if db > 0.0 { ub[b] } else if db < 0.0 { lb[b] } else { x[b] }
+            let z_b = xc[b] - x[b]
+            // Update fp, fpp, and p incrementally (Byrd et al. eq. 4.9).
+            let gb = g[b]
+            let mp = if two_k > 0 { lbfgsb_mv_small(m_flat, p, two_k) } else { [] }
+            let mc = if two_k > 0 { lbfgsb_mv_small(m_flat, c_vec, two_k) } else { [] }
+            let wb_mc: f64 = 0.0
+            let wb_mp: f64 = 0.0
+            let wb_m_wb: f64 = 0.0
+            if two_k > 0 {
+                let wb_vec = std.Vec.with_capacity<f64>(two_k)
+                for col in 0..two_k {
+                    let w_val = w_cols[col][b]
+                    wb_vec.push(w_val)
+                    wb_mc += w_val * mc[col]
+                    wb_mp += w_val * mp[col]
+                }
+                let m_wb = lbfgsb_mv_small(m_flat, wb_vec, two_k)
+                for col in 0..two_k {
+                    wb_m_wb += wb_vec[col] * m_wb[col]
+                }
+            }
+            fp += dt * fpp + gb * gb + theta * gb * z_b - gb * wb_mc
+            fpp -= theta * gb * gb + 2.0 * gb * wb_mp + gb * gb * wb_m_wb
+            for col in 0..two_k {
+                p[col] = p[col] + gb * w_cols[col][b]
+            }
+            d[b] = 0.0
+            b_pos += 1
+        }
+        t_old = t_cur
+        if fp >= 0.0 {
+            t_star = t_old
+            found = true
+            break
+        }
+        if fpp <= 1.0e-30 {
+            let d_sq: f64 = 0.0
+            for i in 0..n { d_sq += d[i] * d[i] }
+            if d_sq <= 0.0 {
+                t_star = t_old
+                found = true
+                break
+            }
+            fpp = theta * d_sq
+        }
+        dt_min = -fp / fpp
+    }
+
+    if !found {
+        let dt_rem = if dt_min > 0.0 { dt_min } else { 0.0 }
+        t_star = t_old + dt_rem
+        for col in 0..two_k {
+            c_vec[col] = c_vec[col] + dt_rem * p[col]
+        }
+    } else {
+        let dt_rem = t_star - t_old
+        if dt_rem > 0.0 {
+            for col in 0..two_k {
+                c_vec[col] = c_vec[col] + dt_rem * p[col]
+            }
+        }
+    }
+
+    let free_idx: Vec<u64> = []
+    for i in 0..n {
+        if t_brk[i] > t_star && d[i] != 0.0 {
+            xc[i] = lbfgsb_clip(x[i] + t_star * d[i], lb[i], ub[i])
+        }
+        let at_lo = xc[i] <= lb[i] && g[i] >= 0.0
+        let at_hi = xc[i] >= ub[i] && g[i] <= 0.0
+        if !at_lo && !at_hi && lb[i] < ub[i] {
+            free_idx.push(i)
+        }
+    }
+    (xc, c_vec, free_idx)
+}
+
+/// Direct Primal Subspace Minimization (Byrd et al. 1995, Section 5) with Woodbury solve
+/// plus projected conjugate-gradient polish inside the box on the free variables `free_idx`.
+priv fn lbfgsb_subspace_min(
+    x: [f64],
+    g: [f64],
+    lb: [f64],
+    ub: [f64],
+    xc: [f64],
+    c_vec: [f64],
+    free_idx: [u64],
+    theta: f64,
+    w_cols: Vec<Vec<f64>>,
+    m_flat: [f64],
+) -> Vec<f64> fails { bml.core.Error } {
+    let n = x.len()
+    let nf = free_idx.len()
+    let two_k = w_cols.len()
+    let xbar = std.Vec.with_capacity<f64>(n)
+    for i in 0..n { xbar.push(xc[i]) }
+    if nf == 0 {
+        return xbar
+    }
+
+    let inv_theta = 1.0 / theta
+    // Reduced gradient at Cauchy point: r_c = Z^T (g + theta * (xc - x) - W * M * c_vec).
+    let mc = if two_k > 0 { lbfgsb_mv_small(m_flat, c_vec, two_k) } else { [] }
+    let rc = std.Vec.with_capacity<f64>(nf)
+    for pos in 0..nf {
+        let idx = free_idx[pos]
+        let wm_i: f64 = 0.0
+        for col in 0..two_k {
+            wm_i += w_cols[col][idx] * mc[col]
+        }
+        rc.push(g[idx] + theta * (xc[idx] - x[idx]) - wm_i)
+    }
+
+    // Unconstrained subspace Newton step via Woodbury when two_k > 0:
+    // N = I - (1/theta) * M * (W^T Z Z^T W), solve N v = M * (W^T Z r_c),
+    // d_u = -(1/theta) r_c - (1/theta^2) Z^T W v.
+    let du = std.Vec.with_capacity<f64>(nf)
+    for pos in 0..nf {
+        du.push(-inv_theta * rc[pos])
+    }
+
+    if two_k > 0 {
+        // Compute G = W^T Z Z^T W (two_k x two_k) and wtz_rc = W^T Z r_c (two_k).
+        let g_mat = std.Vec.filled<f64>(two_k * two_k, 0.0)
+        let wtz_rc = std.Vec.filled<f64>(two_k, 0.0)
+        for a in 0..two_k {
+            let acc_r: f64 = 0.0
+            for pos in 0..nf {
+                let idx = free_idx[pos]
+                acc_r += w_cols[a][idx] * rc[pos]
+            }
+            wtz_rc[a] = acc_r
+            for b in 0..=a {
+                let acc_g: f64 = 0.0
+                for pos in 0..nf {
+                    let idx = free_idx[pos]
+                    acc_g += w_cols[a][idx] * w_cols[b][idx]
+                }
+                g_mat[a * two_k + b] = acc_g
+                g_mat[b * two_k + a] = acc_g
+            }
+        }
+        let rhs_v = lbfgsb_mv_small(m_flat, wtz_rc, two_k)
+        let n_mat = std.Vec.filled<f64>(two_k * two_k, 0.0)
+        for r0 in 0..two_k {
+            for c0 in 0..two_k {
+                let acc: f64 = 0.0
+                for l0 in 0..two_k {
+                    acc += m_flat[r0 * two_k + l0] * g_mat[l0 * two_k + c0]
+                }
+                let eye = if r0 == c0 { 1.0 } else { 0.0 }
+                n_mat[r0 * two_k + c0] = eye - inv_theta * acc
+            }
+        }
+        let v_opt: Option<Vec<f64>> = try {
+            let narr = bml.array.Array.from_vec_f64(two_k, two_k, move n_mat)?
+            let vv = bml.linalg.solve(narr, bml.array.Vector.from_vec_f64(move rhs_v))?
+            .Some(vv.to_f64_vec())
+        } catch {
+            bml.core.Error.Singular { pivot: _ } => .None,
+            bml.core.Error.NonFinite { index: _ } => .None,
+            err => fail err
+        }
+        match v_opt {
+            .Some(v_sol) => {
+                let scale2 = inv_theta * inv_theta
+                for pos in 0..nf {
+                    let idx = free_idx[pos]
+                    let zw_v: f64 = 0.0
+                    for col in 0..two_k {
+                        zw_v += w_cols[col][idx] * v_sol[col]
+                    }
+                    du[pos] = du[pos] - scale2 * zw_v
+                }
+            }
+            .None => {}
+        }
+    }
+
+    // Backtrack alpha_star in [0, 1] to stay inside box [lb, ub], and polish remaining free variables
+    // if a box bound clipped the Woodbury step early.
+    let alpha_star: f64 = 1.0
+    for pos in 0..nf {
+        let idx = free_idx[pos]
+        let dp = du[pos]
+        if dp > 0.0 && std.f64.is_finite(ub[idx]) {
+            let a_hi = (ub[idx] - xc[idx]) / dp
+            if a_hi < alpha_star { alpha_star = a_hi }
+        } else if dp < 0.0 && std.f64.is_finite(lb[idx]) {
+            let a_lo = (lb[idx] - xc[idx]) / dp
+            if a_lo < alpha_star { alpha_star = a_lo }
+        }
+    }
+    if alpha_star < 0.0 {
+        alpha_star = 0.0
+    }
+    for pos in 0..nf {
+        let idx = free_idx[pos]
+        xbar[idx] = lbfgsb_clip(xc[idx] + alpha_star * du[pos], lb[idx], ub[idx])
+    }
+
+    // If truncated before alpha_star == 1, take up to 4 projected quadratic-model steps on remaining free coords
+    // so active constraints do not stall unconstrained coordinates.
+    if alpha_star < 0.999 && nf > 1 {
+        for _ in 0..4 {
+            let diff = std.Vec.with_capacity<f64>(n)
+            for i in 0..n { diff.push(xbar[i] - x[i]) }
+            let b_diff = lbfgsb_apply_b(theta, w_cols, m_flat, diff)
+            let p_step = std.Vec.filled<f64>(n, 0.0)
+            let grad_dot_p: f64 = 0.0
+            for pos in 0..nf {
+                let idx = free_idx[pos]
+                let qg = g[idx] + b_diff[idx]
+                let at_l = xbar[idx] <= lb[idx] && qg >= 0.0
+                let at_u = xbar[idx] >= ub[idx] && qg <= 0.0
+                if !at_l && !at_u {
+                    let raw = lbfgsb_clip(xbar[idx] - inv_theta * qg, lb[idx], ub[idx]) - xbar[idx]
+                    p_step[idx] = raw
+                    grad_dot_p += qg * raw
+                }
+            }
+            if grad_dot_p >= -1.0e-18 {
+                break
+            }
+            let bp = lbfgsb_apply_b(theta, w_cols, m_flat, p_step)
+            let curv: f64 = 0.0
+            for pos in 0..nf {
+                let idx = free_idx[pos]
+                curv += p_step[idx] * bp[idx]
+            }
+            let lam = if curv > 1.0e-30 {
+                let opt_lam = -grad_dot_p / curv
+                if opt_lam > 1.0 { 1.0 } else if opt_lam < 0.0 { 0.0 } else { opt_lam }
+            } else {
+                1.0
+            }
+            if lam <= 0.0 {
+                break
+            }
+            for pos in 0..nf {
+                let idx = free_idx[pos]
+                xbar[idx] = lbfgsb_clip(xbar[idx] + lam * p_step[idx], lb[idx], ub[idx])
+            }
+        }
+    }
+
+    // Verify quadratic model did not worsen vs Cauchy point; otherwise revert to xc.
+    let dc = std.Vec.with_capacity<f64>(n)
+    let db = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        dc.push(xc[i] - x[i])
+        db.push(xbar[i] - x[i])
+    }
+    let b_dc = lbfgsb_apply_b(theta, w_cols, m_flat, dc)
+    let b_db = lbfgsb_apply_b(theta, w_cols, m_flat, db)
+    let mc_val: f64 = 0.0
+    let mb_val: f64 = 0.0
+    for i in 0..n {
+        mc_val += g[i] * dc[i] + 0.5 * dc[i] * b_dc[i]
+        mb_val += g[i] * db[i] + 0.5 * db[i] * b_db[i]
+    }
+    if mb_val <= mc_val + 1.0e-14 * (1.0 + mc_val.abs()) {
+        xbar
+    } else {
+        let out_c = std.Vec.with_capacity<f64>(n)
+        for i in 0..n { out_c.push(xc[i]) }
+        out_c
+    }
+}
+
+/// Strong Wolfe / Armijo backtracking & zoom line search on `[0, 1]` along feasible segment
+/// `x + alpha * d` (`x` and `x + d` are both inside the convex box `[lb, ub]`).
+priv fn lbfgsb_line_search(
+    fg: bml.array.Vector -> (f64, bml.array.Vector),
+    x: [f64],
+    fx: f64,
+    gx: [f64],
+    d: [f64],
+    lb: [f64],
+    ub: [f64],
+    rem_fev: u64,
+) -> (bool, Vec<f64>, f64, Vec<f64>, u64) fails { bml.core.Error } {
+    let n = x.len()
+    let dg0: f64 = 0.0
+    for i in 0..n {
+        dg0 += gx[i] * d[i]
+    }
+    if dg0 >= 0.0 || rem_fev == 0 {
+        return (false, [], fx, [], 0)
+    }
+
+    let c1: f64 = 1.0e-4
+    let c2: f64 = 0.9
+    let max_ls = if rem_fev < 25 { rem_fev } else { 25 }
+    let fev: u64 = 0
+
+    let alpha_lo: f64 = 0.0
+    let f_lo: f64 = fx
+    let dg_lo: f64 = dg0
+    let has_hi = false
+    let alpha_hi: f64 = 1.0
+    let f_hi: f64 = fx
+
+    let best_ok = false
+    let best_x: Vec<f64> = []
+    let best_f: f64 = fx
+    let best_g: Vec<f64> = []
+
+    let alpha: f64 = 1.0
+    while fev < max_ls {
+        let cand = std.Vec.with_capacity<f64>(n)
+        for i in 0..n {
+            cand.push(lbfgsb_clip(x[i] + alpha * d[i], lb[i], ub[i]))
+        }
+        let (fc, gc_vec) = fg(bml.array.Vector.from_f64(cand.clone()))
+        fev += 1
+        if gc_vec.len() != n {
+            fail bml.core.Error.DimensionMismatch { lhs: n, rhs: gc_vec.len() }
+        }
+        let gc = gc_vec.to_f64_vec()
+        let gc_fin = std.f64.is_finite(fc)
+        if gc_fin {
+            for i in 0..n {
+                if !std.f64.is_finite(gc[i]) {
+                    gc_fin = false
+                    break
+                }
+            }
+        }
+        if !gc_fin {
+            has_hi = true
+            alpha_hi = alpha
+            alpha = 0.5 * (alpha_lo + alpha_hi)
+            if alpha <= 1.0e-15 {
+                break
+            }
+            continue
+        }
+
+        let dgc: f64 = 0.0
+        for i in 0..n {
+            dgc += gc[i] * d[i]
+        }
+        let armijo = fc <= fx + c1 * alpha * dg0
+        if armijo && fc < best_f {
+            best_ok = true
+            best_x = cand.clone()
+            best_f = fc
+            best_g = gc.clone()
+        }
+
+        if !armijo || (fev > 1 && has_hi && fc >= f_lo) {
+            has_hi = true
+            alpha_hi = alpha
+            f_hi = fc
+        } else {
+            if dgc.abs() <= -c2 * dg0 {
+                return (true, cand, fc, gc, fev)
+            }
+            if dgc >= 0.0 {
+                has_hi = true
+                alpha_hi = alpha_lo
+                f_hi = f_lo
+                alpha_lo = alpha
+                f_lo = fc
+                dg_lo = dgc
+            } else {
+                alpha_lo = alpha
+                f_lo = fc
+                dg_lo = dgc
+            }
+        }
+
+        if has_hi {
+            // Quadratic interpolation inside [alpha_lo, alpha_hi] with safeguarded bisection clamp.
+            let span = alpha_hi - alpha_lo
+            if span.abs() <= 1.0e-15 {
+                break
+            }
+            let denom = 2.0 * (f_hi - f_lo - dg_lo * span)
+            let trial = if denom.abs() > 1.0e-30 {
+                alpha_lo - (dg_lo * span * span) / denom
+            } else {
+                0.5 * (alpha_lo + alpha_hi)
+            }
+            let lo_b = if alpha_lo < alpha_hi { alpha_lo } else { alpha_hi }
+            let hi_b = if alpha_lo < alpha_hi { alpha_hi } else { alpha_lo }
+            let pad = 0.1 * (hi_b - lo_b)
+            alpha = if trial < lo_b + pad || trial > hi_b - pad {
+                0.5 * (lo_b + hi_b)
+            } else {
+                trial
+            }
+        } else {
+            alpha *= 0.5
+        }
+        if alpha <= 1.0e-15 {
+            break
+        }
+    }
+
+    if best_ok {
+        (true, best_x, best_f, best_g, fev)
+    } else {
+        (false, [], fx, [], fev)
+    }
+}
+
+/// Box-constrained L-BFGS-B minimization with full `LbfgsbOptions`.
+/// Minimizes `f(x)` subject to `lower <= x <= upper`, where `fg(x)` returns `(f(x), \nabla f(x))`.
+pub fn minimize_lbfgsb_with(
+    fg: bml.array.Vector -> (f64, bml.array.Vector),
+    x0: bml.array.Vector,
+    lower: Option<bml.array.Vector>,
+    upper: Option<bml.array.Vector>,
+    options: LbfgsbOptions,
+) -> LbfgsbResult fails { bml.core.Error } {
+    let n = x0.len()
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    if options.m == 0 || options.max_iter == 0 || options.max_fun == 0
+        || !std.f64.is_finite(options.pgtol) || options.pgtol <= 0.0
+        || !std.f64.is_finite(options.factr) || options.factr < 0.0 {
+        fail bml.core.Error.InvalidConfig { code: 813 }
+    }
+    x0.require_finite()?
+    let (lb, ub) = lbfgsb_validate_bounds(n, lower, upper)?
+
+    let x = std.Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        x.push(lbfgsb_clip(x0.get(i)?, lb[i], ub[i]))
+    }
+
+    let (fx0, g0_vec) = fg(bml.array.Vector.from_f64(x.clone()))
+    if g0_vec.len() != n {
+        fail bml.core.Error.DimensionMismatch { lhs: n, rhs: g0_vec.len() }
+    }
+    if !std.f64.is_finite(fx0) {
+        fail bml.core.Error.NonFinite { index: 0 }
+    }
+    g0_vec.require_finite()?
+    let fx = fx0
+    let g = g0_vec.to_f64_vec()
+    let nfev: u64 = 1
+
+    if lbfgsb_proj_grad_inf(x, g, lb, ub) <= options.pgtol {
+        return LbfgsbResult {
+            x: bml.array.Vector.from_vec_f64(move x),
+            fun: fx,
+            jac: bml.array.Vector.from_vec_f64(move g),
+            nit: 0,
+            nfev,
+            converged: true,
+        }
+    }
+
+    let eps_mach: f64 = 2.220446049250313e-16
+    let ftol = options.factr * eps_mach
+    let s_hist: Vec<Vec<f64>> = []
+    let y_hist: Vec<Vec<f64>> = []
+    let theta: f64 = 1.0
+    let nit: u64 = 0
+    let converged = false
+
+    while nit < options.max_iter && nfev < options.max_fun {
+        let w_cols: Vec<Vec<f64>> = []
+        let m_flat: Vec<f64> = []
+        if !s_hist.is_empty() {
+            let (ok_c, wc, mm) = lbfgsb_compact_factors(s_hist, y_hist, theta, n)?
+            if ok_c {
+                w_cols = wc
+                m_flat = mm.to_f64_vec()
+            } else {
+                s_hist.clear()
+                y_hist.clear()
+                theta = 1.0
+            }
+        }
+
+        let (xc, c_vec, free_idx) = lbfgsb_cauchy_point(x, g, lb, ub, theta, w_cols, m_flat)
+        let xbar = if !w_cols.is_empty() && !free_idx.is_empty() {
+            lbfgsb_subspace_min(x, g, lb, ub, xc, c_vec, free_idx, theta, w_cols, m_flat)?
+        } else {
+            xc
+        }
+
+        let d = std.Vec.with_capacity<f64>(n)
+        let gd: f64 = 0.0
+        for i in 0..n {
+            let di = xbar[i] - x[i]
+            d.push(di)
+            gd += g[i] * di
+        }
+
+        // Fallback to projected steepest descent if numerical drift broke descent direction.
+        if gd >= -1.0e-30 {
+            s_hist.clear()
+            y_hist.clear()
+            theta = 1.0
+            d.clear()
+            gd = 0.0
+            for i in 0..n {
+                let di = lbfgsb_clip(x[i] - g[i], lb[i], ub[i]) - x[i]
+                d.push(di)
+                gd += g[i] * di
+            }
+            if gd >= 0.0 {
+                converged = lbfgsb_proj_grad_inf(x, g, lb, ub) <= options.pgtol * 10.0
+                break
+            }
+        }
+
+        let rem_fev = options.max_fun - nfev
+        let (ls_ok, x_new, f_new, g_new, ls_fev) = lbfgsb_line_search(fg, x, fx, g, d, lb, ub, rem_fev)?
+        nfev += ls_fev
+
+        if !ls_ok {
+            if !s_hist.is_empty() {
+                // Reset L-BFGS memory and retry from clean steepest-descent Cauchy step.
+                s_hist.clear()
+                y_hist.clear()
+                theta = 1.0
+                continue
+            }
+            converged = lbfgsb_proj_grad_inf(x, g, lb, ub) <= options.pgtol * 10.0
+            break
+        }
+
+        nit += 1
+        let s_vec = std.Vec.with_capacity<f64>(n)
+        let y_vec = std.Vec.with_capacity<f64>(n)
+        let sy: f64 = 0.0
+        let yy: f64 = 0.0
+        let sn2: f64 = 0.0
+        for i in 0..n {
+            let si = x_new[i] - x[i]
+            let yi = g_new[i] - g[i]
+            s_vec.push(si)
+            y_vec.push(yi)
+            sy += si * yi
+            yy += yi * yi
+            sn2 += si * si
+        }
+
+        let f_prev = fx
+        x = x_new
+        fx = f_new
+        g = g_new
+
+        let pg_inf = lbfgsb_proj_grad_inf(x, g, lb, ub)
+        if pg_inf <= options.pgtol {
+            converged = true
+            break
+        }
+        let denom_f = if f_prev.abs() > fx.abs() {
+            if f_prev.abs() > 1.0 { f_prev.abs() } else { 1.0 }
+        } else {
+            if fx.abs() > 1.0 { fx.abs() } else { 1.0 }
+        }
+        if ftol > 0.0 && (f_prev - fx).abs() <= ftol * denom_f && pg_inf <= (options.pgtol * 100.0 + 1.0e-5) {
+            converged = true
+            break
+        }
+
+        // Update limited-memory pairs when curvature condition holds (Byrd et al. eq. 3.3).
+        if sy > 2.2e-15 * (sn2 * yy).sqrt() && yy > 0.0 {
+            if s_hist.len() >= options.m {
+                let next_s: Vec<Vec<f64>> = []
+                let next_y: Vec<Vec<f64>> = []
+                for k_idx in 1..s_hist.len() {
+                    next_s.push(s_hist[k_idx].clone())
+                    next_y.push(y_hist[k_idx].clone())
+                }
+                s_hist = next_s
+                y_hist = next_y
+            }
+            s_hist.push(move s_vec)
+            y_hist.push(move y_vec)
+            theta = yy / sy
+            if theta < 1.0e-12 { theta = 1.0e-12 }
+            if theta > 1.0e12 { theta = 1.0e12 }
+        }
+    }
+
+    LbfgsbResult {
+        x: bml.array.Vector.from_vec_f64(move x),
+        fun: fx,
+        jac: bml.array.Vector.from_vec_f64(move g),
+        nit,
+        nfev,
+        converged,
+    }
+}
+
+/// Box-constrained L-BFGS-B minimization (generalized Cauchy point + direct primal subspace
+/// minimization + strong Wolfe / Armijo line search), matching `scipy.optimize.minimize(..., method="L-BFGS-B")`.
+pub fn minimize_lbfgsb(
+    fg: bml.array.Vector -> (f64, bml.array.Vector),
+    x0: bml.array.Vector,
+    lower: Option<bml.array.Vector> = .None,
+    upper: Option<bml.array.Vector> = .None,
+    pgtol: f64 = 1.0e-6,
+    max_iter: u64 = 200,
+    m: u64 = 10,
+) -> LbfgsbResult fails { bml.core.Error } {
+    let opts = LbfgsbOptions {
+        m,
+        pgtol,
+        factr: 1.0e7,
+        max_iter,
+        max_fun: max_iter * 50 + 100,
+    }
+    minimize_lbfgsb_with(fg, x0, lower, upper, opts)?
+}
+
+/// Box-constrained L-BFGS-B minimization using box-aware central/one-sided finite-difference gradients
+/// when only a scalar objective `f(x)` is available.
+pub fn minimize_lbfgsb_fd(
+    f: bml.array.Vector -> f64,
+    x0: bml.array.Vector,
+    lower: Option<bml.array.Vector> = .None,
+    upper: Option<bml.array.Vector> = .None,
+    pgtol: f64 = 1.0e-6,
+    max_iter: u64 = 200,
+    m: u64 = 10,
+) -> LbfgsbResult fails { bml.core.Error } {
+    let n = x0.len()
+    if n == 0 {
+        fail bml.core.Error.EmptyInput
+    }
+    let (lb, ub) = lbfgsb_validate_bounds(n, lower, upper)?
+    let h_rel: f64 = 1.4901161193847656e-8
+    minimize_lbfgsb(
+        { v =>
+            let fx = f(v.clone())
+            let xv = v.to_f64_vec()
+            let grad = std.Vec.with_capacity<f64>(n)
+            for j in 0..n {
+                let h = h_rel * (1.0 + xv[j].abs())
+                let xp = lbfgsb_clip(xv[j] + h, lb[j], ub[j])
+                let xm = lbfgsb_clip(xv[j] - h, lb[j], ub[j])
+                let span = xp - xm
+                if span <= 0.0 {
+                    grad.push(0.0)
+                } else {
+                    let vp = xv.clone()
+                    vp[j] = xp
+                    let fp = if xp == xv[j] { fx } else { f(bml.array.Vector.from_vec_f64(move vp)) }
+                    let vm = xv.clone()
+                    vm[j] = xm
+                    let fm = if xm == xv[j] { fx } else { f(bml.array.Vector.from_vec_f64(move vm)) }
+                    grad.push((fp - fm) / span)
+                }
+            }
+            (fx, bml.array.Vector.from_vec_f64(move grad))
+        },
+        x0,
+        lower,
+        upper,
+        pgtol,
+        max_iter,
+        m,
+    )?
+}

@@ -1,6 +1,24 @@
 namespace bml.sci
 
-priv fn bdf_priv_all_finite(xs: [f64]) -> bool {
+priv const BDF_MAX_ORDER: u64 = 5
+
+priv struct BdfStepRecord {
+    t_end: f64
+    h: f64
+    order: u64
+    // Flattened (order + 1) x dim Nordsieck backward-difference table at t_end with step h.
+    d_flat: Vec<f64>
+}
+
+priv struct BdfLuFactor {
+    lu: Vec<f64>
+    piv: Vec<u64>
+    row_inv_scale: Vec<f64>
+    dim: u64
+    valid: bool
+}
+
+priv fn bdf_all_finite(xs: [f64]) -> bool {
     for i in 0..xs.len() {
         if !std.f64.is_finite(xs[i]) {
             return false
@@ -9,7 +27,7 @@ priv fn bdf_priv_all_finite(xs: [f64]) -> bool {
     true
 }
 
-priv fn bdf_priv_wrms(vals: [f64], sc: [f64]) -> f64 {
+priv fn bdf_wrms(vals: [f64], sc: [f64]) -> f64 {
     let n = vals.len()
     let acc: f64 = 0.0
     for i in 0..n {
@@ -19,74 +37,199 @@ priv fn bdf_priv_wrms(vals: [f64], sc: [f64]) -> f64 {
     (acc / n.to_f64()).sqrt()
 }
 
-priv fn bdf_priv_scale(y_a: [f64], y_b: [f64], rtol: f64, atol: f64) -> Vec<f64> {
-    let n = y_a.len()
-    let sc: Vec<f64> = []
+priv fn bdf_scale_one(y: [f64], rtol: f64, atol: f64) -> Vec<f64> {
+    let n = y.len()
+    let sc = std.Vec.with_capacity<f64>(n)
     for i in 0..n {
-        let ma = y_a[i].abs()
-        let mb = y_b[i].abs()
-        let m = if ma > mb { ma } else { mb }
-        sc.push(atol + rtol * m)
+        sc.push(atol + rtol * y[i].abs())
     }
     sc
 }
 
-priv fn bdf_priv_quad_predict(
-    t0: f64,
-    y0: [f64],
-    t1: f64,
-    y1: [f64],
-    t2: f64,
-    y2: [f64],
-    t_next: f64,
-) -> Vec<f64> {
-    let dim = y2.len()
-    let h_prev = t2 - t1
-    let h_prev2 = t1 - t0
-    let h_cur = t_next - t2
-    let denom2 = h_prev + h_prev2
-    let out: Vec<f64> = []
-    for j in 0..dim {
-        let d1 = (y2[j] - y1[j]) / h_prev
-        let d2 = (y1[j] - y0[j]) / h_prev2
-        let dd = (d1 - d2) / denom2
-        out.push(y2[j] + h_cur * d1 + h_cur * (h_cur + h_prev) * dd)
+/// Row-equilibrated partial-pivoting LU factorization of `w_mat` (`dim x dim`) for reuse
+/// across simplified Newton iterations and adjacent BDF steps.
+priv fn bdf_lu_factorize(w_mat: [f64], dim: u64) -> BdfLuFactor {
+    let lu = std.Vec.filled<f64>(dim * dim, 0.0)
+    let row_inv_scale = std.Vec.filled<f64>(dim, 1.0)
+    let piv = std.Vec.with_capacity<u64>(dim)
+    for i in 0..dim {
+        piv.push(i)
+        let rmax: f64 = 0.0
+        let off = i * dim
+        for j in 0..dim {
+            let a = w_mat[off + j].abs()
+            if a > rmax { rmax = a }
+        }
+        if !std.f64.is_finite(rmax) || rmax <= 0.0 {
+            return BdfLuFactor { lu, piv, row_inv_scale, dim, valid: false }
+        }
+        let inv_s = 1.0 / rmax
+        row_inv_scale[i] = inv_s
+        for j in 0..dim {
+            lu[off + j] = w_mat[off + j] * inv_s
+        }
+    }
+
+    for k in 0..dim {
+        let best_row = k
+        let best_val = lu[k * dim + k].abs()
+        for i in (k + 1)..dim {
+            let cand = lu[i * dim + k].abs()
+            if cand > best_val {
+                best_val = cand
+                best_row = i
+            }
+        }
+        if !std.f64.is_finite(best_val) || best_val <= 1.0e-14 {
+            return BdfLuFactor { lu, piv, row_inv_scale, dim, valid: false }
+        }
+        if best_row != k {
+            let tp = piv[k]
+            piv[k] = piv[best_row]
+            piv[best_row] = tp
+            for j in 0..dim {
+                let tv = lu[k * dim + j]
+                lu[k * dim + j] = lu[best_row * dim + j]
+                lu[best_row * dim + j] = tv
+            }
+        }
+        let inv_piv = 1.0 / lu[k * dim + k]
+        for i in (k + 1)..dim {
+            let mult = lu[i * dim + k] * inv_piv
+            lu[i * dim + k] = mult
+            if mult != 0.0 {
+                for j in (k + 1)..dim {
+                    lu[i * dim + j] = lu[i * dim + j] - mult * lu[k * dim + j]
+                }
+            }
+        }
+    }
+
+    BdfLuFactor { lu, piv, row_inv_scale, dim, valid: true }
+}
+
+/// `O(dim^2)` forward/backward solve using cached `BdfLuFactor`.
+priv fn bdf_lu_solve(fact: BdfLuFactor, rhs: [f64]) -> (bool, Vec<f64>) {
+    let dim = fact.dim
+    if !fact.valid {
+        return (false, [])
+    }
+    let x = std.Vec.filled<f64>(dim, 0.0)
+    for i in 0..dim {
+        let orig = fact.piv[i]
+        let acc = rhs[orig] * fact.row_inv_scale[orig]
+        let off = i * dim
+        for j in 0..i {
+            acc -= fact.lu[off + j] * x[j]
+        }
+        x[i] = acc
+    }
+    for step in 0..dim {
+        let i = dim - 1 - step
+        let off = i * dim
+        let acc = x[i]
+        for j in (i + 1)..dim {
+            acc -= fact.lu[off + j] * x[j]
+        }
+        let val = acc / fact.lu[off + i]
+        if !std.f64.is_finite(val) {
+            return (false, [])
+        }
+        x[i] = val
+    }
+    (true, x)
+}
+
+/// Build `(order + 1) x (order + 1)` Nordsieck backward-difference rescaling matrix `R(order, factor)`.
+priv fn bdf_compute_r(order: u64, factor: f64) -> Vec<f64> {
+    let m = order + 1
+    let r = std.Vec.filled<f64>(m * m, 0.0)
+    for j in 0..m {
+        r[j] = 1.0
+    }
+    for i in 1..m {
+        let if64 = i.to_f64()
+        for j in 1..m {
+            let num = (if64 - 1.0 - factor * j.to_f64()) / if64
+            r[i * m + j] = r[(i - 1) * m + j] * num
+        }
+    }
+    r
+}
+
+/// Rescale Nordsieck backward-difference rows `D[0..=order]` in place for `h_new = factor * h`
+/// via `(R(order, factor) * R(order, 1))^T * D[0..=order]` (Shampine & Reichelt 1997).
+priv fn bdf_change_d(mut d_tab: Vec<Vec<f64>>, order: u64, factor: f64, dim: u64) {
+    let m = order + 1
+    let r_mat = bdf_compute_r(order, factor)
+    let u_mat = bdf_compute_r(order, 1.0)
+    let ru = std.Vec.filled<f64>(m * m, 0.0)
+    for i in 0..m {
+        for j in 0..m {
+            let acc: f64 = 0.0
+            for k in 0..m {
+                acc += r_mat[i * m + k] * u_mat[k * m + j]
+            }
+            ru[i * m + j] = acc
+        }
+    }
+    let next_rows: Vec<Vec<f64>> = []
+    for j in 0..m {
+        let row = std.Vec.filled<f64>(dim, 0.0)
+        for i in 0..m {
+            let coef = ru[i * m + j]
+            if coef != 0.0 {
+                for c in 0..dim {
+                    row[c] = row[c] + coef * d_tab[i][c]
+                }
+            }
+        }
+        next_rows.push(move row)
+    }
+    for j in 0..m {
+        d_tab[j] = next_rows[j].clone()
+    }
+}
+
+/// Evaluate order-`order` BDF Nordsieck dense output polynomial at `t_eval` inside `(t_end - h, t_end]`.
+priv fn bdf_interp_step(rec: BdfStepRecord, dim: u64, t_eval: f64) -> Vec<f64> {
+    let out = std.Vec.filled<f64>(dim, 0.0)
+    for c in 0..dim {
+        out[c] = rec.d_flat[c]
+    }
+    if rec.h == 0.0 {
+        return out
+    }
+    let prod: f64 = 1.0
+    for m in 1..=rec.order {
+        let denom = rec.h * m.to_f64()
+        let numer = t_eval - (rec.t_end - rec.h * (m - 1).to_f64())
+        prod *= numer / denom
+        let off = m * dim
+        for c in 0..dim {
+            out[c] = out[c] + prod * rec.d_flat[off + c]
+        }
     }
     out
 }
 
-priv fn bdf_priv_lagrange3(
-    t0: f64,
-    y0: [f64],
-    t1: f64,
-    y1: [f64],
-    t2: f64,
-    y2: [f64],
-    tq: f64,
-) -> Vec<f64> {
-    let l0 = ((tq - t1) * (tq - t2)) / ((t0 - t1) * (t0 - t2))
-    let l1 = ((tq - t0) * (tq - t2)) / ((t1 - t0) * (t1 - t2))
-    let l2 = ((tq - t0) * (tq - t1)) / ((t2 - t0) * (t2 - t1))
-    let dim = y0.len()
-    let out: Vec<f64> = []
-    for j in 0..dim {
-        out.push(l0 * y0[j] + l1 * y1[j] + l2 * y2[j])
-    }
-    out
+priv enum BdfRhsOut {
+    Val(bml.array.Vector)
+    Fail(bml.core.Error)
 }
 
-/// Adaptive stiff implicit ODE solver (variable-step BDF1/BDF2 with Newton-Raphson and
-/// finite-difference Jacobian) for a call-site closure `rhs(t, y) -> y'`.
-/// Returns an `OdeSolution` whose trajectory ends at `t1`.
-pub fn solve_ivp_bdf_rhs(
-    rhs: (f64, bml.array.Vector) -> bml.array.Vector,
+/// Shared variable-order `BDF1..=5` core with cached Jacobian and cached LU reuse across
+/// simplified Newton iterations, propagating typed `bml.core.Error` from `rhs` without swallowing into `NaN`.
+priv fn bdf_solve_core(
+    rhs: (f64, bml.array.Vector) -> BdfRhsOut,
     t0: f64,
     t1: f64,
     y0: bml.array.Vector,
     rtol: f64,
     atol: f64,
     max_steps: u64,
-) -> OdeSolution fails { bml.core.Error } {
+    record_dense: bool,
+) -> (OdeSolution, Vec<BdfStepRecord>) fails { bml.core.Error } {
     let dim = y0.len()
     if dim == 0 {
         fail bml.core.Error.EmptyInput
@@ -99,37 +242,58 @@ pub fn solve_ivp_bdf_rhs(
     }
     y0.require_finite()?
 
+    let eps_mach: f64 = 2.220446049250313e-16
+    let rtol_eff = if rtol < 100.0 * eps_mach { 100.0 * eps_mach } else { rtol }
     let y_init = y0.to_f64_vec()
     if t1 == t0 {
-        return OdeSolution {
+        let sol0 = OdeSolution {
             t: bml.array.Vector.from_f64([t0]),
             y: bml.array.Array.from_f64(1, dim, y_init)?,
         }
+        return (sol0, [])
     }
 
-    let f0_vec = rhs(t0, y0.clone())
+    let f0_vec = match rhs(t0, y0.clone()) { .Val(v) => v, .Fail(e) => fail e }
     if f0_vec.len() != dim {
         fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: f0_vec.len() }
     }
+    f0_vec.require_finite()?
     let f0 = f0_vec.to_f64_vec()
-    if !bdf_priv_all_finite(f0) {
-        fail bml.core.Error.NonFinite { index: 0 }
-    }
 
-    // Hairer-Norsett-Wanner initial step estimate
+    // Shampine-Reichelt modified BDF coefficients for orders 1..=5:
+    // kappa = [0, -0.1850, -1/9, -0.0823, -0.0415, 0]
+    let kappa: Vec<f64> = [0.0, -0.1850, -1.0 / 9.0, -0.0823, -0.0415, 0.0]
+    let gamma: Vec<f64> = [0.0]
+    let g_acc: f64 = 0.0
+    for k in 1..=BDF_MAX_ORDER {
+        g_acc += 1.0 / k.to_f64()
+        gamma.push(g_acc)
+    }
+    let alpha: Vec<f64> = [0.0]
+    for k in 1..=BDF_MAX_ORDER {
+        alpha.push((1.0 - kappa[k]) * gamma[k])
+    }
+    let error_const: Vec<f64> = [0.0]
+    for k in 1..=BDF_MAX_ORDER {
+        error_const.push(kappa[k] * gamma[k] + 1.0 / (k + 1).to_f64())
+    }
+    // Index 6 used for order + 1 candidate check when order == 5 is capped before indexing.
+    error_const.push(1.0 / 7.0)
+
+    // Hairer-Norsett-Wanner initial step size
     let span = t1 - t0
-    let sc0 = bdf_priv_scale(y_init, y_init, rtol, atol)
-    let d0 = bdf_priv_wrms(y_init, sc0)
-    let d1 = bdf_priv_wrms(f0, sc0)
-    let h = if d0 < 1e-5 || d1 < 1e-5 {
-        1e-6 * span
+    let sc0 = bdf_scale_one(y_init, rtol_eff, atol)
+    let d0 = bdf_wrms(y_init, sc0)
+    let d1 = bdf_wrms(f0, sc0)
+    let h = if d0 < 1.0e-5 || d1 < 1.0e-5 {
+        1.0e-6 * span
     } else {
         0.01 * (d0 / d1)
     }
-    if h > 0.05 * span {
-        h = 0.05 * span
+    if h > 0.1 * span {
+        h = 0.1 * span
     }
-    let h_floor_init = 1e-12 * (1.0 + span)
+    let h_floor_init = 1.0e-12 * (1.0 + span)
     if h < h_floor_init {
         h = h_floor_init
     }
@@ -137,11 +301,45 @@ pub fn solve_ivp_bdf_rhs(
         h = span
     }
 
-    let t_hist: Vec<f64> = [t0]
-    let y_hist: Vec<Vec<f64>> = [y_init.clone()]
+    // Initialize Nordsieck backward-difference table D of height BDF_MAX_ORDER + 3 (8 rows x dim).
+    let d_tab: Vec<Vec<f64>> = []
+    d_tab.push(y_init.clone())
+    let d1_row = std.Vec.with_capacity<f64>(dim)
+    for c in 0..dim {
+        d1_row.push(f0[c] * h)
+    }
+    d_tab.push(move d1_row)
+    for _ in 2..(BDF_MAX_ORDER + 3) {
+        d_tab.push(std.Vec.filled<f64>(dim, 0.0))
+    }
+
+    // Newton convergence tolerance matching SciPy BDF
+    let tol_lo = 10.0 * eps_mach / rtol_eff
+    let rtol_sqrt = rtol_eff.sqrt()
+    let tol_hi = if rtol_sqrt < 0.03 { rtol_sqrt } else { 0.03 }
+    let newton_tol = if tol_lo > tol_hi { tol_lo } else { tol_hi }
+    let sqrt_eps: f64 = 1.4901161193847656e-8
+
+    // Cached Jacobian J (dim x dim) and cached LU factorization of W = I - c_lu * J
+    let jac = std.Vec.filled<f64>(dim * dim, 0.0)
+    let has_jac = false
+    let jac_current = false
+    let lu_cache = BdfLuFactor {
+        lu: [],
+        piv: [],
+        row_inv_scale: [],
+        dim,
+        valid: false,
+    }
+    let c_lu: f64 = 0.0
+
+    let order: u64 = 1
+    let n_equal_steps: u64 = 0
     let t_cur = t0
     let accepted: u64 = 0
-    let sqrt_eps: f64 = 1.4901161193847656e-8
+    let t_hist: Vec<f64> = [t0]
+    let y_hist: Vec<Vec<f64>> = [y_init]
+    let step_records: Vec<BdfStepRecord> = []
 
     while t_cur < t1 {
         if accepted >= max_steps {
@@ -149,335 +347,456 @@ pub fn solve_ivp_bdf_rhs(
         }
         let rem = t1 - t_cur
         if h > rem {
+            let fac_end = rem / h
+            bdf_change_d(mut d_tab, order, fac_end, dim)
             h = rem
+            n_equal_steps = 0
         }
-        let h_min = 1e-15 * (1.0 + t_cur.abs())
+        let h_min = 16.0 * eps_mach * (1.0 + t_cur.abs())
         if h < h_min {
             fail bml.core.Error.NoConvergence { iterations: accepted }
         }
 
-        let n_hist = t_hist.len()
-        if n_hist < 3 {
-            // Startup via BDF1 step-doubling: compare 1 full step h against 2 half-steps h/2.
-            // On acceptance, records both (t_cur + h/2) and (t_cur + h) to seed variable-step BDF2.
-            let y_prev = y_hist[n_hist - 1].clone()
-            let t_mid = t_cur + 0.5 * h
-            let t_full = t_cur + h
-            let h_half = 0.5 * h
+        let t_new = if h == rem { t1 } else { t_cur + h }
+        let c_bdf = h / alpha[order]
 
-            // Helper stage 0: full step (t_full, alpha = h, base = y_prev, guess = y_prev)
-            // Helper stage 1: first half (t_mid, alpha = h_half, base = y_prev, guess = y_prev)
-            // Helper stage 2: second half (t_full, alpha = h_half, base = y_mid, guess = y_mid)
-            let ok_all = true
-            let y_full = y_prev.clone()
-            let y_mid = y_prev.clone()
-            let y_two = y_prev.clone()
+        // Predictor: y_predict = sum_{m=0..order} D[m], psi = (1/alpha[order]) * sum_{m=1..order} gamma[m] * D[m].
+        let y_pred = std.Vec.filled<f64>(dim, 0.0)
+        for m in 0..=order {
+            for col in 0..dim {
+                y_pred[col] = y_pred[col] + d_tab[m][col]
+            }
+        }
+        let psi = std.Vec.filled<f64>(dim, 0.0)
+        let inv_alpha = 1.0 / alpha[order]
+        for m in 1..=order {
+            let gm = gamma[m] * inv_alpha
+            for col in 0..dim {
+                psi[col] = psi[col] + gm * d_tab[m][col]
+            }
+        }
 
-            for stage in 0..3 {
-                if !ok_all {
-                    break
+        let sc = bdf_scale_one(y_pred, rtol_eff, atol)
+
+        // Compute initial cached Jacobian at current state D[0] if none exists yet.
+        if !has_jac {
+            let y_base = d_tab[0].clone()
+            let f_base_vec = match rhs(t_cur, bml.array.Vector.from_f64(y_base.clone())) { .Val(v) => v, .Fail(e) => fail e }
+            if f_base_vec.len() != dim {
+                fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: f_base_vec.len() }
+            }
+            f_base_vec.require_finite()?
+            let f_base = f_base_vec.to_f64_vec()
+            let sc_base = bdf_scale_one(y_base, rtol_eff, atol)
+            for col in 0..dim {
+                let mag = y_base[col].abs()
+                let ref_s = if mag > sc_base[col] { mag } else { sc_base[col] }
+                let eps_j = if sqrt_eps * ref_s > 1.0e-12 { sqrt_eps * ref_s } else { 1.0e-12 }
+                let yp = y_base.clone()
+                yp[col] = yp[col] + eps_j
+                let fp_vec = match rhs(t_cur, bml.array.Vector.from_vec_f64(move yp)) { .Val(v) => v, .Fail(e) => fail e }
+                if fp_vec.len() != dim {
+                    fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: fp_vec.len() }
                 }
-                let st_t = if stage == 1 { t_mid } else { t_full }
-                let st_alpha = if stage == 0 { h } else { h_half }
-                let st_base = if stage == 2 { y_mid.view_of() } else { y_prev.view_of() }
-                let y_n = std.Vec.filled<f64>(dim, 0.0)
-                for j in 0..dim {
-                    y_n[j] = st_base[j]
+                fp_vec.require_finite()?
+                let fp = fp_vec.to_f64_vec()
+                let inv_eps = 1.0 / eps_j
+                for row in 0..dim {
+                    jac[row * dim + col] = (fp[row] - f_base[row]) * inv_eps
                 }
-                let sc = bdf_priv_scale(st_base, y_n, rtol, atol)
+            }
+            has_jac = true
+            jac_current = true
+            lu_cache.valid = false
+        }
 
-                let fy_vec = rhs(st_t, bml.array.Vector.from_f64(y_n.clone()))
-                let fy = fy_vec.to_f64_vec()
-                if fy.len() != dim || !bdf_priv_all_finite(fy) {
-                    ok_all = false
-                    break
-                }
+        let step_accepted = false
+        let y_accepted: Vec<f64> = []
+        let d_accepted: Vec<f64> = []
 
-                let m_mat = std.Vec.filled<f64>(dim * dim, 0.0)
-                let need_jac = true
-                let prev_step_norm: f64 = std.f64.INFINITY
-                let conv = false
-
-                for nit in 0..10 {
-                    if need_jac {
-                        for col in 0..dim {
-                            let mag = y_n[col].abs()
-                            let ref_scale = if mag > sc[col] { mag } else { sc[col] }
-                            let eps_raw = sqrt_eps * ref_scale
-                            let eps = if eps_raw > 1e-12 { eps_raw } else { 1e-12 }
-                            let y_p = y_n.clone()
-                            y_p[col] = y_p[col] + eps
-                            let fp = rhs(st_t, bml.array.Vector.from_vec_f64(move y_p)).to_f64_vec()
-                            if fp.len() != dim || !bdf_priv_all_finite(fp) {
-                                ok_all = false
-                                break
-                            }
-                            for row in 0..dim {
-                                let df = (fp[row] - fy[row]) / eps
-                                let diag = if row == col { 1.0 } else { 0.0 }
-                                m_mat[row * dim + col] = diag - st_alpha * df
-                            }
-                        }
-                        if !ok_all {
-                            break
-                        }
-                        need_jac = false
+        // Outer Newton retry loop: attempts with cached J/LU first; if slow/divergent and !jac_current,
+        // refreshes J at y_pred once before shrinking h.
+        loop {
+            if !lu_cache.valid || c_lu == 0.0 || ((c_bdf / c_lu) - 1.0).abs() > 0.2 {
+                let w_mat = std.Vec.filled<f64>(dim * dim, 0.0)
+                for row in 0..dim {
+                    for col in 0..dim {
+                        let eye = if row == col { 1.0 } else { 0.0 }
+                        w_mat[row * dim + col] = eye - c_bdf * jac[row * dim + col]
                     }
+                }
+                lu_cache = bdf_lu_factorize(w_mat, dim)
+                c_lu = c_bdf
+            }
 
-                    let neg_res: Vec<f64> = []
+            let newton_conv = false
+            let d_corr = std.Vec.filled<f64>(dim, 0.0)
+            let y_trial = y_pred.clone()
+
+            if lu_cache.valid {
+                let has_prev_norm = false
+                let prev_norm: f64 = 0.0
+                let rate: f64 = 0.0
+                let has_rate = false
+
+                for _ in 0..5 {
+                    let fy_vec = match rhs(t_new, bml.array.Vector.from_f64(y_trial.clone())) { .Val(v) => v, .Fail(e) => fail e }
+                    if fy_vec.len() != dim {
+                        fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: fy_vec.len() }
+                    }
+                    let fy = fy_vec.to_f64_vec()
+                    if !bdf_all_finite(fy) {
+                        if h <= h_min * 4.0 {
+                            fy_vec.require_finite()?
+                        }
+                        break
+                    }
+                    let rhs_n = std.Vec.with_capacity<f64>(dim)
                     for row in 0..dim {
-                        let g = y_n[row] - st_base[row] - st_alpha * fy[row]
-                        neg_res.push(-g)
+                        rhs_n.push(c_bdf * fy[row] - psi[row] - d_corr[row])
                     }
-                    let m_arr = bml.array.Array.from_f64(dim, dim, m_mat.clone())?
-                    let delta_opt: Option<Vec<f64>> = try {
-                        let dv = bml.linalg.solve(m_arr, bml.array.Vector.from_vec_f64(move neg_res))?
-                        .Some(dv.to_f64_vec())
-                    } catch {
-                        bml.core.Error.Singular { pivot: _ } => .None,
-                        bml.core.Error.NonFinite { index: _ } => .None,
-                        err => fail err
+                    let (ok_s, dy) = bdf_lu_solve(lu_cache, rhs_n)
+                    if !ok_s {
+                        break
                     }
-                    let delta = match delta_opt {
-                        .Some(d) => d,
-                        .None => {
-                            ok_all = false
-                            break
+                    let dy_norm = bdf_wrms(dy, sc)
+                    if has_prev_norm {
+                        if prev_norm > 0.0 {
+                            rate = dy_norm / prev_norm
+                            has_rate = true
                         }
                     }
-                    if !bdf_priv_all_finite(delta) {
-                        ok_all = false
+                    if has_rate && (rate >= 1.0 || (rate / (1.0 - rate)) * dy_norm > newton_tol * 64.0) {
+                        // Diverging or too slow
+                        for row in 0..dim {
+                            d_corr[row] = d_corr[row] + dy[row]
+                            y_trial[row] = y_pred[row] + d_corr[row]
+                        }
+                        if dy_norm == 0.0 {
+                            newton_conv = true
+                        }
                         break
                     }
                     for row in 0..dim {
-                        y_n[row] = y_n[row] + delta[row]
+                        d_corr[row] = d_corr[row] + dy[row]
+                        y_trial[row] = y_pred[row] + d_corr[row]
                     }
-                    fy = rhs(st_t, bml.array.Vector.from_f64(y_n.clone())).to_f64_vec()
-                    if fy.len() != dim || !bdf_priv_all_finite(fy) {
-                        ok_all = false
+                    if dy_norm == 0.0
+                        || (!has_rate && dy_norm <= 0.1 * newton_tol)
+                        || (has_rate && rate < 1.0 && (rate / (1.0 - rate)) * dy_norm <= newton_tol) {
+                        newton_conv = true
                         break
                     }
-                    let step_norm = bdf_priv_wrms(delta, sc)
-                    let res_cur: Vec<f64> = []
-                    for row in 0..dim {
-                        res_cur.push(y_n[row] - st_base[row] - st_alpha * fy[row])
-                    }
-                    let res_norm = bdf_priv_wrms(res_cur, sc)
-                    if step_norm <= 1e-3 && res_norm <= 1e-3 {
-                        conv = true
-                        break
-                    }
-                    if nit >= 1 && step_norm > 0.2 * prev_step_norm {
-                        need_jac = true
-                    }
-                    prev_step_norm = step_norm
+                    prev_norm = dy_norm
+                    has_prev_norm = true
                 }
+            }
 
-                if !conv {
-                    ok_all = false
+            if newton_conv {
+                step_accepted = true
+                y_accepted = y_trial
+                d_accepted = d_corr
+                break
+            }
+
+            if !jac_current {
+                // Refresh cached Jacobian at y_pred and retry once at the same h!
+                let fp0_vec = match rhs(t_new, bml.array.Vector.from_f64(y_pred.clone())) { .Val(v) => v, .Fail(e) => fail e }
+                if fp0_vec.len() != dim {
+                    fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: fp0_vec.len() }
+                }
+                let fp0 = fp0_vec.to_f64_vec()
+                if !bdf_all_finite(fp0) {
                     break
                 }
-                if stage == 0 {
-                    y_full = move y_n
-                } else if stage == 1 {
-                    y_mid = move y_n
+                let jac_ok = for col in 0..dim {
+                    let mag = y_pred[col].abs()
+                    let ref_s = if mag > sc[col] { mag } else { sc[col] }
+                    let eps_j = if sqrt_eps * ref_s > 1.0e-12 { sqrt_eps * ref_s } else { 1.0e-12 }
+                    let yp = y_pred.clone()
+                    yp[col] = yp[col] + eps_j
+                    let fp_vec = match rhs(t_new, bml.array.Vector.from_vec_f64(move yp)) { .Val(v) => v, .Fail(e) => fail e }
+                    if fp_vec.len() != dim {
+                        fail bml.core.Error.DimensionMismatch { lhs: dim, rhs: fp_vec.len() }
+                    }
+                    let fp = fp_vec.to_f64_vec()
+                    if !bdf_all_finite(fp) {
+                        break false
+                    }
+                    let inv_eps = 1.0 / eps_j
+                    for row in 0..dim {
+                        jac[row * dim + col] = (fp[row] - fp0[row]) * inv_eps
+                    }
                 } else {
-                    y_two = move y_n
+                    true
                 }
-            }
-
-            if !ok_all {
-                h *= 0.5
+                if !jac_ok {
+                    break
+                }
+                jac_current = true
+                lu_cache.valid = false
                 continue
             }
 
-            let err_vec: Vec<f64> = []
-            for j in 0..dim {
-                err_vec.push((y_two[j] - y_full[j]).abs())
+            break
+        }
+
+        if !step_accepted {
+            bdf_change_d(mut d_tab, order, 0.5, dim)
+            h *= 0.5
+            n_equal_steps = 0
+            continue
+        }
+
+        let sc_new = bdf_scale_one(y_accepted, rtol_eff, atol)
+        let err_vec = std.Vec.with_capacity<f64>(dim)
+        let ec = error_const[order]
+        for col in 0..dim {
+            err_vec.push(ec * d_accepted[col])
+        }
+        let err_norm = bdf_wrms(err_vec, sc_new)
+
+        if err_norm > 1.0 {
+            let exp_ord = -1.0 / (order + 1).to_f64()
+            let fac_raw = 0.9 * err_norm.pow(exp_ord)
+            let fac = if fac_raw < 0.1 { 0.1 } else if fac_raw > 0.5 { 0.5 } else { fac_raw }
+            bdf_change_d(mut d_tab, order, fac, dim)
+            h *= fac
+            n_equal_steps = 0
+            continue
+        }
+
+        // Step accepted! Update Nordsieck difference table D.
+        n_equal_steps += 1
+        t_cur = t_new
+        accepted += 1
+        jac_current = false
+
+        for col in 0..dim {
+            d_tab[order + 2][col] = d_accepted[col] - d_tab[order + 1][col]
+            d_tab[order + 1][col] = d_accepted[col]
+        }
+        for rev in 0..=order {
+            let idx = order - rev
+            for col in 0..dim {
+                d_tab[idx][col] = d_tab[idx][col] + d_tab[idx + 1][col]
             }
-            let sc_err = bdf_priv_scale(y_prev, y_two, rtol, atol)
-            let err_norm = bdf_priv_wrms(err_vec, sc_err)
+        }
 
-            if err_norm <= 1.0 {
-                t_hist.push(t_mid)
-                y_hist.push(move y_mid)
-                t_hist.push(t_full)
-                y_hist.push(move y_two)
-                t_cur = t_full
-                accepted += 2
-                let fac_raw = 0.9 / (err_norm + 1e-16).sqrt()
-                let fac = if fac_raw > 1.5 { 1.5 } else if fac_raw < 0.5 { 0.5 } else { fac_raw }
-                h = h_half * fac
-            } else {
-                let fac_raw = 0.9 / err_norm.sqrt()
-                let fac = if fac_raw > 0.5 { 0.5 } else if fac_raw < 0.1 { 0.1 } else { fac_raw }
-                h *= fac
-            }
-        } else {
-            // Variable-step BDF2 with quadratic predictor and Newton-Raphson + FD Jacobian
-            let t_prev2 = t_hist[n_hist - 3]
-            let t_prev1 = t_hist[n_hist - 2]
-            let t_prev0 = t_hist[n_hist - 1]
-            let h_prev1 = t_prev0 - t_prev1
-            let h_prev2 = t_prev1 - t_prev2
-
-            // Grigorieff zero-stability guard: keep step ratio r = h / h_prev1 <= 2.0 < 1 + sqrt(2)
-            let h_cap = 2.0 * h_prev1
-            if h > h_cap {
-                h = h_cap
-            }
-            if h > rem {
-                h = rem
-            }
-            let t_next = t_cur + h
-            let r = h / h_prev1
-            let denom = 1.0 + 2.0 * r
-            let beta = (1.0 + r) / denom
-            let a1 = (1.0 + r) * (1.0 + r) / denom
-            let a2 = -(r * r) / denom
-            let alpha = beta * h
-
-            let y_p2 = y_hist[n_hist - 3].clone()
-            let y_p1 = y_hist[n_hist - 2].clone()
-            let y_p0 = y_hist[n_hist - 1].clone()
-
-            let base: Vec<f64> = []
-            for j in 0..dim {
-                base.push(a1 * y_p0[j] + a2 * y_p1[j])
-            }
-            let y_pred = bdf_priv_quad_predict(t_prev2, y_p2, t_prev1, y_p1, t_prev0, y_p0, t_next)
-            let y_n = y_pred.clone()
-            let sc = bdf_priv_scale(y_p0, y_pred, rtol, atol)
-
-            let fy = rhs(t_next, bml.array.Vector.from_f64(y_n.clone())).to_f64_vec()
-            let newton_ok = fy.len() == dim && bdf_priv_all_finite(fy)
-            let m_mat = std.Vec.filled<f64>(dim * dim, 0.0)
-            let need_jac = true
-            let prev_step_norm: f64 = std.f64.INFINITY
-            let conv = false
-
-            if newton_ok {
-                for nit in 0..10 {
-                    if need_jac {
-                        for col in 0..dim {
-                            let mag = y_n[col].abs()
-                            let ref_scale = if mag > sc[col] { mag } else { sc[col] }
-                            let eps_raw = sqrt_eps * ref_scale
-                            let eps = if eps_raw > 1e-12 { eps_raw } else { 1e-12 }
-                            let y_p = y_n.clone()
-                            y_p[col] = y_p[col] + eps
-                            let fp = rhs(t_next, bml.array.Vector.from_vec_f64(move y_p)).to_f64_vec()
-                            if fp.len() != dim || !bdf_priv_all_finite(fp) {
-                                newton_ok = false
-                                break
-                            }
-                            for row in 0..dim {
-                                let df = (fp[row] - fy[row]) / eps
-                                let diag = if row == col { 1.0 } else { 0.0 }
-                                m_mat[row * dim + col] = diag - alpha * df
-                            }
-                        }
-                        if !newton_ok {
-                            break
-                        }
-                        need_jac = false
-                    }
-
-                    let neg_res: Vec<f64> = []
-                    for row in 0..dim {
-                        neg_res.push(-(y_n[row] - base[row] - alpha * fy[row]))
-                    }
-                    let m_arr = bml.array.Array.from_f64(dim, dim, m_mat.clone())?
-                    let delta_opt: Option<Vec<f64>> = try {
-                        let dv = bml.linalg.solve(m_arr, bml.array.Vector.from_vec_f64(move neg_res))?
-                        .Some(dv.to_f64_vec())
-                    } catch {
-                        bml.core.Error.Singular { pivot: _ } => .None,
-                        bml.core.Error.NonFinite { index: _ } => .None,
-                        err => fail err
-                    }
-                    let delta = match delta_opt {
-                        .Some(d) => d,
-                        .None => {
-                            newton_ok = false
-                            break
-                        }
-                    }
-                    if !bdf_priv_all_finite(delta) {
-                        newton_ok = false
-                        break
-                    }
-                    for row in 0..dim {
-                        y_n[row] = y_n[row] + delta[row]
-                    }
-                    fy = rhs(t_next, bml.array.Vector.from_f64(y_n.clone())).to_f64_vec()
-                    if fy.len() != dim || !bdf_priv_all_finite(fy) {
-                        newton_ok = false
-                        break
-                    }
-                    let step_norm = bdf_priv_wrms(delta, sc)
-                    let res_cur: Vec<f64> = []
-                    for row in 0..dim {
-                        res_cur.push(y_n[row] - base[row] - alpha * fy[row])
-                    }
-                    let res_norm = bdf_priv_wrms(res_cur, sc)
-                    if step_norm <= 1e-3 && res_norm <= 1e-3 {
-                        conv = true
-                        break
-                    }
-                    if nit >= 1 && step_norm > 0.2 * prev_step_norm {
-                        need_jac = true
-                    }
-                    prev_step_norm = step_norm
+        if record_dense {
+            let d_flat = std.Vec.with_capacity<f64>((order + 1) * dim)
+            for m in 0..=order {
+                for col in 0..dim {
+                    d_flat.push(d_tab[m][col])
                 }
             }
+            step_records.push(BdfStepRecord {
+                t_end: t_cur,
+                h,
+                order,
+                d_flat: move d_flat,
+            })
+        }
 
-            if !newton_ok || !conv {
-                h *= 0.5
-                continue
-            }
+        t_hist.push(t_cur)
+        y_hist.push(d_tab[0].clone())
 
-            // Milne variable-step BDF2 LTE estimate:
-            // LTE = -(beta * h / (h + h_prev1 + h_prev2)) * (y_n - y_pred)
-            let lte_factor = alpha / (h + h_prev1 + h_prev2)
-            let err_vec: Vec<f64> = []
-            for j in 0..dim {
-                err_vec.push(lte_factor * (y_n[j] - y_pred[j]).abs())
-            }
-            let sc_err = bdf_priv_scale(y_p0, y_n, rtol, atol)
-            let err_norm = bdf_priv_wrms(err_vec, sc_err)
+        if t_cur >= t1 {
+            break
+        }
 
-            if err_norm <= 1.0 {
-                t_hist.push(t_next)
-                y_hist.push(move y_n)
-                t_cur = t_next
-                accepted += 1
-                let fac_raw = 0.9 * (err_norm + 1e-16).pow(-1.0 / 3.0)
-                let fac = if fac_raw > 2.0 { 2.0 } else if fac_raw < 0.2 { 0.2 } else { fac_raw }
-                h *= fac
-            } else {
-                let fac_raw = 0.9 * err_norm.pow(-1.0 / 3.0)
-                let fac = if fac_raw > 0.5 { 0.5 } else if fac_raw < 0.1 { 0.1 } else { fac_raw }
-                h *= fac
+        // Variable-order & step-size selection (orders 1..=5).
+        let new_order = order
+        let best_fac: f64 = 0.9 * (err_norm + 1.0e-16).pow(-1.0 / (order + 1).to_f64())
+
+        if n_equal_steps >= order + 1 {
+            if order > 1 {
+                let err_m_vec = std.Vec.with_capacity<f64>(dim)
+                let ec_m = error_const[order - 1]
+                for col in 0..dim {
+                    err_m_vec.push(ec_m * d_tab[order][col])
+                }
+                let err_m = bdf_wrms(err_m_vec, sc_new)
+                let fac_m = 0.9 * (err_m + 1.0e-16).pow(-1.0 / order.to_f64())
+                if fac_m > best_fac {
+                    best_fac = fac_m
+                    new_order = order - 1
+                }
             }
+            if order < BDF_MAX_ORDER {
+                let err_p_vec = std.Vec.with_capacity<f64>(dim)
+                let ec_p = error_const[order + 1]
+                for col in 0..dim {
+                    err_p_vec.push(ec_p * d_tab[order + 2][col])
+                }
+                let err_p = bdf_wrms(err_p_vec, sc_new)
+                let fac_p = 0.9 * (err_p + 1.0e-16).pow(-1.0 / (order + 2).to_f64())
+                if fac_p > best_fac {
+                    best_fac = fac_p
+                    new_order = order + 1
+                }
+            }
+        }
+
+        let order_changed = new_order != order
+        order = new_order
+        if order_changed {
+            n_equal_steps = 0
+        }
+        let fac_clamped = if best_fac > 10.0 { 10.0 } else if best_fac < 0.2 { 0.2 } else { best_fac }
+        // Keep constant h inside [0.85, 1.2) deadband after an accepted step so n_equal_steps
+        // accumulates for BDF1..=5 order promotion and cached LU factorization stays valid!
+        if fac_clamped < 0.85 || fac_clamped >= 1.2 {
+            bdf_change_d(mut d_tab, order, fac_clamped, dim)
+            h *= fac_clamped
+            n_equal_steps = 0
         }
     }
 
     let n_pts = t_hist.len()
-    let y_flat: Vec<f64> = []
+    let y_flat = std.Vec.with_capacity<f64>(n_pts * dim)
     for i in 0..n_pts {
         for j in 0..dim {
             y_flat.push(y_hist[i][j])
         }
     }
-    OdeSolution {
+    let sol = OdeSolution {
         t: bml.array.Vector.from_vec_f64(move t_hist),
         y: bml.array.Array.from_vec_f64(n_pts, dim, move y_flat)?,
     }
+    (sol, step_records)
 }
 
-/// Adaptive stiff implicit ODE solver (variable-step BDF1/BDF2 with Newton-Raphson and
-/// finite-difference Jacobian) for a closed `OdeSystem` specification.
+/// Adaptive stiff implicit ODE solver (variable-order `BDF1..=5` with cached-Jacobian / cached-LU
+/// simplified Newton iterations) for a call-site closure `rhs(t, y) -> y'`.
+pub fn solve_ivp_bdf_rhs(
+    rhs: (f64, bml.array.Vector) -> bml.array.Vector,
+    t0: f64,
+    t1: f64,
+    y0: bml.array.Vector,
+    rtol: f64,
+    atol: f64,
+    max_steps: u64,
+) -> OdeSolution fails { bml.core.Error } {
+    let (sol, _) = bdf_solve_core({ t, y => BdfRhsOut.Val(rhs(t, y)) }, t0, t1, y0, rtol, atol, max_steps, false)?
+    sol
+}
+
+/// Adaptive stiff implicit ODE solver (variable-order `BDF1..=5` with cached-Jacobian / cached-LU
+/// simplified Newton iterations) for a fallible call-site closure returning `Result<Vector, Error>`.
+pub fn solve_ivp_bdf_try_rhs(
+    rhs: (f64, bml.array.Vector) -> Result<bml.array.Vector, bml.core.Error>,
+    t0: f64,
+    t1: f64,
+    y0: bml.array.Vector,
+    rtol: f64,
+    atol: f64,
+    max_steps: u64,
+) -> OdeSolution fails { bml.core.Error } {
+    let (sol, _) = bdf_solve_core(
+        { t, y =>
+            match rhs(t, y) {
+                .Ok(v) => BdfRhsOut.Val(v)
+                .Err(e) => BdfRhsOut.Fail(e)
+            }
+        },
+        t0, t1, y0, rtol, atol, max_steps, false,
+    )?
+    sol
+}
+
+priv fn bdf_unpack_sys(sys: OdeSystem) -> (u64, Vec<f64>, f64, f64, f64, f64, Option<bml.array.Array>) {
+    match sys {
+        .LinearDecay { rates } => (0, rates.clone(), 0.0, 0.0, 0.0, 0.0, .None)
+        .HarmonicOscillator { omega, damping } => (1, [], omega, damping, 0.0, 0.0, .None)
+        .LotkaVolterra { alpha, beta, delta, gamma } => (2, [], alpha, beta, delta, gamma, .None)
+        .LinearMatrix { a } => (3, [], 0.0, 0.0, 0.0, 0.0, .Some(a.clone()))
+        .VanDerPol { mu } => (4, [], mu, 0.0, 0.0, 0.0, .None)
+        .Robertson { k1, k2, k3 } => (5, [], k1, k2, k3, 0.0, .None)
+    }
+}
+
+priv fn bdf_eval_unpacked_sys(
+    tag: u64,
+    rates: [f64],
+    p0: f64,
+    p1: f64,
+    p2: f64,
+    p3: f64,
+    mat: Option<bml.array.Array>,
+    y: bml.array.Vector,
+) -> BdfRhsOut {
+    let n = y.len()
+    if tag == 0 {
+        if n != rates.len() {
+            return BdfRhsOut.Fail(bml.core.Error.DimensionMismatch { lhs: rates.len(), rhs: n })
+        }
+        let yv = y.to_f64_vec()
+        let out = std.Vec.with_capacity<f64>(n)
+        for i in 0..n {
+            out.push(-rates[i] * yv[i])
+        }
+        return BdfRhsOut.Val(bml.array.Vector.from_vec_f64(move out))
+    }
+    if tag == 1 {
+        if n != 2 {
+            return BdfRhsOut.Fail(bml.core.Error.DimensionMismatch { lhs: 2, rhs: n })
+        }
+        let yv = y.to_f64_vec()
+        let pos = yv[0]
+        let vel = yv[1]
+        let acc = -(p0 * p0) * pos - 2.0 * p1 * p0 * vel
+        return BdfRhsOut.Val(bml.array.Vector.from_f64([vel, acc]))
+    }
+    if tag == 2 {
+        if n != 2 {
+            return BdfRhsOut.Fail(bml.core.Error.DimensionMismatch { lhs: 2, rhs: n })
+        }
+        let yv = y.to_f64_vec()
+        let prey = yv[0]
+        let pred = yv[1]
+        return BdfRhsOut.Val(bml.array.Vector.from_f64([
+            p0 * prey - p1 * prey * pred,
+            p2 * prey * pred - p3 * pred,
+        ]))
+    }
+    if tag == 3 {
+        return match mat {
+            .Some(a) => {
+                try {
+                    BdfRhsOut.Val(a.matvec(y)?)
+                } catch {
+                    err => BdfRhsOut.Fail(err)
+                }
+            }
+            .None => BdfRhsOut.Fail(bml.core.Error.EmptyInput)
+        }
+    }
+    if tag == 4 {
+        if n != 2 {
+            return BdfRhsOut.Fail(bml.core.Error.DimensionMismatch { lhs: 2, rhs: n })
+        }
+        let yv = y.to_f64_vec()
+        let x = yv[0]
+        let v = yv[1]
+        return BdfRhsOut.Val(bml.array.Vector.from_f64([v, p0 * (1.0 - x * x) * v - x]))
+    }
+    if n != 3 {
+        return BdfRhsOut.Fail(bml.core.Error.DimensionMismatch { lhs: 3, rhs: n })
+    }
+    let yv = y.to_f64_vec()
+    let y0_v = yv[0]
+    let y1_v = yv[1]
+    let y2_v = yv[2]
+    let r1 = p0 * y0_v
+    let r2 = p1 * y1_v * y1_v
+    let r3 = p2 * y1_v * y2_v
+    BdfRhsOut.Val(bml.array.Vector.from_f64([-r1 + r3, r1 - r2 - r3, r2]))
+}
+
+/// Adaptive stiff implicit ODE solver (variable-order `BDF1..=5` with cached-Jacobian / cached-LU
+/// simplified Newton iterations) for a closed `OdeSystem` specification.
+/// Propagates typed `bml.core.Error` directly without swallowing errors into `NaN`.
 pub fn solve_ivp_bdf(
     sys: OdeSystem,
     t0: f64,
@@ -487,21 +806,16 @@ pub fn solve_ivp_bdf(
     atol: f64,
     max_steps: u64,
 ) -> OdeSolution fails { bml.core.Error } {
-    // Validate system dimensions and finiteness before entering the closure loop
-    let _ = sys.eval(t0, y0)?
-    solve_ivp_bdf_rhs(
-        { t, y => sys.eval(t, y) ?? bml.array.Vector.filled(.F64, y.len(), std.f64.NAN) },
-        t0,
-        t1,
-        y0,
-        rtol,
-        atol,
-        max_steps,
+    let (tag, rates, p0, p1, p2, p3, mat) = bdf_unpack_sys(sys)
+    let (sol, _) = bdf_solve_core(
+        { _t, y => bdf_eval_unpacked_sys(tag, rates, p0, p1, p2, p3, mat, y) },
+        t0, t1, y0, rtol, atol, max_steps, false,
     )?
+    sol
 }
 
-/// Solve a stiff ODE with `solve_ivp_bdf` and evaluate the `O(h^3)` quadratic BDF2 dense
-/// output at each requested non-decreasing timestamp in `t_eval` (`t_eval[0] >= t0`).
+/// Solve a stiff ODE with variable-order `BDF1..=5` and evaluate the exact order-`k` (`1 <= k <= 5`)
+/// Nordsieck backward-difference interpolating polynomial at each non-decreasing timestamp in `t_eval`.
 pub fn solve_ivp_bdf_eval(
     sys: OdeSystem,
     t0: f64,
@@ -527,53 +841,39 @@ pub fn solve_ivp_bdf_eval(
     }
 
     let t_end = tq[n_q - 1]
-    let sol = solve_ivp_bdf(sys, t0, t_end, y0, rtol, atol, max_steps)?
+    let (tag, rates, p0, p1, p2, p3, mat) = bdf_unpack_sys(sys)
+    let (sol, recs) = bdf_solve_core(
+        { _t, y => bdf_eval_unpacked_sys(tag, rates, p0, p1, p2, p3, mat, y) },
+        t0, t_end, y0, rtol, atol, max_steps, true,
+    )?
     let n_mesh = sol.t.len()
     let dim = sol.y.cols()
-    let tm = sol.t.to_f64_vec()
     let ym = sol.y.to_f64_vec()
-    let out_flat: Vec<f64> = []
+    let out_flat = std.Vec.with_capacity<f64>(n_q * dim)
 
-    let seg: u64 = 0
+    let rec_idx: u64 = 0
+    let n_recs = recs.len()
     for q in 0..n_q {
         let t_val = tq[q]
-        if n_mesh == 1 || t_val <= tm[0] {
+        if n_recs == 0 || t_val <= t0 {
             for j in 0..dim {
                 out_flat.push(ym[j])
             }
             continue
         }
-        if t_val >= tm[n_mesh - 1] {
+        if t_val >= recs[n_recs - 1].t_end {
             let base = (n_mesh - 1) * dim
             for j in 0..dim {
                 out_flat.push(ym[base + j])
             }
             continue
         }
-        while seg + 1 < n_mesh - 1 && tm[seg + 1] < t_val {
-            seg += 1
+        while rec_idx + 1 < n_recs && recs[rec_idx].t_end < t_val {
+            rec_idx += 1
         }
-        if n_mesh == 2 {
-            let frac = (t_val - tm[0]) / (tm[1] - tm[0])
-            for j in 0..dim {
-                out_flat.push(ym[j] + frac * (ym[dim + j] - ym[j]))
-            }
-        } else {
-            let k0 = if seg > 0 { seg - 1 } else { 0 }
-            let k1 = k0 + 1
-            let k2 = k0 + 2
-            let r0: Vec<f64> = []
-            let r1: Vec<f64> = []
-            let r2: Vec<f64> = []
-            for j in 0..dim {
-                r0.push(ym[k0 * dim + j])
-                r1.push(ym[k1 * dim + j])
-                r2.push(ym[k2 * dim + j])
-            }
-            let interp = bdf_priv_lagrange3(tm[k0], r0, tm[k1], r1, tm[k2], r2, t_val)
-            for j in 0..dim {
-                out_flat.push(interp[j])
-            }
+        let interp = bdf_interp_step(recs[rec_idx], dim, t_val)
+        for j in 0..dim {
+            out_flat.push(interp[j])
         }
     }
 

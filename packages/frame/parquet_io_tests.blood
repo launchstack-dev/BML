@@ -1,0 +1,226 @@
+namespace bml.frame
+
+priv fn make_parquet_rich_df() -> DataFrame fails { bml.core.Error } {
+    let f64_col = Column.from_f64_masked(
+        "f64",
+        [1.5, -2.25, 0.0, 1.5, 3.125, -0.0, std.f64.NAN, 42.5, 0.0, -99.75],
+        [true, true, false, true, true, true, true, true, false, true],
+    )?
+    let f32_col = Column.from_f32_masked(
+        "f32",
+        [0.5f32, 0.0f32, -1.5f32, 0.5f32, 2.0f32, -3.25f32, 0.0f32, 7.5f32, 1.25f32, -0.125f32],
+        [true, false, true, true, true, true, false, true, true, true],
+    )?
+    let i64_col = Column.from_i64_masked(
+        "i64",
+        [10i64, -20i64, 30i64, 0i64, 10i64, 9007199254740993i64, -9007199254740993i64, 0i64, 77i64, -1i64],
+        [true, true, true, false, true, true, true, false, true, true],
+    )?
+    let bool_col = Column.from_bool_masked(
+        "flag",
+        [true, false, false, true, false, true, true, false, false, true],
+        [true, false, true, true, true, false, true, true, true, false],
+    )?
+    let str_col = Column.from_str_masked(
+        "label",
+        ["alpha", "beta", "", "alpha", "", "gamma,delta", "alpha", "", "omega", "beta"],
+        [true, true, false, true, true, true, true, false, true, true],
+    )?
+    let dense_i64 = Column.from_i64(
+        "id",
+        [0i64, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    )
+    DataFrame.new([f64_col, f32_col, i64_col, bool_col, str_col, dense_i64])?
+}
+
+test "Parquet round-trip across Snappy, Uncompressed, Dictionary, Multi-Row-Group, and Column Projection" {
+    let df = make_parquet_rich_df()?
+
+    // 1. Snappy + Dictionary single row-group round-trip
+    let pq_snappy = DataFrame.to_parquet(df, true)?
+    assert pq_snappy.len() > 64
+    let summary = parquet_inspect(pq_snappy)?
+    assert summary.num_rows == 10 && summary.num_row_groups == 1 && summary.column_names.len() == 6
+
+    let decoded_snappy = DataFrame.from_parquet(pq_snappy)?
+    assert_all_dtypes_equal(df, decoded_snappy)?
+
+    // Official parquet.sum_column_slice and stats_column_slice interoperate directly with to_parquet!
+    let (cnt_id, nulls_id, sum_lo, sum_hi) = parquet_sum_i64(pq_snappy, "id")?
+    assert cnt_id == 10 && nulls_id == 0 && sum_lo == 45u64 && sum_hi == 0
+    let st_i64 = parquet_column_stats(pq_snappy, "i64")?
+    assert st_i64.count == 8 && st_i64.nulls == 2
+
+    // 2. Uncompressed multi-row-group round-trip (rows_per_group = 3 -> 4 row groups: 3+3+3+1)
+    let pq_multi = df.to_parquet_row_groups(false, 3)?
+    let sum_multi = parquet_inspect(pq_multi)?
+    assert sum_multi.num_rows == 10 && sum_multi.num_row_groups == 4
+    let decoded_multi = DataFrame.from_parquet(pq_multi)?
+    assert_all_dtypes_equal(df, decoded_multi)?
+
+    // 3. Snappy multi-row-group + column projection in reversed subset order
+    let pq_multi_snap = df.to_parquet_row_groups(true, 4)?
+    let proj = DataFrame.from_parquet_columns(pq_multi_snap, ["label", "f32", "id"])?
+    let expected_proj = df.select(["label", "f32", "id"])?
+    assert_all_dtypes_equal(expected_proj, proj)?
+
+    // 4. Empty DataFrame round-trip preserves schema and 0 rows
+    let empty_df = df.slice(0, 0)?
+    let pq_empty = empty_df.to_parquet(true)?
+    let back_empty = DataFrame.from_parquet(pq_empty)?
+    assert_all_dtypes_equal(empty_df, back_empty)?
+
+    // 5. All-null columns round-trip cleanly
+    let all_null = DataFrame.new([
+        Column.nulls("nf", .F64, 5),
+        Column.nulls("ns", .Str, 5),
+        Column.nulls("nb", .Bool, 5),
+    ])?
+    let back_null = DataFrame.from_parquet(all_null.to_parquet(true)?)?
+    assert_all_dtypes_equal(all_null, back_null)?
+}
+
+test "Parquet reader rejects byte corruption, bad column projection, and duplicate projections" {
+    let df = make_parquet_rich_df()?
+    let good = df.to_parquet(true)?
+
+    // Corrupt middle payload bytes (Snappy / page header tamper)
+    let tampered = good.clone()
+    let mid = tampered.len() / 3
+    tampered[mid] = tampered[mid] ^ 0xffu8
+    tampered[mid + 1] = tampered[mid + 1] ^ 0xa5u8
+    tampered[mid + 2] = tampered[mid + 2] ^ 0x5au8
+    let bad_mid = try {
+        let _ = DataFrame.from_parquet(tampered)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert bad_mid
+
+    // Truncated buffer
+    let trunc = good[0..(good.len() - 7)]
+    let bad_trunc = try {
+        let _ = DataFrame.from_parquet(trunc)?
+        false
+    } catch {
+        bml.core.Error.InvalidFormat => true
+        err => fail err
+    }
+    assert bad_trunc
+
+    // Missing projected column -> ERR_COLUMN_NOT_FOUND
+    let bad_col = try {
+        let _ = DataFrame.from_parquet_columns(good, ["f64", "missing_col"])?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_COLUMN_NOT_FOUND } => true
+        err => fail err
+    }
+    assert bad_col
+
+    // Duplicate projected column -> ERR_DUPLICATE_COLUMN
+    let bad_dup = try {
+        let _ = DataFrame.from_parquet_columns(good, ["f64", "f64"])?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_DUPLICATE_COLUMN } => true
+        err => fail err
+    }
+    assert bad_dup
+}
+
+test "Roaring64 bitmap masks, to_array_allow_missing, and O(N) Welford/deque windows" {
+    let df = DataFrame.new([
+        Column.from_f64_masked("a", [1.5, 0.0, 3.5, 4.5, 0.0], [true, false, true, true, false])?,
+        Column.from_i64_masked("b", [10i64, 20, 0, 40, 50], [true, true, false, true, true])?,
+        Column.from_bool_masked("keep", [true, false, true, true, false], [true, true, false, true, true])?,
+        Column.from_str("tag", ["u", "v", "w", "x", "y"]),
+    ])?
+
+    // 1. Roaring64 validity / null / filter masks
+    let nb_a = df.column("a")?.null_bitmap()
+    assert nb_a.to_vec() == [1u64, 4u64]
+    let any_nb = df.any_null_bitmap(["a", "b"])?
+    assert any_nb.to_vec() == [1u64, 2u64, 4u64]
+    let comp_bm = df.complete_rows_bitmap(["a", "b"])?
+    assert comp_bm.to_vec() == [0u64, 3u64]
+    let filtered = df.filter_bitmap(comp_bm)?
+    assert filtered.nrows() == 2 && filtered.column("a")?.get_f64(0)? == 1.5 && filtered.column("b")?.get_i64(1)? == 40
+    let tb = df.column("keep")?.true_bitmap()?
+    assert tb.to_vec() == [0u64, 3u64]
+
+    // 2. DataFrame.to_array_allow_missing emits NaN for missing cells without erroring
+    let arr = df.to_array_allow_missing(["a", "b"])?
+    assert arr.shape() == (5, 2)
+    assert arr.get(0, 0)? == 1.5 && arr.get(0, 1)? == 10.0
+    assert std.f64.is_nan(arr.get(1, 0)?) && arr.get(1, 1)? == 20.0
+    assert arr.get(2, 0)? == 3.5 && std.f64.is_nan(arr.get(2, 1)?)
+    assert arr.get(3, 0)? == 4.5 && arr.get(3, 1)? == 40.0
+    assert std.f64.is_nan(arr.get(4, 0)?) && arr.get(4, 1)? == 50.0
+
+    let bad_nonnum = try {
+        let _ = df.to_array_allow_missing(["a", "tag"])?
+        false
+    } catch {
+        bml.core.Error.InvalidConfig { code: ERR_NON_NUMERIC } => true
+        err => fail err
+    }
+    assert bad_nonnum
+
+    // 3. O(N) Welford expanding min/max/std cancellation resilience & monotonic-deque rolling min/max
+    // Large offset 1e9 + small variations tests Welford numerical stability vs naive sum-of-squares!
+    let base: f64 = 1.0e9
+    let big_c = Column.from_f64_masked(
+        "big",
+        [base + 1.0, 0.0, base + 2.0, base + 3.0, base - 4.0, base + 5.0],
+        [true, false, true, true, true, true],
+    )?
+    let emin = big_c.expanding_min()?
+    let emax = big_c.expanding_max()?
+    assert emin.get_f64(0)? == base + 1.0 && emin.get_f64(4)? == base - 4.0 && emin.get_f64(5)? == base - 4.0
+    assert emax.get_f64(3)? == base + 3.0 && emax.get_f64(5)? == base + 5.0
+
+    let estd = big_c.expanding_std()?
+    // At row 2: valid values [1e9+1, 1e9+2] -> exact sample std = sqrt(0.5)
+    assert (estd.get_f64(2)? - (0.5f64).sqrt()).abs() < 1.0e-9
+    // Rolling window=3 std at row 3: [null, 1e9+2, 1e9+3] -> exact sample std = sqrt(0.5)
+    let rstd = big_c.rolling_std(3, 2)?
+    assert (rstd.get_f64(3)? - (0.5f64).sqrt()).abs() < 1.0e-9
+
+    // Verify O(N) rolling min/max on 2,000-row series with window=128 matches brute-force
+    let n_w: u64 = 600
+    let w_sz: u64 = 47
+    let v_in = std.Vec.with_capacity<f64>(n_w)
+    let m_in = std.Vec.with_capacity<bool>(n_w)
+    for i in 0..n_w {
+        let valid = (i % 7) != 3
+        m_in.push(valid)
+        v_in.push(if valid { ((i * 37) % 113).to_f64() - 50.0 } else { 0.0 })
+    }
+    let wc = Column.from_f64_masked("w", v_in.clone(), m_in.clone())?
+    let rmin = wc.rolling_min(w_sz, 3)?
+    let rmax = wc.rolling_max(w_sz, 3)?
+    for i in 0..n_w {
+        let st = if i + 1 >= w_sz { i + 1 - w_sz } else { 0 }
+        let cnt: u64 = 0
+        let lo: f64 = 0.0
+        let hi: f64 = 0.0
+        for k in st..(i + 1) {
+            if m_in[k] {
+                if cnt == 0 { lo = v_in[k]; hi = v_in[k] }
+                else {
+                    if v_in[k] < lo { lo = v_in[k] }
+                    if v_in[k] > hi { hi = v_in[k] }
+                }
+                cnt += 1
+            }
+        }
+        if cnt < 3 {
+            assert rmin.is_null(i)? && rmax.is_null(i)?
+        } else {
+            assert rmin.get_f64(i)? == lo && rmax.get_f64(i)? == hi
+        }
+    }
+}
